@@ -37,6 +37,7 @@
 #include <cucascade/data/data_repository.hpp>
 #include <cuvs/distance/distance.hpp>
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -104,6 +105,68 @@ class vector_join_debug_wall_time {
   char const* _name;
   int _exceptions{0};
   std::chrono::steady_clock::time_point _start;
+};
+
+/// SIRIUS_VSS_JOIN_ACCOUNT=1: where a scanned clustered join's block tasks spend their wall time.
+/// The task thread is always in exactly one stage, so a block's stage seconds sum to its wall.
+/// Stages that issue device work end with a stream synchronize, so asynchronous kernels count
+/// in the stage that issued them; the FP16 filter kernels are also timed with events, which gives
+/// their device time apart from the host time around them. Reader figures are the read-ahead
+/// thread's own; file and copy figures are the process's spilled-batch reads during the block.
+struct vector_join_account {
+  enum stage : int {
+    probe_load,
+    routing,
+    setup,
+    first_bound,
+    chunk_wait,
+    chunk_stage,
+    filter,
+    rescore_trim,
+    merge,
+    pairs_to_host,
+    rev_route,
+    rev_first,
+    rev_filter,
+    rev_merge,
+    finish,
+    results,
+    other,
+    n_stages
+  };
+  static char const* name(int s);
+  [[nodiscard]] static bool enabled();
+
+  std::array<double, n_stages> seconds{};
+  double wall{0};
+  double filter_gpu{0};
+  double rev_filter_gpu{0};
+  std::uint64_t filter_launches{0};
+  std::uint64_t rev_filter_launches{0};
+  double reader_busy{0};
+  double reader_idle{0};
+  std::uint64_t reader_reads{0};
+  double file_s{0};
+  double copy_wait_s{0};
+  std::uint64_t file_bytes{0};
+  std::uint64_t chunks{0};
+  std::uint64_t stage_fallbacks{0};
+
+  void add(vector_join_account const& o);
+  /// key=value fields, the same for a block line and the join line.
+  [[nodiscard]] std::string fields() const;
+};
+
+/// A join's block accounts summed, and the span from its first task's start to its last's end.
+struct vector_join_account_totals {
+  std::mutex mutex;
+  vector_join_account sum;
+  std::uint64_t tasks{0};
+  std::uint64_t threw{0};
+  double threw_seconds{0};
+  bool any{false};
+  std::chrono::steady_clock::time_point first_start;
+  std::chrono::steady_clock::time_point last_end;
 };
 
 /// Pinned host blocks a join's waiting pairs move to when a flush would not fit the device, kept
@@ -792,6 +855,7 @@ class sirius_physical_vector_join_stream : public sirius_physical_partition_cons
   std::vector<std::int64_t> _corpus_chunk_base;
   std::size_t _max_corpus_chunk_rows{0};
   std::atomic<std::uint64_t> _pair_oom_draws{0};
+  vector_join_account_totals _account;
   /// Probe rows in total, counted only when the probe stands in for a scalar subquery.
   std::size_t _scalar_probe_rows{0};
   std::size_t _next_left{0};

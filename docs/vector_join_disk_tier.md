@@ -216,6 +216,7 @@ Environment variables, read at plan or run time. Defaults are what you get with 
 | `SIRIUS_VSS_SPILL_DIRECT` | `1` | `0`: the join's own reads of spilled batches go through the page cache. |
 | `SIRIUS_VSS_PROBE_BLOCK_ROWS` | planner | Force the probe block size. |
 | `SIRIUS_VSS_DEVICE_RATES` | measured | The planner's cost model uses the GPU's measured FP32/FP16/PCIe/HBM rates, measured once per GPU and cached in `~/.cache/sirius/device_rates` (`SIRIUS_VSS_DEVICE_RATES_FILE` to move it). `remeasure` measures again, `reference` uses the RTX A5000 constants the model was fitted on (needed for 4 unit tests on an A100). |
+| `SIRIUS_VSS_JOIN_ACCOUNT` | `0` | `1`: one `[vecjoin-account]` line per block task and one per join, splitting each task's wall time into stages (probe load, routing, first bound, FP16 filter, corpus chunk wait and staging, re-score, merge, pair-once's reverse stages, results). Stages that issue device work synchronize the stream at their end, and the filter kernels are also timed with CUDA events. |
 | `SIRIUS_VSS_BUILD_IN_QUERY` | unset | Only affects the SQL rewrite of plain distance queries, not `sirius_knn_join`; our runs set `0`. |
 
 ## Sizing (measured unless marked)
