@@ -20,6 +20,7 @@
 #include "config.hpp"
 #include "cucascade/memory/memory_reservation_manager.hpp"
 #include "data/sirius_converter_registry.hpp"
+#include "pipeline/batch_lock_utils.hpp"
 #include "duckdb/common/helper.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/common/string_util.hpp"
@@ -1007,6 +1008,11 @@ void SiriusContext::initialize(const sirius::parsed_sirius_config& config)
 
   memory_manager_ = std::make_unique<sirius::memory::sirius_memory_reservation_manager>(
     config_.get_memory_space_configs());
+  if (auto host_spaces =
+        memory_manager_->get_memory_spaces_for_tier(cucascade::memory::Tier::HOST);
+      !host_spaces.empty()) {
+    sirius::pipeline::restore_via_host_space().store(host_spaces.front());
+  }
 
   // Session cache for pinned GPU-resident cuVS ANN indexes. Takes the memory
   // manager so an index build can reserve its GPU footprint through Sirius.
@@ -1290,6 +1296,7 @@ void SiriusContext::release_resources() noexcept
   small_pinned_allocator_view_.reset();
   small_pinned_allocator_.reset();
 
+  sirius::pipeline::restore_via_host_space().store(nullptr);
   memory_manager_.reset();
 
   // Owns only a topology copy (no device resources); drop after the components
