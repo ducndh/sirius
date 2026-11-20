@@ -348,7 +348,8 @@ void populate_parquet_table_info(sirius::op::scan::parquet_ingestible_table_info
     info->resolved_file_paths = std::move(resolved_file_paths);
   }
 
-  info->approximate_batch_size = op_params.scan_task_batch_size;
+  info->approximate_batch_size =
+    scan_op.batch_bytes > 0 ? scan_op.batch_bytes : op_params.scan_task_batch_size;
   info->read_views             = scan_op.read_views;
 }
 
@@ -771,7 +772,8 @@ build_duckdb_native_table_info(sirius::op::sirius_physical_table_scan& scan_op,
   info->schema_name            = table.ParentSchema().name.GetIdentifierName();
   info->table_name             = table.name.GetIdentifierName();
   info->table_identity         = {table.oid, table.GetStorage().GetRowGroupCollection()};
-  info->approximate_batch_size = op_params.scan_task_batch_size;
+  info->approximate_batch_size =
+    scan_op.batch_bytes > 0 ? scan_op.batch_bytes : op_params.scan_task_batch_size;
 
   std::vector<std::size_t> source_ids_fallback;
   if (scan_op.projection_ids.empty()) {

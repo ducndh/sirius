@@ -73,9 +73,12 @@
 #include "vss/vector_join_binding.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <iterator>
 #include <map>
 #include <memory>
@@ -471,6 +474,63 @@ duckdb::unique_ptr<sirius::op::sirius_physical_operator> make_side_scan(
     projected_output_count,
     projected_types);
   return scan;
+}
+
+// Bytes per scan batch for a corpus cut into `n_ranges` cluster-id ranges as it is scanned, or 0
+// to keep the session's batch size. Each batch leaves one slice per range, parked until its range's
+// merge after the scan, and each slice is spilled and restored on its own, at a cost per slice that
+// dominates when slices are small. So a batch takes the whole number of row groups (`group_rows`
+// rows each) nearest to slices of `slice_bytes` of stored rows (`stored_row_bytes` each), within:
+// - kMaxIngestScanGroups row groups;
+// - half of what one list column holds (2^31 child values) in rows; past 8,738 values per row that
+//   is under one row group, which the scan still reads whole, as it does without this rule;
+// - a task peak of `peak_ratio` times the batch's decoded bytes (`scanned_row_bytes` a row) under a
+//   sixth of the device (`device_bytes`, 0 if unknown), so that several tasks run at once.
+// The bytes returned sit half a row group above the count, as the scan packs whole row groups.
+constexpr std::uint64_t kMaxIngestScanGroups = 3;
+
+std::uint64_t ingest_scan_batch_bytes(std::uint64_t slice_bytes,
+                                      std::uint64_t n_ranges,
+                                      std::uint64_t stored_row_bytes,
+                                      std::uint64_t scanned_row_bytes,
+                                      std::uint64_t dim,
+                                      std::uint64_t group_rows,
+                                      std::uint64_t peak_ratio,
+                                      std::uint64_t session_bytes,
+                                      std::uint64_t device_bytes)
+{
+  if (slice_bytes == 0 || n_ranges <= 1 || stored_row_bytes == 0 || dim == 0 || group_rows == 0 ||
+      scanned_row_bytes == 0 || peak_ratio == 0) {
+    return 0;
+  }
+  auto const rows = static_cast<double>(slice_bytes) / static_cast<double>(stored_row_bytes) *
+                    static_cast<double>(n_ranges);
+  auto groups = static_cast<std::uint64_t>(std::llround(
+    std::min(rows / static_cast<double>(group_rows), double(kMaxIngestScanGroups + 1))));
+  auto const group_bytes = group_rows * scanned_row_bytes;
+  groups = std::min({groups,
+                     kMaxIngestScanGroups,
+                     (std::uint64_t{1} << 31) / dim / 2 / group_rows});
+  if (device_bytes > 0) { groups = std::min(groups, device_bytes / 6 / peak_ratio / group_bytes); }
+  if (groups <= 1 || groups * group_bytes <= session_bytes) { return 0; }
+  return groups * group_bytes + group_bytes / 2;
+}
+
+// SIRIUS_VSS_INGEST_SLICE_BYTES: the slice size ingest_scan_batch_bytes() aims for, in bytes; 0
+// keeps the session's scan batch size.
+std::uint64_t ingest_slice_bytes()
+{
+  constexpr std::uint64_t fallback = std::uint64_t{8} << 20;
+  auto const* v = std::getenv("SIRIUS_VSS_INGEST_SLICE_BYTES");
+  if (v == nullptr || *v == '\0') { return fallback; }
+  std::uint64_t parsed = 0;
+  auto const* end      = v + std::strlen(v);
+  auto const [last, ec] = std::from_chars(v, end, parsed);
+  if (ec != std::errc{} || last != end) {
+    throw duckdb::InvalidInputException(
+      "SIRIUS_VSS_INGEST_SLICE_BYTES must be a whole number of bytes, got '%s'", v);
+  }
+  return parsed;
 }
 
 }  // namespace
@@ -1598,6 +1658,9 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
       // the label (the engine's sample, partition and merge on the device) leaves the batches the
       // join reads in cluster order, the label where a cluster column would be.
       auto scan = wired_side_scan(make_side_scan(context, req.right, {}, probe_only_columns));
+      auto& corpus_scan = scan->Cast<sirius::op::sirius_physical_table_scan>();
+      // Bytes per vector value in the batches the label operator passes on.
+      std::uint64_t stored_value_bytes = sizeof(float);
       auto const label_index = 1 + req.right.output_columns.size();
       auto const cardinality = scan->estimated_cardinality;
       auto types             = scan->types;
@@ -1625,6 +1688,7 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
       if (auto const* half = std::getenv("SIRIUS_VSS_TIER_HALF"); half != nullptr) {
         if (std::string_view{half} == "1") {
           label_ptr->store_half(true);
+          stored_value_bytes = 2;
         } else if (std::string_view{half} == "2" && req.metric == "l2" &&
                    req.mode == sirius::vss::vector_join_mode::per_row_top_k) {
           // The FP32 rows are read a row at a time and only for a few pairs, so they need not be
@@ -1644,11 +1708,13 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
               !(general != nullptr && std::string_view{general} == "1")) {
             auto side = std::make_shared<sirius::vss::exact_rows_side>();
             label_ptr->store_half_beside(side, prune_stats, stream_op.get());
+            stored_value_bytes = 2;
             stream_op->half_corpus_side(types.size(), types.size() + 1, std::move(side));
             types.push_back(sirius::from_duckdb(duckdb::LogicalType::FLOAT));
             types.push_back(sirius::from_duckdb(duckdb::LogicalType::BIGINT));
           } else {
             label_ptr->store_half_with_exact(true);
+            stored_value_bytes = 2 + sizeof(float);
             stream_op->half_corpus_columns(types.size(), types.size() + 1);
             types.push_back(types[0]);
             types.push_back(sirius::from_duckdb(duckdb::LogicalType::FLOAT));
@@ -1691,6 +1757,32 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
           configured > 0 ? configured : std::uint64_t{2} << 30, std::uint64_t{4} << 30);
         auto const n_ranges =
           std::clamp<std::uint64_t>((corpus + range_bytes - 1) / range_bytes, 1, n_clusters);
+        auto const dim          = static_cast<std::uint64_t>(req.dim);
+        std::uint64_t device    = 0;
+        if (sirius_ctx) {
+          auto const gpus = sirius_ctx->get_memory_manager().get_memory_spaces_for_tier(
+            cucascade::memory::Tier::GPU);
+          if (!gpus.empty()) { device = gpus.front()->get_max_memory(); }
+        }
+        auto& corpus_table =
+          duckdb::Catalog::GetEntry(context,
+                                    duckdb::CatalogType::TABLE_ENTRY,
+                                    duckdb::QualifiedName(duckdb::Identifier(req.right.catalog),
+                                                          duckdb::Identifier(req.right.schema),
+                                                          duckdb::Identifier(req.right.table)))
+            .Cast<duckdb::DuckTableEntry>();
+        // A task holds the scanned batch and its labelled, sorted copy: half the bytes again in
+        // half precision, the same again with the FP32 rows in the corpus batches or in FP32.
+        corpus_scan.batch_bytes = ingest_scan_batch_bytes(
+          ingest_slice_bytes(),
+          n_ranges,
+          dim * stored_value_bytes + 32,
+          row_bytes,
+          dim,
+          static_cast<std::uint64_t>(corpus_table.GetStorage().GetRowGroupSize()),
+          stored_value_bytes == 2 ? 2 : 3,
+          duckdb::session_operator_params(context).scan_task_batch_size,
+          device);
         std::vector<std::int32_t> upper;
         for (std::uint64_t i = 1; i < n_ranges; ++i) {
           upper.push_back(static_cast<std::int32_t>((i * n_clusters + n_ranges - 1) / n_ranges));

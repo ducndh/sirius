@@ -178,6 +178,8 @@ class sirius_physical_table_scan : public sirius_physical_operator {
   std::optional<uint64_t> contract_window_id;
   uint64_t contract_finalize_generation = 0;
   bool host_export_available            = true;
+  //! Decoded bytes per scan batch in place of operator_params::scan_task_batch_size; 0 keeps that.
+  std::uint64_t batch_bytes = 0;
   std::optional<scan::pre_decline> pre_declined;
   std::optional<scan::iceberg_delete_inventory> delete_inventory;
 
