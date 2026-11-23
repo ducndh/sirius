@@ -543,6 +543,14 @@ class sirius_physical_vector_join_stream : public sirius_physical_partition_cons
   /// returns the finished `[n_left * k]` result.
   std::unique_ptr<operator_data> execute(const operator_data& input_data,
                                          ::cuda::stream_ref stream) override;
+  /// execute()'s work; execute() adds what a probe block's running out of memory changes.
+  std::unique_ptr<operator_data> execute_task(const operator_data& input_data,
+                                              ::cuda::stream_ref stream);
+  /// After probe block @p block ran out of memory: counts the attempt, and once the same rows
+  /// have failed twice cuts the block in two (its first half stays, the rest becomes a new block),
+  /// or throws a std::runtime_error naming the block size when the block cannot be cut. Takes
+  /// _op_mutex.
+  void note_block_out_of_memory(std::size_t block);
 
   /// Routes the finished result to the materialize stage under its left batch index.
   void sink(const operator_data& output_data, ::cuda::stream_ref stream) override;
@@ -832,8 +840,16 @@ class sirius_physical_vector_join_stream : public sirius_physical_partition_cons
   struct probe_block {
     std::vector<probe_piece> pieces;
     std::int64_t rows{0};
+    /// Attempts at these rows that ran out of memory; written under _op_mutex.
+    int ooms{0};
   };
+  /// Its capacity is reserved when planned and never exceeded, so a block's address stays valid
+  /// while note_block_out_of_memory() appends. Outside _op_mutex a task reads only its own block.
   std::vector<probe_block> _blocks;
+  /// Fixed when the blocks are planned, for readers outside _op_mutex: how many there were, and
+  /// the most rows any has (a cut block only gets smaller).
+  std::size_t _planned_blocks{0};
+  std::int64_t _widest_block_rows{0};
   /// Set when a self-join's blocks each meet every pair of rows once (plan_pair_once_locked()).
   std::shared_ptr<pair_once_state> _pair_once;
   /// Set once plan_pair_once_locked() has decided; until then the estimate assumes the shape's answer.

@@ -1772,6 +1772,38 @@ void merge_bound_candidates(float* acc_distances,
   CUDF_CUDA_TRY(cudaGetLastError());
 }
 
+std::size_t merge_bound_candidates_scratch(int64_t n_rows, int64_t k, int64_t n_candidates)
+{
+  if (n_candidates <= 0 || n_rows <= 0) { return 0; }
+  auto const acc_n = n_rows * k;
+  auto const total = acc_n + n_candidates;
+  int row_bits     = 1;
+  while ((int64_t{1} << row_bits) < n_rows) {
+    ++row_bits;
+  }
+  std::size_t sort_bytes = 0, scan_bytes = 0;
+  CUDF_CUDA_TRY(cub::DeviceRadixSort::SortPairs(static_cast<void*>(nullptr),
+                                                sort_bytes,
+                                                static_cast<uint64_t const*>(nullptr),
+                                                static_cast<uint64_t*>(nullptr),
+                                                static_cast<int64_t const*>(nullptr),
+                                                static_cast<int64_t*>(nullptr),
+                                                total,
+                                                0,
+                                                32 + row_bits));
+  CUDF_CUDA_TRY(cub::DeviceScan::ExclusiveSum(static_cast<void*>(nullptr),
+                                              scan_bytes,
+                                              static_cast<int32_t const*>(nullptr),
+                                              static_cast<int32_t*>(nullptr),
+                                              n_rows + 1));
+  // Keys and order, each sorted out of place; per-row counts and their scan; the accumulator's
+  // copy the take reads.
+  return static_cast<std::size_t>(total) * 2 * (sizeof(uint64_t) + sizeof(int64_t)) +
+         static_cast<std::size_t>(n_rows + 1) * 2 * sizeof(int32_t) +
+         std::max(sort_bytes, scan_bytes) +
+         static_cast<std::size_t>(acc_n) * (sizeof(float) + sizeof(int64_t));
+}
+
 void kth_distance_bound(
   float const* acc_distances, int64_t n_rows, int64_t k, float* bound, rmm::cuda_stream_view stream)
 {

@@ -2744,6 +2744,8 @@ void sirius_physical_vector_join_stream::plan_pair_once_locked()
 void sirius_physical_vector_join_stream::plan_probe_blocks_locked()
 {
   _blocks.clear();
+  _planned_blocks    = 0;
+  _widest_block_rows = 0;
   // Lists in host memory cross PCIe in every task, once per sweep, so the probe rows one task
   // searches set how often they are read. Deep100M, 9.6 GB of INT8 lists, 10M probes at 64 probes
   // each on a 24 GB device: one task per ~245k-row probe chunk 86.2 s, ~0.9M-row blocks (a quarter
@@ -2906,6 +2908,10 @@ void sirius_physical_vector_join_stream::plan_probe_blocks_locked()
     }
   }
   if (current.rows > 0) { _blocks.push_back(std::move(current)); }
+  // Room for the blocks note_block_out_of_memory() cuts off, so no block moves.
+  _blocks.reserve(2 * _blocks.size() + 64);
+  _planned_blocks    = _blocks.size();
+  _widest_block_rows = block_rows;
   if (std::getenv("SIRIUS_VECTOR_JOIN_PHASE_DEBUG") != nullptr) {
     std::fprintf(stderr,
                  "[vecjoin-phase] probe blocks: %zu of up to %lld rows over %zu probe chunks%s\n",
@@ -5203,6 +5209,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       finish();
     }
     if (po != nullptr) { po_test_out_of_memory_after_block(); }
+    test_block_out_of_memory();
     phase("search+fold slices");
     // What the answer does not read goes before it is shaped, which can take a good part of the
     // device.
@@ -6183,7 +6190,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
 
     // Probe blocks are sized to share the device, so only a lone small one keeps chunks: a ~1M-row
     // task that kept them filled the device and ran out of memory in sweep 1.
-    bool const small_lone_block = block != nullptr && _op._blocks.size() == 1 &&
+    bool const small_lone_block = block != nullptr && _op._planned_blocks == 1 &&
                                   _op.estimate_for_rows(static_cast<std::size_t>(block->rows)) <=
                                     mem_space->get_max_memory() / 8;
     s.keep_chunks               = s.lists_on_host && s.any_bounded && !radius_join &&
@@ -9453,6 +9460,17 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
 
   /// SIRIUS_VSS_PAIR_ONCE_TEST_OOM_AFTER=<block> (tests only): that block runs out of memory once
   /// after its search has ended, as the answer's shaping can, so the same block runs again.
+  /// SIRIUS_VSS_TEST_BLOCK_OOM_ROWS=<rows> (tests only): every attempt at a probe block of more
+  /// rows runs out of memory once its search is done, as one whose answer does not fit would.
+  void test_block_out_of_memory() const
+  {
+    auto const* v    = std::getenv("SIRIUS_VSS_TEST_BLOCK_OOM_ROWS");
+    auto const limit = v != nullptr ? std::atoll(v) : 0LL;
+    if (limit > 0 && block != nullptr && block->rows > limit) {
+      throw rmm::out_of_memory("probe block test: out of memory after the block's search");
+    }
+  }
+
   void po_test_out_of_memory_after_block()
   {
     static std::atomic<bool> fired{false};
@@ -10712,6 +10730,99 @@ void sirius_physical_vector_join_stream::inject_pair_oom()
 std::unique_ptr<operator_data> sirius_physical_vector_join_stream::execute(
   const operator_data& input_data, ::cuda::stream_ref stream_ref)
 {
+  auto const* join_in = dynamic_cast<const vector_join_stream_input*>(&input_data);
+  if (join_in == nullptr || !join_in->block() || join_in->pair_step()) {
+    return execute_task(input_data, stream_ref);
+  }
+  try {
+    return execute_task(input_data, stream_ref);
+  } catch (rmm::out_of_memory const&) {
+    note_block_out_of_memory(*join_in->block());
+    throw;
+  }
+}
+
+void sirius_physical_vector_join_stream::note_block_out_of_memory(std::size_t b)
+{
+  std::lock_guard<std::mutex> lg(_op_mutex);
+  if (b >= _blocks.size()) { return; }
+  auto& block = _blocks[b];
+  ++block.ooms;
+  // The first failure is retried as it is: memory another task held may have gone by then.
+  constexpr int kOomsBeforeCut  = 2;
+  constexpr int kOomsBeforeFail = 4;
+  constexpr std::int64_t kFewestRowsCut = std::int64_t{1} << 10;
+  if (block.ooms < kOomsBeforeCut) { return; }
+  auto const* v = std::getenv("SIRIUS_VSS_BLOCK_OOM_CUT");
+  // Pair-once and pair tasks plan per-block state over the blocks as first cut, and only an
+  // admission cap makes a finished task ask for the next one.
+  char const* const why_not =
+    v != nullptr && std::string_view{v} == "0" ? "SIRIUS_VSS_BLOCK_OOM_CUT=0"
+    : _pair_once != nullptr                    ? "pair-once blocks cannot be cut"
+    : _pair_schedule                           ? "pair tasks' blocks cannot be cut"
+    : !_admission->capped()                    ? "this join's blocks cannot be cut"
+    : block.rows < 2 * kFewestRowsCut          ? "too few rows to cut"
+    : _blocks.size() == _blocks.capacity()     ? "cut as often as it may be"
+                                               : nullptr;
+  auto const rows = block.rows;
+  if (why_not == nullptr) {
+    auto const keep = rows - rows / 2;
+    probe_block first, rest;
+    std::int64_t at = 0;
+    for (auto const& piece : block.pieces) {
+      auto const n = piece.end - piece.begin;
+      if (at >= keep) {
+        rest.pieces.push_back(piece);
+      } else if (at + n <= keep) {
+        first.pieces.push_back(piece);
+      } else {
+        auto const mid = piece.begin + (keep - at);
+        first.pieces.push_back(probe_piece{piece.chunk, piece.begin, mid});
+        rest.pieces.push_back(probe_piece{piece.chunk, mid, piece.end});
+      }
+      at += n;
+    }
+    first.rows = keep;
+    rest.rows  = rows - keep;
+    block      = std::move(first);
+    _blocks.push_back(std::move(rest));
+    SIRIUS_LOG_WARN(
+      "[sirius_physical_vector_join_stream] probe block {} of {} rows ran out of device memory "
+      "{} times; it is retried with its first {} rows, and the other {} become block {}",
+      b,
+      rows,
+      kOomsBeforeCut,
+      keep,
+      rows - keep,
+      _blocks.size() - 1);
+    if (std::getenv("SIRIUS_VECTOR_JOIN_PHASE_DEBUG") != nullptr) {
+      std::fprintf(stderr,
+                   "[vecjoin-phase] probe block %zu of %lld rows out of memory %d times: cut to "
+                   "%lld rows, block %zu takes the other %lld\n",
+                   b,
+                   static_cast<long long>(rows),
+                   kOomsBeforeCut,
+                   static_cast<long long>(keep),
+                   _blocks.size() - 1,
+                   static_cast<long long>(rows - keep));
+    }
+    return;
+  }
+  if (block.ooms < kOomsBeforeFail) { return; }
+  throw std::runtime_error(std::format(
+    "[sirius_physical_vector_join_stream] probe block {} of {} rows ran out of device memory {} "
+    "times at that size, and {}. Set SIRIUS_VSS_PROBE_BLOCK_ROWS to fewer rows (e.g. {}) so that "
+    "a block fits.",
+    b,
+    rows,
+    block.ooms,
+    why_not,
+    std::max<std::int64_t>(rows / 2, 1)));
+}
+
+std::unique_ptr<operator_data> sirius_physical_vector_join_stream::execute_task(
+  const operator_data& input_data, ::cuda::stream_ref stream_ref)
+{
   // First, so it also covers what this task frees on the way out.
   vector_join_debug_wall_time const task_wall_time{"stream task"};
   rmm::cuda_stream_view stream{stream_ref};
@@ -10864,12 +10975,8 @@ std::size_t sirius_physical_vector_join_stream::host_pair_budget() const
   // many as may be in flight, come out of it first.
   std::size_t rows_held = 0;
   if (block_rows_on_host()) {
-    std::int64_t widest = 0;
-    for (auto const& block : _blocks) {
-      widest = std::max(widest, block.rows);
-    }
-    rows_held = static_cast<std::size_t>(widest) * static_cast<std::size_t>(_request.dim) *
-                sizeof(float) * scanned_block_tasks();
+    rows_held = static_cast<std::size_t>(_widest_block_rows) *
+                static_cast<std::size_t>(_request.dim) * sizeof(float) * scanned_block_tasks();
   }
   auto const half = hosts.front()->get_max_memory() / 2;
   return half > rows_held ? half - rows_held : 0;
@@ -10930,12 +11037,12 @@ std::size_t sirius_physical_vector_join_stream::estimate_for_rows(std::size_t n_
   // after the chunks they were cut from are dropped.
   // A block with its rows on the host holds none of this while it searches: the chunks it was cut
   // from are gone before the search starts. It holds a slice of rows for the re-score instead.
-  bool const rows_on_host = (planning_a_block || !_blocks.empty()) && block_rows_on_host();
+  bool const rows_on_host = (planning_a_block || _planned_blocks > 0) && block_rows_on_host();
   if (rows_on_host) {
     staged_chunk += std::size_t{256} << 20;
   } else {
     if (_probe && _probe->is_streaming()) { staged_chunk += _max_probe_chunk_bytes; }
-    if (!_blocks.empty()) {
+    if (_planned_blocks > 0) {
       staged_chunk += n_left * static_cast<std::size_t>(_request.dim) * sizeof(float);
     }
   }
@@ -10975,7 +11082,14 @@ std::size_t sirius_physical_vector_join_stream::estimate_for_rows(std::size_t n_
                               _request.mode != vss::vector_join_mode::threshold &&
                               scan_bounded_enabled();
     if (_lists != nullptr || scan_bounded) {
-      routed += std::max<std::size_t>(std::size_t{1} << 22, 4 * n_left * k) * 16 + n_left * k * 32;
+      auto const capacity = std::max<std::size_t>(std::size_t{1} << 22, 4 * n_left * k);
+      // A flush merges up to a full buffer.
+      routed += capacity * 16 +
+                (_request.mode == vss::vector_join_mode::threshold
+                   ? n_left * k * 32
+                   : vss::merge_bound_candidates_scratch(static_cast<std::int64_t>(n_left),
+                                                         static_cast<std::int64_t>(k),
+                                                         static_cast<std::int64_t>(capacity)));
     }
     if (scan_bounded) {
       std::size_t max_chunk_rows = 0;
@@ -11003,7 +11117,10 @@ std::size_t sirius_physical_vector_join_stream::estimate_for_rows(std::size_t n_
     auto const candidates = std::size_t{1} << 24;
     auto const row        = static_cast<std::size_t>(_request.dim) * sizeof(float);
     auto const reverse_rows = std::max<std::size_t>(max_chunk_rows, std::size_t{1} << 17);
-    pair_once = candidates * 16 + (reverse_rows * k + candidates) * 32 +
+    pair_once = candidates * 16 +
+                vss::merge_bound_candidates_scratch(static_cast<std::int64_t>(reverse_rows),
+                                                    static_cast<std::int64_t>(k),
+                                                    static_cast<std::int64_t>(candidates)) +
                 reverse_rows * (k * 12 + 16 + probes * 8) + (std::size_t{256} << 20) +
                 (std::size_t{1} << 17) * (2 * row + static_cast<std::size_t>(_request.dim) * 2 +
                                           static_cast<std::size_t>(_request.dim + 4) * 4) +

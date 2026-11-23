@@ -4313,8 +4313,8 @@ TEST_CASE("a retried probe block leaves nothing of its rows behind",
 {
   // A block of 300,000 rows routed to 1,000 clusters needs a 2.4 GB column on a 2 GB device, past
   // what the task can be given. So every attempt loads the block's rows and then runs out of
-  // memory, and the engine retries it until its limit. Each attempt has to clear the repository for
-  // the next.
+  // memory; with cutting off, the join fails after a few attempts at that size. Each attempt has to
+  // clear the repository for the next.
   sirius::test::scratch_dir scratch{"block_rows_retry"};
   sirius::test::shared_test_env env(write_block_rows_yaml(scratch, 2000000000, 4000000000, ""));
   auto con = env.make_connection();
@@ -4322,9 +4322,14 @@ TEST_CASE("a retried probe block leaves nothing of its rows behind",
   ok_rows(con, "USE brr;");
   create_wide_clustered_join(con, "brr", false, false, 1024, 100000, 300000);
   struct unset_on_exit {
-    ~unset_on_exit() { ::unsetenv("SIRIUS_VSS_PROBE_BLOCK_ROWS"); }
+    ~unset_on_exit()
+    {
+      ::unsetenv("SIRIUS_VSS_PROBE_BLOCK_ROWS");
+      ::unsetenv("SIRIUS_VSS_BLOCK_OOM_CUT");
+    }
   } unset_env;
   ::setenv("SIRIUS_VSS_PROBE_BLOCK_ROWS", "300000", 1);
+  ::setenv("SIRIUS_VSS_BLOCK_OOM_CUT", "0", 1);
   auto const pool_before = host_pool_available(con);
   auto const failed      = con.Query(
     "SELECT left_id, distance FROM sirius_knn_join('brr_probe','vec','brr_corpus','vec', "
@@ -4333,10 +4338,71 @@ TEST_CASE("a retried probe block leaves nothing of its rows behind",
   REQUIRE(failed);
   INFO("query error: " << (failed->HasError() ? failed->GetError() : std::string("none")));
   CHECK(failed->HasError());
+  CHECK(failed->GetError().find("probe block 0 of 300000 rows") != std::string::npos);
+  CHECK(failed->GetError().find("SIRIUS_VSS_PROBE_BLOCK_ROWS") != std::string::npos);
   auto const stats = sirius::test::get_vector_join_host_rows_stats(con);
   CHECK(stats.batches_made > 1);
   CHECK(stats.repository_peak == 1);
   CHECK(host_pool_available(con) == pool_before);
+}
+
+TEST_CASE("a probe block that runs out of memory at its end is cut until it fits",
+          "[vss][kmeans][approx][scan_bounded][isolated_context]")
+{
+  // SIRIUS_VSS_TEST_BLOCK_OOM_ROWS fails every attempt at a block of more rows once its search is
+  // done, as a block whose last merge or answer does not fit does. Retried as it is, the block
+  // would fail until the engine's retry limit; cut in two after its second failure, and again,
+  // its blocks come down to the 37,500 rows that a plan of four blocks gives, and the answer is
+  // that plan's.
+  sirius::test::scratch_dir scratch{"block_oom_cut"};
+  sirius::test::shared_test_env env(write_block_rows_yaml(scratch, 4000000000, 4000000000, ""));
+  auto con = env.make_connection();
+  ok_rows(con, "ATTACH " + scratch.file_literal("block_oom_cut.db") + " AS boc;");
+  ok_rows(con, "USE boc;");
+  create_wide_clustered_join(con, "boc", false, false, 16, 150000, 150000);
+  struct unset_on_exit {
+    ~unset_on_exit()
+    {
+      ::unsetenv("SIRIUS_VSS_PROBE_BLOCK_ROWS");
+      ::unsetenv("SIRIUS_VSS_TEST_BLOCK_OOM_ROWS");
+      ::unsetenv("SIRIUS_VSS_BLOCK_OOM_CUT");
+    }
+  } unset_env;
+  auto const join = [](std::string const& probe, std::string const& probe_source) {
+    return "SELECT left_id, distance FROM sirius_knn_join('" + probe +
+           "','vec','boc_corpus','vec', search_mode => 'approx', metric => 'l2', k => 10, "
+           "clustering => 'boc_c', cluster_column => 'cluster_id', n_probes => 4, " +
+           probe_source + "build_source => 'scan');";
+  };
+  for (auto const& [probe, source] :
+       {std::pair<std::string, std::string>{"boc_probe", ""},
+        std::pair<std::string, std::string>{"boc_corpus", "probe_source => 'scan', "}}) {
+    DYNAMIC_SECTION("probe " << probe)
+    {
+      ::setenv("SIRIUS_VSS_PROBE_BLOCK_ROWS", "37500", 1);
+      auto const reference = distance_multiset(con, join(probe, source));
+      REQUIRE(reference.size() == 150000u * 10u);
+      ::setenv("SIRIUS_VSS_PROBE_BLOCK_ROWS", "150000", 1);
+      ::setenv("SIRIUS_VSS_TEST_BLOCK_OOM_ROWS", "40000", 1);
+      auto const start = std::chrono::steady_clock::now();
+      SECTION("cut")
+      {
+        CHECK(distance_mismatches(distance_multiset(con, join(probe, source)), reference) == 0);
+      }
+      SECTION("not cut: fails after a few attempts at the size")
+      {
+        ::setenv("SIRIUS_VSS_BLOCK_OOM_CUT", "0", 1);
+        auto const failed = con.Query(join(probe, source));
+        REQUIRE(failed);
+        REQUIRE(failed->HasError());
+        INFO("query error: " << failed->GetError());
+        CHECK(failed->GetError().find("probe block 0 of 150000 rows ran out of device memory 4 "
+                                      "times") != std::string::npos);
+        CHECK(failed->GetError().find("SIRIUS_VSS_PROBE_BLOCK_ROWS") != std::string::npos);
+      }
+      CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds(300));
+    }
+  }
 }
 
 TEST_CASE("a probe block too large for the host pool keeps its rows on the device",

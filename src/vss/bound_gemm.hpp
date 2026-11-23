@@ -225,6 +225,10 @@ void merge_bound_candidates(float* acc_distances,
                             rmm::cuda_stream_view stream,
                             rmm::device_async_resource_ref mr);
 
+/// The device bytes merge_bound_candidates() allocates while it merges @p n_candidates into an
+/// [n_rows x k] accumulator.
+std::size_t merge_bound_candidates_scratch(int64_t n_rows, int64_t k, int64_t n_candidates);
+
 /// bound[r] = acc_distances[r * k + k - 1].
 void kth_distance_bound(float const* acc_distances,
                         int64_t n_rows,
