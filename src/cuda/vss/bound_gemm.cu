@@ -1176,6 +1176,106 @@ __global__ void merge_take_kernel(int64_t const* sorted_order,
   }
 }
 
+// The merge's rank of a distance within a row: its bits flipped so that they order as unsigned
+// integers for any sign (an inner-product join's distances are negative).
+__device__ __forceinline__ uint32_t merge_rank_bits(float d)
+{
+  auto const bits = __float_as_uint(d);
+  return (bits & 0x80000000u) != 0 ? ~bits : (bits | 0x80000000u);
+}
+
+// Stable insertion sort of one accumulator row by merge_rank_bits. A sorted row is only read.
+__device__ void sort_acc_row(float* d, int64_t* ids, int64_t k)
+{
+  for (int64_t a = 1; a < k; ++a) {
+    auto const key = merge_rank_bits(d[a]);
+    if (merge_rank_bits(d[a - 1]) <= key) { continue; }
+    float const dv   = d[a];
+    int64_t const iv = ids[a];
+    int64_t b        = a;
+    while (b > 0 && merge_rank_bits(d[b - 1]) > key) {
+      d[b]   = d[b - 1];
+      ids[b] = ids[b - 1];
+      --b;
+    }
+    d[b]   = dv;
+    ids[b] = iv;
+  }
+}
+
+__global__ void piece_keys_kernel(int32_t const* cand_rows,
+                                  float const* cand_d,
+                                  int64_t first,
+                                  int64_t n,
+                                  uint64_t* keys,
+                                  int32_t* order)
+{
+  for (int64_t i = blockIdx.x * static_cast<int64_t>(blockDim.x) + threadIdx.x; i < n;
+       i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+    auto const row = static_cast<uint64_t>(cand_rows[first + i]);
+    keys[i]        = (row << 32) | merge_rank_bits(cand_d[first + i]);
+    order[i]       = static_cast<int32_t>(i);
+  }
+}
+
+// One thread per row the piece's sorted candidates name, at the first of them: the row's k
+// entries become the first k of its entries and its candidates in (rank, entry first, then
+// candidate order). The count of candidates taken comes first; then the row is written from its
+// end, which never overwrites an entry still to be read.
+__global__ void merge_rows_kernel(uint64_t const* keys,
+                                  int32_t const* order,
+                                  int64_t n,
+                                  int64_t first,
+                                  float const* cand_d,
+                                  int64_t const* cand_ids,
+                                  int64_t k,
+                                  float* acc_d,
+                                  int64_t* acc_n)
+{
+  for (int64_t j = blockIdx.x * static_cast<int64_t>(blockDim.x) + threadIdx.x; j < n;
+       j += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+    auto const row = keys[j] >> 32;
+    if (j > 0 && (keys[j - 1] >> 32) == row) { continue; }
+    auto* d   = acc_d + static_cast<int64_t>(row) * k;
+    auto* ids = acc_n + static_cast<int64_t>(row) * k;
+    sort_acc_row(d, ids, k);
+    int64_t ia = 0, ic = 0;
+    for (int64_t t = 0; t < k; ++t) {
+      bool const cand_left = j + ic < n && (keys[j + ic] >> 32) == row;
+      if (cand_left && static_cast<uint32_t>(keys[j + ic]) < merge_rank_bits(d[ia])) {
+        ++ic;
+      } else {
+        ++ia;
+      }
+    }
+    while (ic > 0) {
+      auto const p = ia + ic - 1;
+      if (ia == 0 || static_cast<uint32_t>(keys[j + ic - 1]) >= merge_rank_bits(d[ia - 1])) {
+        auto const c = first + order[j + ic - 1];
+        d[p]         = cand_d[c];
+        ids[p]       = cand_ids[c];
+        --ic;
+      } else {
+        d[p]   = d[ia - 1];
+        ids[p] = ids[ia - 1];
+        --ia;
+      }
+    }
+  }
+}
+
+// Every row sorted as the merge ranks (a row the pieces did not reach may not have been), and its
+// bound lowered to its k-th distance.
+__global__ void settle_rows_kernel(
+  float* acc_d, int64_t* acc_n, int64_t n_rows, int64_t k, float* bound)
+{
+  for (int64_t r = blockIdx.x * static_cast<int64_t>(blockDim.x) + threadIdx.x; r < n_rows;
+       r += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+    sort_acc_row(acc_d + r * k, acc_n + r * k, k);
+    bound[r] = fminf(bound[r], acc_d[r * k + k - 1]);
+  }
+}
+
 __global__ void kth_bound_kernel(float const* acc_d, int64_t n_rows, int64_t k, float* bound)
 {
   for (int64_t r = blockIdx.x * static_cast<int64_t>(blockDim.x) + threadIdx.x; r < n_rows;
@@ -1691,6 +1791,41 @@ void map_ids(int64_t* ids, int64_t n, int64_t const* id_map, rmm::cuda_stream_vi
   CUDF_CUDA_TRY(cudaGetLastError());
 }
 
+namespace {
+
+// Candidates the row merge sorts at a time, which bounds its scratch (24 bytes a candidate).
+constexpr int64_t kMergePieceCandidates = int64_t{1} << 24;
+
+bool full_merge_forced()
+{
+  static bool const on = [] {
+    auto const* v = std::getenv("SIRIUS_VSS_FULL_MERGE");
+    return v != nullptr && std::string_view{v} == "1";
+  }();
+  return on;
+}
+
+int merge_row_bits(int64_t n_rows)
+{
+  int row_bits = 1;
+  while ((int64_t{1} << row_bits) < n_rows) {
+    ++row_bits;
+  }
+  return row_bits;
+}
+
+std::size_t row_merge_sort_bytes(int64_t piece, int row_bits)
+{
+  std::size_t bytes = 0;
+  cub::DoubleBuffer<uint64_t> keys(nullptr, nullptr);
+  cub::DoubleBuffer<int32_t> order(nullptr, nullptr);
+  CUDF_CUDA_TRY(cub::DeviceRadixSort::SortPairs(
+    static_cast<void*>(nullptr), bytes, keys, order, piece, 0, 32 + row_bits));
+  return bytes;
+}
+
+}  // namespace
+
 void merge_bound_candidates(float* acc_distances,
                             int64_t* acc_neighbors,
                             int64_t n_rows,
@@ -1699,7 +1834,59 @@ void merge_bound_candidates(float* acc_distances,
                             int64_t n_candidates,
                             float* bound,
                             rmm::cuda_stream_view stream,
-                            rmm::device_async_resource_ref mr)
+                            rmm::device_async_resource_ref mr,
+                            int64_t piece_candidates)
+{
+  if (n_candidates == 0) { return; }
+  if (full_merge_forced()) {
+    merge_bound_candidates_full(
+      acc_distances, acc_neighbors, n_rows, k, candidates, n_candidates, bound, stream, mr);
+    return;
+  }
+  // Pieces merged one after another rank as one merge does: each merge's result is in rank order
+  // with entries before candidates on ties, and the candidates keep their order.
+  auto const piece = std::min(n_candidates,
+                              piece_candidates > 0 ? piece_candidates : kMergePieceCandidates);
+  auto const row_bits = merge_row_bits(n_rows);
+  rmm::device_uvector<uint64_t> keys(piece, stream, mr), keys_alt(piece, stream, mr);
+  rmm::device_uvector<int32_t> order(piece, stream, mr), order_alt(piece, stream, mr);
+  auto sort_bytes = row_merge_sort_bytes(piece, row_bits);
+  rmm::device_buffer temp(std::max<std::size_t>(sort_bytes, 1), stream, mr);
+  for (int64_t first = 0; first < n_candidates; first += piece) {
+    auto const n = std::min(piece, n_candidates - first);
+    piece_keys_kernel<<<grid_for(n), 256, 0, stream.get()>>>(
+      candidates.rows.data(), candidates.distances.data(), first, n, keys.data(), order.data());
+    CUDF_CUDA_TRY(cudaGetLastError());
+    // Stable: equal candidates keep their order.
+    cub::DoubleBuffer<uint64_t> sorted_keys(keys.data(), keys_alt.data());
+    cub::DoubleBuffer<int32_t> sorted_order(order.data(), order_alt.data());
+    CUDF_CUDA_TRY(cub::DeviceRadixSort::SortPairs(
+      temp.data(), sort_bytes, sorted_keys, sorted_order, n, 0, 32 + row_bits, stream.get()));
+    merge_rows_kernel<<<grid_for(n), 256, 0, stream.get()>>>(sorted_keys.Current(),
+                                                             sorted_order.Current(),
+                                                             n,
+                                                             first,
+                                                             candidates.distances.data(),
+                                                             candidates.ids.data(),
+                                                             k,
+                                                             acc_distances,
+                                                             acc_neighbors);
+    CUDF_CUDA_TRY(cudaGetLastError());
+  }
+  settle_rows_kernel<<<grid_for(n_rows), 256, 0, stream.get()>>>(
+    acc_distances, acc_neighbors, n_rows, k, bound);
+  CUDF_CUDA_TRY(cudaGetLastError());
+}
+
+void merge_bound_candidates_full(float* acc_distances,
+                                 int64_t* acc_neighbors,
+                                 int64_t n_rows,
+                                 int64_t k,
+                                 bound_candidates const& candidates,
+                                 int64_t n_candidates,
+                                 float* bound,
+                                 rmm::cuda_stream_view stream,
+                                 rmm::device_async_resource_ref mr)
 {
   if (n_candidates == 0) { return; }
   auto const acc_n = n_rows * k;
@@ -1775,6 +1962,11 @@ void merge_bound_candidates(float* acc_distances,
 std::size_t merge_bound_candidates_scratch(int64_t n_rows, int64_t k, int64_t n_candidates)
 {
   if (n_candidates <= 0 || n_rows <= 0) { return 0; }
+  if (!full_merge_forced()) {
+    auto const piece = std::min(n_candidates, kMergePieceCandidates);
+    return static_cast<std::size_t>(piece) * 2 * (sizeof(uint64_t) + sizeof(int32_t)) +
+           row_merge_sort_bytes(piece, merge_row_bits(n_rows));
+  }
   auto const acc_n = n_rows * k;
   auto const total = acc_n + n_candidates;
   int row_bits     = 1;

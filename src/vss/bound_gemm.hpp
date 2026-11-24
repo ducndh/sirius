@@ -214,6 +214,10 @@ void map_ids(int64_t* ids, int64_t n, int64_t const* id_map, rmm::cuda_stream_vi
  *
  * On equal distances an accumulator entry ranks before a candidate, the order fold_topk_rows
  * gives. A candidate must not repeat a pair already in the accumulator.
+ *
+ * Sorts only the candidates, @p piece_candidates at a time (0: the default), and rewrites only
+ * the rows they name; every row ends sorted, as the full merge leaves it, and the result is the
+ * full merge's byte for byte. SIRIUS_VSS_FULL_MERGE=1 runs merge_bound_candidates_full().
  */
 void merge_bound_candidates(float* acc_distances,
                             int64_t* acc_neighbors,
@@ -223,7 +227,19 @@ void merge_bound_candidates(float* acc_distances,
                             int64_t n_candidates,
                             float* bound,
                             rmm::cuda_stream_view stream,
-                            rmm::device_async_resource_ref mr);
+                            rmm::device_async_resource_ref mr,
+                            int64_t piece_candidates = 0);
+
+/// merge_bound_candidates() as one sort of every accumulator entry and every candidate.
+void merge_bound_candidates_full(float* acc_distances,
+                                 int64_t* acc_neighbors,
+                                 int64_t n_rows,
+                                 int64_t k,
+                                 bound_candidates const& candidates,
+                                 int64_t n_candidates,
+                                 float* bound,
+                                 rmm::cuda_stream_view stream,
+                                 rmm::device_async_resource_ref mr);
 
 /// The device bytes merge_bound_candidates() allocates while it merges @p n_candidates into an
 /// [n_rows x k] accumulator.

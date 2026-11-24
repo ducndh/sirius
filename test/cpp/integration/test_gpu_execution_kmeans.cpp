@@ -4405,6 +4405,101 @@ TEST_CASE("a probe block that runs out of memory at its end is cut until it fits
   }
 }
 
+TEST_CASE("a scanned join's answer and merge time, for comparing merges", "[.][vss_merge_ab]")
+{
+  // Run twice, with and without SIRIUS_VSS_FULL_MERGE=1 (and SIRIUS_VSS_TIER_HALF as wanted): the
+  // fingerprints must agree; the phase lines give each block's merges and their time. The corpus
+  // goes through the scan's own clustering, as a disk-tier corpus does; its values are multiples
+  // of 1/256, which half precision holds exactly.
+  auto const* rows_env = std::getenv("SIRIUS_VSS_AB_ROWS");
+  int const n          = rows_env != nullptr ? std::atoi(rows_env) : 400000;
+  sirius::test::scratch_dir scratch{"merge_ab"};
+  auto const disk = scratch.path() / "disk";
+  std::filesystem::create_directories(disk);
+  sirius::test::shared_test_env env(
+    write_block_rows_yaml(scratch, 8000000000, 8000000000, disk.string()));
+  auto con = env.make_connection();
+  ok_rows(con, "ATTACH " + scratch.file_literal("merge_ab.db") + " AS mab;");
+  ok_rows(con, "USE mab;");
+  auto const gen = [](std::string const& seed) {
+    return "list_transform(range(128), lambda d: ((hash((i % 2048) * 1000 + d) % 192) + (hash(i * "
+           "131 + d + " +
+           seed + ") % 64))::FLOAT / 256.0)::FLOAT[128]";
+  };
+  ok_rows(con, "CREATE TABLE mab_corpus AS SELECT i::BIGINT AS id, " + gen("0") +
+                 " AS vec FROM range(" + std::to_string(n) + ") t(i);");
+  ok_rows(con, "CREATE TABLE mab_probe AS SELECT i::BIGINT AS id, " + gen("99991") +
+                 " AS vec FROM range(" + std::to_string(n / 2) + ") t(i);");
+  ok_rows(con, "CHECKPOINT;");
+  ok_rows(con, "CREATE TABLE mab_sample AS SELECT id, vec FROM mab_corpus WHERE id % 20 = 0;");
+  ok_rows(con, "CHECKPOINT;");
+  ok_rows(con, "SELECT * FROM pin_table(name => 'mab_sample', tier => 'gpu', format => 'duckdb');");
+  ok_rows(con, "SELECT * FROM sirius_kmeans_fit('mab_sample','vec', name => 'mab_c', n_clusters => 512);");
+  ok_rows(con, "SELECT * FROM unpin_table('mab_sample');");
+  // Smaller batches give the corpus more chunks, so a block flushes more often.
+  if (auto const* bytes = std::getenv("SIRIUS_VSS_AB_BATCH_BYTES"); bytes != nullptr) {
+    ok_rows(con, std::string("SET concat_batch_bytes = ") + bytes + ";");
+  }
+  for (auto const& [label, probe] : {std::pair<std::string, std::string>{"self", "mab_corpus"},
+                                     std::pair<std::string, std::string>{"two", "mab_probe"}}) {
+    auto const sql = "SELECT left_id, right_id, distance FROM sirius_knn_join('" + probe +
+                     "','vec','mab_corpus','vec', search_mode => 'approx', metric => 'l2', k => "
+                     "10, clustering => 'mab_c', n_probes => 16, left_output_columns => ['id'], "
+                     "right_output_columns => ['id'], " +
+                     "probe_source => 'scan', build_source => 'scan');";
+    auto const start  = std::chrono::steady_clock::now();
+    auto const result = con.Query(sql);
+    auto const wall =
+      std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    REQUIRE(result);
+    INFO("query error: " << (result->HasError() ? result->GetError() : std::string()));
+    REQUIRE(!result->HasError());
+    std::vector<std::tuple<long long, long long, float>> rows;
+    while (auto chunk = result->Fetch()) {
+      if (chunk->size() == 0) { break; }
+      for (duckdb::idx_t r = 0; r < chunk->size(); ++r) {
+        rows.emplace_back(chunk->GetValue(0, r).GetValue<int64_t>(),
+                          chunk->GetValue(1, r).GetValue<int64_t>(),
+                          chunk->GetValue(2, r).GetValue<float>());
+      }
+    }
+    std::sort(rows.begin(), rows.end());
+    // The filter appends candidates in no fixed order, so which of several equally distant rows a
+    // row keeps can differ run to run: the digest of (left row, distance) is the one to compare.
+    double sum = 0;
+    std::uint64_t digest = 1469598103934665603ull, with_ids = digest;
+    auto const mix_in    = [](std::uint64_t& h, void const* p, std::size_t bytes) {
+      for (std::size_t b = 0; b < bytes; ++b) {
+        h = (h ^ static_cast<unsigned char const*>(p)[b]) * 1099511628211ull;
+      }
+    };
+    std::vector<std::pair<long long, float>> by_row;
+    for (auto const& [l, r, d] : rows) {
+      sum += d;
+      by_row.emplace_back(l, d);
+      mix_in(with_ids, &l, sizeof(l));
+      mix_in(with_ids, &r, sizeof(r));
+      mix_in(with_ids, &d, sizeof(d));
+    }
+    std::sort(by_row.begin(), by_row.end());
+    for (auto const& [l, d] : by_row) {
+      mix_in(digest, &l, sizeof(l));
+      mix_in(digest, &d, sizeof(d));
+    }
+    std::printf(
+      "[merge-ab] %s: %zu rows, distance sum %.6f, (row, distance) digest %016llx, with ids "
+      "%016llx, wall %.2f s\n",
+      label.c_str(),
+      rows.size(),
+      sum,
+      static_cast<unsigned long long>(digest),
+      static_cast<unsigned long long>(with_ids),
+      wall);
+    std::fflush(stdout);
+    CHECK(rows.size() == static_cast<std::size_t>(label == "self" ? n : n / 2) * 10u);
+  }
+}
+
 TEST_CASE("a probe block too large for the host pool keeps its rows on the device",
           "[vss][kmeans][approx][scan_bounded][isolated_context]")
 {

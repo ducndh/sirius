@@ -27,8 +27,10 @@
 #include <vss/device_rates.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
@@ -711,6 +713,250 @@ TEST_CASE("a grouped bounded search answers each slice as a search of its own", 
 
 // Not run by default: the kernel's rate at join shapes (SIRIUS_VSS_BENCH_N corpus rows, default
 // 1M, against 10k probe rows), against this device's measured tensor peaks.
+namespace {
+
+/// An accumulator, its bounds and a candidate buffer on the device, built on the host.
+struct merge_case {
+  int64_t n_rows{0}, k{0};
+  std::vector<float> acc_d, bound;
+  std::vector<int64_t> acc_n;
+  std::vector<int32_t> c_rows;
+  std::vector<int64_t> c_ids;
+  std::vector<float> c_d;
+};
+
+/// Distances from a handful of values, so that ties are common: zeros of both signs, negatives
+/// (an inner-product join's), +inf (a miss's) and a NaN.
+float tied_value(std::mt19937& gen)
+{
+  static constexpr std::array<float, 12> values{
+    0.f, -0.f, 1.f, 1.f, 2.f, 2.f, 3.f, -1.f, -2.5f, 7.f, INFINITY, std::numeric_limits<float>::quiet_NaN()};
+  std::uniform_int_distribution<std::size_t> pick(0, values.size() - 1);
+  // NaN rarely: once in a few hundred draws.
+  auto v = values[pick(gen)];
+  if (std::isnan(v) && std::uniform_int_distribution<int>(0, 40)(gen) != 0) { v = 2.f; }
+  return v;
+}
+
+merge_case make_merge_case(int64_t n_rows, int64_t k, int64_t n_cand, std::mt19937& gen)
+{
+  merge_case c;
+  c.n_rows = n_rows;
+  c.k      = k;
+  c.acc_d.resize(n_rows * k);
+  c.acc_n.resize(n_rows * k);
+  c.bound.resize(n_rows);
+  std::uniform_int_distribution<int> kind(0, 9);
+  std::uniform_int_distribution<int64_t> id(0, 50);
+  for (int64_t r = 0; r < n_rows; ++r) {
+    auto const shape = kind(gen);
+    // 0: all misses; 1: fewer than k entries, then misses; 2: unsorted; else: full and sorted.
+    int64_t const filled = shape == 0   ? 0
+                           : shape == 1 ? std::uniform_int_distribution<int64_t>(0, k - 1)(gen)
+                                        : k;
+    std::vector<std::pair<float, int64_t>> row;
+    for (int64_t j = 0; j < filled; ++j) {
+      row.emplace_back(tied_value(gen), id(gen));
+    }
+    if (shape != 2) {
+      // As the merge ranks them: by the flipped bits, stable.
+      auto const rank = [](float d) {
+        uint32_t bits;
+        std::memcpy(&bits, &d, sizeof(bits));
+        return (bits & 0x80000000u) != 0 ? ~bits : (bits | 0x80000000u);
+      };
+      std::stable_sort(row.begin(), row.end(), [&](auto const& a, auto const& b) {
+        return rank(a.first) < rank(b.first);
+      });
+    }
+    for (int64_t j = 0; j < k; ++j) {
+      c.acc_d[r * k + j] = j < filled ? row[j].first : INFINITY;
+      c.acc_n[r * k + j] = j < filled ? row[j].second : -1;
+    }
+    auto const b = kind(gen);
+    c.bound[r]   = b < 3 ? INFINITY : b < 6 ? 0.5f : 100.f;
+  }
+  // Rows drawn so that some get none, some fewer than k and some many; a few pairs repeat.
+  std::uniform_int_distribution<int64_t> any_row(0, n_rows - 1);
+  std::uniform_int_distribution<int64_t> crowded(0, std::max<int64_t>(n_rows / 50, 1) - 1);
+  for (int64_t i = 0; i < n_cand; ++i) {
+    if (i > 0 && kind(gen) == 0) {
+      c.c_rows.push_back(c.c_rows.back());
+      c.c_ids.push_back(c.c_ids.back());
+      c.c_d.push_back(kind(gen) < 5 ? c.c_d.back() : tied_value(gen));
+      continue;
+    }
+    c.c_rows.push_back(static_cast<int32_t>(kind(gen) < 3 ? crowded(gen) : any_row(gen)));
+    c.c_ids.push_back(id(gen));
+    c.c_d.push_back(tied_value(gen));
+  }
+  return c;
+}
+
+struct merge_state {
+  rmm::device_uvector<float> acc_d, bound;
+  rmm::device_uvector<int64_t> acc_n;
+};
+
+merge_state upload(merge_case const& c)
+{
+  return {to_device(c.acc_d), to_device(c.bound), to_device(c.acc_n)};
+}
+
+bound_candidates upload_candidates(merge_case const& c, int64_t from, int64_t n)
+{
+  bound_candidates out(std::max<int64_t>(n, 1), stream(), cudf::get_current_device_resource_ref());
+  if (n > 0) {
+    REQUIRE(cudaMemcpy(out.rows.data(), c.c_rows.data() + from, n * 4, cudaMemcpyHostToDevice) ==
+            cudaSuccess);
+    REQUIRE(cudaMemcpy(out.ids.data(), c.c_ids.data() + from, n * 8, cudaMemcpyHostToDevice) ==
+            cudaSuccess);
+    REQUIRE(cudaMemcpy(out.distances.data(), c.c_d.data() + from, n * 4, cudaMemcpyHostToDevice) ==
+            cudaSuccess);
+  }
+  return out;
+}
+
+template <class T>
+bool same_bytes(rmm::device_uvector<T> const& a, rmm::device_uvector<T> const& b)
+{
+  auto const ha = to_host(a, a.size());
+  auto const hb = to_host(b, b.size());
+  return ha.size() == hb.size() && std::memcmp(ha.data(), hb.data(), ha.size() * sizeof(T)) == 0;
+}
+
+}  // namespace
+
+TEST_CASE("the row merge leaves the accumulator and bounds as the full merge does", "[vss]")
+{
+  auto const mr = cudf::get_current_device_resource_ref();
+  std::mt19937 gen(11);
+  for (int64_t const k : {1, 3, 10, 33}) {
+    for (int64_t const n_rows : {1, 7, 2000}) {
+      for (int64_t const n_cand : {1, 5, 300, 20000}) {
+        // Several merges in a row, as a join's flushes are; the row merge in pieces of 64
+        // candidates too.
+        for (int64_t const piece : {int64_t{0}, int64_t{64}}) {
+          auto c    = make_merge_case(n_rows, k, 3 * n_cand, gen);
+          auto full = upload(c);
+          auto rows = upload(c);
+          for (int call = 0; call < 3; ++call) {
+            auto const cand = upload_candidates(c, call * n_cand, n_cand);
+            sirius::vss::merge_bound_candidates_full(full.acc_d.data(),
+                                                     full.acc_n.data(),
+                                                     n_rows,
+                                                     k,
+                                                     cand,
+                                                     n_cand,
+                                                     full.bound.data(),
+                                                     stream(),
+                                                     mr);
+            sirius::vss::merge_bound_candidates(rows.acc_d.data(),
+                                                rows.acc_n.data(),
+                                                n_rows,
+                                                k,
+                                                cand,
+                                                n_cand,
+                                                rows.bound.data(),
+                                                stream(),
+                                                mr,
+                                                piece);
+            INFO("k " << k << ", rows " << n_rows << ", candidates " << n_cand << ", piece "
+                      << piece << ", call " << call);
+            CHECK(same_bytes(full.acc_d, rows.acc_d));
+            CHECK(same_bytes(full.acc_n, rows.acc_n));
+            CHECK(same_bytes(full.bound, rows.bound));
+          }
+        }
+      }
+    }
+  }
+}
+
+TEST_CASE("the row merge's scratch follows its candidates and not the accumulator", "[vss]")
+{
+  auto const small = sirius::vss::merge_bound_candidates_scratch(10'000'000, 10, 100'000);
+  CHECK(small < std::size_t{64} << 20);
+  CHECK(sirius::vss::merge_bound_candidates_scratch(10'000'000, 10, 0) == 0);
+  CHECK(sirius::vss::merge_bound_candidates_scratch(1'000, 10, std::int64_t{1} << 30) <
+        std::size_t{2} << 30);
+}
+
+TEST_CASE("merge throughput, full against row merge", "[.][vss_bench]")
+{
+  auto const mr                  = cudf::get_current_device_resource_ref();
+  auto const* env                = std::getenv("SIRIUS_VSS_BENCH_ROWS");
+  int64_t const n_rows           = env != nullptr ? std::atoll(env) : 6'306'709;
+  int64_t const k                = 10;
+  std::mt19937 gen(3);
+  // A sorted accumulator of distinct distances in [0, 1).
+  std::vector<float> acc_d(n_rows * k);
+  std::vector<int64_t> acc_n(n_rows * k);
+  std::uniform_real_distribution<float> unit(0.f, 1.f);
+  for (int64_t r = 0; r < n_rows; ++r) {
+    for (int64_t j = 0; j < k; ++j) {
+      acc_d[r * k + j] = unit(gen);
+      acc_n[r * k + j] = r * k + j;
+    }
+    std::sort(acc_d.begin() + r * k, acc_d.begin() + (r + 1) * k);
+  }
+  std::vector<float> bound(n_rows, 1.f);
+  cudaEvent_t start, stop;
+  cudaEventCreate(&start);
+  cudaEventCreate(&stop);
+  for (int64_t const n_cand : {int64_t{1'000},
+                               int64_t{10'000},
+                               int64_t{100'000},
+                               int64_t{1'000'000},
+                               int64_t{4'000'000},
+                               int64_t{16'000'000},
+                               int64_t{63'000'000},
+                               int64_t{250'000'000}}) {
+    if (n_cand > 4 * n_rows * k) { continue; }
+    merge_case c;
+    c.c_rows.resize(n_cand);
+    c.c_ids.resize(n_cand);
+    c.c_d.resize(n_cand);
+    std::uniform_int_distribution<int64_t> any_row(0, n_rows - 1);
+    for (int64_t i = 0; i < n_cand; ++i) {
+      c.c_rows[i] = static_cast<int32_t>(any_row(gen));
+      c.c_ids[i]  = -2 - i;
+      c.c_d[i]    = unit(gen);
+    }
+    auto const cand = upload_candidates(c, 0, n_cand);
+    float ms[2]     = {0, 0};
+    for (int which = 0; which < 2; ++which) {
+      for (int rep = 0; rep < 4; ++rep) {
+        auto d  = to_device(acc_d);
+        auto n  = to_device(acc_n);
+        auto b  = to_device(bound);
+        stream().sync();
+        cudaEventRecord(start, stream().value());
+        if (which == 0) {
+          sirius::vss::merge_bound_candidates_full(
+            d.data(), n.data(), n_rows, k, cand, n_cand, b.data(), stream(), mr);
+        } else {
+          sirius::vss::merge_bound_candidates(
+            d.data(), n.data(), n_rows, k, cand, n_cand, b.data(), stream(), mr);
+        }
+        cudaEventRecord(stop, stream().value());
+        cudaEventSynchronize(stop);
+        float t = 0;
+        cudaEventElapsedTime(&t, start, stop);
+        if (rep > 0) { ms[which] += t / 3; }
+      }
+    }
+    std::printf("merge rows %lld k %lld candidates %lld: full %.3f ms, row merge %.3f ms\n",
+                static_cast<long long>(n_rows),
+                static_cast<long long>(k),
+                static_cast<long long>(n_cand),
+                ms[0],
+                ms[1]);
+  }
+  cudaEventDestroy(start);
+  cudaEventDestroy(stop);
+}
+
 TEST_CASE("bounded search throughput", "[.][vss_bench]")
 {
   sirius::vss::device_rates peak;
