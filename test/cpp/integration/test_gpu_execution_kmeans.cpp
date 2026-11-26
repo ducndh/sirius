@@ -4454,6 +4454,37 @@ TEST_CASE("a probe block the device cannot hold is cut before it reads a row",
   CHECK(b.row_batches - a.row_batches == d.row_batches - c.row_batches);
 }
 
+TEST_CASE("a probe block too small to cut runs though its model is more than the device",
+          "[vss][kmeans][approx][scan_bounded][isolated_context]")
+{
+  // 1,500 probe rows at k = 2,000 are modeled to need more than a 700 MB device and hold less. The
+  // model is a bound, so a block that cannot be cut runs, and the join answers.
+  sirius::test::scratch_dir scratch{"block_small_runs"};
+  sirius::test::shared_test_env env(write_block_rows_yaml(scratch, 700000000, 4000000000, ""));
+  auto con = env.make_connection();
+  ok_rows(con, "ATTACH " + scratch.file_literal("block_small_runs.db") + " AS bsr;");
+  ok_rows(con, "USE bsr;");
+  create_scanned_join_tables(con, "bsr", 3000, 16);
+  struct unset_on_exit {
+    ~unset_on_exit() { ::unsetenv("SIRIUS_VSS_FIRST_MET"); }
+  } unset_env;
+  ::setenv("SIRIUS_VSS_FIRST_MET", "0", 1);
+  auto const a      = sirius::test::get_vector_join_block_stats(con);
+  auto const result = con.Query(
+    "SELECT left_id, distance FROM sirius_knn_join('bsr_probe','vec','bsr_corpus','vec', "
+    "search_mode => 'approx', metric => 'l2', k => 2000, clustering => 'bsr_c', n_probes => 16, "
+    "left_output_columns => ['id'], right_output_columns => ['id'], probe_source => 'scan', "
+    "build_source => 'scan');");
+  REQUIRE(result);
+  INFO("query error: " << (result->HasError() ? result->GetError() : std::string("none")));
+  REQUIRE_FALSE(result->HasError());
+  CHECK(result->RowCount() == 1500u * 2000u);
+  auto const b = sirius::test::get_vector_join_block_stats(con);
+  CHECK(b.failures == a.failures);
+  CHECK(b.admission_cuts == a.admission_cuts);
+  CHECK(b.attempts - a.attempts >= 1);
+}
+
 TEST_CASE("a probe block that runs out of memory at its end is cut until it fits",
           "[vss][kmeans][approx][scan_bounded][isolated_context]")
 {
@@ -4517,6 +4548,10 @@ TEST_CASE("a probe block that runs out of memory at its end is cut until it fits
         CHECK(b.whole_device_failures - a.whole_device_failures == 3);
         CHECK(b.identical_retries == a.identical_retries);
         CHECK(b.failures == a.failures);
+        CHECK(b.read_ahead_retries == a.read_ahead_retries);
+        // Every attempt is an ordinary retry, a failure with the whole device, or a block that ran.
+        CHECK(b.attempts - a.attempts == (b.ordinary_retries - a.ordinary_retries) +
+                                           (b.whole_device_failures - a.whole_device_failures) + 4);
       }
       SECTION("not cut: retried once after a failure with the whole device, then fails")
       {
@@ -4534,19 +4569,33 @@ TEST_CASE("a probe block that runs out of memory at its end is cut until it fits
         CHECK(b.whole_device_failures - a.whole_device_failures == 2);
         CHECK(b.identical_retries - a.identical_retries == 1);
         CHECK(b.failures - a.failures == 1);
+        CHECK(b.read_ahead_retries == a.read_ahead_retries);
+        auto const failures = (b.ordinary_retries - a.ordinary_retries) +
+                              (b.whole_device_failures - a.whole_device_failures);
+        CHECK(b.attempts - a.attempts == failures);
+        CHECK(failures <= 4);
+        CHECK(failed->GetError().find(std::to_string(failures) + " times") != std::string::npos);
       }
-      SECTION("an attempt never counted as holding the whole device is cut at its third failure")
-      {
-        ::setenv("SIRIUS_VSS_TEST_BLOCK_NOT_WHOLE", "1", 1);
-        // Without chunks read ahead, whose first failure is retried without them, uncounted.
-        ::setenv("SIRIUS_VSS_READ_AHEAD_DEPTH", "1", 1);
-        CHECK(distance_mismatches(distance_multiset(con, join(probe, source)), reference) == 0);
-        ::unsetenv("SIRIUS_VSS_TEST_BLOCK_NOT_WHOLE");
-        auto const b = sirius::test::get_vector_join_block_stats(con);
-        // Three blocks cut, each after two ordinary retries.
-        CHECK(b.failure_cuts - a.failure_cuts == 3);
-        CHECK(b.ordinary_retries - a.ordinary_retries == 6);
-        CHECK(b.identical_retries == a.identical_retries);
+      for (char const* depth : {"", "1"}) {
+        DYNAMIC_SECTION(
+          "an attempt never counted as holding the whole device is cut at its third "
+          "failure, read-ahead depth "
+          << (*depth != 0 ? depth : "as set"))
+        {
+          ::setenv("SIRIUS_VSS_TEST_BLOCK_NOT_WHOLE", "1", 1);
+          if (*depth != 0) { ::setenv("SIRIUS_VSS_READ_AHEAD_DEPTH", depth, 1); }
+          CHECK(distance_mismatches(distance_multiset(con, join(probe, source)), reference) == 0);
+          ::unsetenv("SIRIUS_VSS_TEST_BLOCK_NOT_WHOLE");
+          auto const b = sirius::test::get_vector_join_block_stats(con);
+          // Three blocks cut, each after two ordinary retries, and four of 37,500 rows that fit:
+          // the failure comes after the search, holding no chunk read ahead.
+          CHECK(b.failure_cuts - a.failure_cuts == 3);
+          CHECK(b.whole_device_failures - a.whole_device_failures == 3);
+          CHECK(b.ordinary_retries - a.ordinary_retries == 6);
+          CHECK(b.read_ahead_retries == a.read_ahead_retries);
+          CHECK(b.identical_retries == a.identical_retries);
+          CHECK(b.attempts - a.attempts == 3 * 3 + 4);
+        }
       }
       CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds(300));
     }
@@ -4610,6 +4659,87 @@ TEST_CASE("a pair-once block is cut only before it runs",
     CHECK(b.identical_retries - a.identical_retries == 1);
     CHECK(b.failures - a.failures == 1);
     CHECK(b.failure_cuts == a.failure_cuts);
+  }
+}
+
+TEST_CASE("an attempt that runs out of memory holding chunks read ahead is retried once without",
+          "[vss][kmeans][approx][scan_bounded][isolated_context]")
+{
+  // SIRIUS_VSS_TEST_BLOCK_OOM_READ_AHEAD fails an attempt as soon as it holds a corpus chunk read
+  // ahead past the next. Its retry reads none ahead and runs, once per block size; the retry is one
+  // of the three a block's rows may be sent back for.
+  sirius::test::scratch_dir scratch{"read_ahead_retry"};
+  sirius::test::shared_test_env env(write_block_rows_yaml(scratch, 4000000000, 4000000000, ""));
+  auto con = env.make_connection();
+  ok_rows(con, "ATTACH " + scratch.file_literal("read_ahead_retry.db") + " AS rar;");
+  ok_rows(con, "USE rar;");
+  create_scanned_join_tables(con, "rar", 600000);
+  struct unset_on_exit {
+    ~unset_on_exit()
+    {
+      for (char const* v : {"SIRIUS_VSS_PROBE_BLOCK_ROWS",
+                            "SIRIUS_VSS_FIRST_MET",
+                            "SIRIUS_VSS_TEST_BLOCK_OOM_READ_AHEAD",
+                            "SIRIUS_VSS_TEST_BLOCK_OOM_ROWS",
+                            "SIRIUS_VSS_TEST_BLOCK_NOT_WHOLE",
+                            "SIRIUS_VSS_BLOCK_OOM_CUT"}) {
+        ::unsetenv(v);
+      }
+    }
+  } unset_env;
+  ::setenv("SIRIUS_VSS_FIRST_MET", "0", 1);
+  ::setenv("SIRIUS_VSS_PROBE_BLOCK_ROWS", "75000", 1);
+  auto const reference = distance_multiset(con, scanned_join_sql("rar", "rar_probe"));
+  REQUIRE(reference.size() == 300000u * 10u);
+  ::setenv("SIRIUS_VSS_PROBE_BLOCK_ROWS", "150000", 1);
+  ::setenv("SIRIUS_VSS_TEST_BLOCK_OOM_READ_AHEAD", "1", 1);
+  auto const a = sirius::test::get_vector_join_block_stats(con);
+  SECTION("each block once")
+  {
+    CHECK(distance_mismatches(distance_multiset(con, scanned_join_sql("rar", "rar_probe")),
+                              reference) == 0);
+    auto const b = sirius::test::get_vector_join_block_stats(con);
+    CHECK(b.read_ahead_retries - a.read_ahead_retries == 2);
+    CHECK(b.ordinary_retries - a.ordinary_retries == 2);
+    CHECK(b.attempts - a.attempts == 2 * 2);
+    CHECK(b.failure_cuts == a.failure_cuts);
+    CHECK(b.whole_device_failures == a.whole_device_failures);
+  }
+  SECTION("counted among the failures at a block's size")
+  {
+    // Each block of 150,000 fails holding chunks read ahead, then twice after its search: the third
+    // failure cuts it. Each block of 75,000 fails holding chunks read ahead, then runs.
+    ::setenv("SIRIUS_VSS_TEST_BLOCK_NOT_WHOLE", "1", 1);
+    ::setenv("SIRIUS_VSS_TEST_BLOCK_OOM_ROWS", "100000", 1);
+    CHECK(distance_mismatches(distance_multiset(con, scanned_join_sql("rar", "rar_probe")),
+                              reference) == 0);
+    auto const b = sirius::test::get_vector_join_block_stats(con);
+    CHECK(b.failure_cuts - a.failure_cuts == 2);
+    CHECK(b.whole_device_failures - a.whole_device_failures == 2);
+    CHECK(b.read_ahead_retries - a.read_ahead_retries == 2 + 4);
+    CHECK(b.ordinary_retries - a.ordinary_retries == 2 * 2 + 4);
+    CHECK(b.attempts - a.attempts == 2 * 3 + 4 * 2);
+  }
+  SECTION("and the rows are sent back three times at most")
+  {
+    ::setenv("SIRIUS_VSS_PROBE_BLOCK_ROWS", "300000", 1);
+    ::setenv("SIRIUS_VSS_TEST_BLOCK_NOT_WHOLE", "1", 1);
+    ::setenv("SIRIUS_VSS_TEST_BLOCK_OOM_ROWS", "1", 1);
+    ::setenv("SIRIUS_VSS_BLOCK_OOM_CUT", "0", 1);
+    auto const failed = con.Query(scanned_join_sql("rar", "rar_probe"));
+    REQUIRE(failed);
+    REQUIRE(failed->HasError());
+    INFO("query error: " << failed->GetError());
+    CHECK(failed->GetError().find(
+            "probe block 0 of 300000 rows ran out of device memory 4 times") != std::string::npos);
+    auto const b = sirius::test::get_vector_join_block_stats(con);
+    // Retried without reading ahead, by the engine, and once as it is.
+    CHECK(b.attempts - a.attempts == 4);
+    CHECK(b.read_ahead_retries - a.read_ahead_retries == 1);
+    CHECK(b.ordinary_retries - a.ordinary_retries == 2);
+    CHECK(b.whole_device_failures - a.whole_device_failures == 2);
+    CHECK(b.identical_retries - a.identical_retries == 1);
+    CHECK(b.failures - a.failures == 1);
   }
 }
 
@@ -4828,6 +4958,7 @@ TEST_CASE("a scanned probe block stays within its model where the data and read-
       for (char const* v : {"SIRIUS_VSS_PROBE_BLOCK_ROWS",
                             "SIRIUS_VSS_READ_AHEAD_DEPTH",
                             "SIRIUS_VSS_TIER_HALF",
+                            "SIRIUS_VSS_SCAN_BOUNDED",
                             "SIRIUS_VSS_FIRST_MET"}) {
         ::unsetenv(v);
       }
@@ -4847,7 +4978,15 @@ TEST_CASE("a scanned probe block stays within its model where the data and read-
     ::setenv("SIRIUS_VSS_PROBE_BLOCK_ROWS", "150000", 1);
     ::setenv("SIRIUS_VSS_READ_AHEAD_DEPTH", "1", 1);
     ::setenv("SIRIUS_VSS_FIRST_MET", "0", 1);
-    CHECK(ok_rows(con, scanned_join_sql("phb", "phb_corpus")).size() == 300000u * 10u);
+    // Every cluster is probed, so the FP32 ranked search over the FP32 corpus is the exact answer.
+    ::setenv("SIRIUS_VSS_TIER_HALF", "0", 1);
+    ::setenv("SIRIUS_VSS_SCAN_BOUNDED", "0", 1);
+    auto const reference = distance_multiset(con, scanned_join_sql("phb", "phb_corpus"));
+    ::unsetenv("SIRIUS_VSS_SCAN_BOUNDED");
+    ::setenv("SIRIUS_VSS_TIER_HALF", "1", 1);
+    REQUIRE(reference.size() == 300000u * 10u);
+    CHECK(distance_mismatches(distance_multiset(con, scanned_join_sql("phb", "phb_corpus")),
+                              reference) == 0);
     auto const stats = sirius::test::get_vector_join_block_stats(con);
     INFO("observed / modeled " << stats.observed_over_model_permille << "/1000");
     CHECK(stats.observed_over_model_permille > 0);
@@ -4863,11 +5002,34 @@ TEST_CASE("a scanned probe block stays within its model where the data and read-
     create_scanned_join_tables(con, "pix", 300000, 256, false);
     ::setenv("SIRIUS_VSS_PROBE_BLOCK_ROWS", "100000", 1);
     ::setenv("SIRIUS_VSS_READ_AHEAD_DEPTH", "1", 1);
-    // Stored in FP32, and with the FP32 rows kept beside the half copies.
-    for (char const* half : {"0", "2"}) {
-      ::setenv("SIRIUS_VSS_TIER_HALF", half, 1);
-      for (auto const* probe : {"pix_corpus", "pix_probe"}) {
-        CHECK(ok_rows(con, scanned_join_sql("pix", probe)).size() > 0u);
+    // Against the FP32 ranked search over the same clusters: stored in FP32, and with the FP32
+    // rows kept beside the half copies.
+    for (auto const* probe : {"pix_corpus", "pix_probe"}) {
+      ::setenv("SIRIUS_VSS_TIER_HALF", "0", 1);
+      ::setenv("SIRIUS_VSS_SCAN_BOUNDED", "0", 1);
+      auto const reference = distance_multiset(con, scanned_join_sql("pix", probe));
+      ::unsetenv("SIRIUS_VSS_SCAN_BOUNDED");
+      REQUIRE(reference.size() ==
+              (std::string_view{probe} == "pix_corpus" ? 300000u : 150000u) * 10u);
+      for (char const* half : {"0", "2"}) {
+        ::setenv("SIRIUS_VSS_TIER_HALF", half, 1);
+        INFO(probe << ", SIRIUS_VSS_TIER_HALF=" << half);
+        auto const got = distance_multiset(con, scanned_join_sql("pix", probe));
+        REQUIRE(got.size() == reference.size());
+        // The ranked search scores by a GEMM, whose cancellation leaves a row's distance to itself
+        // a few hundredths from zero (the re-score's is exact); every other distance is the same.
+        std::size_t mismatched = 0, near_zero = 0;
+        for (std::size_t i = 0; i < got.size(); ++i) {
+          if (got[i].first != reference[i].first) {
+            ++mismatched;
+          } else if (reference[i].second < 100) {
+            near_zero += got[i].second != 0;
+          } else {
+            mismatched += std::llabs(got[i].second - reference[i].second) > 1;
+          }
+        }
+        CHECK(mismatched == 0);
+        CHECK(near_zero == 0);
       }
     }
     auto const stats = sirius::test::get_vector_join_block_stats(con);
@@ -4898,6 +5060,10 @@ TEST_CASE("a scanned probe block stays within its model where the data and read-
     CHECK(b.failure_cuts == a.failure_cuts);
     CHECK(b.admission_cuts == a.admission_cuts);
     CHECK(b.failures == a.failures);
+    // Only an attempt that held chunks read ahead is retried, once a block.
+    CHECK(b.ordinary_retries - a.ordinary_retries == b.read_ahead_retries - a.read_ahead_retries);
+    CHECK(b.read_ahead_retries - a.read_ahead_retries <= 2);
+    WARN("retries without reading ahead: " << b.read_ahead_retries - a.read_ahead_retries);
   }
 }
 

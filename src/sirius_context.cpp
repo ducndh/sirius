@@ -1907,6 +1907,7 @@ SiriusContext::vector_join_block_stats SiriusContext::get_vector_join_block_stat
     .attempts              = at(vector_join_block_event::attempt),
     .admission_cuts        = at(vector_join_block_event::admission_cut),
     .ordinary_retries      = at(vector_join_block_event::ordinary_retry),
+    .read_ahead_retries    = at(vector_join_block_event::read_ahead_retry),
     .whole_device_failures = at(vector_join_block_event::whole_device_failure),
     .identical_retries     = at(vector_join_block_event::identical_retry),
     .failure_cuts          = at(vector_join_block_event::failure_cut),

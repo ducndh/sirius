@@ -552,6 +552,9 @@ class SiriusContext : public ClientContextState {
     /// Out-of-memory failures of an attempt that held less than the device could give it, left to
     /// the engine's retry with a larger reservation.
     uint64_t ordinary_retries = 0;
+    /// Of the ordinary retries, those of an attempt that held corpus chunks read ahead, retried
+    /// without reading ahead.
+    uint64_t read_ahead_retries = 0;
     /// Failures of an attempt that held all the device it could be given; the identical retries
     /// allowed after one, the blocks cut after one, and the queries failed by one.
     uint64_t whole_device_failures = 0;
@@ -574,6 +577,7 @@ class SiriusContext : public ClientContextState {
     failure_cut,
     failure,
     chunk_read_across,
+    read_ahead_retry,
   };
 
   SiriusContext();
@@ -1206,7 +1210,7 @@ class SiriusContext : public ClientContextState {
   std::atomic<uint64_t> vector_join_pairs_finished_{0};
   std::atomic<uint64_t> vector_join_pairs_cut_short_{0};
   std::atomic<uint64_t> vector_join_blocks_on_device_{0};
-  std::array<std::atomic<uint64_t>, 8> vector_join_block_events_{};
+  std::array<std::atomic<uint64_t>, 9> vector_join_block_events_{};
   std::atomic<uint64_t> vector_join_observed_over_model_{0};
   std::atomic<uint64_t> vector_join_model_over_observed_{0};
   std::atomic<uint64_t> exists_minmax_rewrite_count_{0};

@@ -692,10 +692,11 @@ class sirius_physical_vector_join_stream : public sirius_physical_partition_cons
   /// A block's device bytes over a scanned corpus searched by the bounded FP16 filter with its rows
   /// on the host, by phase: routing, then the search (what the rows hold, the candidate buffer, the
   /// pair-once state, the staged chunks, the gathered probe rows, and the largest per-chunk step),
-  /// then shaping the answer. Its peak is the largest phase.
+  /// then shaping the answer. Its peak is the largest phase. Of the per-chunk step, the GEMM's
+  /// score tile with a prepared chunk (chunk_prep) and a chunk rounded to half (chunk_half), apart.
   struct block_bytes {
     std::size_t routing{0}, rows{0}, candidates{0}, pair_once{0}, staged{0}, gather{0},
-      transient{0}, shaping{0};
+      transient{0}, shaping{0}, chunk_prep{0}, chunk_half{0};
     [[nodiscard]] std::size_t search() const
     { return rows + candidates + pair_once + staged + gather + transient; }
     [[nodiscard]] std::size_t total() const
@@ -897,8 +898,11 @@ class sirius_physical_vector_join_stream : public sirius_physical_partition_cons
     /// failing with all the device it could be given; written under _op_mutex.
     int ooms{0};
     bool identical_retry{false};
-    /// Set after an attempt that read chunks ahead ran out of memory: its retry reads none.
+    /// Set after an attempt that held chunks read ahead ran out of memory: its retry reads none.
     bool read_ahead_off{false};
+    /// Whether the attempt running now held chunks read ahead past the next when it threw; the
+    /// running attempt's search sets it, and the attempt's start and end clear it.
+    mutable bool read_ahead_held{false};
   };
   /// Its capacity is reserved when planned and never exceeded, so a block's address stays valid
   /// while note_block_out_of_memory() appends. Outside _op_mutex a task reads only its own block.
