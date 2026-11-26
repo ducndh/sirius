@@ -43,6 +43,19 @@ namespace sirius::vss {
 std::unique_ptr<cucascade::memory::reservation> reserve_or_spill(
   duckdb::SiriusContext* ctx, cucascade::memory::memory_space& space, std::size_t bytes);
 
+/// Room in @p space for a staging copy of @p bytes made on @p stream from this thread. The copy is
+/// allocated from the space's own resource, which charges it where that thread's (or stream's)
+/// allocations go: the task's reservation under per-thread tracking, the space's free memory on a
+/// stream no reservation tracks. A reservation taken for it beside that is never drawn on, and
+/// counts it twice. So this only checks that the room is there, as the task's room plus what is
+/// free, asking the downgrade executor to spill for it if it is not; false if it never is.
+/// SIRIUS_VSS_STAGE_OWN_RESERVATION=1 takes the reservation instead, in @p reservation.
+bool make_staging_room(duckdb::SiriusContext* ctx,
+                       cucascade::memory::memory_space& space,
+                       rmm::cuda_stream_view stream,
+                       std::size_t bytes,
+                       std::shared_ptr<cucascade::memory::reservation>& reservation);
+
 /// One probe block's FP32 rows in the host pool, as engine batches of a fixed number of rows in a
 /// repository the downgrade executor sweeps. Between reads they are idle, so the engine counts them
 /// and may take them to disk; a read brings a spilled batch back into the pool first. They leave

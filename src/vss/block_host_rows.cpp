@@ -28,8 +28,10 @@
 #include <cucascade/cudf/host_data_representation.hpp>
 #include <cucascade/cudf/host_table.hpp>
 #include <cucascade/memory/column_metadata.hpp>
+#include <cucascade/memory/reservation_aware_resource_adaptor.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -37,8 +39,8 @@
 #include <new>
 #include <numeric>
 #include <stdexcept>
-#include <string_view>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <tuple>
 
@@ -90,6 +92,38 @@ std::unique_ptr<cucascade::memory::reservation> reserve_or_spill(
     })
     .get();
   return got;
+}
+
+bool make_staging_room(duckdb::SiriusContext* ctx,
+                       cucascade::memory::memory_space& space,
+                       rmm::cuda_stream_view stream,
+                       std::size_t bytes,
+                       std::shared_ptr<cucascade::memory::reservation>& reservation)
+{
+  static bool const own = [] {
+    auto const* v = std::getenv("SIRIUS_VSS_STAGE_OWN_RESERVATION");
+    return v != nullptr && std::string_view{v} == "1";
+  }();
+  if (own) {
+    reservation = reserve_or_spill(ctx, space, bytes);
+    return reservation != nullptr;
+  }
+  auto* gpu = space.get_memory_resource_as<cucascade::memory::reservation_aware_resource_adaptor>();
+  if (gpu == nullptr) { return true; }
+  // The tracked room is read here: a per-thread tracker answers for the thread that asks.
+  auto const free_now = gpu->get_available_memory();
+  auto const with     = gpu->get_available_memory(stream);
+  auto const tracked  = with > free_now ? with - free_now : 0;
+  auto const fits     = [&] { return gpu->get_available_memory() + tracked >= bytes; };
+  if (fits() || ctx == nullptr) { return fits(); }
+  std::atomic<bool> room{false};
+  ctx->get_downgrade_executor(space.get_id())
+    .request_downgrade([&]() {
+      if (!room.load()) { room.store(fits()); }
+      return room.load();
+    })
+    .get();
+  return room.load();
 }
 
 block_host_rows::block_host_rows(cucascade::shared_data_repository& repository,

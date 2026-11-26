@@ -397,6 +397,8 @@ class vector_join_stream_input : public operator_data {
     return _gpu_memory_space;
   }
 
+  void set_estimated_bytes(std::size_t bytes) const { _estimated_bytes = bytes; }
+
   /// Index of this task's left batch; also the output partition, so the materialize
   /// stage can gather that batch's left columns.
   [[nodiscard]] std::size_t left_idx() const { return _left_idx; }
@@ -419,7 +421,8 @@ class vector_join_stream_input : public operator_data {
   std::optional<vss::pair_schedule::step> _pair_step;
   std::size_t _left_idx;
   ::cucascade::memory::memory_space* _gpu_memory_space = nullptr;
-  std::size_t _estimated_bytes;
+  /// Lowered when the block is cut, so the retry asks for its first half's need.
+  mutable std::size_t _estimated_bytes;
   std::optional<std::size_t> _block;
   std::shared_ptr<void> _ticket;
 };
@@ -543,14 +546,44 @@ class sirius_physical_vector_join_stream : public sirius_physical_partition_cons
   /// returns the finished `[n_left * k]` result.
   std::unique_ptr<operator_data> execute(const operator_data& input_data,
                                          ::cuda::stream_ref stream) override;
-  /// execute()'s work; execute() adds what a probe block's running out of memory changes.
+  /// execute()'s work; execute() adds a probe block's admission and what its running out of
+  /// memory changes.
   std::unique_ptr<operator_data> execute_task(const operator_data& input_data,
                                               ::cuda::stream_ref stream);
-  /// After probe block @p block ran out of memory: counts the attempt, and once the same rows
-  /// have failed twice cuts the block in two (its first half stays, the rest becomes a new block),
-  /// or throws a std::runtime_error naming the block size when the block cannot be cut. Takes
+
+  /// The device as a probe block's attempt found it once its reservation was made.
+  struct block_admission {
+    /// The block's modeled peak (estimate_for_rows()).
+    std::size_t need{0};
+    std::size_t reservation{0};
+    /// Charged outside any reservation, and other tasks' reservations.
+    std::size_t outside{0};
+    std::size_t others{0};
+    /// The reservation is all the device the block could be given: no other task held one, and
+    /// what was free went to it.
+    bool whole_device{false};
+  };
+  /// Admits probe block @p block: compares its modeled peak with what its reservation and the
+  /// device can give it. One that cannot fit even with the whole device is cut before it reads a
+  /// row (rmm::out_of_memory, so the engine runs its first half), unless it cannot be cut. Takes
   /// _op_mutex.
-  void note_block_out_of_memory(std::size_t block);
+  block_admission admit_block(vector_join_stream_input const& input,
+                              ::cucascade::memory::memory_space& space,
+                              ::cuda::stream_ref stream);
+  /// After probe block @p input's attempt ran out of memory. One that held less than the device
+  /// could give it is left to the engine's retry with a larger reservation. One that held all of
+  /// it is cut in two (its first half stays, the rest becomes a new block); it is retried as it is
+  /// once first if memory nobody reserved grew during the attempt, which may go again. One that
+  /// cannot be cut throws a std::runtime_error naming the block size. Takes _op_mutex.
+  void note_block_out_of_memory(vector_join_stream_input const& input,
+                                block_admission const& admitted,
+                                ::cucascade::memory::memory_space& space,
+                                ::cuda::stream_ref stream);
+  /// Why block @p b cannot be cut, or null. Caller holds _op_mutex.
+  [[nodiscard]] char const* block_cut_refusal_locked(std::size_t b) const;
+  /// Cuts block @p b in two: its first half stays at @p b, the rest becomes a new block, and
+  /// @p input asks for the first half's need. Caller holds _op_mutex.
+  void cut_block_locked(std::size_t b, vector_join_stream_input const& input, char const* why);
 
   /// Routes the finished result to the materialize stage under its left batch index.
   void sink(const operator_data& output_data, ::cuda::stream_ref stream) override;
@@ -840,8 +873,10 @@ class sirius_physical_vector_join_stream : public sirius_physical_partition_cons
   struct probe_block {
     std::vector<probe_piece> pieces;
     std::int64_t rows{0};
-    /// Attempts at these rows that ran out of memory; written under _op_mutex.
+    /// Attempts at these rows that ran out of memory, and whether one was retried as it was after
+    /// failing with all the device it could be given; written under _op_mutex.
     int ooms{0};
+    bool identical_retry{false};
   };
   /// Its capacity is reserved when planned and never exceeded, so a block's address stays valid
   /// while note_block_out_of_memory() appends. Outside _op_mutex a task reads only its own block.
@@ -850,6 +885,9 @@ class sirius_physical_vector_join_stream : public sirius_physical_partition_cons
   /// the most rows any has (a cut block only gets smaller).
   std::size_t _planned_blocks{0};
   std::int64_t _widest_block_rows{0};
+  /// The device bytes the materialize stage keeps for a scanned corpus's output columns, which the
+  /// blocks are planned beside.
+  std::size_t _answer_columns_bytes{0};
   /// Set when a self-join's blocks each meet every pair of rows once (plan_pair_once_locked()).
   std::shared_ptr<pair_once_state> _pair_once;
   /// Set once plan_pair_once_locked() has decided; until then the estimate assumes the shape's answer.

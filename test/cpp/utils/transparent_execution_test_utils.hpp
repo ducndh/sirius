@@ -75,6 +75,10 @@ inline duckdb::SiriusContext::vector_join_host_rows_stats get_vector_join_host_r
   return get_registered_sirius_context(con)->get_vector_join_host_rows_stats();
 }
 
+inline duckdb::SiriusContext::vector_join_block_stats get_vector_join_block_stats(
+  duckdb::Connection& con)
+{ return get_registered_sirius_context(con)->get_vector_join_block_stats(); }
+
 inline void require_transparent_execution_delta(
   const duckdb::SiriusContext::transparent_execution_stats& before,
   const duckdb::SiriusContext::transparent_execution_stats& after,

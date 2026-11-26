@@ -1667,6 +1667,23 @@ void bound_filter_f16(std::uint16_t const* x,
   CUDF_CUDA_TRY(cudaGetLastError());
 }
 
+std::size_t exact_distances_pin_scratch(int64_t n_pairs)
+{
+  if (n_pairs <= 1) { return 0; }
+  std::size_t temp_bytes = 0;
+  CUDF_CUDA_TRY(cub::DeviceRadixSort::SortPairs(nullptr,
+                                                temp_bytes,
+                                                static_cast<int64_t const*>(nullptr),
+                                                static_cast<int64_t*>(nullptr),
+                                                static_cast<int64_t const*>(nullptr),
+                                                static_cast<int64_t*>(nullptr),
+                                                n_pairs,
+                                                0,
+                                                64));
+  // keys, keys_sorted, unsorted and order, as exact_distances() allocates them.
+  return static_cast<std::size_t>(n_pairs) * 4 * sizeof(int64_t) + temp_bytes;
+}
+
 void exact_distances(float const* probe,
                      int32_t const* rows,
                      int64_t k,

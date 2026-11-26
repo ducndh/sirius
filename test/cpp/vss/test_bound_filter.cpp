@@ -24,6 +24,7 @@
 #include <catch.hpp>
 #include <cuda_fp16.h>
 #include <vss/bound_gemm.hpp>
+#include <vss/cluster_lists.hpp>
 #include <vss/device_rates.hpp>
 
 #include <algorithm>
@@ -39,6 +40,7 @@
 #include <numeric>
 #include <random>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -880,6 +882,72 @@ TEST_CASE("the row merge's scratch follows its candidates and not the accumulato
   CHECK(sirius::vss::merge_bound_candidates_scratch(10'000'000, 10, 0) == 0);
   CHECK(sirius::vss::merge_bound_candidates_scratch(1'000, 10, std::int64_t{1} << 30) <
         std::size_t{2} << 30);
+}
+
+TEST_CASE("the trim to each row's limit keeps the same triples in the same order in pieces",
+          "[vss]")
+{
+  auto const mr = cudf::get_current_device_resource_ref();
+  std::mt19937 gen(5);
+  for (int64_t const n_rows : {1, 13, 3000}) {
+    for (int64_t const n : {1, 7, 1000, 50000}) {
+      std::uniform_int_distribution<int32_t> row(0, static_cast<int32_t>(n_rows - 1));
+      std::uniform_real_distribution<float> value(0.f, 1.f);
+      std::vector<int32_t> rows(n);
+      std::vector<int64_t> ids(n);
+      std::vector<float> codes(n), limit(n_rows);
+      for (int64_t i = 0; i < n; ++i) {
+        rows[i]  = row(gen);
+        ids[i]   = i * 7 + 3;
+        codes[i] = value(gen);
+      }
+      for (auto& l : limit) {
+        l = value(gen);
+      }
+      // All kept, none kept, and a mix.
+      for (float const scale : {2.f, -1.f, 1.f}) {
+        std::vector<float> lim(limit);
+        for (auto& l : lim) {
+          l = scale > 1.f ? 2.f : scale < 0.f ? -1.f : l;
+        }
+        std::vector<std::tuple<int32_t, int64_t, float>> want;
+        for (int64_t i = 0; i < n; ++i) {
+          if (codes[i] <= lim[rows[i]]) { want.emplace_back(rows[i], ids[i], codes[i]); }
+        }
+        for (int64_t const piece : {int64_t{0}, int64_t{1}, int64_t{64}, int64_t{999}}) {
+          auto d_rows     = to_device(rows);
+          auto d_ids      = to_device(ids);
+          auto d_codes    = to_device(codes);
+          auto d_lim      = to_device(lim);
+          auto const kept = sirius::vss::keep_within_row_limit(d_rows.data(),
+                                                               d_ids.data(),
+                                                               d_codes.data(),
+                                                               n,
+                                                               d_lim.data(),
+                                                               n_rows,
+                                                               10,
+                                                               nullptr,
+                                                               stream(),
+                                                               mr,
+                                                               piece);
+          INFO("rows " << n_rows << ", triples " << n << ", piece " << piece);
+          REQUIRE(kept == static_cast<int64_t>(want.size()));
+          auto const h_rows  = to_host(d_rows, d_rows.size());
+          auto const h_ids   = to_host(d_ids, d_ids.size());
+          auto const h_codes = to_host(d_codes, d_codes.size());
+          std::size_t wrong  = 0;
+          for (int64_t i = 0; i < kept; ++i) {
+            wrong += want[i] != std::make_tuple(h_rows[i], h_ids[i], h_codes[i]);
+          }
+          CHECK(wrong == 0);
+        }
+      }
+    }
+  }
+  // Its scratch stops growing at a piece's triples.
+  CHECK(sirius::vss::keep_within_row_limit_scratch(int64_t{1} << 30) ==
+        sirius::vss::keep_within_row_limit_scratch(int64_t{1} << 24));
+  CHECK(sirius::vss::keep_within_row_limit_scratch(int64_t{1} << 24) < std::size_t{512} << 20);
 }
 
 TEST_CASE("merge throughput, full against row merge", "[.][vss_bench]")

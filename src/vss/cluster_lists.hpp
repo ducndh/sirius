@@ -694,7 +694,8 @@ struct gap_rescore_stats {
 };
 
 /// Keeps the first @p n triples (rows, ids, codes) whose code is at most limit[row], moved to the
-/// front in their order, and returns how many. Blocks for the count.
+/// front in their order, and returns how many. Blocks for the count. Works through
+/// @p piece_pairs triples at a time (0: 2^24), which bounds its scratch.
 /// With @p stats, also adds the trim's totals (see gap_rescore_stats; @p k is the join's k).
 std::int64_t keep_within_row_limit(std::int32_t* rows,
                                    std::int64_t* ids,
@@ -705,7 +706,11 @@ std::int64_t keep_within_row_limit(std::int32_t* rows,
                                    std::int64_t k,
                                    gap_rescore_stats* stats,
                                    rmm::cuda_stream_view stream,
-                                   rmm::device_async_resource_ref mr);
+                                   rmm::device_async_resource_ref mr,
+                                   std::int64_t piece_pairs = 0);
+
+/// The device bytes keep_within_row_limit() allocates over @p n triples, @p stats aside.
+std::size_t keep_within_row_limit_scratch(std::int64_t n, std::int64_t piece_pairs = 0);
 
 /// Process-wide gap_rescore_stats of the joins run with SIRIUS_VSS_GAP_RESCORE_STATS=1 (tests).
 gap_rescore_stats gap_rescore_totals();

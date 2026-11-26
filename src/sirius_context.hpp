@@ -543,6 +543,32 @@ class SiriusContext : public ClientContextState {
     uint64_t pairs_cut_short = 0;
   };
 
+  /// How the vector join's probe blocks fared against device memory, over the session.
+  struct vector_join_block_stats {
+    /// Attempts at a probe block, retries included.
+    uint64_t attempts = 0;
+    /// Blocks cut at admission: their modeled peak was more than the device could give them.
+    uint64_t admission_cuts = 0;
+    /// Out-of-memory failures of an attempt that held less than the device could give it, left to
+    /// the engine's retry with a larger reservation.
+    uint64_t ordinary_retries = 0;
+    /// Failures of an attempt that held all the device it could be given; the identical retries
+    /// allowed after one, the blocks cut after one, and the queries failed by one.
+    uint64_t whole_device_failures = 0;
+    uint64_t identical_retries     = 0;
+    uint64_t failure_cuts          = 0;
+    uint64_t failures              = 0;
+  };
+  enum class vector_join_block_event : std::uint8_t {
+    attempt,
+    admission_cut,
+    ordinary_retry,
+    whole_device_failure,
+    identical_retry,
+    failure_cut,
+    failure,
+  };
+
   SiriusContext();
   ~SiriusContext() noexcept override;
 
@@ -1000,6 +1026,8 @@ class SiriusContext : public ClientContextState {
   void record_vector_join_pair_attempt() noexcept;
   void record_vector_join_pair_finished() noexcept;
   void record_vector_join_pair_cut_short() noexcept;
+  [[nodiscard]] vector_join_block_stats get_vector_join_block_stats() const noexcept;
+  void record_vector_join_block_event(vector_join_block_event event) noexcept;
   /// \brief Record @p count subqueries replaced by the EXISTS MIN/MAX rewrite.
   void record_exists_minmax_rewrites(uint64_t count) noexcept;
 
@@ -1170,6 +1198,7 @@ class SiriusContext : public ClientContextState {
   std::atomic<uint64_t> vector_join_pairs_finished_{0};
   std::atomic<uint64_t> vector_join_pairs_cut_short_{0};
   std::atomic<uint64_t> vector_join_blocks_on_device_{0};
+  std::array<std::atomic<uint64_t>, 7> vector_join_block_events_{};
   std::atomic<uint64_t> exists_minmax_rewrite_count_{0};
   std::atomic<uint64_t> transparent_provider_internal_skip_count_{0};
   std::atomic<uint64_t> transparent_hidden_catalog_skip_count_{0};

@@ -23,6 +23,7 @@
 #include "pipeline/batch_lock_utils.hpp"
 #include "scan_manager/sirius_scan_manager.hpp"
 #include "sirius_context.hpp"
+#include "vss/device_accounting.hpp"
 #include "vss/pinned_column.hpp"
 #include "vss/sirius_physical_vector_join_stream.hpp"
 #include "vss/spilled_read.hpp"
@@ -447,6 +448,7 @@ void sirius_physical_vector_join_materialize::ensure_initialized(
   _left_output_cols = std::move(left_output_cols);
   _staged_left      = std::move(staged_left);
   _initialized      = true;
+  vss::audit_device_accounting("materialize init", -1, space, stream);
 }
 
 std::unique_ptr<cudf::table> sirius_physical_vector_join_materialize::gather_right_on_host(

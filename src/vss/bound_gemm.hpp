@@ -176,6 +176,10 @@ void exact_distances(float const* probe,
                      float certain_value        = 0.f,
                      bool inner_product         = false);
 
+/// The device bytes exact_distances() allocates over @p n_pairs pairs when its source is a pin's
+/// host blocks (the pairs are sorted by pin row first); otherwise it allocates none.
+std::size_t exact_distances_pin_scratch(int64_t n_pairs);
+
 /// out = rows start, start + stride, ... (count of them) of the column @p source reads, FP32
 /// [count x dim] on the device: a strided sample taken without moving the rest of the column.
 void gather_exact_rows(exact_rows const& source,

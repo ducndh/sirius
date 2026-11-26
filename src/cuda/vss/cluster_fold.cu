@@ -36,6 +36,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <optional>
 #include <random>
 #include <vector>
 
@@ -942,6 +943,9 @@ __global__ void gap_scatter_kernel(int32_t const* rows,
     by_row[before[r] + atomicSub(per_row + r, 1) - 1] = codes[i];
   }
 }
+
+/// Triples keep_within_row_limit() compacts at once.
+constexpr int64_t kKeepPiecePairs = int64_t{1} << 24;
 
 struct within_row_limit {
   int32_t const* rows;
@@ -2197,7 +2201,8 @@ int64_t keep_within_row_limit(int32_t* rows,
                               int64_t k,
                               gap_rescore_stats* stats,
                               rmm::cuda_stream_view stream,
-                              rmm::device_async_resource_ref mr)
+                              rmm::device_async_resource_ref mr,
+                              int64_t piece_pairs)
 {
   if (n == 0) { return 0; }
   if (stats != nullptr) {
@@ -2222,42 +2227,105 @@ int64_t keep_within_row_limit(int32_t* rows,
     stats->fallback_rows += host[4];
     stats->literal_rescored += host[5];
   }
-  rmm::device_uvector<int64_t> picked(static_cast<std::size_t>(n), stream, mr);
+  // A piece of the triples at a time, so the scratch is bounded however full the buffer is. Each
+  // piece's kept triples land right after the previous piece's, never past its own first triple,
+  // so the result is the order a single pass gives.
+  auto const piece = std::min(n, piece_pairs > 0 ? piece_pairs : kKeepPiecePairs);
+  rmm::device_uvector<int64_t> picked(static_cast<std::size_t>(piece), stream, mr);
   rmm::device_uvector<int64_t> n_picked(1, stream, mr);
-  thrust::counting_iterator<int64_t> const all(0);
   within_row_limit const keep{rows, codes, limit};
   std::size_t temp_bytes = 0;
-  CUDF_CUDA_TRY(cub::DeviceSelect::If(
-    nullptr, temp_bytes, all, picked.data(), n_picked.data(), n, keep, stream.get()));
+  CUDF_CUDA_TRY(cub::DeviceSelect::If(nullptr,
+                                      temp_bytes,
+                                      thrust::counting_iterator<int64_t>(0),
+                                      picked.data(),
+                                      n_picked.data(),
+                                      piece,
+                                      keep,
+                                      stream.get()));
   rmm::device_buffer temp(std::max<std::size_t>(temp_bytes, 1), stream, mr);
-  CUDF_CUDA_TRY(cub::DeviceSelect::If(
-    temp.data(), temp_bytes, all, picked.data(), n_picked.data(), n, keep, stream.get()));
+  std::optional<rmm::device_uvector<int32_t>> out_rows;
+  std::optional<rmm::device_uvector<int64_t>> out_ids;
+  std::optional<rmm::device_uvector<float>> out_codes;
   int64_t kept = 0;
-  CUDF_CUDA_TRY(
-    cudaMemcpyAsync(&kept, n_picked.data(), sizeof(kept), cudaMemcpyDeviceToHost, stream.get()));
+  for (int64_t first = 0; first < n; first += piece) {
+    auto const m = std::min(piece, n - first);
+    CUDF_CUDA_TRY(cub::DeviceSelect::If(temp.data(),
+                                        temp_bytes,
+                                        thrust::counting_iterator<int64_t>(first),
+                                        picked.data(),
+                                        n_picked.data(),
+                                        m,
+                                        keep,
+                                        stream.get()));
+    int64_t kept_here = 0;
+    CUDF_CUDA_TRY(cudaMemcpyAsync(
+      &kept_here, n_picked.data(), sizeof(kept_here), cudaMemcpyDeviceToHost, stream.get()));
+    stream.sync();
+    if (kept_here == 0 || (kept_here == m && kept == first)) {
+      kept += kept_here;
+      continue;
+    }
+    // Gathered out of place and copied back, the kept triples in buffer order.
+    if (!out_rows) {
+      out_rows.emplace(static_cast<std::size_t>(piece), stream, mr);
+      out_ids.emplace(static_cast<std::size_t>(piece), stream, mr);
+      out_codes.emplace(static_cast<std::size_t>(piece), stream, mr);
+    }
+    gap_take_kernel<<<std::min(grid_for(kept_here), 65535), kBlock, 0, stream.get()>>>(
+      picked.data(),
+      kept_here,
+      rows,
+      ids,
+      codes,
+      out_rows->data(),
+      out_ids->data(),
+      out_codes->data());
+    CUDF_CUDA_TRY(cudaGetLastError());
+    auto const count = static_cast<std::size_t>(kept_here);
+    CUDF_CUDA_TRY(cudaMemcpyAsync(rows + kept,
+                                  out_rows->data(),
+                                  count * sizeof(int32_t),
+                                  cudaMemcpyDeviceToDevice,
+                                  stream.get()));
+    CUDF_CUDA_TRY(cudaMemcpyAsync(ids + kept,
+                                  out_ids->data(),
+                                  count * sizeof(int64_t),
+                                  cudaMemcpyDeviceToDevice,
+                                  stream.get()));
+    CUDF_CUDA_TRY(cudaMemcpyAsync(codes + kept,
+                                  out_codes->data(),
+                                  count * sizeof(float),
+                                  cudaMemcpyDeviceToDevice,
+                                  stream.get()));
+    kept += kept_here;
+  }
+  // The copies read out_*, which go back to the resource on return, where another stream may get
+  // them.
   stream.sync();
   if (stats != nullptr) {
     stats->candidates += static_cast<unsigned long long>(n);
     stats->kept += static_cast<unsigned long long>(kept);
   }
-  if (kept == n || kept == 0) { return kept; }
-  // Gathered out of place and copied back: the kept triples move to the front, in buffer order.
-  rmm::device_uvector<int32_t> out_rows(static_cast<std::size_t>(kept), stream, mr);
-  rmm::device_uvector<int64_t> out_ids(static_cast<std::size_t>(kept), stream, mr);
-  rmm::device_uvector<float> out_codes(static_cast<std::size_t>(kept), stream, mr);
-  gap_take_kernel<<<std::min(grid_for(kept), 65535), kBlock, 0, stream.get()>>>(
-    picked.data(), kept, rows, ids, codes, out_rows.data(), out_ids.data(), out_codes.data());
-  CUDF_CUDA_TRY(cudaGetLastError());
-  CUDF_CUDA_TRY(cudaMemcpyAsync(
-    rows, out_rows.data(), kept * sizeof(int32_t), cudaMemcpyDeviceToDevice, stream.get()));
-  CUDF_CUDA_TRY(cudaMemcpyAsync(
-    ids, out_ids.data(), kept * sizeof(int64_t), cudaMemcpyDeviceToDevice, stream.get()));
-  CUDF_CUDA_TRY(cudaMemcpyAsync(
-    codes, out_codes.data(), kept * sizeof(float), cudaMemcpyDeviceToDevice, stream.get()));
-  // The copies read out_*, which go back to the resource on return, where another stream may get
-  // them.
-  stream.sync();
   return kept;
+}
+
+std::size_t keep_within_row_limit_scratch(int64_t n, int64_t piece_pairs)
+{
+  if (n <= 0) { return 0; }
+  auto const piece       = std::min(n, piece_pairs > 0 ? piece_pairs : kKeepPiecePairs);
+  std::size_t temp_bytes = 0;
+  CUDF_CUDA_TRY(cub::DeviceSelect::If(nullptr,
+                                      temp_bytes,
+                                      thrust::counting_iterator<int64_t>(0),
+                                      static_cast<int64_t*>(nullptr),
+                                      static_cast<int64_t*>(nullptr),
+                                      piece,
+                                      within_row_limit{nullptr, nullptr, nullptr},
+                                      cudaStream_t{0}));
+  return static_cast<std::size_t>(piece) *
+           (sizeof(int64_t) + sizeof(int32_t) + sizeof(int64_t) + sizeof(float)) +
+         temp_bytes + 2 * 256;
 }
 
 void half_rows_norms(float const* x,

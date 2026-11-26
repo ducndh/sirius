@@ -1898,6 +1898,28 @@ void SiriusContext::record_vector_join_pair_finished() noexcept
 void SiriusContext::record_vector_join_pair_cut_short() noexcept
 { vector_join_pairs_cut_short_.fetch_add(1, std::memory_order_relaxed); }
 
+SiriusContext::vector_join_block_stats SiriusContext::get_vector_join_block_stats() const noexcept
+{
+  auto const at = [this](vector_join_block_event e) {
+    return vector_join_block_events_[static_cast<std::size_t>(e)].load(std::memory_order_relaxed);
+  };
+  return vector_join_block_stats{
+    .attempts              = at(vector_join_block_event::attempt),
+    .admission_cuts        = at(vector_join_block_event::admission_cut),
+    .ordinary_retries      = at(vector_join_block_event::ordinary_retry),
+    .whole_device_failures = at(vector_join_block_event::whole_device_failure),
+    .identical_retries     = at(vector_join_block_event::identical_retry),
+    .failure_cuts          = at(vector_join_block_event::failure_cut),
+    .failures              = at(vector_join_block_event::failure),
+  };
+}
+
+void SiriusContext::record_vector_join_block_event(vector_join_block_event event) noexcept
+{
+  vector_join_block_events_[static_cast<std::size_t>(event)].fetch_add(1,
+                                                                       std::memory_order_relaxed);
+}
+
 SiriusContext::vector_join_host_rows_stats SiriusContext::get_vector_join_host_rows_stats()
   const noexcept
 {
