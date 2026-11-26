@@ -4464,6 +4464,7 @@ TEST_CASE("a probe block that runs out of memory at its end is cut until it fits
       ::unsetenv("SIRIUS_VSS_PROBE_BLOCK_ROWS");
       ::unsetenv("SIRIUS_VSS_TEST_BLOCK_OOM_ROWS");
       ::unsetenv("SIRIUS_VSS_TEST_BLOCK_OOM_PARTIAL");
+      ::unsetenv("SIRIUS_VSS_TEST_BLOCK_NOT_WHOLE");
       ::unsetenv("SIRIUS_VSS_BLOCK_OOM_CUT");
     }
   } unset_env;
@@ -4506,20 +4507,33 @@ TEST_CASE("a probe block that runs out of memory at its end is cut until it fits
         CHECK(b.identical_retries == a.identical_retries);
         CHECK(b.failures == a.failures);
       }
-      SECTION("not cut: fails at its first failure with the whole device")
+      SECTION("not cut: retried once after a failure with the whole device, then fails")
       {
         ::setenv("SIRIUS_VSS_BLOCK_OOM_CUT", "0", 1);
         auto const failed = con.Query(join(probe, source));
         REQUIRE(failed);
         REQUIRE(failed->HasError());
         INFO("query error: " << failed->GetError());
-        CHECK(failed->GetError().find("probe block 0 of 150000 rows ran out of device memory "
-                                      "holding") != std::string::npos);
+        CHECK(failed->GetError().find("probe block 0 of 150000 rows ran out of device memory") !=
+              std::string::npos);
         CHECK(failed->GetError().find("SIRIUS_VSS_BLOCK_OOM_CUT=0") != std::string::npos);
         CHECK(failed->GetError().find("SIRIUS_VSS_PROBE_BLOCK_ROWS") != std::string::npos);
+        // One identical retry after the first failure with the whole device, then the query fails.
         auto const b = sirius::test::get_vector_join_block_stats(con);
-        CHECK(b.whole_device_failures - a.whole_device_failures == 1);
+        CHECK(b.whole_device_failures - a.whole_device_failures == 2);
+        CHECK(b.identical_retries - a.identical_retries == 1);
         CHECK(b.failures - a.failures == 1);
+      }
+      SECTION("an attempt never counted as holding the whole device is cut at its third failure")
+      {
+        ::setenv("SIRIUS_VSS_TEST_BLOCK_NOT_WHOLE", "1", 1);
+        CHECK(distance_mismatches(distance_multiset(con, join(probe, source)), reference) == 0);
+        ::unsetenv("SIRIUS_VSS_TEST_BLOCK_NOT_WHOLE");
+        auto const b = sirius::test::get_vector_join_block_stats(con);
+        // Three blocks cut, each after two ordinary retries.
+        CHECK(b.failure_cuts - a.failure_cuts == 3);
+        CHECK(b.ordinary_retries - a.ordinary_retries == 6);
+        CHECK(b.identical_retries == a.identical_retries);
       }
       CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds(300));
     }
@@ -4531,7 +4545,7 @@ TEST_CASE("a pair-once block is cut only before it runs",
 {
   // Pair-once blocks keep per-row state for the whole table across blocks, and a block delivers to
   // the later blocks' rows as it runs, so one can be cut only before it does. Failing with all the
-  // device it could hold, it fails the query then, naming its size, instead of running again.
+  // device it could hold, it is retried as it is once and then fails the query, naming its size.
   sirius::test::scratch_dir scratch{"block_oom_pair_once"};
   sirius::test::shared_test_env env(write_block_rows_yaml(scratch, 4000000000, 4000000000, ""));
   auto con = env.make_connection();
@@ -4565,7 +4579,7 @@ TEST_CASE("a pair-once block is cut only before it runs",
     CHECK(b.attempts - a.attempts == 6 + 8);
     CHECK(distance_mismatches(cut, reference) == 0);
   }
-  SECTION("one that runs out of memory with the whole device fails the query at once")
+  SECTION("one that runs out of memory with the whole device is retried once, then fails")
   {
     ::setenv("SIRIUS_VSS_PROBE_BLOCK_ROWS", "20000", 1);
     ::setenv("SIRIUS_VSS_TEST_BLOCK_OOM_ROWS", "10000", 1);
@@ -4574,12 +4588,13 @@ TEST_CASE("a pair-once block is cut only before it runs",
     REQUIRE(failed);
     REQUIRE(failed->HasError());
     INFO("query error: " << failed->GetError());
-    CHECK(failed->GetError().find("probe block 0 of 20000 rows ran out of device memory holding") !=
+    CHECK(failed->GetError().find("probe block 0 of 20000 rows ran out of device memory") !=
           std::string::npos);
     CHECK(failed->GetError().find("pair-once blocks cannot be cut") != std::string::npos);
     CHECK(failed->GetError().find("SIRIUS_VSS_PROBE_BLOCK_ROWS") != std::string::npos);
     auto const b = sirius::test::get_vector_join_block_stats(con);
-    CHECK(b.whole_device_failures - a.whole_device_failures == 1);
+    CHECK(b.whole_device_failures - a.whole_device_failures == 2);
+    CHECK(b.identical_retries - a.identical_retries == 1);
     CHECK(b.failures - a.failures == 1);
     CHECK(b.failure_cuts == a.failure_cuts);
   }

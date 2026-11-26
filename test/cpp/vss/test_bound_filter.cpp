@@ -950,6 +950,22 @@ TEST_CASE("the trim to each row's limit keeps the same triples in the same order
   CHECK(sirius::vss::keep_within_row_limit_scratch(int64_t{1} << 24) < std::size_t{512} << 20);
 }
 
+TEST_CASE("the gap trim's scratch holds the sorted path's second buffer of codes", "[vss]")
+{
+  struct restore {
+    ~restore() { ::unsetenv("SIRIUS_VSS_GAP_SORT"); }
+  } restore_env;
+  int64_t const n = int64_t{1} << 20, rows = 10000;
+  ::setenv("SIRIUS_VSS_GAP_SORT", "0", 1);
+  auto const selected = sirius::vss::gap_rescore_bound_scratch(n, rows, 10);
+  ::setenv("SIRIUS_VSS_GAP_SORT", "1", 1);
+  auto const sorted = sirius::vss::gap_rescore_bound_scratch(n, rows, 10);
+  CHECK(selected >= static_cast<std::size_t>(n) * 4 + static_cast<std::size_t>(rows) * 12);
+  CHECK(sorted >= selected + static_cast<std::size_t>(n) * 4);
+  ::unsetenv("SIRIUS_VSS_GAP_SORT");
+  CHECK(sirius::vss::gap_rescore_bound_scratch(n, rows, 128) == sorted);
+}
+
 TEST_CASE("merge throughput, full against row merge", "[.][vss_bench]")
 {
   auto const mr                  = cudf::get_current_device_resource_ref();

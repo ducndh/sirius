@@ -144,15 +144,18 @@ std::size_t flush_scratch(
   auto const n    = static_cast<std::size_t>(pending);
   auto const rows = static_cast<std::size_t>(n_left) + 1;
   auto const gap =
-    std::max(n * sizeof(float) + rows * (sizeof(std::int32_t) + sizeof(std::int64_t)),
+    std::max(vss::gap_rescore_bound_scratch(pending, n_left, k),
              rows * 2 * sizeof(std::int32_t) + vss::keep_within_row_limit_scratch(pending));
   auto const rescore = pin_rescore ? vss::exact_distances_pin_scratch(pending) : std::size_t{0};
   auto const merge   = vss::merge_bound_candidates_scratch(n_left, k, pending);
   auto const log =
     half_intervals ? rows * sizeof(float) + vss::keep_within_row_limit_scratch(pending) : 0;
   auto const kept_aside = half_intervals ? n * sizeof(float) : 0;
-  // The scans' and selections' own temporaries, a few KB each, rounded up.
-  return std::max({gap, rescore, kept_aside + std::max(merge, log)}) + (std::size_t{1} << 20);
+  // The gap trim's limits, kept for the block from its first flush on, and the selections' own
+  // temporaries, a few KB each, rounded up.
+  auto const gap_limit = rows * sizeof(float);
+  return std::max({gap, rescore, kept_aside + std::max(merge, log)}) + gap_limit +
+         (std::size_t{1} << 20);
 }
 
 /// Chunks whose reads may be queued at once (SIRIUS_VSS_READ_AHEAD_DEPTH; 1 = only the next), and
@@ -7547,13 +7550,21 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   {
     account_scope const in_stage{acct, vector_join_account::pairs_to_host, true};
     move_pairs_to_host();
-    // A flush's scratch grows with its pairs at no more than its rate at the largest piece.
-    auto const most     = std::min(kBackPiecePairs, w.candidates->capacity());
-    auto const per_pair = std::max<std::size_t>(1, (flush_bytes(most) + most - 1) / most);
-    auto const piece    = std::clamp<std::int64_t>(
-      static_cast<std::int64_t>(device_room() / per_pair),
-      std::min<std::int64_t>(std::int64_t{1} << 16, w.candidates->capacity()),
-      most);
+    // The largest piece whose flush fits the room, found on the flush's own scratch, which grows
+    // with the piece; never fewer pairs than the floor.
+    auto const most    = std::min(kBackPiecePairs, w.candidates->capacity());
+    auto const least   = std::min<std::int64_t>(std::int64_t{1} << 16, most);
+    auto const room    = device_room();
+    std::int64_t piece = least;
+    for (std::int64_t lo = least, hi = most; lo <= hi;) {
+      auto const mid = lo + (hi - lo) / 2;
+      if (flush_bytes(mid) <= room) {
+        piece = mid;
+        lo    = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
     std::int64_t filled = 0;
     auto flush_piece    = [&] {
       if (filled == 0) { return; }
@@ -10953,7 +10964,10 @@ sirius_physical_vector_join_stream::block_admission sirius_physical_vector_join_
   a.outside        = acct.outside;
   a.others         = acct.reserved > a.reservation ? acct.reserved - a.reservation : 0;
   auto const slack = whole_device_slack(acct.max);
-  a.whole_device   = a.others <= slack && a.reservation + a.outside + slack >= acct.max;
+  // SIRIUS_VSS_TEST_BLOCK_NOT_WHOLE=1 (tests only): no attempt counts as holding the device.
+  auto const* not_whole = std::getenv("SIRIUS_VSS_TEST_BLOCK_NOT_WHOLE");
+  a.whole_device        = (not_whole == nullptr || std::string_view{not_whole} != "1") &&
+                          a.others <= slack && a.reservation + a.outside + slack >= acct.max;
   // The most the block could be given is the device less what no reservation covers; the engine
   // moved what it could before it gave up.
   auto const most = acct.max > a.outside ? acct.max - a.outside : 0;
@@ -11099,33 +11113,39 @@ void sirius_physical_vector_join_stream::note_block_out_of_memory(
   if (b >= _blocks.size()) { return; }
   auto& block = _blocks[b];
   ++block.ooms;
+  // No rows go back more than this many times as they are.
+  constexpr int kMostRetries = 3;
   auto const slack = whole_device_slack(acct.max);
   auto const others =
     acct.reserved > admitted.reservation ? acct.reserved - admitted.reservation : 0;
   // Less than the device could give it, or another task took some while it ran: the engine's
-  // retry asks for more.
-  if (!admitted.whole_device || others > slack) {
+  // retry asks for more, short of the third failure at these rows.
+  if ((!admitted.whole_device || others > slack) && block.ooms < kMostRetries) {
     note(event::ordinary_retry);
     return;
   }
   note(event::whole_device_failure);
   auto const rows = block.rows;
-  // Memory no reservation covers grew while it ran: what took it may let go.
-  if (acct.outside > admitted.outside + slack && !block.identical_retry) {
+  auto const* why = block_cut_refusal_locked(b);
+  // Memory no reservation covers grew while it ran: what took it may let go. A block that cannot be
+  // cut is retried as it is once whatever the cause (a fragmented pool, a library's workspace),
+  // since failing it ends the query.
+  bool const grew = acct.outside > admitted.outside + slack;
+  if ((grew || why != nullptr) && !block.identical_retry && block.ooms <= kMostRetries) {
     block.identical_retry = true;
     note(event::identical_retry);
     SIRIUS_LOG_WARN(
       "[sirius_physical_vector_join_stream] probe block {} of {} rows ran out of device memory "
-      "holding {} bytes, all the device could give it, while memory no reservation covers grew "
-      "from {} to {} bytes: it is retried as it is once",
+      "{} times at its size, the last holding {} bytes, with {} bytes outside any reservation "
+      "({} when it started): it is retried as it is once",
       b,
       rows,
+      block.ooms,
       admitted.reservation,
-      admitted.outside,
-      acct.outside);
+      acct.outside,
+      admitted.outside);
     return;
   }
-  auto const* why = block_cut_refusal_locked(b);
   if (why == nullptr) {
     note(event::failure_cut);
     cut_block_locked(b, input, "after running out of memory with all the device it could hold");
@@ -11133,12 +11153,13 @@ void sirius_physical_vector_join_stream::note_block_out_of_memory(
   }
   note(event::failure);
   throw std::runtime_error(std::format(
-    "[sirius_physical_vector_join_stream] probe block {} of {} rows ran out of device memory "
-    "holding {} bytes, all the device could give it ({} bytes, {} bytes of it outside any "
+    "[sirius_physical_vector_join_stream] probe block {} of {} rows ran out of device memory {} "
+    "times at that size, the last holding {} bytes of the device's {} ({} outside any "
     "reservation), and {}. Set SIRIUS_VSS_PROBE_BLOCK_ROWS to fewer rows (e.g. {}) so that a block "
     "fits.",
     b,
     rows,
+    block.ooms,
     admitted.reservation,
     acct.max,
     acct.outside,

@@ -644,6 +644,9 @@ struct code_bound_terms {
   bool inner_product{false};
 };
 
+/// The device bytes gap_rescore_bound() allocates over @p n codes of @p n_rows rows at k @p k.
+std::size_t gap_rescore_bound_scratch(std::int64_t n, std::int64_t n_rows, std::int64_t k);
+
 /**
  * @brief The gap check's bound for a top-k stretch before its FP32 re-score: out[r] = the smallest
  * of bound[r], acc_distances[r k + k - 1] and, for j = 1 .. min(k, n_r),

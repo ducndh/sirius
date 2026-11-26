@@ -944,6 +944,19 @@ __global__ void gap_scatter_kernel(int32_t const* rows,
   }
 }
 
+/// Whether gap_rescore_bound() sorts each row's codes. Sorted, a row costs a segmented sort and
+/// min(k, n_r) terms; the selection takes up to min(k, n_r) passes over the row, so it is cheaper
+/// only for a small k. SIRIUS_VSS_GAP_SORT=0 always selects, =1 always sorts; unset or empty, k
+/// decides.
+bool gap_sorts_codes(int64_t k)
+{
+  constexpr int64_t kSortFromK = 128;
+  auto const* sort_env         = std::getenv("SIRIUS_VSS_GAP_SORT");
+  int const sort_setting =
+    sort_env == nullptr || sort_env[0] == '\0' ? -1 : (sort_env[0] == '0' ? 0 : 1);
+  return sort_setting == 1 || (sort_setting == -1 && k >= kSortFromK);
+}
+
 /// Triples keep_within_row_limit() compacts at once.
 constexpr int64_t kKeepPiecePairs = int64_t{1} << 24;
 
@@ -2075,6 +2088,37 @@ void reset_gap_rescore_totals()
   gap_totals = gap_rescore_stats{};
 }
 
+std::size_t gap_rescore_bound_scratch(int64_t n, int64_t n_rows, int64_t k)
+{
+  if (n_rows == 0) { return 0; }
+  auto const items       = static_cast<std::size_t>(std::max<int64_t>(n, 1));
+  auto const rows        = static_cast<std::size_t>(n_rows + 1);
+  std::size_t scan_bytes = 0;
+  CUDF_CUDA_TRY(cub::DeviceScan::ExclusiveSum(nullptr,
+                                              scan_bytes,
+                                              static_cast<int32_t const*>(nullptr),
+                                              static_cast<int64_t*>(nullptr),
+                                              n_rows + 1,
+                                              cudaStream_t{0}));
+  // by_row, per_row and before, then the scan's temporary.
+  auto bytes = items * sizeof(float) + rows * (sizeof(int32_t) + sizeof(int64_t)) + scan_bytes;
+  if (gap_sorts_codes(k) && n > 0) {
+    std::size_t sort_bytes = 0;
+    cub::DoubleBuffer<float> keys(nullptr, nullptr);
+    CUDF_CUDA_TRY(cub::DeviceSegmentedSort::SortKeys(nullptr,
+                                                     sort_bytes,
+                                                     keys,
+                                                     n,
+                                                     n_rows,
+                                                     static_cast<int64_t const*>(nullptr),
+                                                     static_cast<int64_t const*>(nullptr),
+                                                     cudaStream_t{0}));
+    // The sort's second buffer of the codes and its temporary.
+    bytes += items * sizeof(float) + sort_bytes;
+  }
+  return bytes;
+}
+
 void gap_rescore_bound(int32_t const* rows,
                        float const* codes,
                        int64_t n,
@@ -2112,16 +2156,8 @@ void gap_rescore_bound(int32_t const* rows,
   }
   auto const warp_grid =
     static_cast<int>(std::clamp<int64_t>((n_rows + kBlock / 32 - 1) / (kBlock / 32), 1, 65535));
-  // Sorted, a row costs a segmented sort and min(k, n_r) terms; the selection below takes up to
-  // min(k, n_r) passes over the row, so it is cheaper only for a small k. The sort holds a second
-  // buffer of the codes (4 B a candidate) beside by_row. SIRIUS_VSS_GAP_SORT=0 always selects,
-  // =1 always sorts; unset or empty, k decides.
-  constexpr int64_t kSortFromK = 128;
-  auto const* sort_env         = std::getenv("SIRIUS_VSS_GAP_SORT");
-  int const sort_setting =
-    sort_env == nullptr || sort_env[0] == '\0' ? -1 : (sort_env[0] == '0' ? 0 : 1);
-  bool const sorted_codes = sort_setting == 1 || (sort_setting == -1 && k >= kSortFromK);
-  if (sorted_codes && n > 0) {
+  // The sort holds a second buffer of the codes (4 B a candidate) beside by_row.
+  if (gap_sorts_codes(k) && n > 0) {
     non_finite_to_inf_kernel<<<std::min(grid_for(n), 65535), kBlock, 0, stream.get()>>>(
       by_row.data(), n);
     CUDF_CUDA_TRY(cudaGetLastError());

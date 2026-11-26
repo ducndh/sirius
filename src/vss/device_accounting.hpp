@@ -59,8 +59,10 @@ struct device_accounting {
   a.outside          = a.charged > a.reserved ? a.charged - a.reserved : 0;
   a.stream_allocated = gpu->get_allocated_bytes(stream);
   if (gpu->is_stream_tracked(stream)) {
-    auto const with      = gpu->get_available_memory(stream);
-    auto const room      = with - gpu->get_available_memory();
+    auto const with     = gpu->get_available_memory(stream);
+    auto const free_now = gpu->get_available_memory();
+    // Memory freed between the two reads makes the second the larger.
+    auto const room      = with > free_now ? with - free_now : 0;
     a.stream_reservation = room + a.stream_allocated;
   }
   if (auto pool = gpu->pool_handle(); pool != nullptr) {
