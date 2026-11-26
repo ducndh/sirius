@@ -580,6 +580,10 @@ class sirius_physical_vector_join_stream : public sirius_physical_partition_cons
                                 block_admission const& admitted,
                                 ::cucascade::memory::memory_space& space,
                                 ::cuda::stream_ref stream);
+  /// Cuts probe block @p input, which found once it ran that it needs more than the device can
+  /// give it (@p why), before it read a chunk: rmm::out_of_memory, so the engine runs its first
+  /// half. Returns, leaving the block to run as it is, where it cannot be cut. Takes _op_mutex.
+  void cut_block_short_of_room(vector_join_stream_input const& input, char const* why);
   /// Why block @p b cannot be cut, or null. Caller holds _op_mutex.
   [[nodiscard]] char const* block_cut_refusal_locked(std::size_t b) const;
   /// Cuts block @p b in two: its first half stays at @p b, the rest becomes a new block, and
@@ -698,6 +702,8 @@ class sirius_physical_vector_join_stream : public sirius_physical_partition_cons
     { return std::max({routing, search(), shaping}) + (std::size_t{1} << 20); }
   };
   [[nodiscard]] block_bytes scanned_block_estimate(std::size_t n_left, std::size_t k) const;
+  /// Whether a probe block's estimate is scanned_block_estimate()'s.
+  [[nodiscard]] bool scanned_model_applies() const;
   /// Whether each task reads the corpus again from outside the device, so a block's size sets how
   /// often it is read.
   [[nodiscard]] bool corpus_reread() const;
@@ -891,6 +897,8 @@ class sirius_physical_vector_join_stream : public sirius_physical_partition_cons
     /// failing with all the device it could be given; written under _op_mutex.
     int ooms{0};
     bool identical_retry{false};
+    /// Set after an attempt that read chunks ahead ran out of memory: its retry reads none.
+    bool read_ahead_off{false};
   };
   /// Its capacity is reserved when planned and never exceeded, so a block's address stays valid
   /// while note_block_out_of_memory() appends. Outside _op_mutex a task reads only its own block.

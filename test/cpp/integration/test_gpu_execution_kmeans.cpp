@@ -3564,12 +3564,21 @@ std::size_t distance_mismatches(std::vector<std::pair<std::string, long long>> c
 // A corpus of @p n 128-wide rows whose values are multiples of 1/256, which half precision holds
 // exactly, clustered by the join's own scan (512 centroids fit on a 5% sample), and a probe table
 // of n / 2 such rows: the shape of a disk-tier join.
-void create_scanned_join_tables(duckdb::Connection& con, std::string const& prefix, int n)
+void create_scanned_join_tables(duckdb::Connection& con,
+                                std::string const& prefix,
+                                int n,
+                                int n_clusters  = 512,
+                                bool half_exact = true)
 {
-  auto const gen = [](std::string const& seed) {
-    return "list_transform(range(128), lambda d: ((hash((i % 2048) * 1000 + d) % 192) + (hash(i * "
-           "131 + d + " +
-           seed + ") % 64))::FLOAT / 256.0)::FLOAT[128]";
+  // Not half-exact: thousandths, which half precision rounds.
+  auto const gen = [&](std::string const& seed) {
+    return half_exact
+             ? "list_transform(range(128), lambda d: ((hash((i % 2048) * 1000 + d) % 192) + "
+               "(hash(i * 131 + d + " +
+                 seed + ") % 64))::FLOAT / 256.0)::FLOAT[128]"
+             : "list_transform(range(128), lambda d: ((hash((i % 2048) * 1000 + d) % 750) + "
+               "(hash(i * 131 + d + " +
+                 seed + ") % 250))::FLOAT / 1000.0)::FLOAT[128]";
   };
   ok_rows(con,
           "CREATE TABLE " + prefix + "_corpus AS SELECT i::BIGINT AS id, " + gen("0") +
@@ -3587,7 +3596,7 @@ void create_scanned_join_tables(duckdb::Connection& con, std::string const& pref
     "SELECT * FROM pin_table(name => '" + prefix + "_sample', tier => 'gpu', format => 'duckdb');");
   ok_rows(con,
           "SELECT * FROM sirius_kmeans_fit('" + prefix + "_sample','vec', name => '" + prefix +
-            "_c', n_clusters => 512);");
+            "_c', n_clusters => " + std::to_string(n_clusters) + ");");
   ok_rows(con, "SELECT * FROM unpin_table('" + prefix + "_sample');");
 }
 
@@ -4466,6 +4475,7 @@ TEST_CASE("a probe block that runs out of memory at its end is cut until it fits
       ::unsetenv("SIRIUS_VSS_TEST_BLOCK_OOM_ROWS");
       ::unsetenv("SIRIUS_VSS_TEST_BLOCK_OOM_PARTIAL");
       ::unsetenv("SIRIUS_VSS_TEST_BLOCK_NOT_WHOLE");
+      ::unsetenv("SIRIUS_VSS_READ_AHEAD_DEPTH");
       ::unsetenv("SIRIUS_VSS_BLOCK_OOM_CUT");
     }
   } unset_env;
@@ -4528,6 +4538,8 @@ TEST_CASE("a probe block that runs out of memory at its end is cut until it fits
       SECTION("an attempt never counted as holding the whole device is cut at its third failure")
       {
         ::setenv("SIRIUS_VSS_TEST_BLOCK_NOT_WHOLE", "1", 1);
+        // Without chunks read ahead, whose first failure is retried without them, uncounted.
+        ::setenv("SIRIUS_VSS_READ_AHEAD_DEPTH", "1", 1);
         CHECK(distance_mismatches(distance_multiset(con, join(probe, source)), reference) == 0);
         ::unsetenv("SIRIUS_VSS_TEST_BLOCK_NOT_WHOLE");
         auto const b = sirius::test::get_vector_join_block_stats(con);
@@ -4805,6 +4817,88 @@ TEST_CASE("a scanned probe block's device peak stays within its modeled peak",
   CHECK(stats.observed_over_model_permille > 0);
   CHECK(stats.observed_over_model_permille <= 1000);
   WARN("modeled / observed at most " << stats.model_over_observed_permille << "/1000");
+}
+
+TEST_CASE("a scanned probe block stays within its model where the data and read-ahead push it",
+          "[vss][kmeans][approx][scan_bounded][isolated_context]")
+{
+  struct unset_on_exit {
+    ~unset_on_exit()
+    {
+      for (char const* v : {"SIRIUS_VSS_PROBE_BLOCK_ROWS",
+                            "SIRIUS_VSS_READ_AHEAD_DEPTH",
+                            "SIRIUS_VSS_TIER_HALF",
+                            "SIRIUS_VSS_FIRST_MET"}) {
+        ::unsetenv(v);
+      }
+    }
+  } unset_env;
+  ::setenv("SIRIUS_VSS_TIER_HALF", "1", 1);
+  SECTION("one cluster holding most of a block, ranked by the nearest-cluster sweep")
+  {
+    // Three clusters: sweep 0 ranks a cluster's nearest rows, most of the block, against each of
+    // its runs, a piece at a time.
+    sirius::test::scratch_dir scratch{"peak_hub"};
+    sirius::test::shared_test_env env(write_block_rows_yaml(scratch, 4000000000, 4000000000, ""));
+    auto con = env.make_connection();
+    ok_rows(con, "ATTACH " + scratch.file_literal("peak_hub.db") + " AS phb;");
+    ok_rows(con, "USE phb;");
+    create_scanned_join_tables(con, "phb", 300000, 3);
+    ::setenv("SIRIUS_VSS_PROBE_BLOCK_ROWS", "150000", 1);
+    ::setenv("SIRIUS_VSS_READ_AHEAD_DEPTH", "1", 1);
+    ::setenv("SIRIUS_VSS_FIRST_MET", "0", 1);
+    CHECK(ok_rows(con, scanned_join_sql("phb", "phb_corpus")).size() == 300000u * 10u);
+    auto const stats = sirius::test::get_vector_join_block_stats(con);
+    INFO("observed / modeled " << stats.observed_over_model_permille << "/1000");
+    CHECK(stats.observed_over_model_permille > 0);
+    CHECK(stats.observed_over_model_permille <= 1000);
+  }
+  SECTION("rows half precision cannot hold, re-scored from the host")
+  {
+    sirius::test::scratch_dir scratch{"peak_inexact"};
+    sirius::test::shared_test_env env(write_block_rows_yaml(scratch, 4000000000, 4000000000, ""));
+    auto con = env.make_connection();
+    ok_rows(con, "ATTACH " + scratch.file_literal("peak_inexact.db") + " AS pix;");
+    ok_rows(con, "USE pix;");
+    create_scanned_join_tables(con, "pix", 300000, 256, false);
+    ::setenv("SIRIUS_VSS_PROBE_BLOCK_ROWS", "100000", 1);
+    ::setenv("SIRIUS_VSS_READ_AHEAD_DEPTH", "1", 1);
+    // Stored in FP32, and with the FP32 rows kept beside the half copies.
+    for (char const* half : {"0", "2"}) {
+      ::setenv("SIRIUS_VSS_TIER_HALF", half, 1);
+      for (auto const* probe : {"pix_corpus", "pix_probe"}) {
+        CHECK(ok_rows(con, scanned_join_sql("pix", probe)).size() > 0u);
+      }
+    }
+    auto const stats = sirius::test::get_vector_join_block_stats(con);
+    INFO("observed / modeled " << stats.observed_over_model_permille << "/1000");
+    CHECK(stats.observed_over_model_permille > 0);
+    CHECK(stats.observed_over_model_permille <= 1000);
+  }
+  SECTION("a deep read-ahead on a small pool cuts no block")
+  {
+    // Twenty chunks may be queued, on a device little larger than a block's model: what is read
+    // ahead takes only room the block's steps do not need, and an attempt that runs out with
+    // chunks read ahead is retried without them, so no block is cut for it.
+    sirius::test::scratch_dir scratch{"peak_deep"};
+    sirius::test::shared_test_env env(
+      write_block_rows_yaml(scratch, 1500000000, 4000000000, (scratch.path() / "disk").string()));
+    auto con = env.make_connection();
+    ok_rows(con, "ATTACH " + scratch.file_literal("peak_deep.db") + " AS pdp;");
+    ok_rows(con, "USE pdp;");
+    create_scanned_join_tables(con, "pdp", 300000);
+    ::setenv("SIRIUS_VSS_PROBE_BLOCK_ROWS", "75000", 1);
+    ::setenv("SIRIUS_VSS_READ_AHEAD_DEPTH", "1", 1);
+    auto const shallow = distance_multiset(con, scanned_join_sql("pdp", "pdp_probe"));
+    auto const a       = sirius::test::get_vector_join_block_stats(con);
+    ::setenv("SIRIUS_VSS_READ_AHEAD_DEPTH", "20", 1);
+    auto const deep = distance_multiset(con, scanned_join_sql("pdp", "pdp_probe"));
+    auto const b    = sirius::test::get_vector_join_block_stats(con);
+    CHECK(distance_mismatches(deep, shallow) == 0);
+    CHECK(b.failure_cuts == a.failure_cuts);
+    CHECK(b.admission_cuts == a.admission_cuts);
+    CHECK(b.failures == a.failures);
+  }
 }
 
 TEST_CASE("a scanned join's answer and merge time, for comparing merges", "[.][vss_merge_ab]")
