@@ -672,7 +672,11 @@ class materialized_chunk_source : public vector_chunk_source {
         auto const table = sirius::get_cudf_table_view(ro);
         auto const col   = table.column(static_cast<cudf::size_type>(_column_index));
         _rows.push_back(static_cast<std::size_t>(col.size()));
-        _bytes.push_back(row_bytes() * _rows.back());
+        // A half-stored chunk is staged as its halves and their FP32 widening, as below.
+        _bytes.push_back(row_bytes() * _rows.back() +
+                         (stored_half(col)
+                            ? _rows.back() * static_cast<std::size_t>(_dim) * sizeof(std::uint16_t)
+                            : 0));
       } else if (ro.get_current_tier() == cucascade::memory::Tier::DISK) {
         // From the file's column metadata, which stays in memory: restoring every spilled batch
         // just to count it would bring a corpus larger than the host pool back at once.
@@ -3036,6 +3040,27 @@ void sirius_physical_vector_join_stream::plan_probe_blocks_locked()
       pair_tasks ? ", in pair tasks" : "",
       static_cast<double>(estimate_for_rows(static_cast<std::size_t>(block_rows))) / 1073741824.0,
       static_cast<double>(_answer_columns_bytes) / 1073741824.0);
+    if (block_rows_on_host() && _lists == nullptr && _centroids != nullptr) {
+      auto const k_est = static_cast<std::size_t>(std::max<std::int64_t>(
+        1,
+        _right_total_rows > 0 ? std::min<std::int64_t>(_request.k, _right_total_rows)
+                              : _request.k));
+      auto const b     = scanned_block_estimate(static_cast<std::size_t>(block_rows), k_est);
+      auto const gib   = [](std::size_t v) { return static_cast<double>(v) / 1073741824.0; };
+      std::fprintf(stderr,
+                   "[vecjoin-phase] block model, GiB: routing %.2f; search %.2f = rows %.2f + "
+                   "candidates %.2f + pair-once %.2f + staged chunks %.2f + gathered rows %.2f + "
+                   "largest step %.2f; shaping %.2f\n",
+                   gib(b.routing),
+                   gib(b.search()),
+                   gib(b.rows),
+                   gib(b.candidates),
+                   gib(b.pair_once),
+                   gib(b.staged),
+                   gib(b.gather),
+                   gib(b.transient),
+                   gib(b.shaping));
+    }
   }
 }
 
@@ -3771,6 +3796,9 @@ struct sirius_physical_vector_join_stream::found_pairs {
 /// the answer accumulates, and, while the corpus is searched, @ref search_state. Holds data only:
 /// nothing here names a stream, so what operates on it says which stream it runs on.
 struct sirius_physical_vector_join_stream::block_state {
+  /// Whether the candidate buffer grew past its first size, into room the block's model does not
+  /// hold (replay_slice()).
+  bool candidates_grown{false};
   /// What a walk over corpus chunks changes as it goes: the pairs it holds and what it did.
   struct search_run {
     explicit search_run(host_pair_block_pool& pool) : host_pairs(pool) {}
@@ -4208,7 +4236,8 @@ class sirius_physical_vector_join_stream::block_task {
     // term of a clustered search only paces admission; it is not exact enough to refuse on. The
     // rest is within ~10% of the peak, and pinned tables hold part of the device, so the bar is 90%
     // of it.
-    if (_request.mode != vss::vector_join_mode::threshold) {
+    // A probe block is admitted against its model and cut there instead (admit_block()).
+    if (_request.mode != vss::vector_join_mode::threshold && block == nullptr) {
       auto const need = block != nullptr
                           ? _op.estimate_for_rows(static_cast<std::size_t>(block->rows), false)
                           : _op.per_left_batch_estimate(left_idx, /*with_routing=*/false);
@@ -5320,11 +5349,13 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
         search_chunk(ci);
       }
       run_stretches();
+      phase(pass == 0 ? "sweep 0 read" : "sweep 1 read");
     }
     {
       account_scope const in_stage{acct, vector_join_account::finish, true};
       finish();
     }
+    phase("finished");
     if (po != nullptr) { po_test_out_of_memory_after_block(); }
     test_block_out_of_memory();
     phase("search+fold slices");
@@ -5398,6 +5429,11 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
 
   void phase(const char* name)
   {
+    if (vss::device_accounting_audit_enabled()) {
+      stream.sync();
+      vss::audit_task_peak(
+        name, block != nullptr ? block - _op._blocks.data() : -1, *mem_space, stream);
+    }
     if (!dbg) { return; }
     stream.sync();
     auto const now = std::chrono::steady_clock::now();
@@ -5457,6 +5493,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     if (_op._corpus->is_streaming() && !building_for_pairs) { staging_stream.emplace(); }
     stage_on = staging_stream ? staging_stream->view() : stream;
     plan_search();
+    phase("search planned");
     bool const test_fallback = [] {
       auto const* t = std::getenv("SIRIUS_VSS_PAIR_ONCE_TEST_FALLBACK");
       return t != nullptr && std::string_view{t} == "1";
@@ -7659,6 +7696,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       }
       w.candidates.reset();
       w.candidates.emplace(want, stream, mr);
+      st.candidates_grown = true;
     }
   }
 
@@ -7806,6 +7844,16 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     prefetched_ticket = next.fill ? read_ahead.start(std::move(next.fill)) : 0;
   }
 
+  /// Whether chunk @p j may be queued: the block's model holds the chunk searched and the next, so
+  /// a read queued past them takes only room left over beside a flush of a full buffer.
+  [[nodiscard]] bool room_to_read_ahead(vector_chunk_source const& source, std::size_t j)
+  {
+    auto const capacity = w.candidates
+                            ? w.candidates->capacity()
+                            : std::max<std::int64_t>(std::int64_t{1} << 22, 4 * n_left * k_join);
+    return device_room() >= source.chunk_bytes(j) + flush_bytes(capacity);
+  }
+
   /// Queues the reads of the chunks after pass position @p ci, up to read_ahead_depth of them
   /// beyond the one prefetch() stages, so the reader always has a chunk to read while the task
   /// works. Each takes its device room now, on the task's thread; when there is none the queue
@@ -7823,6 +7871,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     // it holds one.
     while (ahead.size() < read_ahead_depth && ci + 1 + ahead.size() < chunks->size()) {
       auto const j = (*chunks)[ci + 1 + ahead.size()];
+      if (!room_to_read_ahead(*source, j)) { return; }
       deferred_vector_chunk next;
       try {
         next = source->stage_deferred(j, *mem_space, stage_on);
@@ -7838,6 +7887,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     if (following == nullptr || ci + 1 + (ahead.size() - carried) < chunks->size()) { return; }
     while (ahead.size() < read_ahead_depth && carried < following->size()) {
       auto const j = (*following)[carried];
+      if (!room_to_read_ahead(*source, j)) { return; }
       deferred_vector_chunk next;
       try {
         next = source->stage_deferred(j, *mem_space, stage_on);
@@ -7875,7 +7925,17 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     }
     {
       account_scope const in_stage{acct, vector_join_account::chunk_wait};
-      read_ahead.wait();
+      // What is still being read is only the previous pass's reads into this one, which go unused:
+      // one that failed fails nothing, as this pass reads its chunks again.
+      try {
+        read_ahead.wait();
+      } catch (std::exception const& e) {
+        if (carried == 0) { throw; }
+        SIRIUS_LOG_WARN(
+          "[sirius_physical_vector_join_stream] a corpus chunk read ahead for the next sweep and "
+          "not used failed: {}",
+          e.what());
+      }
     }
     ahead.clear();
     carried = 0;
@@ -9640,8 +9700,8 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   /// after its search has ended, as the answer's shaping can, so the same block runs again.
   /// SIRIUS_VSS_TEST_BLOCK_OOM_ROWS=<rows> (tests only): every attempt at a probe block of more
   /// rows runs out of memory once its search is done, as one whose answer does not fit would.
-  /// SIRIUS_VSS_TEST_BLOCK_OOM_PARTIAL=1 (tests only): every attempt that holds less than all the
-  /// device it could be given does.
+  /// SIRIUS_VSS_TEST_BLOCK_OOM_PARTIAL=1 (tests only): a block's first attempt does, if it holds
+  /// less than all the device it could be given.
   void test_block_out_of_memory() const
   {
     auto const* v    = std::getenv("SIRIUS_VSS_TEST_BLOCK_OOM_ROWS");
@@ -9651,7 +9711,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     }
     auto const* partial = std::getenv("SIRIUS_VSS_TEST_BLOCK_OOM_PARTIAL");
     if (partial != nullptr && std::string_view{partial} == "1" && block != nullptr &&
-        !tl_block_whole_device) {
+        !tl_block_whole_device && block->ooms == 0) {
       throw rmm::out_of_memory("probe block test: out of memory short of the whole device");
     }
   }
@@ -11296,7 +11356,33 @@ std::unique_ptr<operator_data> sirius_physical_vector_join_stream::execute_task(
     task.search_corpus();
   }
   vss::audit_device_accounting("search end", audit_block, *mem_space, stream_ref);
-  return task.shape_answer();
+  auto answer = task.shape_answer();
+  if (join_in->block() && block_rows_on_host() && _lists == nullptr && _centroids != nullptr) {
+    stream.synchronize();
+    auto* gpu =
+      mem_space->get_memory_resource_as<cucascade::memory::reservation_aware_resource_adaptor>();
+    std::int64_t rows = 0;
+    {
+      std::lock_guard<std::mutex> lg(_op_mutex);
+      rows = _blocks[*join_in->block()].rows;
+    }
+    auto const modeled  = estimate_for_rows(static_cast<std::size_t>(rows));
+    auto const observed = gpu != nullptr ? gpu->get_peak_allocated_bytes(stream_ref) : 0;
+    if (_sirius_ctx != nullptr && !st.candidates_grown) {
+      _sirius_ctx->record_vector_join_block_peak(modeled, observed);
+    }
+    if (!vss::device_accounting_audit_enabled()) { return answer; }
+    std::fprintf(stderr,
+                 "[vecjoin-mem] block %lld of %lld rows: modeled peak %.1f MiB, observed %.1f MiB "
+                 "(%.2fx)%s\n",
+                 audit_block,
+                 static_cast<long long>(rows),
+                 static_cast<double>(modeled) / 1048576.0,
+                 static_cast<double>(observed) / 1048576.0,
+                 observed > 0 ? static_cast<double>(modeled) / static_cast<double>(observed) : 0.0,
+                 st.candidates_grown ? ", the candidate buffer grew past its first size" : "");
+  }
+  return answer;
 }
 
 //===----------------------------------------------------------------------===//
@@ -11526,8 +11612,100 @@ std::size_t sirius_physical_vector_join_stream::estimate_for_rows(std::size_t n_
                 (std::size_t{1} << 16) * (2 * row + static_cast<std::size_t>(_request.dim) * 2);
   }
 
+  if (rows_on_host && _centroids != nullptr && _lists == nullptr &&
+      _request.mode != vss::vector_join_mode::threshold && _request.metric == "l2" &&
+      _request.n_probes > 1 && scan_bounded_enabled()) {
+    return scanned_block_estimate(n_left, k).total();
+  }
   return (block * 6) + std::max(cuvs_scratch, gemm_scratch) + staged_chunk + routed + pair_once +
          (std::size_t{1} << 20);
+}
+
+sirius_physical_vector_join_stream::block_bytes
+sirius_physical_vector_join_stream::scanned_block_estimate(std::size_t n_left, std::size_t k) const
+{
+  auto const dim    = static_cast<std::size_t>(_request.dim);
+  auto const probes = static_cast<std::size_t>(std::max<std::int64_t>(_request.n_probes, 1));
+  auto const n_clusters =
+    _centroids != nullptr ? static_cast<std::size_t>(_centroids->size()) : std::size_t{0};
+  std::size_t max_chunk_rows = 0;
+  for (std::size_t i = 0; _corpus && i < _corpus->num_chunks(); ++i) {
+    max_chunk_rows = std::max(max_chunk_rows, _corpus->chunk_rows(i));
+  }
+  auto const f32_row  = dim * sizeof(float);
+  auto const prep_row = (dim + 4) * sizeof(float);
+  auto const tile     = vss::gemm_search_tile_bytes();
+  auto const piece    = std::min<std::size_t>(n_left, static_cast<std::size_t>(kRoutedPieceRows));
+  bool const half_intervals = _half_error_column.has_value();
+  block_bytes b;
+  // Routing, before the search state exists: each row's cluster ids, and a piece of rows brought
+  // over from the host with the GEMM's prepared copy of it, its score tile and its neighbours (an
+  // id, a distance and the narrowed id an edge, and as much again for the selection's scratch:
+  // measured 1.5 GiB for 37,500 rows routed to 1,000 of 1,024 clusters); then the ids keyed by
+  // cluster and sorted, two buffers of keys beside them.
+  auto const per_piece_edge = 2 * (sizeof(std::int64_t) + sizeof(float) + sizeof(std::int32_t));
+  b.routing = std::max(n_left * probes * sizeof(std::int32_t) +
+                         piece * (f32_row + prep_row + probes * per_piece_edge) +
+                         std::min(tile, piece * n_clusters * sizeof(float)) + n_clusters * prep_row,
+                       n_left * probes * (sizeof(std::int32_t) + 2 * sizeof(std::uint64_t)));
+  // Held through the search: the answer (distance and id a neighbour), the probe rounded to half
+  // with its norms and rounding errors, the routed edges, and each row's bound and limits.
+  b.rows              = n_left * k * (sizeof(float) + sizeof(std::int64_t)) +
+                        n_left * (dim * sizeof(std::uint16_t) + 4 * sizeof(float)) +
+                        n_left * probes * sizeof(std::int64_t) + n_left * 4 * sizeof(float);
+  auto const capacity = std::max<std::size_t>(std::size_t{1} << 22, 4 * n_left * k);
+  b.candidates        = capacity * 16;
+  // The chunk searched and the next one, staged behind it. The reads queued past those
+  // (read_further()) take only room left over beside a flush of a full buffer, so they are not
+  // budgeted. A half-stored chunk is staged as its halves and their FP32 widening (chunk_bytes()).
+  b.staged = _max_chunk_bytes * 2;
+  // The probe rows a ranked slice gathers, FP32 and half with norms: the first-met search ranks a
+  // piece of 2^16 at a time; the nearest-cluster sweep a cluster's routed rows, which depend on
+  // the data (the most-routed cluster's share of the block) and are taken here as no more than a
+  // corpus chunk's.
+  auto const gathered = std::min(n_left, std::max(max_chunk_rows, std::size_t{1} << 16));
+  b.gather            = gathered * (f32_row + dim * sizeof(std::uint16_t) + sizeof(float));
+  // Per chunk, one after another: a ranked slice's GEMM (its score tile, the prepared corpus slice
+  // and probe rows), or a flush with the host rows' re-score slice. A chunk not stored in half is
+  // rounded to half for the filter, with its norms.
+  auto const ranked = tile + max_chunk_rows * prep_row + gathered * prep_row;
+  auto const flush  = flush_scratch(static_cast<std::int64_t>(capacity),
+                                    static_cast<std::int64_t>(n_left),
+                                    static_cast<std::int64_t>(k),
+                                    half_intervals,
+                                    false) +
+                      (std::size_t{256} << 20);
+  b.transient       = std::max(ranked, flush) + max_chunk_rows * (dim * sizeof(std::uint16_t) + 4);
+  if (_pair_once_decided ? _pair_once != nullptr
+                         : pair_once_shape_refusal() == nullptr &&
+                             pair_once_host_check(_right_total_rows).refusal == nullptr) {
+    // Pair-once's reverse direction, per chunk: the chunk's rows past the block as probes with
+    // their answers, bounds and edges into the block, its own candidate buffer, a routing piece
+    // (as above), and their first bounds or the reverse flush.
+    constexpr std::size_t kReverseCandidates = std::size_t{1} << 24;
+    auto const reverse_rows = std::max<std::size_t>(max_chunk_rows, std::size_t{1} << 17);
+    b.pair_once =
+      kReverseCandidates * 16 + reverse_rows * (k * (sizeof(float) + sizeof(std::int64_t)) +
+                                                4 * sizeof(float) + probes * sizeof(std::int64_t));
+    auto const reverse_piece = static_cast<std::size_t>(kRoutedPieceRows);
+    auto const reverse_routing = reverse_piece * (f32_row + prep_row + probes * per_piece_edge) +
+                                 std::min(tile, reverse_piece * n_clusters * sizeof(float)) +
+                                 n_clusters * prep_row;
+    auto const reverse_flush = flush_scratch(static_cast<std::int64_t>(kReverseCandidates),
+                                             static_cast<std::int64_t>(reverse_rows),
+                                             static_cast<std::int64_t>(k),
+                                             half_intervals,
+                                             false) +
+                               (std::size_t{256} << 20);
+    auto const first_bounds =
+      (std::size_t{1} << 16) * (2 * f32_row + dim * sizeof(std::uint16_t)) + tile;
+    // The first block routes the later blocks' rows a piece at a time while it joins them in
+    // reverse, so a routing piece may be held through a reverse flush.
+    b.transient = std::max(b.transient, reverse_routing + std::max(reverse_flush, first_bounds));
+  }
+  // Shaping the answer, after the search state is gone: the answer and its copies.
+  b.shaping = 6 * n_left * k * (sizeof(float) + sizeof(std::int64_t));
+  return b;
 }
 
 std::size_t sirius_physical_vector_join_stream::no_history_peak_memory_estimate(

@@ -1912,7 +1912,22 @@ SiriusContext::vector_join_block_stats SiriusContext::get_vector_join_block_stat
     .failure_cuts          = at(vector_join_block_event::failure_cut),
     .failures              = at(vector_join_block_event::failure),
     .chunks_read_across    = at(vector_join_block_event::chunk_read_across),
+    .observed_over_model_permille =
+      vector_join_observed_over_model_.load(std::memory_order_relaxed),
+    .model_over_observed_permille =
+      vector_join_model_over_observed_.load(std::memory_order_relaxed),
   };
+}
+
+void SiriusContext::record_vector_join_block_peak(uint64_t modeled, uint64_t observed) noexcept
+{
+  if (modeled == 0 || observed == 0) { return; }
+  auto const raise = [](std::atomic<uint64_t>& at, uint64_t v) {
+    for (auto cur = at.load(std::memory_order_relaxed);
+         v > cur && !at.compare_exchange_weak(cur, v, std::memory_order_relaxed);) {}
+  };
+  raise(vector_join_observed_over_model_, observed * 1000 / modeled);
+  raise(vector_join_model_over_observed_, modeled * 1000 / observed);
 }
 
 void SiriusContext::record_vector_join_block_event(vector_join_block_event event) noexcept

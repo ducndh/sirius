@@ -560,6 +560,10 @@ class SiriusContext : public ClientContextState {
     uint64_t failures              = 0;
     /// Corpus chunks a pass's read-ahead read for the pass after it, and that pass took.
     uint64_t chunks_read_across = 0;
+    /// Over the blocks whose estimate is the scanned search's model, the largest ratios of the
+    /// task's observed device peak to its modeled peak and of modeled to observed, in thousandths.
+    uint64_t observed_over_model_permille = 0;
+    uint64_t model_over_observed_permille = 0;
   };
   enum class vector_join_block_event : std::uint8_t {
     attempt,
@@ -1031,6 +1035,7 @@ class SiriusContext : public ClientContextState {
   void record_vector_join_pair_cut_short() noexcept;
   [[nodiscard]] vector_join_block_stats get_vector_join_block_stats() const noexcept;
   void record_vector_join_block_event(vector_join_block_event event) noexcept;
+  void record_vector_join_block_peak(uint64_t modeled, uint64_t observed) noexcept;
   /// \brief Record @p count subqueries replaced by the EXISTS MIN/MAX rewrite.
   void record_exists_minmax_rewrites(uint64_t count) noexcept;
 
@@ -1202,6 +1207,8 @@ class SiriusContext : public ClientContextState {
   std::atomic<uint64_t> vector_join_pairs_cut_short_{0};
   std::atomic<uint64_t> vector_join_blocks_on_device_{0};
   std::array<std::atomic<uint64_t>, 8> vector_join_block_events_{};
+  std::atomic<uint64_t> vector_join_observed_over_model_{0};
+  std::atomic<uint64_t> vector_join_model_over_observed_{0};
   std::atomic<uint64_t> exists_minmax_rewrite_count_{0};
   std::atomic<uint64_t> transparent_provider_internal_skip_count_{0};
   std::atomic<uint64_t> transparent_hidden_catalog_skip_count_{0};

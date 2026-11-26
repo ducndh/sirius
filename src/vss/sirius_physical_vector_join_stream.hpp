@@ -16,13 +16,13 @@
 
 #pragma once
 
+#include "cuda/vss/cudf_raft_interop.hpp"
 #include "op/sirius_physical_operator.hpp"
 #include "op/sirius_physical_partition_consumer_operator.hpp"
 #include "telemetry/data_batch_probe.hpp"
+#include "vss/join_result_shaping.hpp"
 #include "vss/pair_schedule.hpp"
 #include "vss/vector_join.hpp"
-#include "cuda/vss/cudf_raft_interop.hpp"
-#include "vss/join_result_shaping.hpp"
 #include "vss/vector_join_materialized_side.hpp"
 
 #include <cudf/column/column_view.hpp>
@@ -37,6 +37,7 @@
 #include <cucascade/data/data_repository.hpp>
 #include <cuvs/distance/distance.hpp>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -684,6 +685,19 @@ class sirius_physical_vector_join_stream : public sirius_physical_partition_cons
   [[nodiscard]] std::size_t estimate_for_rows(std::size_t n_left,
                                               bool with_routing      = true,
                                               bool planning_a_block = false) const;
+  /// A block's device bytes over a scanned corpus searched by the bounded FP16 filter with its rows
+  /// on the host, by phase: routing, then the search (what the rows hold, the candidate buffer, the
+  /// pair-once state, the staged chunks, the gathered probe rows, and the largest per-chunk step),
+  /// then shaping the answer. Its peak is the largest phase.
+  struct block_bytes {
+    std::size_t routing{0}, rows{0}, candidates{0}, pair_once{0}, staged{0}, gather{0},
+      transient{0}, shaping{0};
+    [[nodiscard]] std::size_t search() const
+    { return rows + candidates + pair_once + staged + gather + transient; }
+    [[nodiscard]] std::size_t total() const
+    { return std::max({routing, search(), shaping}) + (std::size_t{1} << 20); }
+  };
+  [[nodiscard]] block_bytes scanned_block_estimate(std::size_t n_left, std::size_t k) const;
   /// Whether each task reads the corpus again from outside the device, so a block's size sets how
   /// often it is read.
   [[nodiscard]] bool corpus_reread() const;

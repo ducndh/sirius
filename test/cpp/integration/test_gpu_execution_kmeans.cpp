@@ -4760,6 +4760,53 @@ TEST_CASE("pair-once's reverse filter grouped into few launches answers as one l
   }
 }
 
+TEST_CASE("a scanned probe block's device peak stays within its modeled peak",
+          "[vss][kmeans][approx][scan_bounded][isolated_context]")
+{
+  // The block model of a scanned corpus searched with its rows on the host, against what each
+  // block's task holds at its most, over self-join, two-table and pair-once with each half tier.
+  // The read-ahead past the next chunk is held to one chunk: reads queued past it take what room
+  // is left beside a full flush, not budgeted room.
+  sirius::test::scratch_dir scratch{"block_peak"};
+  sirius::test::shared_test_env env(write_block_rows_yaml(scratch, 4000000000, 4000000000, ""));
+  auto con = env.make_connection();
+  ok_rows(con, "ATTACH " + scratch.file_literal("block_peak.db") + " AS bpk;");
+  ok_rows(con, "USE bpk;");
+  create_scanned_join_tables(con, "bpk", 600000);
+  struct unset_on_exit {
+    ~unset_on_exit()
+    {
+      for (char const* v : {"SIRIUS_VSS_PROBE_BLOCK_ROWS",
+                            "SIRIUS_VSS_READ_AHEAD_DEPTH",
+                            "SIRIUS_VSS_TIER_HALF",
+                            "SIRIUS_VSS_PAIR_ONCE"}) {
+        ::unsetenv(v);
+      }
+    }
+  } unset_env;
+  ::setenv("SIRIUS_VSS_PROBE_BLOCK_ROWS", "150000", 1);
+  ::setenv("SIRIUS_VSS_READ_AHEAD_DEPTH", "1", 1);
+  for (char const* half : {"1", "2"}) {
+    for (auto const& [label, probe, pair_once] :
+         {std::tuple<std::string, std::string, bool>{"self", "bpk_corpus", false},
+          std::tuple<std::string, std::string, bool>{"two-table", "bpk_probe", false},
+          std::tuple<std::string, std::string, bool>{"pair-once", "bpk_corpus", true}}) {
+      if (pair_once && std::string_view{half} == "2") { continue; }
+      ::setenv("SIRIUS_VSS_TIER_HALF", half, 1);
+      ::setenv("SIRIUS_VSS_PAIR_ONCE", pair_once ? "1" : "0", 1);
+      INFO(label << ", SIRIUS_VSS_TIER_HALF=" << half);
+      auto const rows = ok_rows(con, scanned_join_sql("bpk", probe));
+      CHECK(rows.size() == (probe == "bpk_corpus" ? 600000u : 300000u) * 10u);
+    }
+  }
+  auto const stats = sirius::test::get_vector_join_block_stats(con);
+  INFO("observed / modeled " << stats.observed_over_model_permille << "/1000, modeled / observed "
+                             << stats.model_over_observed_permille << "/1000");
+  CHECK(stats.observed_over_model_permille > 0);
+  CHECK(stats.observed_over_model_permille <= 1000);
+  WARN("modeled / observed at most " << stats.model_over_observed_permille << "/1000");
+}
+
 TEST_CASE("a scanned join's answer and merge time, for comparing merges", "[.][vss_merge_ab]")
 {
   // Run twice, with and without SIRIUS_VSS_FULL_MERGE=1 (and SIRIUS_VSS_TIER_HALF as wanted): the
@@ -4783,10 +4830,13 @@ TEST_CASE("a scanned join's answer and merge time, for comparing merges", "[.][v
   auto con = env.make_connection();
   ok_rows(con, "ATTACH " + scratch.file_literal("merge_ab.db") + " AS mab;");
   ok_rows(con, "USE mab;");
-  auto const gen = [](std::string const& seed) {
-    return "list_transform(range(128), lambda d: ((hash((i % 2048) * 1000 + d) % 192) + (hash(i * "
+  auto const* dim_env = std::getenv("SIRIUS_VSS_AB_DIM");
+  auto const dim      = std::string(dim_env != nullptr ? dim_env : "128");
+  auto const gen      = [&](std::string const& seed) {
+    return "list_transform(range(" + dim +
+           "), lambda d: ((hash((i % 2048) * 1000 + d) % 192) + (hash(i * "
            "131 + d + " +
-           seed + ") % 64))::FLOAT / 256.0)::FLOAT[128]";
+           seed + ") % 64))::FLOAT / 256.0)::FLOAT[" + dim + "]";
   };
   ok_rows(con, "CREATE TABLE mab_corpus AS SELECT i::BIGINT AS id, " + gen("0") +
                  " AS vec FROM range(" + std::to_string(n) + ") t(i);");
@@ -4796,19 +4846,27 @@ TEST_CASE("a scanned join's answer and merge time, for comparing merges", "[.][v
   ok_rows(con, "CREATE TABLE mab_sample AS SELECT id, vec FROM mab_corpus WHERE id % 20 = 0;");
   ok_rows(con, "CHECKPOINT;");
   ok_rows(con, "SELECT * FROM pin_table(name => 'mab_sample', tier => 'gpu', format => 'duckdb');");
-  ok_rows(con, "SELECT * FROM sirius_kmeans_fit('mab_sample','vec', name => 'mab_c', n_clusters => 512);");
+  auto const* clusters_env = std::getenv("SIRIUS_VSS_AB_CLUSTERS");
+  ok_rows(con,
+          "SELECT * FROM sirius_kmeans_fit('mab_sample','vec', name => 'mab_c', n_clusters => " +
+            std::string(clusters_env != nullptr ? clusters_env : "512") + ");");
   ok_rows(con, "SELECT * FROM unpin_table('mab_sample');");
   // Smaller batches give the corpus more chunks, so a block flushes more often.
   if (auto const* bytes = std::getenv("SIRIUS_VSS_AB_BATCH_BYTES"); bytes != nullptr) {
     ok_rows(con, std::string("SET concat_batch_bytes = ") + bytes + ";");
   }
+  auto const* probes_env   = std::getenv("SIRIUS_VSS_AB_PROBES");
+  auto const* shapes_env   = std::getenv("SIRIUS_VSS_AB_SHAPES");
+  std::string const shapes = shapes_env != nullptr ? shapes_env : "self,two";
   for (auto const& [label, probe] : {std::pair<std::string, std::string>{"self", "mab_corpus"},
                                      std::pair<std::string, std::string>{"two", "mab_probe"}}) {
-    auto const sql = "SELECT left_id, right_id, distance FROM sirius_knn_join('" + probe +
-                     "','vec','mab_corpus','vec', search_mode => 'approx', metric => 'l2', k => "
-                     "10, clustering => 'mab_c', n_probes => 16, left_output_columns => ['id'], "
-                     "right_output_columns => ['id'], " +
-                     "probe_source => 'scan', build_source => 'scan');";
+    if (shapes.find(label) == std::string::npos) { continue; }
+    auto const sql    = "SELECT left_id, right_id, distance FROM sirius_knn_join('" + probe +
+                        "','vec','mab_corpus','vec', search_mode => 'approx', metric => 'l2', k => "
+                        "10, clustering => 'mab_c', n_probes => " +
+                        std::string(probes_env != nullptr ? probes_env : "16") +
+                        ", left_output_columns => ['id'], right_output_columns => ['id'], " +
+                        "probe_source => 'scan', build_source => 'scan');";
     auto const start  = std::chrono::steady_clock::now();
     auto const result = con.Query(sql);
     auto const wall =

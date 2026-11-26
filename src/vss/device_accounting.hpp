@@ -116,4 +116,22 @@ inline void audit_device_accounting(char const* where,
                mib(a.device_used));
 }
 
+/// SIRIUS_VSS_MEM_AUDIT=1: what the task on @p stream holds now, and the most it has held, at
+/// @p where in probe block @p block.
+inline void audit_task_peak(char const* where,
+                            long long block,
+                            cucascade::memory::memory_space const& space,
+                            ::cuda::stream_ref stream)
+{
+  if (!device_accounting_audit_enabled()) { return; }
+  auto* gpu = space.get_memory_resource_as<cucascade::memory::reservation_aware_resource_adaptor>();
+  if (gpu == nullptr) { return; }
+  std::fprintf(stderr,
+               "[vecjoin-mem] %s block %lld: task holds %.1f MiB, peak %.1f MiB\n",
+               where,
+               block,
+               static_cast<double>(gpu->get_allocated_bytes(stream)) / 1048576.0,
+               static_cast<double>(gpu->get_peak_allocated_bytes(stream)) / 1048576.0);
+}
+
 }  // namespace sirius::vss
