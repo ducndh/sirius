@@ -9837,7 +9837,37 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
           cand.count.data(), &keep, sizeof(keep), cudaMemcpyHostToDevice, stream.get()));
         stream.sync();
       };
+      // SIRIUS_VSS_PAIR_ONCE_GROUP_REVERSE=1: a group's launches are held and go in as one grouped
+      // search (bound_filter_group) when the group is checked, a few launches in place of up to
+      // 256, each a cluster's block rows against the chunk rows that probe it.
+      auto const* group_env  = std::getenv("SIRIUS_VSS_PAIR_ONCE_GROUP_REVERSE");
+      bool const grouped     = group_env != nullptr && std::string_view{group_env} == "1";
+      auto const issue_group = [&] {
+        if (!grouped || group.empty()) { return; }
+        std::vector<vss::bound_slice> slices;
+        slices.reserve(group.size());
+        for (auto const& l : group) {
+          slices.push_back(vss::bound_slice{s.probe_f16->data() + l.xa * dim,
+                                            s.probe_sqf->data() + l.xa,
+                                            l.xn,
+                                            po_start + l.xa,
+                                            nullptr,
+                                            device_edges.data() + l.edge,
+                                            l.m});
+        }
+        auto const filter = [&] {
+          vss::bound_filter_group(
+            slices, true, rows16, rv.sq.data(), dim, rv.limit.data(), cand, stream, mr);
+        };
+        if (acct != nullptr) {
+          acct->timed(acct->acc.rev_filter_gpu, acct->acc.rev_filter_launches, filter);
+        } else {
+          filter();
+        }
+        ++pos.rev_launches;
+      };
       auto const check = [&] {
+        issue_group();
         auto const total = read_count();
         if (total <= cap) {
           group_from = total;
@@ -9877,7 +9907,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
           auto const [lo, hi] = po_ranges[static_cast<std::size_t>(r)];
           for (auto xa = lo; xa < hi; xa += cap) {
             auto const l = launch{xa, std::min(hi - xa, cap), e0, m};
-            issue(l);
+            if (!grouped) { issue(l); }
             group.push_back(l);
             group_worst += l.m * l.xn;
             w.scanned_pairs += l.m * l.xn;

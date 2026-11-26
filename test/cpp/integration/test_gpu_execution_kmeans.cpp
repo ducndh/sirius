@@ -45,6 +45,7 @@
 #include <utils/parquet_fixture_utils.hpp>
 #include <utils/sirius_test_env.hpp>
 #include <utils/transparent_execution_test_utils.hpp>
+#include <vss/bound_gemm.hpp>
 #include <vss/cluster_lists.hpp>
 #include <vss/pinned_column.hpp>
 #include <vss/sirius_physical_vector_join_materialize.hpp>
@@ -4676,6 +4677,85 @@ TEST_CASE("reading ahead into the next sweep leaves a scanned join's answer as i
         return out;
       };
       CHECK(inside(apart) == inside(across));
+    }
+  }
+}
+
+TEST_CASE("pair-once's reverse filter grouped into few launches answers as one launch a slice does",
+          "[vss][kmeans][approx][scan_bounded][isolated_context]")
+{
+  // SIRIUS_VSS_PAIR_ONCE_GROUP_REVERSE=1 sends a group of the reverse filter's slices as one
+  // grouped search. The pairs that pass are the same, so the answer is: the same (row, distance)
+  // multiset, and the same neighbours short of each row's k-th distance. With a candidate buffer
+  // of 20,000 pairs, groups overflow it and are made again a slice at a time.
+  sirius::test::scratch_dir scratch{"group_reverse"};
+  sirius::test::shared_test_env env(write_block_rows_yaml(scratch, 4000000000, 4000000000, ""));
+  auto con = env.make_connection();
+  ok_rows(con, "ATTACH " + scratch.file_literal("group_reverse.db") + " AS grv;");
+  ok_rows(con, "USE grv;");
+  create_scanned_join_tables(con, "grv", 600000);
+  struct unset_on_exit {
+    ~unset_on_exit()
+    {
+      ::unsetenv("SIRIUS_VSS_PROBE_BLOCK_ROWS");
+      ::unsetenv("SIRIUS_VSS_PAIR_ONCE");
+      ::unsetenv("SIRIUS_VSS_PAIR_ONCE_GROUP_REVERSE");
+      ::unsetenv("SIRIUS_VSS_PAIR_ONCE_TEST_CANDIDATES");
+    }
+  } unset_env;
+  ::setenv("SIRIUS_VSS_PROBE_BLOCK_ROWS", "150000", 1);
+  ::setenv("SIRIUS_VSS_PAIR_ONCE", "1", 1);
+  using answer   = std::vector<std::tuple<long long, double, long long>>;
+  auto const run = [&] {
+    answer out;
+    for (auto const& r :
+         ok_rows(con, scanned_join_sql("grv", "grv_corpus", "left_id, distance, right_id"))) {
+      out.emplace_back(std::stoll(r.at(0)), std::stod(r.at(1)), std::stoll(r.at(2)));
+    }
+    std::sort(out.begin(), out.end());
+    return out;
+  };
+  auto const launches = [] {
+    auto const l = sirius::vss::f16_filter_launch_counts();
+    return l.cutlass_single + l.cutlass_group + l.fused_single;
+  };
+  for (char const* buffer : {"", "20000"}) {
+    DYNAMIC_SECTION("candidate buffer " << (*buffer != 0 ? buffer : "as planned"))
+    {
+      if (*buffer != 0) { ::setenv("SIRIUS_VSS_PAIR_ONCE_TEST_CANDIDATES", buffer, 1); }
+      ::unsetenv("SIRIUS_VSS_PAIR_ONCE_GROUP_REVERSE");
+      auto const l0     = launches();
+      auto const single = run();
+      auto const l1     = launches();
+      ::setenv("SIRIUS_VSS_PAIR_ONCE_GROUP_REVERSE", "1", 1);
+      auto const grouped = run();
+      auto const l2      = launches();
+      if (*buffer == 0) { CHECK(l2 - l1 < l1 - l0); }
+      REQUIRE(single.size() == 600000u * 10u);
+      REQUIRE(grouped.size() == single.size());
+      std::size_t distances = 0;
+      for (std::size_t i = 0; i < single.size(); ++i) {
+        distances += std::get<0>(single[i]) != std::get<0>(grouped[i]) ||
+                     std::get<1>(single[i]) != std::get<1>(grouped[i]);
+      }
+      CHECK(distances == 0);
+      auto const inside = [](answer const& x) {
+        std::vector<std::pair<long long, long long>> out;
+        for (std::size_t i = 0; i < x.size();) {
+          auto e = i;
+          while (e < x.size() && std::get<0>(x[e]) == std::get<0>(x[i])) {
+            ++e;
+          }
+          auto const kth = std::get<1>(x[e - 1]);
+          for (auto r = i; r < e; ++r) {
+            if (std::get<1>(x[r]) < kth) { out.emplace_back(std::get<0>(x[r]), std::get<2>(x[r])); }
+          }
+          i = e;
+        }
+        std::sort(out.begin(), out.end());
+        return out;
+      };
+      CHECK(inside(single) == inside(grouped));
     }
   }
 }
