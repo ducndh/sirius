@@ -7820,8 +7820,56 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
         return;
       }
       auto const ticket = next.fill ? read_ahead.start(std::move(next.fill)) : 0;
-      ahead.push_back({std::move(next.chunk), ticket});
+      ahead.push_back({std::move(next.chunk), ticket, j});
     }
+    // Past this pass's last chunk the queue goes on into the next pass's, while the task ends this
+    // pass and sets up the next (begin_sweep()).
+    if (following == nullptr || ci + 1 + (ahead.size() - carried) < chunks->size()) { return; }
+    while (ahead.size() < read_ahead_depth && carried < following->size()) {
+      auto const j = (*following)[carried];
+      deferred_vector_chunk next;
+      try {
+        next = source->stage_deferred(j, *mem_space, stage_on);
+      } catch (rmm::out_of_memory const&) {
+        if (acct != nullptr) { ++acct->acc.stage_fallbacks; }
+        return;
+      }
+      auto const ticket = next.fill ? read_ahead.start(std::move(next.fill)) : 0;
+      ahead.push_back({std::move(next.chunk), ticket, j});
+      ++carried;
+    }
+  }
+
+  /// Starts a pass at its first chunk: the one read ahead for it, if the queue went on into it
+  /// (read_further()), or staged now.
+  void stage_first_of_pass()
+  {
+    // What is queued is the previous pass's reads into this one.
+    bool carried_ok = carried > 0 && carried == ahead.size() && carried <= chunks->size();
+    for (std::size_t i = 0; carried_ok && i < carried; ++i) {
+      carried_ok = ahead[i].j == (*chunks)[i];
+    }
+    if (carried_ok) {
+      if (_op._sirius_ctx != nullptr) {
+        for (std::size_t i = 0; i < carried; ++i) {
+          _op._sirius_ctx->record_vector_join_block_event(
+            duckdb::SiriusContext::vector_join_block_event::chunk_read_across);
+        }
+      }
+      carried           = 0;
+      prefetched        = std::move(ahead.front().chunk);
+      prefetched_ticket = ahead.front().ticket;
+      ahead.pop_front();
+      return;
+    }
+    {
+      account_scope const in_stage{acct, vector_join_account::chunk_wait};
+      read_ahead.wait();
+    }
+    ahead.clear();
+    carried = 0;
+    account_scope const in_stage{acct, vector_join_account::chunk_stage};
+    prefetched = chunks->empty() ? staged_vector_chunk{} : stage_next((*chunks)[0]);
   }
 
   /// The chunk after pass position @p ci becomes the one take_prefetched() returns.
@@ -8012,14 +8060,15 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     auto const& edge_begin    = s.routed->edge_begin;
     auto const& nearest_edges = s.routed->nearest_edges;
     stretches.clear();
-    if (!building_for_pairs) {
-      {
-        account_scope const in_stage{acct, vector_join_account::chunk_wait};
-        read_ahead.wait();
-      }
-      account_scope const in_stage{acct, vector_join_account::chunk_stage};
-      prefetched = chunks->empty() ? staged_vector_chunk{} : stage_next((*chunks)[0]);
-    }
+    if (!building_for_pairs) { stage_first_of_pass(); }
+    // Over a scanned corpus both sweeps stage the same chunks the same way, and sweep 1's are known
+    // now: sweep 0's read-ahead runs on into them. SIRIUS_VSS_READ_AHEAD_ACROSS=0 stops it at the
+    // pass's end.
+    auto const* across_env = std::getenv("SIRIUS_VSS_READ_AHEAD_ACROSS");
+    bool const across      = across_env == nullptr || std::string_view{across_env} != "0";
+    following = which == 0 && s.any_bounded && _lists == nullptr && !building_for_pairs && across
+                  ? &s.needed_chunks
+                  : nullptr;
     if (sweep == 0 && s.seed) {
       s.bound.emplace(static_cast<std::size_t>(n_left), stream, mr);
       if (s.lists_on_host || s.list_no_seed) {
@@ -10663,8 +10712,13 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   struct chunk_ahead {
     staged_vector_chunk chunk;
     std::uint64_t ticket{0};
+    std::size_t j{0};
   };
   std::deque<chunk_ahead> ahead;
+  /// The pass after this one, when the queue may go on into it, and how many of the entries at the
+  /// queue's end are its chunks.
+  std::vector<std::size_t> const* following{nullptr};
+  std::size_t carried{0};
   // Declared after the staging stream and the chunks it reads into: it goes first, and its
   // destructor waits for a read still running.
   chunk_read_ahead read_ahead;

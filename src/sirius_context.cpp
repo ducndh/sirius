@@ -1911,6 +1911,7 @@ SiriusContext::vector_join_block_stats SiriusContext::get_vector_join_block_stat
     .identical_retries     = at(vector_join_block_event::identical_retry),
     .failure_cuts          = at(vector_join_block_event::failure_cut),
     .failures              = at(vector_join_block_event::failure),
+    .chunks_read_across    = at(vector_join_block_event::chunk_read_across),
   };
 }
 

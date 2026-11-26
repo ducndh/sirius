@@ -558,6 +558,8 @@ class SiriusContext : public ClientContextState {
     uint64_t identical_retries     = 0;
     uint64_t failure_cuts          = 0;
     uint64_t failures              = 0;
+    /// Corpus chunks a pass's read-ahead read for the pass after it, and that pass took.
+    uint64_t chunks_read_across = 0;
   };
   enum class vector_join_block_event : std::uint8_t {
     attempt,
@@ -567,6 +569,7 @@ class SiriusContext : public ClientContextState {
     identical_retry,
     failure_cut,
     failure,
+    chunk_read_across,
   };
 
   SiriusContext();
@@ -1198,7 +1201,7 @@ class SiriusContext : public ClientContextState {
   std::atomic<uint64_t> vector_join_pairs_finished_{0};
   std::atomic<uint64_t> vector_join_pairs_cut_short_{0};
   std::atomic<uint64_t> vector_join_blocks_on_device_{0};
-  std::array<std::atomic<uint64_t>, 7> vector_join_block_events_{};
+  std::array<std::atomic<uint64_t>, 8> vector_join_block_events_{};
   std::atomic<uint64_t> exists_minmax_rewrite_count_{0};
   std::atomic<uint64_t> transparent_provider_internal_skip_count_{0};
   std::atomic<uint64_t> transparent_hidden_catalog_skip_count_{0};

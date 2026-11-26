@@ -4585,6 +4585,86 @@ TEST_CASE("a pair-once block is cut only before it runs",
   }
 }
 
+TEST_CASE("reading ahead into the next sweep leaves a scanned join's answer as it was",
+          "[vss][kmeans][approx][scan_bounded][isolated_context]")
+{
+  // Sweep 0's read-ahead runs on into sweep 1's first chunks. The answer is the one each pass
+  // reading its own chunks gives: the same (row, distance) multiset, and the same neighbours
+  // short of each row's k-th distance (which of rows tied there a row keeps is not fixed).
+  sirius::test::scratch_dir scratch{"read_across"};
+  sirius::test::shared_test_env env(write_block_rows_yaml(scratch, 4000000000, 4000000000, ""));
+  auto con = env.make_connection();
+  ok_rows(con, "ATTACH " + scratch.file_literal("read_across.db") + " AS rac;");
+  ok_rows(con, "USE rac;");
+  // Enough rows for the scan to give the corpus several chunks.
+  create_scanned_join_tables(con, "rac", 600000);
+  struct unset_on_exit {
+    ~unset_on_exit()
+    {
+      ::unsetenv("SIRIUS_VSS_PROBE_BLOCK_ROWS");
+      ::unsetenv("SIRIUS_VSS_READ_AHEAD_ACROSS");
+      ::unsetenv("SIRIUS_VSS_PAIR_ONCE");
+      ::unsetenv("SIRIUS_VSS_FIRST_MET");
+    }
+  } unset_env;
+  ::setenv("SIRIUS_VSS_PROBE_BLOCK_ROWS", "150000", 1);
+  // A nearest-cluster sweep before the full one, as the first-met rule picks for a large corpus.
+  ::setenv("SIRIUS_VSS_FIRST_MET", "0", 1);
+  using answer   = std::vector<std::tuple<long long, double, long long>>;
+  auto const run = [&](std::string const& probe) {
+    answer out;
+    for (auto const& r :
+         ok_rows(con, scanned_join_sql("rac", probe, "left_id, distance, right_id"))) {
+      out.emplace_back(std::stoll(r.at(0)), std::stod(r.at(1)), std::stoll(r.at(2)));
+    }
+    std::sort(out.begin(), out.end());
+    return out;
+  };
+  for (auto const& [label, probe, pair_once] :
+       {std::tuple<std::string, std::string, bool>{"self", "rac_corpus", false},
+        std::tuple<std::string, std::string, bool>{"two-table", "rac_probe", false},
+        std::tuple<std::string, std::string, bool>{"pair-once", "rac_corpus", true}}) {
+    DYNAMIC_SECTION(label)
+    {
+      ::setenv("SIRIUS_VSS_PAIR_ONCE", pair_once ? "1" : "0", 1);
+      ::setenv("SIRIUS_VSS_READ_AHEAD_ACROSS", "0", 1);
+      auto const a     = sirius::test::get_vector_join_block_stats(con);
+      auto const apart = run(probe);
+      auto const b     = sirius::test::get_vector_join_block_stats(con);
+      ::unsetenv("SIRIUS_VSS_READ_AHEAD_ACROSS");
+      auto const across = run(probe);
+      auto const c      = sirius::test::get_vector_join_block_stats(con);
+      CHECK(b.chunks_read_across == a.chunks_read_across);
+      CHECK(c.chunks_read_across > b.chunks_read_across);
+      REQUIRE(apart.size() == across.size());
+      std::size_t distances = 0;
+      for (std::size_t i = 0; i < apart.size(); ++i) {
+        distances += std::get<0>(apart[i]) != std::get<0>(across[i]) ||
+                     std::get<1>(apart[i]) != std::get<1>(across[i]);
+      }
+      CHECK(distances == 0);
+      // Per row, the neighbours nearer than its k-th distance.
+      auto const inside = [](answer const& x) {
+        std::vector<std::pair<long long, long long>> out;
+        for (std::size_t i = 0; i < x.size();) {
+          auto e = i;
+          while (e < x.size() && std::get<0>(x[e]) == std::get<0>(x[i])) {
+            ++e;
+          }
+          auto const kth = std::get<1>(x[e - 1]);
+          for (auto r = i; r < e; ++r) {
+            if (std::get<1>(x[r]) < kth) { out.emplace_back(std::get<0>(x[r]), std::get<2>(x[r])); }
+          }
+          i = e;
+        }
+        std::sort(out.begin(), out.end());
+        return out;
+      };
+      CHECK(inside(apart) == inside(across));
+    }
+  }
+}
+
 TEST_CASE("a scanned join's answer and merge time, for comparing merges", "[.][vss_merge_ab]")
 {
   // Run twice, with and without SIRIUS_VSS_FULL_MERGE=1 (and SIRIUS_VSS_TIER_HALF as wanted): the
