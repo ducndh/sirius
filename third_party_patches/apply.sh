@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Applies the cuCascade patch this branch needs (a direct I/O option for the disk tier, and a
-# wake-up of reservation waiters when a fixed-size host block is returned). Run it after
+# Applies the cuCascade patch this branch needs (a direct I/O option for the disk tier, a
+# wake-up of reservation waiters when a fixed-size host block is returned, and counters of the
+# pipeline disk I/O paths). Run it after
 # `git submodule update --init --recursive`; running it again is a no-op.
 set -euo pipefail
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)

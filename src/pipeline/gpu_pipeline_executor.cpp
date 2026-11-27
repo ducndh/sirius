@@ -29,6 +29,7 @@
 #include "pipeline/task_request.hpp"
 #include "telemetry-bridge/gen/quent.hpp"
 #include "telemetry/telemetry_context.hpp"
+#include "vss/build_account.hpp"
 
 #include <rmm/cuda_device.hpp>
 
@@ -245,6 +246,7 @@ void gpu_pipeline_executor::process_task(
       _memory_space->get_available_memory(),
       _memory_space->get_total_reserved_memory(),
       _memory_space->get_max_memory());
+    sirius::vss::build_account::tick(gpu_task->get_pipeline_id(), "acquire");
     // Try without blocking first, purely so the blocking case can be reported.
     // make_reservation() parks until the memory frees up, and a listener told
     // only once it returns learns nothing it can act on -- by then the stall it
@@ -409,6 +411,7 @@ void gpu_pipeline_executor::process_task(
         reservation->size());
     }
     memory_wait_activity.reset();
+    sirius::vss::build_account::tick(gpu_task->get_pipeline_id(), "granted");
     if (auto* local_state = dynamic_cast<sirius::pipeline::sirius_pipeline_task_local_state*>(
           gpu_task->local_state())) {
       local_state->set_reservation(std::move(reservation), reservation_info);

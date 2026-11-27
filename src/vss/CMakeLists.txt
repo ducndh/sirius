@@ -4,6 +4,7 @@ target_sources(
           cagra_join_index.cpp
           cagra_partitions.cpp
           cuvs_index_cache.cpp
+          build_account.cpp
           device_rates.cpp
           distance_metric.cpp
           enn_top_k.cpp

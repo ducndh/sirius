@@ -17,6 +17,7 @@
 #pragma once
 
 #include "log/logging.hpp"
+#include "vss/build_account.hpp"
 
 #include <cuda/stream>
 
@@ -249,7 +250,10 @@ inline std::optional<lock_and_prepare_batch_result> lock_and_prepare_batch(
       {
         std::ignore =
           cucascade::data_batch::to_idle(std::move(read_accessor));  // release the read lock
+        namespace acct                             = sirius::vss::build_account;
+        auto const lock_start                      = acct::now_if_enabled();
         cucascade::mutable_data_batch mut_accessor = batch->to_mutable();
+        auto const lock_end                        = acct::now_if_enabled();
 
         // this upgrade to mutable is not atomic (shared released, then exclusive acquire): a
         // concurrent consumer of a shared spilled batch may have converted it in the gap.
@@ -278,9 +282,19 @@ inline std::optional<lock_and_prepare_batch_result> lock_and_prepare_batch(
           };
           // mut_accessor to the original batch dropped.
         }
-        bool const via_host = restore_input_via_host(mut_accessor, registry, stream);
+        auto const from_tier  = mut_accessor.get_current_tier();
+        auto const from_bytes = acct::enabled() && mut_accessor.get_data() != nullptr
+                                  ? mut_accessor.get_data()->get_size_in_bytes()
+                                  : std::size_t{0};
+        bool const via_host   = restore_input_via_host(mut_accessor, registry, stream);
         mut_accessor.convert_to<cucascade::gpu_table_representation>(
           registry, target_space, stream);
+        if (acct::enabled()) {
+          auto& c = acct::get();
+          c.restore_lock.add(0, lock_start, lock_end);
+          (from_tier == cucascade::memory::Tier::DISK ? c.restore_from_disk : c.restore_from_host)
+            .add(from_bytes, lock_end, acct::clock::now());
+        }
         // The host->GPU converter allocates on a stream of the GPU space's pool; consumers expect
         // the task's stream, as after a direct disk->GPU read.
         if (via_host) { mut_accessor.rebind_stream(stream); }
