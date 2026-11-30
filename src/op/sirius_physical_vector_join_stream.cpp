@@ -3202,40 +3202,49 @@ void sirius_physical_vector_join_stream::plan_probe_blocks_locked()
   auto const cap      = block_rows;
   auto const n_blocks = (total + block_rows - 1) / block_rows;
   block_rows          = (total + n_blocks - 1) / n_blocks;
-  // A probe read from its source reads a chunk whole whatever part of it a block takes, so blocks
-  // take whole chunks where they can: as close to the even size as a chunk boundary allows, never
-  // past the planned size.
-  bool const whole_chunks = _probe_splits != nullptr && !_request.probe_shares_build;
-  std::int64_t widest     = 0;
+  // Where each block starts, as a row of the probe in chunk order. A probe read from its source
+  // reads a chunk whole whatever part of it a block takes, so there a block boundary moves to the
+  // nearest chunk boundary when that leaves both blocks it separates within the planned size.
+  std::vector<std::int64_t> starts(static_cast<std::size_t>(n_blocks) + 1, total);
+  for (std::int64_t j = 0; j < n_blocks; ++j) {
+    starts[static_cast<std::size_t>(j)] = std::min(total, j * block_rows);
+  }
+  if (_probe_splits != nullptr && !_request.probe_shares_build) {
+    std::vector<std::int64_t> chunk_starts{0};
+    for (std::size_t i = 0; i < _num_left; ++i) {
+      chunk_starts.push_back(chunk_starts.back() +
+                             static_cast<std::int64_t>(_probe->chunk_rows(i)));
+    }
+    for (std::size_t j = 1; j + 1 < starts.size(); ++j) {
+      auto const at   = starts[j];
+      auto const next = std::lower_bound(chunk_starts.begin(), chunk_starts.end(), at);
+      std::int64_t snap = next != chunk_starts.end() ? *next : total;
+      if (next != chunk_starts.begin() && at - *std::prev(next) < snap - at) {
+        snap = *std::prev(next);
+      }
+      if (snap > starts[j - 1] && snap < starts[j + 1] && snap - starts[j - 1] <= cap &&
+          starts[j + 1] - snap <= cap) {
+        starts[j] = snap;
+      }
+    }
+  }
+  std::int64_t widest = 0;
   probe_block current;
+  std::size_t next_block = 1;
+  std::int64_t row       = 0;
   for (std::size_t i = 0; i < _num_left; ++i) {
     auto const rows = static_cast<std::int64_t>(_probe->chunk_rows(i));
-    if (whole_chunks && rows <= cap) {
-      if (current.rows > 0 && (current.rows + rows > cap || current.rows + rows / 2 > block_rows)) {
-        widest = std::max(widest, current.rows);
-        _blocks.push_back(std::move(current));
-        current = probe_block{};
-      }
-      if (rows > 0) {
-        current.pieces.push_back(probe_piece{i, 0, rows});
-        current.rows += rows;
-      }
-      continue;
-    }
-    if (whole_chunks && current.rows > 0) {
-      widest = std::max(widest, current.rows);
-      _blocks.push_back(std::move(current));
-      current = probe_block{};
-    }
     for (std::int64_t at = 0; at < rows;) {
-      auto const take = std::min(rows - at, block_rows - current.rows);
+      auto const take = std::min(rows - at, starts[next_block] - row);
       current.pieces.push_back(probe_piece{i, at, at + take});
       current.rows += take;
       at += take;
-      if (current.rows == block_rows) {
+      row += take;
+      if (row == starts[next_block]) {
         widest = std::max(widest, current.rows);
         _blocks.push_back(std::move(current));
         current = probe_block{};
+        ++next_block;
       }
     }
   }
@@ -3243,7 +3252,7 @@ void sirius_physical_vector_join_stream::plan_probe_blocks_locked()
     widest = std::max(widest, current.rows);
     _blocks.push_back(std::move(current));
   }
-  if (whole_chunks) { block_rows = widest; }
+  block_rows = widest;
   // Room for the blocks note_block_out_of_memory() cuts off, so no block moves.
   _blocks.reserve(2 * _blocks.size() + 64);
   _planned_blocks    = _blocks.size();
