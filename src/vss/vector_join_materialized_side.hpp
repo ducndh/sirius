@@ -25,10 +25,61 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
+#include <string>
 #include <string_view>
 #include <vector>
 
 namespace sirius::vss {
+
+/// The output columns of a probe side read from its source block by block instead of parked
+/// (op::scan::deferred_splits): the join's first read of each such chunk keeps the columns after
+/// its vector column as a batch of their own in a repository the engine's downgrade sweeps, and the
+/// materialize stage gathers a chunk's output rows from there. Chunks [0, deferred_chunks()) are
+/// those; the probe's parked batches, if any, follow them in the chunk order.
+class probe_source_columns {
+ public:
+  probe_source_columns(::cucascade::shared_data_repository& repo, std::size_t deferred_chunks)
+    : _repo(&repo), _batch_ids(deferred_chunks, kNoBatch)
+  {
+  }
+
+  [[nodiscard]] std::size_t deferred_chunks() const { return _batch_ids.size(); }
+  [[nodiscard]] ::cucascade::shared_data_repository& repo() const { return *_repo; }
+
+  [[nodiscard]] bool has(std::size_t chunk) const
+  {
+    std::lock_guard<std::mutex> lg(_mutex);
+    return _batch_ids.at(chunk) != kNoBatch;
+  }
+
+  /// Keeps @p batch as chunk @p chunk's columns unless a read of that chunk already did.
+  void put(std::size_t chunk, const std::shared_ptr<::cucascade::data_batch>& batch)
+  {
+    std::lock_guard<std::mutex> lg(_mutex);
+    if (_batch_ids.at(chunk) != kNoBatch) { return; }
+    _repo->add_data_batch(batch);
+    _batch_ids[chunk] = batch->get_batch_id();
+  }
+
+  /// The batch id of chunk @p chunk's columns; throws if no read of that chunk has kept them.
+  [[nodiscard]] std::uint64_t batch_id(std::size_t chunk) const
+  {
+    std::lock_guard<std::mutex> lg(_mutex);
+    auto const id = _batch_ids.at(chunk);
+    if (id == kNoBatch) {
+      throw std::logic_error("probe chunk " + std::to_string(chunk) +
+                             " has output rows but was never read");
+    }
+    return id;
+  }
+
+ private:
+  static constexpr std::uint64_t kNoBatch = std::numeric_limits<std::uint64_t>::max();
+  mutable std::mutex _mutex;
+  ::cucascade::shared_data_repository* _repo;
+  std::vector<std::uint64_t> _batch_ids;
+};
 
 /**
  * @brief One join side, materialized as an ordered list of batches that every stage agrees on.
@@ -90,6 +141,19 @@ class materialized_side_buffer {
     return _repo;
   }
 
+  /// Set by the join when the probe is read from its source: where its deferred chunks' output
+  /// columns are kept.
+  void set_source_columns(std::shared_ptr<probe_source_columns> columns)
+  {
+    std::lock_guard<std::mutex> lg(_mutex);
+    _source_columns = std::move(columns);
+  }
+  [[nodiscard]] std::shared_ptr<probe_source_columns> source_columns() const
+  {
+    std::lock_guard<std::mutex> lg(_mutex);
+    return _source_columns;
+  }
+
   /// The snapshot is these batches of @p repo, in this order (see exact_rows_side).
   void adopt(::cucascade::shared_data_repository& repo, std::vector<std::uint64_t> batch_ids)
   {
@@ -104,6 +168,7 @@ class materialized_side_buffer {
   ::cucascade::shared_data_repository* _repo{nullptr};
   std::vector<std::uint64_t> _batch_ids;
   bool _taken{false};
+  std::shared_ptr<probe_source_columns> _source_columns;
 };
 
 /// The FP32 rows a corpus stored in half precision keeps beside itself (see

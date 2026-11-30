@@ -17,6 +17,7 @@
 #pragma once
 
 #include "cuda/vss/cudf_raft_interop.hpp"
+#include "op/scan/deferred_splits.hpp"
 #include "op/sirius_physical_operator.hpp"
 #include "op/sirius_physical_partition_consumer_operator.hpp"
 #include "telemetry/data_batch_probe.hpp"
@@ -524,6 +525,16 @@ class sirius_physical_vector_join_stream : public sirius_physical_partition_cons
   /// True when the corpus is fed by a child scan rather than resolved from a pin.
   [[nodiscard]] bool has_build_phase() const { return _build_side != nullptr; }
 
+  /// The probe's scan defers its plain splits to @p splits (op::scan::deferred_splits): each task
+  /// reads the probe rows it searches from the table when it starts, through the scan, instead of
+  /// from batches the scan parked. Splits the scan did not defer arrive parked, as without this.
+  void read_probe_from_source(std::shared_ptr<op::scan::deferred_splits> splits)
+  {
+    _probe_splits = std::move(splits);
+  }
+  /// Whether the probe is read from its source (read_probe_from_source()).
+  [[nodiscard]] bool probe_read_from_source() const { return _probe_splits != nullptr; }
+
   void build_pipelines(pipeline::sirius_pipeline& current,
                        pipeline::sirius_meta_pipeline& meta_pipeline) override;
 
@@ -696,11 +707,11 @@ class sirius_physical_vector_join_stream : public sirius_physical_partition_cons
   /// score tile with a prepared chunk (chunk_prep) and a chunk rounded to half (chunk_half), apart.
   struct block_bytes {
     std::size_t routing{0}, rows{0}, candidates{0}, pair_once{0}, staged{0}, gather{0},
-      transient{0}, shaping{0}, chunk_prep{0}, chunk_half{0};
+      transient{0}, shaping{0}, chunk_prep{0}, chunk_half{0}, load{0};
     [[nodiscard]] std::size_t search() const
     { return rows + candidates + pair_once + staged + gather + transient; }
     [[nodiscard]] std::size_t total() const
-    { return std::max({routing, search(), shaping}) + (std::size_t{1} << 20); }
+    { return std::max({load, routing, search(), shaping}) + (std::size_t{1} << 20); }
   };
   [[nodiscard]] block_bytes scanned_block_estimate(std::size_t n_left, std::size_t k) const;
   /// Whether a probe block's estimate is scanned_block_estimate()'s.
@@ -807,6 +818,14 @@ class sirius_physical_vector_join_stream : public sirius_physical_partition_cons
   /// Each task's vss::block_host_rows owns its entries. The sweep takes this operator's ports in
   /// name order, so the rows spill after the idle build and probe batches.
   ::cucascade::shared_data_repository* _host_rows_repo{nullptr};
+  std::shared_ptr<op::scan::deferred_splits> _probe_splits;
+  /// The largest device working set the scan estimates for reading one deferred probe split.
+  std::size_t _probe_read_bytes{0};
+  /// Where the deferred probe chunks' output columns are kept when the query has no repository
+  /// manager to register them with.
+  std::unique_ptr<::cucascade::shared_data_repository> _probe_columns_repo;
+  /// The repository of the probe's kept output columns, registered or owned.
+  ::cucascade::shared_data_repository* _probe_columns{nullptr};
   void on_finalize_operator() override;
   /// The pinned corpus, when there is one: where pushed-down corpus predicates read their
   /// columns. Null on the build path.

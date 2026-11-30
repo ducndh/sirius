@@ -17,6 +17,7 @@
 #pragma once
 
 // sirius
+#include <op/scan/deferred_splits.hpp>
 #include <op/scan/dynamic_filter_merge.hpp>
 #include <op/scan/gpu_ingestible.hpp>
 #include <op/scan/table_scan/scan_contract.hpp>
@@ -260,6 +261,17 @@ class sirius_gpu_scan_operator : public sirius_physical_operator {
 
   scan_manager::split_connector& get_split_connector();
 
+  /// From now on a task records each of this scan's fresh splits that may_defer() admits in
+  /// @p splits, for their reader to read through read_deferred(), and passes on no rows for it.
+  void defer_fresh_splits(std::shared_ptr<deferred_splits> splits);
+
+  /// Reads and decodes a split recorded in the deferred_splits into @p space on @p stream, as
+  /// execute() reads any split: the same validation, decode, filter and normalization. One batch.
+  [[nodiscard]] std::shared_ptr<::cucascade::data_batch> read_deferred(
+    deferred_splits::split const& split,
+    ::cucascade::memory::memory_space& space,
+    ::cuda::stream_ref stream);
+
   /// Shared handle to the connector, for components (e.g. the memory
   /// prefetcher) that must outlive-safely reference it from a background
   /// thread.
@@ -269,6 +281,14 @@ class sirius_gpu_scan_operator : public sirius_physical_operator {
   }
 
  private:
+  /// A fresh read of a stored DuckDB table whose decoded rows are exactly its row groups' rows:
+  /// no visibility mask, insert delta, host-backed bytes, row filter, decode consumer or late
+  /// materialization.
+  [[nodiscard]] bool may_defer(scan_operator_input const& input) const;
+  /// What get_next_task_input_data() sets on every split before its task runs.
+  void stamp_input(scan_operator_input& input) const;
+
+  std::shared_ptr<deferred_splits> _deferred_splits;
   uint64_t _query_token = 0;
   std::optional<key_held_witness> _expected_key;
   std::shared_ptr<gpu_ingestible> _ingestible;

@@ -222,6 +222,13 @@ class scan_info : public std::enable_shared_from_this<scan_info> {
                             cur, stage, std::memory_order_release, std::memory_order_relaxed)) {}
   }
 
+  /// Back to the stage of a split not yet handed out, for a split that is read again from its
+  /// start after an earlier pass over it was disposed (deferred_splits).
+  void restart_scan_stage() noexcept
+  {
+    _scan_stage.store(cucascade::io::cache::scan_stage::none, std::memory_order_release);
+  }
+
   [[nodiscard]] cucascade::io::cache::scan_stage get_scan_stage() const noexcept
   {
     return _scan_stage.load(std::memory_order_acquire);

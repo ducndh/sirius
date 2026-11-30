@@ -29,6 +29,7 @@
 #include "pipeline/batch_lock_utils.hpp"
 #include "pipeline/sirius_meta_pipeline.hpp"
 #include "pipeline/sirius_pipeline.hpp"
+#include "op/scan/sirius_gpu_scan_operator.hpp"
 #include "scan_manager/sirius_scan_manager.hpp"
 #include "sirius_context.hpp"
 #include "vss/block_host_rows.hpp"
@@ -1286,6 +1287,142 @@ class materialized_chunk_source : public vector_chunk_source {
   bool _count_reads{false};
 };
 
+/// A probe side read from its table when a task needs its rows: chunk i < the deferred splits'
+/// count is that split of the probe's scan, decoded by the scan each time it is staged; the
+/// splits the scan did not defer were parked as usual and follow as the parked source's chunks.
+/// A chunk's row count comes from the table's row-group metadata, so blocks are planned before
+/// any row is read, and a block retried or cut reads its chunks again and takes its rows of them.
+class source_chunk_source : public vector_chunk_source {
+ public:
+  source_chunk_source(std::vector<op::scan::deferred_splits::split> splits,
+                      op::scan::sirius_gpu_scan_operator& scan,
+                      std::unique_ptr<vector_chunk_source> parked,
+                      std::shared_ptr<vss::probe_source_columns> columns,
+                      std::size_t output_columns,
+                      std::int64_t dim,
+                      const telemetry::batch_telemetry_info& telemetry_info,
+                      duckdb::SiriusContext* ctx)
+    : _splits(std::move(splits)),
+      _scan(scan),
+      _parked(std::move(parked)),
+      _columns(std::move(columns)),
+      _output_columns(output_columns),
+      _dim(dim),
+      _telemetry_info(telemetry_info),
+      _ctx(ctx)
+  {
+  }
+
+  [[nodiscard]] std::size_t num_chunks() const override
+  {
+    return _splits.size() + _parked->num_chunks();
+  }
+  [[nodiscard]] bool is_streaming() const override { return true; }
+  [[nodiscard]] std::size_t chunk_rows(std::size_t i) const override
+  {
+    return i < _splits.size() ? _splits[i].rows : _parked->chunk_rows(i - _splits.size());
+  }
+  /// A deferred chunk's bytes are what the scan estimates its decode holds.
+  [[nodiscard]] std::size_t chunk_bytes(std::size_t i) const override
+  {
+    if (i >= _splits.size()) { return _parked->chunk_bytes(i - _splits.size()); }
+    return std::max(_splits[i].working_set_bytes,
+                    _splits[i].rows * static_cast<std::size_t>(_dim) * sizeof(float));
+  }
+
+  staged_vector_chunk stage(std::size_t i,
+                            cucascade::memory::memory_space& space,
+                            rmm::cuda_stream_view stream) override
+  {
+    if (i >= _splits.size()) { return _parked->stage(i - _splits.size(), space, stream); }
+    return read(i, space, stream);
+  }
+  staged_vector_chunk stage_for_task(std::size_t i,
+                                     cucascade::memory::memory_space& space,
+                                     rmm::cuda_stream_view stream) override
+  {
+    if (i >= _splits.size()) { return _parked->stage_for_task(i - _splits.size(), space, stream); }
+    return read(i, space, stream);
+  }
+  staged_vector_chunk stage_for_pair(std::size_t i,
+                                     cucascade::memory::memory_space& space,
+                                     rmm::cuda_stream_view stream) override
+  {
+    if (i >= _splits.size()) { return _parked->stage_for_pair(i - _splits.size(), space, stream); }
+    return read(i, space, stream);
+  }
+
+  /// Seconds spent reading deferred splits, and their count, since the last call.
+  std::pair<double, std::size_t> take_read_time()
+  {
+    std::lock_guard<std::mutex> lg(_time_mutex);
+    auto const out = std::make_pair(_read_seconds, _reads);
+    _read_seconds  = 0.0;
+    _reads         = 0;
+    return out;
+  }
+
+ private:
+  staged_vector_chunk read(std::size_t i,
+                           cucascade::memory::memory_space& space,
+                           rmm::cuda_stream_view stream)
+  {
+    auto const start = std::chrono::steady_clock::now();
+    auto const& split = _splits[i];
+    auto batch        = _scan.read_deferred(split, space, ::cuda::stream_ref{stream.value()});
+    auto const table  = sirius::get_cudf_table_view(*batch);
+    if (static_cast<std::size_t>(table.num_rows()) != split.rows ||
+        table.num_columns() < static_cast<cudf::size_type>(1 + _output_columns)) {
+      throw std::runtime_error(
+        "[sirius_physical_vector_join_stream] probe split from table row " +
+        std::to_string(split.first_row) + " decoded to " + std::to_string(table.num_rows()) +
+        " rows, not the " + std::to_string(split.rows) +
+        " its row groups hold; set SIRIUS_VSS_PROBE_DIRECT=0 to park the probe instead");
+    }
+    if (_output_columns > 0 && !_columns->has(i)) {
+      std::vector<cudf::size_type> keep(_output_columns);
+      std::iota(keep.begin(), keep.end(), cudf::size_type{1});
+      auto copy = std::make_unique<cudf::table>(
+        table.select(keep), stream, space.get_default_allocator());
+      auto kept = sirius::make_data_batch(std::move(copy), space, stream, _telemetry_info);
+      if (_ctx != nullptr) {
+        auto const hosts =
+          _ctx->get_memory_manager().get_memory_spaces_for_tier(cucascade::memory::Tier::HOST);
+        if (!hosts.empty()) {
+          kept->to_mutable().convert_to<cucascade::host_data_representation>(
+            sirius::converter_registry::get(),
+            const_cast<cucascade::memory::memory_space*>(hosts.front()),
+            stream);
+        }
+      }
+      stream.synchronize();
+      _columns->put(i, kept);
+    }
+    staged_vector_chunk out;
+    out.view  = table.column(0);
+    out.owner = std::move(batch);
+    {
+      std::lock_guard<std::mutex> lg(_time_mutex);
+      _read_seconds +=
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+      ++_reads;
+    }
+    return out;
+  }
+
+  std::vector<op::scan::deferred_splits::split> _splits;
+  op::scan::sirius_gpu_scan_operator& _scan;
+  std::unique_ptr<vector_chunk_source> _parked;
+  std::shared_ptr<vss::probe_source_columns> _columns;
+  std::size_t _output_columns{0};
+  std::int64_t _dim{0};
+  telemetry::batch_telemetry_info _telemetry_info;
+  duckdb::SiriusContext* _ctx{nullptr};
+  std::mutex _time_mutex;
+  double _read_seconds{0.0};
+  std::size_t _reads{0};
+};
+
 /// A pushed-down predicate's constant, as the cuDF scalar its column compares against.
 std::unique_ptr<cudf::scalar> predicate_scalar(duckdb::Value const& v,
                                                cudf::data_type type,
@@ -2334,6 +2471,50 @@ void sirius_physical_vector_join_stream::initialize_locked()
                    "[vecjoin-phase] self-join: the probe reads the corpus scan's %zu batches\n",
                    _probe->num_chunks());
     }
+    if (_probe_splits != nullptr && !_request.probe_shares_build) {
+      auto* scan = _probe_splits->scan();
+      if (scan == nullptr) {
+        throw std::logic_error(
+          "[sirius_physical_vector_join_stream] the probe's deferred splits have no scan");
+      }
+      auto splits = _probe_splits->sorted();
+      _probe_read_bytes = 0;
+      for (auto const& split : splits) {
+        _probe_read_bytes = std::max(_probe_read_bytes, split.working_set_bytes);
+      }
+      ::cucascade::shared_data_repository* repo = nullptr;
+      if (_sirius_ctx != nullptr && get_pipeline() != nullptr) {
+        if (auto manager = _sirius_ctx->get_data_repository_manager(get_pipeline()->get_query_id())) {
+          auto owned = std::make_unique<cucascade::shared_data_repository>();
+          repo       = owned.get();
+          manager->add_new_repository(get_operator_id(), "probe_columns", std::move(owned));
+        }
+      }
+      if (repo == nullptr) {
+        _probe_columns_repo = std::make_unique<cucascade::shared_data_repository>();
+        repo                = _probe_columns_repo.get();
+      }
+      _probe_columns = repo;
+      auto columns   = std::make_shared<vss::probe_source_columns>(*repo, splits.size());
+      _probe_side->set_source_columns(columns);
+      auto const deferred = splits.size();
+      _probe              = std::make_unique<source_chunk_source>(std::move(splits),
+                                                     *scan,
+                                                     std::move(_probe),
+                                                     std::move(columns),
+                                                     _request.left.output_columns.size(),
+                                                     _request.dim,
+                                                     batch_telemetry(),
+                                                     _sirius_ctx);
+      if (std::getenv("SIRIUS_VECTOR_JOIN_PHASE_DEBUG") != nullptr) {
+        std::fprintf(stderr,
+                     "[vecjoin-phase] probe read from its source: %zu splits deferred, %zu parked; "
+                     "a split's read modeled at %.2f GiB\n",
+                     deferred,
+                     _probe->num_chunks() - deferred,
+                     static_cast<double>(_probe_read_bytes) / 1073741824.0);
+      }
+    }
   } else if (left_pin->tier == cucascade::memory::Tier::HOST) {
     _probe = make_host_pinned_chunk_source(*left_pin, left.column, batch_telemetry());
   } else {
@@ -3018,23 +3199,51 @@ void sirius_physical_vector_join_stream::plan_probe_blocks_locked()
     total += static_cast<std::int64_t>(_probe->chunk_rows(i));
   }
   if (total == 0) { return; }
+  auto const cap      = block_rows;
   auto const n_blocks = (total + block_rows - 1) / block_rows;
   block_rows          = (total + n_blocks - 1) / n_blocks;
+  // A probe read from its source reads a chunk whole whatever part of it a block takes, so blocks
+  // take whole chunks where they can: as close to the even size as a chunk boundary allows, never
+  // past the planned size.
+  bool const whole_chunks = _probe_splits != nullptr && !_request.probe_shares_build;
+  std::int64_t widest     = 0;
   probe_block current;
   for (std::size_t i = 0; i < _num_left; ++i) {
     auto const rows = static_cast<std::int64_t>(_probe->chunk_rows(i));
+    if (whole_chunks && rows <= cap) {
+      if (current.rows > 0 && (current.rows + rows > cap || current.rows + rows / 2 > block_rows)) {
+        widest = std::max(widest, current.rows);
+        _blocks.push_back(std::move(current));
+        current = probe_block{};
+      }
+      if (rows > 0) {
+        current.pieces.push_back(probe_piece{i, 0, rows});
+        current.rows += rows;
+      }
+      continue;
+    }
+    if (whole_chunks && current.rows > 0) {
+      widest = std::max(widest, current.rows);
+      _blocks.push_back(std::move(current));
+      current = probe_block{};
+    }
     for (std::int64_t at = 0; at < rows;) {
       auto const take = std::min(rows - at, block_rows - current.rows);
       current.pieces.push_back(probe_piece{i, at, at + take});
       current.rows += take;
       at += take;
       if (current.rows == block_rows) {
+        widest = std::max(widest, current.rows);
         _blocks.push_back(std::move(current));
         current = probe_block{};
       }
     }
   }
-  if (current.rows > 0) { _blocks.push_back(std::move(current)); }
+  if (current.rows > 0) {
+    widest = std::max(widest, current.rows);
+    _blocks.push_back(std::move(current));
+  }
+  if (whole_chunks) { block_rows = widest; }
   // Room for the blocks note_block_out_of_memory() cuts off, so no block moves.
   _blocks.reserve(2 * _blocks.size() + 64);
   _planned_blocks    = _blocks.size();
@@ -3241,6 +3450,8 @@ void sirius_physical_vector_join_stream::on_finalize_operator()
     _sirius_ctx->record_vector_join_host_left(_host_rows_repo->total_size());
   }
   drain(_host_rows_repo);
+  drain(_probe_columns);
+  _probe_columns = nullptr;
   // The FP32 rows kept beside a half-precision corpus are this query's alone.
   _exact_rows.reset();
   if (_half_side) { drain(_half_side->repo()); }
@@ -4174,10 +4385,29 @@ class sirius_physical_vector_join_stream::block_task {
           block->rows);
       }
       if (std::getenv("SIRIUS_VECTOR_JOIN_PHASE_DEBUG") != nullptr) {
+        auto* source = dynamic_cast<source_chunk_source*>(_op._probe.get());
+        auto const read =
+          source != nullptr ? source->take_read_time() : std::pair<double, std::size_t>{0.0, 0};
         std::fprintf(
           stderr,
-          "[vecjoin-phase] block rows to host    %8.3f s\n",
-          std::chrono::duration<double>(std::chrono::steady_clock::now() - load_start).count());
+          "[vecjoin-phase] block rows to host    %8.3f s (%zu reads from the source, %.3f s)\n",
+          std::chrono::duration<double>(std::chrono::steady_clock::now() - load_start).count(),
+          read.second,
+          read.first);
+      }
+      if (vss::device_accounting_audit_enabled() && _op._probe_splits != nullptr) {
+        stream.synchronize();
+        auto* gpu = mem_space->get_memory_resource_as<
+          cucascade::memory::reservation_aware_resource_adaptor>();
+        std::fprintf(stderr,
+                     "[vecjoin-mem] block %lld load from the source: modeled %.1f MiB, observed "
+                     "peak %.1f MiB\n",
+                     static_cast<long long>(*join_in->block()),
+                     static_cast<double>(2 * _op._probe_read_bytes) / 1048576.0,
+                     gpu != nullptr ? static_cast<double>(gpu->get_peak_allocated_bytes(
+                                        ::cuda::stream_ref{stream.value()})) /
+                                        1048576.0
+                                    : 0.0);
       }
     }
     if (block == nullptr) {
@@ -11994,6 +12224,9 @@ sirius_physical_vector_join_stream::scanned_block_estimate(std::size_t n_left, s
   }
   // Shaping the answer, after the search state is gone: the answer and its copies.
   b.shaping = 6 * n_left * k * (sizeof(float) + sizeof(std::int64_t));
+  // A probe read from its source: one split's decode at a time, before routing starts; the read
+  // buffer and the decoded columns are live together.
+  b.load = 2 * _probe_read_bytes;
   return b;
 }
 

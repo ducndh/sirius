@@ -19,6 +19,15 @@ statement, the switches, sizing, and what has and has not been tested.
    nearest each probe row.
 3. **Self-join.** When probe and corpus are the same table and column, one scan feeds both sides,
    so the table is materialized and spilled once.
+4. **Two tables: the probe is read from its table.** When the probe side is a stored DuckDB table
+   (`probe_source => 'scan'` over a table name, with a different table or column than the corpus,
+   or `SIRIUS_VSS_SELF_JOIN_SHARE=0`), its scan does not read and park the probe. Each of its
+   splits (a run of row groups) is handed to the join, which sizes its blocks from the splits' row
+   counts, and each block task reads its splits from the table when it starts, through the scan's
+   own decode, into the host pool. A block retried or cut reads its splits again and keeps its
+   rows of them. A split the scan cannot hand over is parked as before: a pinned probe, rows the
+   scan filters or masks (deleted or transaction-local rows), a probe that is a subquery or a
+   relation. `SIRIUS_VSS_PROBE_DIRECT=0` parks every split.
 
 ## Requirements
 
@@ -208,6 +217,7 @@ Environment variables, read at plan or run time. Defaults are what you get with 
 | `SIRIUS_VSS_PAIR_ONCE` | `0` | `1`: self-join only. Each pair of rows is compared once instead of twice; the corpus is read about (B+1)/2 times for B blocks. Needs host memory outside the pools for every row's running top-k and bound: rows x (8k + 4) bytes + rows x n_probes x 2 bytes (148 B/row at k 10, 32 probes). Refused (logged, normal schedule) when that passes `SIRIUS_VSS_PAIR_ONCE_HOST_SHARE` of the process's memory limit or the pool plus it passes the limit, with `TIER_HALF=2`, for threshold, cosine or inner product, or when the bounded FP16 search is off. |
 | `SIRIUS_VSS_PAIR_ONCE_HOST_SHARE` | `0.25` | Share of the process's memory limit (host RAM, or the cgroup limit if lower) pair-once state may use. |
 | `SIRIUS_VSS_PAIR_ONCE_GROUP_REVERSE` | `0` | `1`: pair-once's reverse filter sends each group of up to 256 slices (a cluster's block rows against the chunk rows that probe it) as one grouped search instead of a launch a slice; same pairs, same answer. A group that overflows the candidate buffer is made again a slice at a time, as before. |
+| `SIRIUS_VSS_PROBE_DIRECT` | `1` | Two-table shape: read each probe block from the probe table when it starts instead of parking the whole probe on the tiers first (see step 4 above). `0`: park it, as before. Read at plan time. |
 | `SIRIUS_VSS_SELF_JOIN_SHARE` | `1` | `0`: give each side of a self-join its own scan (the two-table shape; twice the tier bytes). |
 | `SIRIUS_VSS_FIRST_MET` | auto | First bound of each probe row from the first cluster run the chunk read meets, so a block reads the corpus once. Auto takes it when the first sweep would read more than half the chunks; `1`/`0` force it. Top-k only (not inner product), probe blocks held on host. |
 | `SIRIUS_VSS_READ_AHEAD` | `1` | `0`: read corpus chunks on the task thread. |

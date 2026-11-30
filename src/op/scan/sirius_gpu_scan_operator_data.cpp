@@ -574,6 +574,7 @@ std::unique_ptr<cudf::table> scan_operator_input::transactionally_steal_converte
 
 std::size_t scan_operator_input::get_estimated_size_in_bytes() const
 {
+  if (deferred_read) { return 0; }
   if (std::holds_alternative<std::shared_ptr<scan_info>>(materialization_info)) {
     return std::get<std::shared_ptr<scan_info>>(materialization_info)->estimated_bytes();
   }
@@ -607,6 +608,7 @@ std::size_t scan_operator_input::get_estimated_working_set_size_in_bytes() const
 std::size_t scan_operator_input::get_estimated_working_set_size_in_bytes(
   std::optional<int> device) const
 {
+  if (deferred_read) { return 0; }
   if (std::holds_alternative<std::shared_ptr<scan_info>>(materialization_info)) {
     auto const& metadata    = std::get<std::shared_ptr<scan_info>>(materialization_info);
     auto const decode_bytes = device ? metadata->estimated_working_set_bytes_for_device(*device)

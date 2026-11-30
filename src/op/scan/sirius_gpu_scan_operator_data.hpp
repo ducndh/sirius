@@ -349,6 +349,10 @@ class scan_operator_input : public op::operator_data {
   /// copy). Stamped by drain_cached_provider on resident splits; scan_info
   /// splits fold filter costs into their own estimates instead.
   bool row_filter_pending{false};
+  /// Set when the scan's task records this split for a later reader instead of reading it
+  /// (sirius_gpu_scan_operator::defer_fresh_splits()): the task decodes nothing, so its size
+  /// estimates are those of an empty input.
+  bool deferred_read{false};
   /// True when the recorded outcome is a pushdown_outcome::row_filtered: the decode already applied
   /// the split's whole table-filter conjunction and every column is compacted to the surviving
   /// rows. materialize_table then returns filter_state::ROW_FILTERED so post_filter_and_project

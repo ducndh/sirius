@@ -6169,3 +6169,325 @@ TEST_CASE("cancelling a threshold join in pair tasks returns within a pair task"
                      threshold_scan_join("pty_probe", "pty_corpus", 1.5, ", metric => 'l2'") +
                      ";") > 0);
 }
+
+namespace {
+
+/// Runs @p sql with the probe parked (SIRIUS_VSS_PROBE_DIRECT=0) or read from its source, and
+/// returns its rows sorted, with the join's phase lines in @p phases.
+std::vector<std::vector<std::string>> rows_probe_direct(duckdb::Connection& con,
+                                                        std::string const& sql,
+                                                        bool direct,
+                                                        std::string& phases)
+{
+  scoped_env vars;
+  vars.set("SIRIUS_VSS_PROBE_DIRECT", direct ? "1" : "0");
+  vars.set("SIRIUS_VECTOR_JOIN_PHASE_DEBUG", "1");
+  std::vector<std::vector<std::string>> rows;
+  {
+    stderr_to_string capture(phases);
+    rows = ok_rows(con, sql);
+  }
+  return rows;
+}
+
+/// The "N splits deferred, M parked" of a probe read from its source, or {-1, -1}.
+std::pair<long, long> deferred_and_parked(std::string const& phases)
+{
+  auto const at = phases.find("probe read from its source: ");
+  if (at == std::string::npos) { return {-1, -1}; }
+  long deferred = -1, parked = -1;
+  std::sscanf(phases.c_str() + at,
+              "probe read from its source: %ld splits deferred, %ld parked",
+              &deferred,
+              &parked);
+  return {deferred, parked};
+}
+
+/// Probe rows whose answers in two (left_id, right_id, distance) results differ: in how many pairs
+/// they have, in a distance by more than 1e-5 relative, or in a neighbour id away from the row's
+/// last distance. The search's own rounding can swap which of two neighbours within 1e-5 of the
+/// k-th distance is kept, from run to run of the same plan, so such a swap is not counted. The first
+/// few are logged.
+std::size_t probe_rows_differing(std::vector<std::vector<std::string>> const& a,
+                                 std::vector<std::vector<std::string>> const& b)
+{
+  using answer = std::vector<std::pair<double, std::string>>;
+  auto const by_row = [](std::vector<std::vector<std::string>> const& rows) {
+    std::map<std::string, answer> out;
+    for (auto const& r : rows) {
+      out[r.at(0)].emplace_back(std::stod(r.at(2)), r.at(1));
+    }
+    for (auto& [row, pairs] : out) {
+      std::sort(pairs.begin(), pairs.end());
+    }
+    return out;
+  };
+  auto const x = by_row(a), y = by_row(b);
+  auto const close = [](double u, double v) {
+    return std::abs(u - v) <= 1e-5 * std::max({1.0, std::abs(u), std::abs(v)});
+  };
+  std::size_t n = 0;
+  auto const differ = [&](std::string const& row, std::string const& why) {
+    if (n < 3) { WARN("probe row " << row << ": " << why); }
+    ++n;
+  };
+  for (auto const& [row, p] : x) {
+    auto const it = y.find(row);
+    if (it == y.end() || it->second.size() != p.size()) {
+      differ(row, "pair count");
+      continue;
+    }
+    auto const& q = it->second;
+    bool same     = true;
+    for (std::size_t i = 0; same && i < p.size(); ++i) {
+      same = close(p[i].first, q[i].first);
+    }
+    if (!same) {
+      differ(row, "distances");
+      continue;
+    }
+    auto const settled = [&](answer const& pairs) {
+      std::vector<std::string> ids;
+      for (auto const& [d, id] : pairs) {
+        if (!close(d, p.back().first)) { ids.push_back(id); }
+      }
+      std::sort(ids.begin(), ids.end());
+      return ids;
+    };
+    if (settled(p) != settled(q)) { differ(row, "neighbours"); }
+  }
+  for (auto const& [row, q] : y) {
+    if (x.find(row) == x.end()) { differ(row, "only in the second"); }
+  }
+  return n;
+}
+
+/// A corpus of 40,960 and a probe of 20,480 128-wide rows of independent bytes over 256, in row
+/// groups of 2,048 that the scan reads one to a split, and a clustering of 64. Probing every
+/// cluster, the join is exact and its answer has no ties: it is the same row for row from run to
+/// run, whatever the blocks.
+void create_distinct_join_tables(duckdb::Connection& con, std::string const& prefix)
+{
+  ok_rows(con, "SET scan_task_batch_size = 600000;");
+  auto const gen = [](std::string const& seed) {
+    return "list_transform(range(128), lambda d: (hash(i * 131 + d + " + seed +
+           ") % 256)::FLOAT / 256.0)::FLOAT[128]";
+  };
+  ok_rows(con,
+          "CREATE TABLE " + prefix + "_corpus AS SELECT i::BIGINT AS id, " + gen("0") +
+            " AS vec FROM range(40960) t(i);");
+  ok_rows(con,
+          "CREATE TABLE " + prefix + "_probe AS SELECT i::BIGINT AS id, " + gen("99991") +
+            " AS vec FROM range(20480) t(i);");
+  ok_rows(con, "CHECKPOINT;");
+  ok_rows(con,
+          "CREATE TABLE " + prefix + "_sample AS SELECT id, vec FROM " + prefix +
+            "_corpus WHERE id % 20 = 0;");
+  ok_rows(con, "CHECKPOINT;");
+  ok_rows(
+    con,
+    "SELECT * FROM pin_table(name => '" + prefix + "_sample', tier => 'gpu', format => 'duckdb');");
+  ok_rows(con,
+          "SELECT * FROM sirius_kmeans_fit('" + prefix + "_sample','vec', name => '" + prefix +
+            "_c', n_clusters => 64);");
+  ok_rows(con, "SELECT * FROM unpin_table('" + prefix + "_sample');");
+}
+
+std::string distinct_join_sql(std::string const& prefix, std::string const& probe)
+{
+  return "SELECT left_id, right_id, distance FROM sirius_knn_join('" + probe + "','vec','" +
+         prefix + "_corpus','vec', search_mode => 'approx', metric => 'l2', k => 10, " +
+         "clustering => '" + prefix +
+         "_c', n_probes => 64, left_output_columns => ['id'], right_output_columns => ['id'], "
+         "probe_source => 'scan', build_source => 'scan');";
+}
+
+}  // namespace
+
+TEST_CASE("a two-table join that reads its probe from the table answers as one that parks it",
+          "[vss][kmeans][approx][scan_bounded][probe_direct][isolated_context]")
+{
+  // 20,480 probe rows in row groups of 2,048: ten scan splits, read by the blocks that need them
+  // instead of parked by the probe's scan. Same pairs and distances, row for row, with blocks the
+  // planner sizes, blocks on split boundaries, and blocks that cut splits; with the same table on
+  // both sides as two scans (SIRIUS_VSS_SELF_JOIN_SHARE=0); and the shared self-join, which parks
+  // nothing, never defers.
+  sirius::test::scratch_dir scratch{"probe_direct"};
+  sirius::test::shared_test_env env(write_block_rows_yaml(scratch, 4000000000, 4000000000, ""));
+  auto con = env.make_connection();
+  attach_with_small_chunks(con, scratch, "probe_direct.db", "pdr");
+  ok_rows(con, "USE pdr;");
+  create_distinct_join_tables(con, "pdr");
+  scoped_env vars;
+  struct shape {
+    std::string name, probe, block_rows;
+    bool share_off;
+  };
+  for (auto const& s : {shape{"two tables, planned blocks", "pdr_probe", "", false},
+                        shape{"two tables, blocks of 4,096", "pdr_probe", "4096", false},
+                        shape{"two tables, blocks of 5,000", "pdr_probe", "5000", false},
+                        shape{"one table, two scans", "pdr_corpus", "10240", true},
+                        shape{"shared self-join", "pdr_corpus", "10240", false}}) {
+    DYNAMIC_SECTION(s.name)
+    {
+      if (!s.block_rows.empty()) { vars.set("SIRIUS_VSS_PROBE_BLOCK_ROWS", s.block_rows); }
+      vars.set("SIRIUS_VSS_SELF_JOIN_SHARE", s.share_off ? "0" : "1");
+      auto const sql = distinct_join_sql("pdr", s.probe);
+      std::string parked_phases, direct_phases;
+      auto const a     = sirius::test::get_vector_join_block_stats(con);
+      auto const parked = rows_probe_direct(con, sql, false, parked_phases);
+      auto const direct = rows_probe_direct(con, sql, true, direct_phases);
+      auto const b     = sirius::test::get_vector_join_block_stats(con);
+      auto const probe_rows = s.probe == "pdr_probe" ? 20480u : 40960u;
+      REQUIRE(parked.size() == probe_rows * 10u);
+      CHECK(deferred_and_parked(parked_phases).first == -1);
+      if (s.name == "shared self-join") {
+        CHECK(deferred_and_parked(direct_phases).first == -1);
+      } else {
+        INFO(direct_phases.substr(0, 2000));
+        CHECK(deferred_and_parked(direct_phases) ==
+              std::pair<long, long>{static_cast<long>(probe_rows / 2048), 0});
+      }
+      CHECK(probe_rows_differing(parked, direct) == 0);
+      CHECK(b.observed_over_model_permille <= 1000);
+    }
+  }
+}
+
+TEST_CASE("a probe block read from the table and retried or cut reads its rows again",
+          "[vss][kmeans][approx][scan_bounded][probe_direct][isolated_context]")
+{
+  // The block's rows come from the table on every attempt. A retried block reads its splits again;
+  // a block cut in two (at admission or after a failure) mid-split reads the split whole and takes
+  // its half. The answer is the parked plan's at the size the cuts come down to, row for row.
+  sirius::test::scratch_dir scratch{"probe_direct_cut"};
+  sirius::test::shared_test_env env(write_block_rows_yaml(scratch, 4000000000, 4000000000, ""));
+  auto con = env.make_connection();
+  attach_with_small_chunks(con, scratch, "probe_direct_cut.db", "pdc");
+  ok_rows(con, "USE pdc;");
+  create_distinct_join_tables(con, "pdc");
+  scoped_env vars;
+  auto const sql = distinct_join_sql("pdc", "pdc_probe");
+  std::string phases;
+  vars.set("SIRIUS_VSS_PROBE_BLOCK_ROWS", "5120");
+  auto const reference = rows_probe_direct(con, sql, false, phases);
+  REQUIRE(reference.size() == 20480u * 10u);
+  vars.set("SIRIUS_VSS_PROBE_BLOCK_ROWS", "20480");
+  auto const a = sirius::test::get_vector_join_block_stats(con);
+  SECTION("cut after failures with the whole device")
+  {
+    vars.set("SIRIUS_VSS_TEST_BLOCK_OOM_ROWS", "6000");
+    CHECK(probe_rows_differing(reference, rows_probe_direct(con, sql, true, phases)) == 0);
+    auto const b = sirius::test::get_vector_join_block_stats(con);
+    // 20,480 rows to four blocks of 5,120: three cuts, two of them mid-split.
+    CHECK(b.failure_cuts - a.failure_cuts == 3);
+    CHECK(b.failures == a.failures);
+    CHECK(deferred_and_parked(phases) == std::pair<long, long>{10, 0});
+  }
+  SECTION("retried by the engine, then cut at the third failure")
+  {
+    vars.set("SIRIUS_VSS_TEST_BLOCK_OOM_ROWS", "6000");
+    vars.set("SIRIUS_VSS_TEST_BLOCK_NOT_WHOLE", "1");
+    CHECK(probe_rows_differing(reference, rows_probe_direct(con, sql, true, phases)) == 0);
+    auto const b = sirius::test::get_vector_join_block_stats(con);
+    CHECK(b.failure_cuts - a.failure_cuts == 3);
+    CHECK(b.ordinary_retries - a.ordinary_retries == 6);
+    CHECK(b.attempts - a.attempts == 3 * 3 + 4);
+  }
+  SECTION("cut at admission")
+  {
+    vars.set("SIRIUS_VSS_TEST_ADMIT_ROWS", "6000");
+    CHECK(probe_rows_differing(reference, rows_probe_direct(con, sql, true, phases)) == 0);
+    auto const b = sirius::test::get_vector_join_block_stats(con);
+    CHECK(b.admission_cuts - a.admission_cuts == 3);
+    CHECK(deferred_and_parked(phases) == std::pair<long, long>{10, 0});
+  }
+}
+
+TEST_CASE("a probe the join cannot read from the table is parked as before",
+          "[vss][kmeans][approx][scan_bounded][probe_direct][isolated_context]")
+{
+  // A pinned probe is served from its pin, so its splits are parked. A probe with deleted rows
+  // answers as the parked probe does, whichever way its splits go.
+  sirius::test::scratch_dir scratch{"probe_direct_fallback"};
+  sirius::test::shared_test_env env(write_block_rows_yaml(scratch, 4000000000, 4000000000, ""));
+  auto con = env.make_connection();
+  attach_with_small_chunks(con, scratch, "probe_direct_fallback.db", "pdf");
+  ok_rows(con, "USE pdf;");
+  create_distinct_join_tables(con, "pdf");
+  scoped_env vars;
+  vars.set("SIRIUS_VSS_PROBE_BLOCK_ROWS", "4096");
+  auto const sql = distinct_join_sql("pdf", "pdf_probe");
+  std::string parked_phases, direct_phases;
+  SECTION("pinned")
+  {
+    ok_rows(con,
+            "SELECT * FROM pin_table(name => 'pdf_probe', tier => 'gpu', format => 'duckdb');");
+    auto const parked = rows_probe_direct(con, sql, false, parked_phases);
+    auto const direct = rows_probe_direct(con, sql, true, direct_phases);
+    ok_rows(con, "SELECT * FROM unpin_table('pdf_probe');");
+    REQUIRE(parked.size() == 20480u * 10u);
+    INFO(direct_phases.substr(0, 2000));
+    CHECK(probe_rows_differing(parked, direct) == 0);
+    CHECK(deferred_and_parked(direct_phases).first == 0);
+  }
+  SECTION("deleted rows")
+  {
+    ok_rows(con, "DELETE FROM pdf_probe WHERE id % 7 = 3;");
+    ok_rows(con, "CHECKPOINT;");
+    auto const parked = rows_probe_direct(con, sql, false, parked_phases);
+    INFO(parked_phases.substr(0, 1000));
+    // Whatever the scan does with the deleted rows, the direct read must not change the answer.
+    auto const direct_rows = rows_probe_direct(con, sql, true, direct_phases);
+    INFO(direct_phases.substr(0, 2000));
+    CHECK(probe_rows_differing(parked, direct_rows) == 0);
+  }
+}
+
+TEST_CASE("a threshold join reads its probe from the table as it parks it",
+          "[vss][kmeans][approx][pair_tasks][probe_direct][isolated_context]")
+{
+  sirius::test::scratch_dir scratch{"probe_direct_threshold"};
+  sirius::test::shared_test_env env(write_block_rows_yaml(scratch, 4000000000, 4000000000, ""));
+  auto con = env.make_connection();
+  attach_with_small_chunks(con, scratch, "probe_direct_threshold.db", "pdt");
+  ok_rows(con, "USE pdt;");
+  create_wide_clustered_join(con, "pdt", false, false, 16, 40000, 10000);
+  ok_rows(con, "SELECT * FROM unpin_table('pdt_probe');");
+  ok_rows(con, "CHECKPOINT;");
+  scoped_env vars;
+  auto const approx = std::string(
+    ", metric => 'l2', search_mode => 'approx', clustering => 'pdt_c', cluster_column => "
+    "'cluster_id', n_probes => 4");
+  for (char const* pair_tasks : {"false", "true"}) {
+    for (auto const& [name, extra] : {std::pair<std::string, std::string>{"exact", ", metric => 'l2'"},
+                                      std::pair<std::string, std::string>{"clustered", approx}}) {
+      DYNAMIC_SECTION(name << ", pair tasks " << pair_tasks)
+      {
+        ok_rows(con, std::string("SET vector_join_pair_tasks = ") + pair_tasks + ";");
+        auto const select =
+          "SELECT left_id, right_id, distance FROM " +
+          threshold_scan_join("pdt_probe", "pdt_corpus", 1.6, extra);
+        std::string parked_phases, direct_phases;
+        vars.set("SIRIUS_VSS_PROBE_DIRECT", "0");
+        ok_rows(con, "CREATE OR REPLACE TABLE pdt_parked AS " + select + ";");
+        vars.set("SIRIUS_VSS_PROBE_DIRECT", "1");
+        vars.set("SIRIUS_VECTOR_JOIN_PHASE_DEBUG", "1");
+        {
+          stderr_to_string capture(direct_phases);
+          ok_rows(con, "CREATE OR REPLACE TABLE pdt_direct AS " + select + ";");
+        }
+        INFO(direct_phases.substr(0, 2000));
+        CHECK(deferred_and_parked(direct_phases).first > 1);
+        CHECK(deferred_and_parked(direct_phases).second == 0);
+        CHECK(scalar_i64(con, "SELECT count(*) FROM pdt_parked;") > 0);
+        CHECK(scalar_i64(con, "SELECT count(*) FROM pdt_parked;") ==
+              scalar_i64(con, "SELECT count(*) FROM pdt_direct;"));
+        CHECK(pairs_differing(con, "pdt_parked", "pdt_direct", 1.6) == 0);
+        CHECK(pairs_twice(con, "pdt_direct") == 0);
+      }
+    }
+  }
+}
+
+

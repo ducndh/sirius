@@ -326,11 +326,23 @@ sirius_physical_vector_join_materialize::probe_chunk_output_columns(
     out_cols[c] = positions.empty() ? c + 1 : positions.at(c);
   }
 
-  auto batch = repo->get_data_batch_by_id(ids.at(partition_idx), /*partition_idx=*/0);
+  // A probe read from its source keeps each read chunk's output columns alone, in chunk order
+  // ahead of any batches it parked.
+  std::uint64_t batch_id = 0;
+  auto const source      = _probe_side->source_columns();
+  if (source && partition_idx < source->deferred_chunks()) {
+    repo     = &source->repo();
+    batch_id = source->batch_id(partition_idx);
+    for (std::size_t c = 0; c < num_output_columns; ++c) {
+      out_cols[c] = c;
+    }
+  } else {
+    batch_id = ids.at(source ? partition_idx - source->deferred_chunks() : partition_idx);
+  }
+  auto batch = repo->get_data_batch_by_id(batch_id, /*partition_idx=*/0);
   if (!batch) {
     throw std::runtime_error("[sirius_physical_vector_join_materialize] probe-side batch " +
-                             std::to_string(ids.at(partition_idx)) +
-                             " is no longer in the repository");
+                             std::to_string(batch_id) + " is no longer in the repository");
   }
   auto ro = batch->to_read_only();
   if (ro.get_current_tier() == cucascade::memory::Tier::DISK) {

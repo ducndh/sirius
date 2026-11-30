@@ -24,6 +24,7 @@
 #include <memory/size_arithmetic.hpp>
 #include <op/dynamic_filter/dynamic_filter_device.hpp>
 #include <op/scan/detail/read_retirement.hpp>
+#include <op/scan/duckdb_native_gpu_ingestible.hpp>
 #include <op/scan/gpu_ingestible.hpp>
 #include <op/scan/scan_output_operator_data.hpp>
 #include <op/scan/sirius_gpu_scan_operator.hpp>
@@ -710,22 +711,72 @@ std::unique_ptr<op::operator_data> sirius_gpu_scan_operator::get_next_task_input
   if (!next.has_value()) { return nullptr; }
   if (auto* scan_input = dynamic_cast<scan_operator_input*>(next->get()); scan_input) {
     if (scan_input->is_resident()) validate_input(*scan_input, true);
-    // Share the operator's "compaction is unprofitable" latch with the split
-    // BEFORE any reservation estimate runs: one such batch decides the whole
-    // scan (uniform per-batch selectivity), and both the working-set estimator
-    // and prepare_for_processing consult the latch.
-    scan_input->pushdown_selection_unprofitable = _decode_selection_unprofitable;
-    scan_input->consumer                        = decode_consumer();
-    scan_input->cached_view_possible            = cached_view_possible();
-    // A compacted decode may write a column directly in the type this scan would restore it to,
-    // which saves the scan's widening cast. Slot i of the decode is output column i only when the
-    // output assembly is a leading identity, so the targets are passed on only then.
-    if (_ingestible->output_assembly_is_leading_identity()) {
-      scan_input->decode_restore_types = normalization_targets();
-    }
+    stamp_input(*scan_input);
+    scan_input->deferred_read = _deferred_splits != nullptr && may_defer(*scan_input);
     scan_input->update(cucascade::io::cache::scan_stage::queued);
   }
   return std::move(*next);
+}
+
+void sirius_gpu_scan_operator::stamp_input(scan_operator_input& input) const
+{
+  // Share the operator's "compaction is unprofitable" latch with the split
+  // BEFORE any reservation estimate runs: one such batch decides the whole
+  // scan (uniform per-batch selectivity), and both the working-set estimator
+  // and prepare_for_processing consult the latch.
+  input.pushdown_selection_unprofitable = _decode_selection_unprofitable;
+  input.consumer                        = decode_consumer();
+  input.cached_view_possible            = cached_view_possible();
+  // A compacted decode may write a column directly in the type this scan would restore it to,
+  // which saves the scan's widening cast. Slot i of the decode is output column i only when the
+  // output assembly is a leading identity, so the targets are passed on only then.
+  if (_ingestible->output_assembly_is_leading_identity()) {
+    input.decode_restore_types = normalization_targets();
+  }
+}
+
+void sirius_gpu_scan_operator::defer_fresh_splits(std::shared_ptr<deferred_splits> splits)
+{
+  _deferred_splits = std::move(splits);
+  if (_deferred_splits) { _deferred_splits->bind(this); }
+}
+
+bool sirius_gpu_scan_operator::may_defer(scan_operator_input const& input) const
+{
+  if (!input.has_scan_metadata() || input.is_resident() || input.mvcc_keep_mask.has_mask() ||
+      input.row_filter_pending || input.consumer != nullptr || !deferred_output().empty() ||
+      _ingestible->has_row_filter()) {
+    return false;
+  }
+  auto const* native = dynamic_cast<duckdb_native_scan_info const*>(&input.get_scan_info());
+  return native != nullptr && native->datasource != nullptr && !native->is_insert_delta &&
+         !native->host_backed_only && native->staging_keepalive.empty() &&
+         !native->row_groups.empty();
+}
+
+std::shared_ptr<::cucascade::data_batch> sirius_gpu_scan_operator::read_deferred(
+  deferred_splits::split const& split,
+  ::cucascade::memory::memory_space& space,
+  ::cuda::stream_ref stream)
+{
+  std::lock_guard<std::mutex> one_read(*split.read_lock);
+  split.info->restart_scan_stage();
+  auto input = std::make_unique<scan_operator_input>(
+    split.info,
+    nullptr,
+    get_operator_id(),
+    space.get_device_id(),
+    scan_operator_input::prefetch_start::deferred);
+  input->initialize_prefetch();
+  stamp_input(*input);
+  input->update(cucascade::io::cache::scan_stage::queued);
+  input->prepare_for_processing(&space, stream);
+  auto out           = execute(*input, stream);
+  auto* pipelineable = dynamic_cast<pipelineable_operator_data*>(out.get());
+  if (pipelineable == nullptr || pipelineable->get_data_batches().size() != 1) {
+    throw std::logic_error("[sirius_gpu_scan_operator] a deferred split read to no single batch");
+  }
+  return pipelineable->get_data_batches().front();
 }
 
 bool sirius_gpu_scan_operator::cached_view_possible() const noexcept
@@ -818,6 +869,20 @@ std::unique_ptr<op::operator_data> sirius_gpu_scan_operator::execute(
       std::string(typeid(input_data).name()));
   }
   auto validation = validate_input(*scan_input, false);
+  if (scan_input->deferred_read) {
+    auto const& native = static_cast<duckdb_native_scan_info const&>(scan_input->get_scan_info());
+    deferred_splits::split split;
+    split.info = std::get<std::shared_ptr<scan_info>>(scan_input->materialization_info);
+    split.first_row = native.row_groups.front().row_group_start;
+    for (auto const& rg : native.row_groups) {
+      split.rows += rg.row_count;
+      split.first_row = std::min<std::uint64_t>(split.first_row, rg.row_group_start);
+    }
+    split.working_set_bytes = split.info->estimated_working_set_bytes();
+    _deferred_splits->add(std::move(split));
+    return std::make_unique<pipelineable_operator_data>(
+      std::vector<std::shared_ptr<::cucascade::data_batch>>{});
+  }
   // Prepared GPU inputs must belong to the executing device. Reject a known mismatch
   // before assembly; preparation handles cross-device copies.
   if (auto const* space = scan_input->gpu_memory_space;

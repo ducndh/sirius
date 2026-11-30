@@ -1792,6 +1792,24 @@ void wrap_vector_join_child(sirius::op::sirius_physical_operator& join_op,
   }
   // MERGE_SORT ends its own pipeline; its output is the port's input as it stands.
   if (child_type == sirius::op::SiriusPhysicalOperatorType::MERGE_SORT) { return; }
+  // A probe scanned from a stored DuckDB table is read by the join a block at a time: its scan's
+  // tasks hand the join their splits instead of reading them, so nothing is parked for it, and a
+  // split the scan cannot hand over (a filter, a visibility mask, an insert delta) is parked as
+  // before. SIRIUS_VSS_PROBE_DIRECT=0 parks every split.
+  if (!is_build && [] {
+        auto const* v = std::getenv("SIRIUS_VSS_PROBE_DIRECT");
+        return v == nullptr || std::string_view{v} != "0";
+      }()) {
+    auto& join = join_op.Cast<sirius::op::sirius_physical_vector_join_stream>();
+    auto& scan = join_op.children[child_idx]->Cast<sirius::op::scan::sirius_gpu_scan_operator>();
+    if (!join.request().probe_shares_build &&
+        dynamic_cast<sirius::op::scan::duckdb_native_gpu_ingestible*>(&scan.get_ingestible()) !=
+          nullptr) {
+      auto splits = std::make_shared<sirius::op::scan::deferred_splits>();
+      scan.defer_fresh_splits(splits);
+      join.read_probe_from_source(std::move(splits));
+    }
+  }
   wrap_child(
     join_op, child_idx, [&](duckdb::unique_ptr<sirius::op::sirius_physical_operator> child_orig) {
       auto est_card       = child_orig->estimated_cardinality;
