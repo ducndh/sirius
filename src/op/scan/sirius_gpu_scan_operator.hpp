@@ -265,6 +265,12 @@ class sirius_gpu_scan_operator : public sirius_physical_operator {
   /// @p splits, for their reader to read through read_deferred(), and passes on no rows for it.
   void defer_fresh_splits(std::shared_ptr<deferred_splits> splits);
 
+  /// Whether a task will record @p input in the deferred_splits instead of reading it.
+  [[nodiscard]] bool defers(scan_operator_input const& input) const
+  {
+    return _deferred_splits != nullptr && may_defer(input);
+  }
+
   /// Reads and decodes a split recorded in the deferred_splits into @p space on @p stream, as
   /// execute() reads any split: the same validation, decode, filter and normalization. One batch.
   [[nodiscard]] std::shared_ptr<::cucascade::data_batch> read_deferred(

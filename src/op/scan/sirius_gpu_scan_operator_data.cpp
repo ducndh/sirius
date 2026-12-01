@@ -164,7 +164,8 @@ void scan_operator_input::prepare_prefetch()
     throw std::logic_error("scan input prefetch initialization already attempted");
   }
   _prefetch_phase = prefetch_phase::preparing;
-  if (!has_scan_metadata()) {
+  // A split its scan's task records for a later reader is not read here: nothing to read ahead.
+  if (!has_scan_metadata() || deferred_read) {
     _prefetch_phase = prefetch_phase::prepared;
     return;
   }
@@ -197,7 +198,7 @@ void scan_operator_input::publish_prefetch()
   if (_prefetch_phase != prefetch_phase::prepared)
     throw std::logic_error("scan input must be prepared exactly once before publication");
   _prefetch_phase = prefetch_phase::published;
-  if (!has_scan_metadata()) return;
+  if (!has_scan_metadata() || deferred_read) return;
   auto const& stored = std::get<std::shared_ptr<scan_info>>(materialization_info);
   // The publication barrier.  register_scan_task takes the readahead's mutex,
   // which the worker also takes to collect, so the hints above are ordered

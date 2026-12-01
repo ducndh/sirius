@@ -590,7 +590,11 @@ class sirius_physical_vector_join_stream : public sirius_physical_partition_cons
   void note_block_out_of_memory(vector_join_stream_input const& input,
                                 block_admission const& admitted,
                                 ::cucascade::memory::memory_space& space,
-                                ::cuda::stream_ref stream);
+                                ::cuda::stream_ref stream,
+                                bool split_read);
+  /// Device bytes a probe block of @p rows read from the probe's table holds while it loads: one
+  /// split's read, and the block's rows when it keeps them on the device. 0 for a parked probe.
+  [[nodiscard]] std::size_t probe_load_bytes(std::int64_t rows, bool on_device) const;
   /// Cuts probe block @p input, which found once it ran that it needs more than the device can
   /// give it (@p why), before it read a chunk: rmm::out_of_memory, so the engine runs its first
   /// half. Returns, leaving the block to run as it is, where it cannot be cut. Takes _op_mutex.
@@ -819,7 +823,7 @@ class sirius_physical_vector_join_stream : public sirius_physical_partition_cons
   /// name order, so the rows spill after the idle build and probe batches.
   ::cucascade::shared_data_repository* _host_rows_repo{nullptr};
   std::shared_ptr<op::scan::deferred_splits> _probe_splits;
-  /// The largest device working set the scan estimates for reading one deferred probe split.
+  /// The most device memory one read of a deferred probe split holds (split_read_bytes()).
   std::size_t _probe_read_bytes{0};
   /// Where the deferred probe chunks' output columns are kept when the query has no repository
   /// manager to register them with.

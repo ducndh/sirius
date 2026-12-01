@@ -6491,3 +6491,72 @@ TEST_CASE("a threshold join reads its probe from the table as it parks it",
 }
 
 
+
+TEST_CASE("a probe block read from the table with its rows on the device stays within its model",
+          "[vss][kmeans][approx][scan_bounded][probe_direct][isolated_context]")
+{
+  // With its rows on the device, a block holds its probe matrix while it reads each split into
+  // it: planned that way (SIRIUS_VSS_BLOCK_ROWS_ON_HOST=0), or planned on the host and finding no
+  // room in the pool (SIRIUS_VSS_TEST_NO_HOST_ROOM=1). The load's device peak stays within its
+  // model on that path, and the answer is the parked one.
+  sirius::test::scratch_dir scratch{"probe_direct_device"};
+  sirius::test::shared_test_env env(write_block_rows_yaml(scratch, 4000000000, 4000000000, ""));
+  auto con = env.make_connection();
+  attach_with_small_chunks(con, scratch, "probe_direct_device.db", "pdv");
+  ok_rows(con, "USE pdv;");
+  create_distinct_join_tables(con, "pdv");
+  scoped_env vars;
+  vars.set("SIRIUS_VSS_PROBE_BLOCK_ROWS", "7000");
+  auto const sql = distinct_join_sql("pdv", "pdv_probe");
+  std::string parked_phases, direct_phases;
+  auto const parked = rows_probe_direct(con, sql, false, parked_phases);
+  REQUIRE(parked.size() == 20480u * 10u);
+  for (char const* hook : {"SIRIUS_VSS_BLOCK_ROWS_ON_HOST", "SIRIUS_VSS_TEST_NO_HOST_ROOM"}) {
+    DYNAMIC_SECTION(hook)
+    {
+      vars.set(hook, std::string_view{hook} == "SIRIUS_VSS_BLOCK_ROWS_ON_HOST" ? "0" : "1");
+      auto const a      = sirius::test::get_vector_join_host_rows_stats(con);
+      auto const direct = rows_probe_direct(con, sql, true, direct_phases);
+      auto const b      = sirius::test::get_vector_join_host_rows_stats(con);
+      INFO(direct_phases.substr(0, 3000));
+      CHECK(probe_rows_differing(parked, direct) == 0);
+      CHECK(b.batches_made == a.batches_made);
+      if (std::string_view{hook} == "SIRIUS_VSS_TEST_NO_HOST_ROOM") {
+        CHECK(b.blocks_on_device > a.blocks_on_device);
+      }
+      auto const stats = sirius::test::get_vector_join_block_stats(con);
+      INFO("observed / modeled " << stats.observed_over_model_permille << "/1000");
+      CHECK(stats.observed_over_model_permille > 0);
+      CHECK(stats.observed_over_model_permille <= 1000);
+    }
+  }
+}
+
+TEST_CASE("a probe block that runs out of memory reading a split is not cut",
+          "[vss][kmeans][approx][scan_bounded][probe_direct][isolated_context]")
+{
+  // A split is read whole whatever the block's size, so a block that cannot read one is retried as
+  // it is once and then fails the query, saying so, instead of being cut down to nothing.
+  sirius::test::scratch_dir scratch{"probe_direct_read_oom"};
+  sirius::test::shared_test_env env(write_block_rows_yaml(scratch, 4000000000, 4000000000, ""));
+  auto con = env.make_connection();
+  attach_with_small_chunks(con, scratch, "probe_direct_read_oom.db", "pdo");
+  ok_rows(con, "USE pdo;");
+  create_distinct_join_tables(con, "pdo");
+  scoped_env vars;
+  vars.set("SIRIUS_VSS_PROBE_BLOCK_ROWS", "20480");
+  vars.set("SIRIUS_VSS_TEST_PROBE_READ_OOM", "1");
+  auto const a      = sirius::test::get_vector_join_block_stats(con);
+  auto const failed = con.Query(distinct_join_sql("pdo", "pdo_probe"));
+  REQUIRE(failed);
+  REQUIRE(failed->HasError());
+  INFO("query error: " << failed->GetError());
+  CHECK(failed->GetError().find("reading a split of the probe table") != std::string::npos);
+  CHECK(failed->GetError().find("SIRIUS_VSS_PROBE_DIRECT=0") != std::string::npos);
+  auto const b = sirius::test::get_vector_join_block_stats(con);
+  CHECK(b.attempts - a.attempts == 2);
+  CHECK(b.identical_retries - a.identical_retries == 1);
+  CHECK(b.failures - a.failures == 1);
+  CHECK(b.failure_cuts == a.failure_cuts);
+  CHECK(b.admission_cuts == a.admission_cuts);
+}

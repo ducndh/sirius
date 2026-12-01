@@ -744,7 +744,7 @@ void sirius_gpu_scan_operator::defer_fresh_splits(std::shared_ptr<deferred_split
 bool sirius_gpu_scan_operator::may_defer(scan_operator_input const& input) const
 {
   if (!input.has_scan_metadata() || input.is_resident() || input.mvcc_keep_mask.has_mask() ||
-      input.row_filter_pending || input.consumer != nullptr || !deferred_output().empty() ||
+      input.row_filter_pending || decode_consumer() != nullptr || !deferred_output().empty() ||
       _ingestible->has_row_filter()) {
     return false;
   }

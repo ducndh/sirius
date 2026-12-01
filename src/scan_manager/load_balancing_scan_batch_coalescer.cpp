@@ -17,6 +17,7 @@
 #include "scan_manager/load_balancing_scan_batch_coalescer.hpp"
 
 #include "op/scan/duckdb_native_gpu_ingestible.hpp"
+#include "op/scan/sirius_gpu_scan_operator.hpp"
 #include "op/scan/sirius_gpu_scan_operator_data.hpp"
 #include "scan_manager/readahead_scan_manager.hpp"
 #include "sirius_context.hpp"
@@ -77,7 +78,7 @@ void load_balancing_scan_batch_coalescer::register_coordinator_source(
     if (!source.coalescer && provider_sources.size() == 1) source.coalescer = slot->coalescer;
     source.execution = provider_source.execution;
     source.try_claim = std::move(provider_source.try_claim);
-    source.construct = [slot](std::unique_ptr<op::scan::scan_info> batch) {
+    source.construct = [slot, scan](std::unique_ptr<op::scan::scan_info> batch) {
       auto device = slot->balancer->get_next_gpu(slot->pipeline_id);
       auto input  = std::make_unique<op::scan::scan_operator_input>(
         std::move(batch),
@@ -86,6 +87,9 @@ void load_balancing_scan_batch_coalescer::register_coordinator_source(
         device,
         op::scan::scan_operator_input::prefetch_start::deferred);
       auto bytes = input->get_estimated_size_in_bytes();
+      // A split the scan's task will record instead of reading gets no hints, staging buffers or
+      // readahead registration (scan_operator_input::prepare_prefetch()).
+      input->deferred_read = scan->defers(*input);
       return preparation_coordinator::publication{std::move(input), bytes};
     };
     source.destination = slot->connector;

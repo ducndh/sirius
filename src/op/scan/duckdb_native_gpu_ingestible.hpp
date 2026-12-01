@@ -194,6 +194,16 @@ class duckdb_native_gpu_ingestible : public op::scan::gpu_ingestible {
   /// Valid only after ensure_metadata_prepared() completed under the caller's checkpoint key.
   [[nodiscard]] std::uint64_t checkpoint_iteration() const;
 
+  /// Rows of the table's persisted row groups, as the metadata walk found them. Call only when
+  /// !metadata_walk_pending().
+  [[nodiscard]] std::uint64_t persisted_row_count() const noexcept
+  {
+    std::uint64_t rows = 0;
+    for (auto const n : _plan.row_count) {
+      rows += n;
+    }
+    return rows;
+  }
   /// Call only when !metadata_walk_pending().
   [[nodiscard]] duckdb_native_walk_plan const& walk_plan_for_testing() const noexcept
   {

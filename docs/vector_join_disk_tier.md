@@ -30,7 +30,10 @@ statement, the switches, sizing, and what has and has not been tested.
    relation. `SIRIUS_VSS_PROBE_DIRECT=0` parks every split. A block reads its splits one after
    another on its task, before it searches (about 2.2 GB/s from one NVMe drive on the GH200,
    measured); reading the next splits' bytes ahead into the scan's read cache did not change
-   that (quarter scale, 2 and 4 ahead).
+   that (quarter scale, 2 and 4 ahead). A split's read holds about twice its decoded bytes on
+   the device, in every block's model; a block that keeps its rows on the device holds them
+   beside that. A block that runs out of device memory reading a split is retried as it is once
+   and then fails the query: a cut block reads the same splits.
 
 ## Requirements
 
