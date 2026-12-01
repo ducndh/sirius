@@ -5,8 +5,9 @@ The vector join is implemented in this repository (a fork of
 [sirius-db/sirius](https://github.com/sirius-db/sirius)). Commit `41a7dc4e` of this
 branch is the engine version the paper describes. The measurements in the paper were
 taken on builds of this branch up to that commit, not all on one binary;
-`REPRODUCE.md` names the build behind each experiment. The commits that add this
-folder change no engine source file.
+`REPRODUCE.md` names the build behind each experiment. After `41a7dc4e`, one commit
+(`cc5e6583`) adds the interface names used in the paper as a front end to the same join; it
+does not change how a join is executed. The other commits only add this folder.
 
 ## Contents
 
@@ -42,25 +43,27 @@ DuckDB extension). Build for the GPU you run on. The paper's machine is an NVIDI
 A5000 (24 GB, capped at 200 W) with an AMD Ryzen Threadripper PRO 3975WX and 240 GB of
 host memory; the libraries are cuVS 26.08 and DuckDB 2.0.
 
-## Interface: names in the paper and names in this commit
+## Interface
 
-The paper presents the interface in a simplified form. The native SQL interface is
-the same in the paper and in the engine. The table function and the settings carry
-different names in this commit:
+The table function and the setting of the paper (Section 3.2, Table 3) are available
+from commit `cc5e6583` on. The names used before it still work, and they are the ones the
+measurements and the drivers in `scripts/` use.
 
-| Paper (Section 3.2, Table 3, Section 5.2) | This commit |
+| Paper | Earlier name, still accepted |
 |---|---|
-| `sirius_vector_join(left_table, left_column, right_table, right_column, ...)` | `sirius_knn_join(...)` with the same four positional arguments |
+| `sirius_vector_join(left_table, left_column, right_table, right_column, ...)` | `sirius_knn_join(...)` |
 | `k`, `eps`, `metric`, `join_mode`, `search_mode` | same names |
-| `SET vector_join_search_mode = 'approx'` | `SET vector_join_probes = c` with `c > 0` makes a join written in SQL approximate; `c = 0` (default) is the exact join |
-| quality parameter α, with n_p = ceil(α · sqrt(C)) | the value `c` of `vector_join_probes`, when Sirius chooses the number of partitions |
-| `n_partitions` | `n_clusters` in the table function, `SET vector_join_clusters` in SQL; the probe setting then counts partitions directly |
-| `n_probes` | `n_probes` in the table function, `SET vector_join_probes` in SQL |
-| `partition_function => 'kmeans'` | k-means is the only partition function; there is no argument |
-| `algorithm => 'index'`, `index =>` | `search_mode => 'index'` in the table function |
+| `algorithm => 'nested_loop'` | `search_mode => 'exact'` |
+| `algorithm => 'partitioned'`, `partition_function => 'kmeans'` | `search_mode => 'approx'` with partitions from `sirius_kmeans_fit`, or `SET vector_join_probes` in plain SQL |
+| `n_partitions` | `n_clusters`; `SET vector_join_clusters` in plain SQL |
+| `n_probes` (the quality parameter α; the number of probed partitions when `n_partitions` is given) | `n_probes`; `SET vector_join_probes` in plain SQL |
+| `algorithm => 'index'`, `index => 'cagra'` | `search_mode => 'index'` |
+| `SET vector_join_search_mode = 'approx'` | `SET vector_join_probes = c` with `c > 0` |
 
-The setting descriptions are in `src/sirius_extension.cpp` (search for
-`vector_join_probes`).
+`vector_join_search_mode = 'approx'` uses `vector_join_probes` as α, or α = 1 when that
+setting is 0. A call that asks for a partitioned join is refused when the partitions
+cannot be built; it never runs as an exact join under an approximate name. The new names
+are covered by `test/cpp/integration/test_gpu_execution_vector_join_interface.cpp`.
 
 ## Running a vector join
 
