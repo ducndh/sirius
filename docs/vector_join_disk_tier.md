@@ -27,7 +27,10 @@ statement, the switches, sizing, and what has and has not been tested.
    own decode, into the host pool. A block retried or cut reads its splits again and keeps its
    rows of them. A split the scan cannot hand over is parked as before: a pinned probe, rows the
    scan filters or masks (deleted or transaction-local rows), a probe that is a subquery or a
-   relation. `SIRIUS_VSS_PROBE_DIRECT=0` parks every split.
+   relation. `SIRIUS_VSS_PROBE_DIRECT=0` parks every split. A block reads its splits one after
+   another on its task, before it searches (about 2.2 GB/s from one NVMe drive on the GH200,
+   measured); reading the next splits' bytes ahead into the scan's read cache did not change
+   that (quarter scale, 2 and 4 ahead).
 
 ## Requirements
 
@@ -245,9 +248,17 @@ GH200 (96 GB HBM, 480 GB host), GPU limit 0.563, host pool 80 GB, process inside
 | self-join, `TIER_HALF=1` | 1,478 s | 489 s | 970 s | 11 | 238 GB | 3,045 GB |
 | self-join, `TIER_HALF=1`, `PAIR_ONCE=1` | 1,342 s | | | 12 | | 1,804 GB |
 | two-table, `TIER_HALF=1` | 1,757 s | 455 s | 974 s (+281 s probe scan) | 11 | 706 GB | 3,039 GB |
+| two-table, `TIER_HALF=1`, probe parked (`PROBE_DIRECT=0`), later build | 1,567 s | 359 s | 901 s (+307 s probe scan and wait) | 10 | 709 GB | 2,831 GB |
+| two-table, `TIER_HALF=1`, probe read from the table, same build | 1,333 s | 351 s | 982 s | 10 | 243 GB | 2,361 GB |
+
+The last two rows are one table on both sides with `SIRIUS_VSS_SELF_JOIN_SHARE=0`, one run each,
+pool 80 GB in a 166 GB process limit. Reading the probe from the table took 250 s over the 10
+blocks against 151 s for loading parked blocks back from the tier; it wrote 396 GB to the tier
+instead of 843 GB. At quarter scale the same pair of runs took 404 s and 358 s.
 
 - Tier: a self-join parks the corpus once, in its stored precision (~0.5x the FP32 bytes with a half
-  tier, ~1.0x without). A two-table join parks the probe side in FP32 as well. With `TIER_HALF=2`
+  tier, ~1.0x without). A two-table join reads its probe from the table block by block and parks none of it
+  (`SIRIUS_VSS_PROBE_DIRECT=0` parks it in FP32 as well). With `TIER_HALF=2`
   the corpus side also keeps its FP32 rows (~1.5x FP32 corpus bytes, inferred from the layout, not
   measured at full size). Leave headroom: the two-table run had 113 GB free at its peak on a 700 GB
   cap. Without a half tier the self-join peak was 472 GB.
@@ -330,18 +341,26 @@ is comparable. Our quarter caps: GPU `usage_limit_bytes: 14470348800`, host pool
 - **Pair-once** is for self-joins only and needs host memory outside the pools: rows x (8k + 4)
   bytes + rows x n_probes x 2 bytes (148 B/row at k 10 and 32 probes). With `TIER_HALF=2` it is not
   taken; the join logs why and runs the usual schedule.
+- **Deleted rows in a scanned probe.** A probe table with committed deletes answered for its
+  deleted rows too (20,480 rows, 2,926 deleted: 204,800 pairs at k 10), parked or read from the
+  table alike; seen in a unit test, the corpus side not checked. Join tables without deletes, or
+  rewrite them first.
 
 ## Tested and not tested
 
 Tested:
 - 113.5M x 1,024-d (465 GB FP32), self-join and two-table, top-k L2, `TIER_HALF=1`, pair-once on the
-  self-join, on a GH200 96 GB / 480 GB host (aarch64, sm_90a, one NVMe tier drive).
+  self-join, on a GH200 96 GB / 480 GB host (aarch64, sm_90a, one NVMe tier drive). The probe read
+  from the table: full and quarter scale, one table with `SIRIUS_VSS_SELF_JOIN_SHARE=0` only.
 - Quarter scale (28.4M rows) on an A100 40 GB x86 host: self-join and two-table, `TIER_HALF=1` and
   `=2`, pair-once.
 - 5M-row samples, row by row against the FP32 tier: `TIER_HALF=1`, `=2` (on data made truly FP32),
   pair-once with forced OOM retries and its fallback, first-met on and off.
 
 Not tested:
+- The probe read from the table with two different tables at scale (unit tests only), with the
+  probe on another drive than the corpus, or with `TIER_HALF=2` at scale. A parquet probe is
+  parked, as is any probe that is not a plain stored table.
 - **Any corpus larger than 465 GB.** A 1.5 TB corpus is unverified. Check first:
   - tier capacity: about the corpus's stored size for a self-join, plus the probe side in FP32 for
     two tables, plus the FP32 side batches with `TIER_HALF=2`, plus headroom;
