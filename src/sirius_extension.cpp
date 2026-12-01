@@ -139,6 +139,7 @@ extern "C" int cudaProfilerStop();
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <optional>
 #include <span>
 #include <string_view>
 #include <unordered_map>
@@ -3079,13 +3080,18 @@ static void refuse_for_index_join(sirius::vss::vector_join_request const& req,
 
 //! Shared bind for both surfaces. `relational` selects the one whose probe side is a bound
 //! subquery rather than a table name: its vector column and output columns are resolved against
-//! the input relation's schema, and it needs no pin on that side at all.
+//! the input relation's schema, and it needs no pin on that side at all. `vector_join_names`
+//! selects sirius_vector_join's options (algorithm, partition_function, n_partitions, index, and
+//! n_probes as the real-valued quality parameter), which resolve to the same request.
 static unique_ptr<FunctionData> VectorJoinBindImpl(ClientContext& context,
                                                    TableFunctionBindInput& input,
                                                    vector<LogicalType>& return_types,
                                                    vector<Identifier>& names,
-                                                   bool relational)
+                                                   bool relational,
+                                                   bool vector_join_names = false)
 {
+  std::string const fn = std::string{vector_join_names ? "sirius_vector_join" : "sirius_knn_join"} +
+                         (relational ? "_rel" : "");
   auto result = make_uniq<SiriusVectorJoinBindData>();
   auto& req   = result->req;
   // The relational form's probe is the child relation, so it always runs the scan path on that
@@ -3118,6 +3124,11 @@ static unique_ptr<FunctionData> VectorJoinBindImpl(ClientContext& context,
   bool output_type_is_set  = false;
   bool eps_is_set          = false;
   bool search_mode_is_set  = false;
+  std::string algorithm;
+  std::optional<double> probes_option;
+  std::optional<std::int64_t> n_partitions;
+  bool partition_function_is_set = false;
+  bool index_is_set              = false;
   std::string left_schema  = "main";
   std::string right_schema = "main";
   std::vector<std::string> left_out_cols;
@@ -3136,7 +3147,37 @@ static unique_ptr<FunctionData> VectorJoinBindImpl(ClientContext& context,
     } else if (key == "n_clusters") {
       req.n_clusters = kv.second.GetValue<int64_t>();
     } else if (key == "n_probes") {
-      req.n_probes = kv.second.GetValue<int64_t>();
+      if (vector_join_names) {
+        probes_option = kv.second.GetValue<double>();
+      } else {
+        req.n_probes = kv.second.GetValue<int64_t>();
+      }
+    } else if (key == "algorithm") {
+      algorithm = StringUtil::Lower(kv.second.ToString());
+      if (algorithm != "nested_loop" && algorithm != "partitioned" && algorithm != "index") {
+        throw BinderException(fn +
+                              ": algorithm must be 'nested_loop', 'partitioned' or 'index', got '" +
+                              kv.second.ToString() + "'");
+      }
+    } else if (key == "partition_function") {
+      if (StringUtil::Lower(kv.second.ToString()) != "kmeans") {
+        throw BinderException(
+          fn + ": partition_function must be 'kmeans', the only one Sirius has, got '" +
+          kv.second.ToString() + "'");
+      }
+      partition_function_is_set = true;
+    } else if (key == "n_partitions") {
+      n_partitions = kv.second.GetValue<int64_t>();
+      if (*n_partitions < 1) { throw BinderException(fn + ": n_partitions must be >= 1"); }
+    } else if (key == "index") {
+      if (StringUtil::Lower(kv.second.ToString()) != "cagra") {
+        throw BinderException(
+          fn +
+          ": index must be 'cagra', the index the join keeps per table and column (made by "
+          "sirius_create_ann_index(..., index_type => 'cagra') or built by the join), got '" +
+          kv.second.ToString() + "'");
+      }
+      index_is_set = true;
     } else if (key == "eps") {
       req.eps    = kv.second.GetValue<double>();
       eps_is_set = true;
@@ -3225,6 +3266,108 @@ static unique_ptr<FunctionData> VectorJoinBindImpl(ClientContext& context,
       left_out_cols = parse_output_columns(kv.second, "left_output_columns");
     } else if (key == "right_output_columns") {
       right_out_cols = parse_output_columns(kv.second, "right_output_columns");
+    }
+  }
+  // sirius_vector_join's algorithm, resolved onto search_mode. A partitioned join without
+  // clustering => builds its partitions inside the statement, as plain SQL does under
+  // vector_join_search_mode = 'approx'; it keeps search_mode exact until choose_corpus_lists
+  // below picks the partitions, and is refused there if none can be built.
+  bool partitions_in_statement = false;
+  sirius::vss::approximate_join_options approximate_options;
+  if (vector_join_names) {
+    bool const exact_asked =
+      search_mode_is_set && (req.search_mode == vector_join_search_mode::exact_gemm ||
+                             req.search_mode == vector_join_search_mode::exact_direct);
+    bool const approx_asked =
+      search_mode_is_set && req.search_mode == vector_join_search_mode::approx;
+    bool const index_asked =
+      search_mode_is_set && req.search_mode == vector_join_search_mode::index;
+    auto const contradiction = [&](std::string const& what) {
+      throw BinderException(fn + ": " + what);
+    };
+    if (algorithm.empty()) {
+      if (index_is_set || index_asked) {
+        algorithm = "index";
+      } else if (approx_asked || n_partitions || partition_function_is_set || probes_option) {
+        algorithm = "partitioned";
+      }
+    }
+    if (algorithm == "nested_loop") {
+      if (approx_asked || index_asked) {
+        contradiction(
+          "algorithm => 'nested_loop' is the exact join; it contradicts search_mode => '" +
+          std::string{approx_asked ? "approx" : "index"} + "'");
+      }
+    } else if (algorithm == "partitioned") {
+      if (exact_asked || index_asked) {
+        contradiction(
+          "algorithm => 'partitioned' is an approximate join; it contradicts "
+          "search_mode => '" +
+          std::string{exact_asked ? "exact" : "index"} + "'");
+      }
+    } else if (algorithm == "index") {
+      if (exact_asked) {
+        contradiction(
+          "algorithm => 'index' is an approximate join; it contradicts search_mode => "
+          "'exact'");
+      }
+    }
+    if (algorithm != "partitioned" && (n_partitions || partition_function_is_set)) {
+      contradiction(
+        "n_partitions and partition_function apply to algorithm => 'partitioned', not '" +
+        (algorithm.empty() ? std::string{"nested_loop"} : algorithm) + "'");
+    }
+    if (algorithm != "index" && index_is_set) {
+      contradiction("index applies to algorithm => 'index', not '" + algorithm + "'");
+    }
+    if (algorithm != "partitioned" && probes_option) {
+      contradiction("n_probes applies to algorithm => 'partitioned'");
+    }
+    if (!req.clustering.empty() && algorithm != "partitioned") {
+      contradiction("clustering applies to algorithm => 'partitioned'");
+    }
+    if (algorithm == "nested_loop") {
+      if (!exact_asked) { req.search_mode = vector_join_search_mode::exact_gemm; }
+      search_mode_is_set = true;
+    } else if (algorithm == "index") {
+      req.search_mode    = vector_join_search_mode::index;
+      search_mode_is_set = true;
+    } else if (algorithm == "partitioned") {
+      search_mode_is_set = true;
+      if (probes_option && !(*probes_option > 0.0)) {
+        throw BinderException(fn + ": n_probes must be > 0");
+      }
+      if (!req.clustering.empty()) {
+        // A named clustering fixes the partition count, so n_probes counts partitions.
+        if (n_partitions) {
+          contradiction("n_partitions sizes partitions the join builds; clustering => '" +
+                        req.clustering + "' names partitions already built");
+        }
+        req.search_mode = vector_join_search_mode::approx;
+        if (probes_option) {
+          if (*probes_option != std::floor(*probes_option)) {
+            throw BinderException(fn +
+                                  ": with clustering, n_probes counts partitions and must be a "
+                                  "whole number");
+          }
+          req.n_probes = static_cast<std::int64_t>(*probes_option);
+        }
+      } else {
+        if (!req.build_cluster_column.empty()) {
+          contradiction("cluster_column applies with clustering => '<name>'");
+        }
+        if (n_partitions && probes_option && *probes_option != std::floor(*probes_option)) {
+          throw BinderException(fn +
+                                ": with n_partitions, n_probes counts partitions and must be a "
+                                "whole number");
+        }
+        req.search_mode         = vector_join_search_mode::exact_gemm;
+        partitions_in_statement = true;
+        approximate_options.probes =
+          probes_option.value_or(sirius::vss::default_vector_join_probes);
+        approximate_options.clusters = n_partitions.value_or(0);
+        approximate_options.required = true;
+      }
     }
   }
   if (req.k < 0) { throw BinderException("sirius_knn_join: k must be >= 0"); }
@@ -3522,12 +3665,22 @@ static unique_ptr<FunctionData> VectorJoinBindImpl(ClientContext& context,
                                                        Identifier(req.right.table)))
                          .Cast<duckdb::TableCatalogEntry>();
     }
-    std::ignore = sirius::vss::choose_corpus_lists(context,
-                                                   req,
-                                                   pinned_corpus,
-                                                   result->right_rows,
-                                                   static_cast<double>(result->left_rows),
-                                                   /*approximate=*/!search_mode_is_set);
+    bool const chose = sirius::vss::choose_corpus_lists(
+      context,
+      req,
+      pinned_corpus,
+      result->right_rows,
+      static_cast<double>(result->left_rows),
+      /*approximate=*/partitions_in_statement || !search_mode_is_set,
+      approximate_options);
+    if (partitions_in_statement && !chose) {
+      throw BinderException(
+        fn + ": algorithm => 'partitioned' could not partition '" + req.right.table +
+        "' (it needs a vector dimension that is a multiple of 16, room on the device for the "
+        "partitions, and in-statement builds not disabled by SIRIUS_VSS_BUILD_IN_QUERY, "
+        "SIRIUS_VSS_REWRITE_LISTS or SIRIUS_VSS_ACCESS_PATH); it is refused rather than run "
+        "exactly");
+    }
   }
 
   return_types.push_back(LogicalType::FLOAT);
@@ -3681,7 +3834,9 @@ static void stamp_vector_join_cardinality(ClientContext& context, LogicalOperato
   }
   if (op.type != LogicalOperatorType::LOGICAL_GET) { return; }
   auto& get = op.Cast<LogicalGet>();
-  if (get.function.GetName() != "sirius_knn_join_rel" || get.children.empty() || !get.bind_data) {
+  if ((get.function.GetName() != "sirius_knn_join_rel" &&
+       get.function.GetName() != "sirius_vector_join_rel") ||
+      get.children.empty() || !get.bind_data) {
     return;
   }
   auto const* bind = dynamic_cast<SiriusVectorJoinBindData const*>(get.bind_data.get());
@@ -3775,6 +3930,24 @@ static unique_ptr<FunctionData> SiriusVectorJoinRelBind(ClientContext& context,
                                                         vector<Identifier>& names)
 {
   return VectorJoinBindImpl(context, input, return_types, names, /*relational=*/true);
+}
+
+static unique_ptr<FunctionData> SiriusVectorJoinPaperBind(ClientContext& context,
+                                                          TableFunctionBindInput& input,
+                                                          vector<LogicalType>& return_types,
+                                                          vector<Identifier>& names)
+{
+  return VectorJoinBindImpl(
+    context, input, return_types, names, /*relational=*/false, /*vector_join_names=*/true);
+}
+
+static unique_ptr<FunctionData> SiriusVectorJoinPaperRelBind(ClientContext& context,
+                                                             TableFunctionBindInput& input,
+                                                             vector<LogicalType>& return_types,
+                                                             vector<Identifier>& names)
+{
+  return VectorJoinBindImpl(
+    context, input, return_types, names, /*relational=*/true, /*vector_join_names=*/true);
 }
 
 // Execute callback
@@ -4057,6 +4230,51 @@ void SiriusRegistration::RegisterGPUFunctions(DatabaseInstance& instance)
   vector_join_rel.SetDeserializeCallback(sirius::vss::deserialize_vector_join_bind_data);
   CreateTableFunctionInfo vector_join_rel_info(vector_join_rel);
   catalog.CreateTableFunction(transaction, vector_join_rel_info);
+
+  // sirius_vector_join / sirius_vector_join_rel: the same join under the option names
+  //   algorithm => 'nested_loop' | 'partitioned' | 'index', partition_function => 'kmeans',
+  //   n_partitions =>, n_probes => (the quality parameter, real-valued), index => 'cagra'.
+  auto const paper_vector_join_options = [&vector_join_options](TypedKwargs& options) {
+    TypedKwargs shared;
+    vector_join_options(shared);
+    for (auto const& option : shared.GetOptions()) {
+      options.Add(
+        option.name,
+        option.name.GetIdentifierName() == "n_probes" ? LogicalType::DOUBLE : option.type);
+    }
+    options.Add("algorithm", LogicalType::VARCHAR);
+    options.Add("partition_function", LogicalType::VARCHAR);
+    options.Add("n_partitions", LogicalType::BIGINT);
+    options.Add("index", LogicalType::VARCHAR);
+  };
+  TableFunction paper_vector_join(
+    "sirius_vector_join",
+    {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR},
+    SiriusVectorJoinFunction,
+    SiriusVectorJoinPaperBind);
+  paper_vector_join.GetSignature().WithTypedKwargs("options", paper_vector_join_options);
+  paper_vector_join.cardinality             = SiriusVectorJoinCardinality;
+  paper_vector_join.projection_pushdown     = true;
+  paper_vector_join.pushdown_complex_filter = SiriusVectorJoinPushdownFilter;
+  paper_vector_join.SetSerializeCallback(sirius::vss::serialize_vector_join_bind_data);
+  paper_vector_join.SetDeserializeCallback(sirius::vss::deserialize_vector_join_bind_data);
+  CreateTableFunctionInfo paper_vector_join_info(paper_vector_join);
+  catalog.CreateTableFunction(transaction, paper_vector_join_info);
+
+  TableFunction paper_vector_join_rel(
+    "sirius_vector_join_rel",
+    {LogicalType::TABLE, LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR},
+    SiriusVectorJoinFunction,
+    SiriusVectorJoinPaperRelBind);
+  paper_vector_join_rel.GetSignature().WithTypedKwargs("options", paper_vector_join_options);
+  paper_vector_join_rel.cardinality             = SiriusVectorJoinCardinality;
+  paper_vector_join_rel.projection_pushdown     = true;
+  paper_vector_join_rel.pushdown_complex_filter = SiriusVectorJoinPushdownFilter;
+  paper_vector_join_rel.in_out_function         = SiriusVectorJoinInOutFunction;
+  paper_vector_join_rel.SetSerializeCallback(sirius::vss::serialize_vector_join_bind_data);
+  paper_vector_join_rel.SetDeserializeCallback(sirius::vss::deserialize_vector_join_bind_data);
+  CreateTableFunctionInfo paper_vector_join_rel_info(paper_vector_join_rel);
+  catalog.CreateTableFunction(transaction, paper_vector_join_rel_info);
 
   // The aggregate a vector join's pushed-down count plans: a plan copied by serialization finds it
   // here.
@@ -4626,6 +4844,24 @@ static void SetVectorJoinProbes(ClientContext& /*context*/, SetScope /*scope*/, 
   }
 }
 
+static void SetVectorJoinSearchMode(ClientContext& context, SetScope /*scope*/, Value& parameter)
+{
+  if (parameter.IsNull()) { return; }
+  auto const mode = StringUtil::Lower(parameter.ToString());
+  if (mode != "exact" && mode != "approx") {
+    throw InvalidInputException("vector_join_search_mode must be 'exact' or 'approx', got '%s'",
+                                parameter.ToString());
+  }
+  Value probes;
+  if (mode == "exact" && context.TryGetCurrentSetting("vector_join_probes", probes) &&
+      !probes.IsNull() && probes.GetValue<double>() > 0.0) {
+    throw InvalidInputException(
+      "vector_join_search_mode = 'exact' contradicts vector_join_probes = %s, which makes the join "
+      "approximate; SET vector_join_probes = 0 first",
+      probes.ToString());
+  }
+}
+
 void SiriusRegistration::InitialGPUConfigs(DBConfig& config,
                                            const sirius::operator_params& operator_defaults,
                                            const sirius::compression_config& compression_defaults)
@@ -4666,10 +4902,24 @@ void SiriusRegistration::InitialGPUConfigs(DBConfig& config,
                     "c >= 0: makes a vector join written in SQL approximate. Each probe row "
                     "searches min(ceil(c * sqrt(N)), N) of the N clusters of lists Sirius sized "
                     "itself, or ceil(c) of lists built explicitly or under vector_join_clusters "
-                    "(0, the default: no clusters, the exact join)",
+                    "(0, the default: no clusters, the exact join, unless "
+                    "vector_join_search_mode = 'approx', which then uses c = 1)",
                     LogicalType::DOUBLE,
                     Value::DOUBLE(0),
                     SetVectorJoinProbes);
+  add_sirius_option(
+    config,
+    option_visibility::user,
+    "vector_join_search_mode",
+    "'exact' (the default) or 'approx'. 'approx' makes a vector join written in SQL, "
+    "and a table-function join without search_mode, approximate, with "
+    "vector_join_probes as its quality parameter, or 1 when that is 0. "
+    "vector_join_probes > 0 selects the approximate join on its own as well, so "
+    "'exact' is refused while it is set rather than one setting overriding the "
+    "other",
+    LogicalType::VARCHAR,
+    Value("exact"),
+    SetVectorJoinSearchMode);
   add_sirius_option(config,
                     option_visibility::user,
                     "vector_join_clusters",

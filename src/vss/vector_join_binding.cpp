@@ -70,7 +70,10 @@ bool plan_has_vector_join(duckdb::LogicalOperator const& plan)
 {
   if (plan.type == duckdb::LogicalOperatorType::LOGICAL_GET) {
     auto const& name = plan.Cast<duckdb::LogicalGet>().function.GetName();
-    if (name == "sirius_knn_join" || name == "sirius_knn_join_rel") { return true; }
+    if (name == "sirius_knn_join" || name == "sirius_knn_join_rel" ||
+        name == "sirius_vector_join" || name == "sirius_vector_join_rel") {
+      return true;
+    }
   }
   return std::any_of(plan.children.begin(), plan.children.end(), [](auto const& child) {
     return plan_has_vector_join(*child);

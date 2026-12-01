@@ -607,7 +607,9 @@ sirius_physical_plan_generator::create_plan(duckdb::LogicalGet& op)
   // sirius_knn_join produces its join result from two pinned tables, so it gets its own leaf
   // builder rather than being routed through the scan path.
   if (op.function.GetName() == "sirius_knn_join" ||
-      op.function.GetName() == "sirius_knn_join_rel") {
+      op.function.GetName() == "sirius_knn_join_rel" ||
+      op.function.GetName() == "sirius_vector_join" ||
+      op.function.GetName() == "sirius_vector_join_rel") {
     return create_plan_knn_join(op);
   }
 

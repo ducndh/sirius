@@ -162,6 +162,7 @@ set(TEST_SOURCES
     test/cpp/integration/test_gpu_execution_vector_join_sql_rewrite.cpp
     test/cpp/integration/test_gpu_execution_vector_join_uncached.cpp
     test/cpp/integration/test_gpu_execution_vector_join_inner_product.cpp
+    test/cpp/integration/test_gpu_execution_vector_join_interface.cpp
     test/cpp/integration/test_gpu_execution_window.cpp
     test/cpp/integration/test_pin_registry_epoch.cpp
     test/cpp/integration/test_pin_table_host_streaming.cpp

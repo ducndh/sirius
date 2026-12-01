@@ -21,6 +21,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 
 namespace duckdb {
 class Binder;
@@ -33,18 +34,35 @@ namespace sirius::vss {
 
 struct vector_join_request;
 
+/// The quality parameter an approximate join uses when it is asked for (`SET
+/// vector_join_search_mode = 'approx'`, or the table function's `search_mode => 'approx'`) without
+/// one: each probe row searches ceil(1 * sqrt(C)) of the C partitions Sirius sized itself.
+inline constexpr double default_vector_join_probes = 1.0;
+
+/// An approximate join's parameters given by the table function itself rather than read from the
+/// session's vector_join_probes and vector_join_clusters, which they replace one for one.
+struct approximate_join_options {
+  std::optional<double> probes;          ///< vector_join_probes
+  std::optional<std::int64_t> clusters;  ///< vector_join_clusters
+  /// Return false, so the caller can refuse the query, when the join cannot be approximate,
+  /// instead of choosing an exact one.
+  bool required = false;
+};
+
 /// How a join over @p req's corpus (@p rows rows, for about @p probe_rows probe rows) runs, chosen
 /// as the plain-SQL rewrite chooses: through the codes or lists of the pinned table @p
 /// pinned_corpus (built now and kept when it has none that answer), or, for a corpus the join
 /// scans (@p pinned_corpus null), through codes or lists the join builds over its scan; or by brute
 /// force, which returns false. @p approximate lets the session's vector_join_probes make it an
-/// approximate join. Sets the request's search mode, clustering, probes and statement_clusters.
+/// approximate join, or @p options in its place. Sets the request's search mode, clustering, probes
+/// and statement_clusters.
 bool choose_corpus_lists(duckdb::ClientContext& context,
                          vector_join_request& req,
                          duckdb::TableCatalogEntry* pinned_corpus,
                          std::uint64_t rows,
                          double probe_rows,
-                         bool approximate);
+                         bool approximate,
+                         approximate_join_options const& options = {});
 
 /**
  * @brief Turn plain-SQL vector joins in an optimized DuckDB plan into the vector-join operator.

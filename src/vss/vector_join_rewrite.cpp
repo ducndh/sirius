@@ -20,6 +20,7 @@
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/table_function_catalog_entry.hpp"
+#include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types.hpp"
 #include "duckdb/function/function_binder.hpp"
 #include "duckdb/function/scalar/struct_utils.hpp"
@@ -606,6 +607,13 @@ bool expression_has_vector_distance(Expression const& e)
   return found;
 }
 
+bool session_search_mode_is_approx(duckdb::ClientContext& context)
+{
+  duckdb::Value setting;
+  return context.TryGetCurrentSetting("vector_join_search_mode", setting) && !setting.IsNull() &&
+         duckdb::StringUtil::Lower(setting.ToString()) == "approx";
+}
+
 /// How a join over a corpus runs: the codes, partitions and lists of a pinned corpus, built here
 /// and kept, or those a scanned corpus gets from the join itself; or brute force. The plain-SQL
 /// rewrite and the table function choose the same way.
@@ -637,20 +645,29 @@ class corpus_lists_chooser {
                              const std::string& column,
                              std::uint64_t rows,
                              double probe_rows,
-                             bool scanned)
+                             bool scanned,
+                             approximate_join_options const& options)
   {
     duckdb::Value setting;
-    if (!_context.TryGetCurrentSetting("vector_join_probes", setting) || setting.IsNull()) {
-      return false;
+    double c = 0.0;
+    if (options.probes) {
+      c = *options.probes;
+    } else {
+      if (_context.TryGetCurrentSetting("vector_join_probes", setting) && !setting.IsNull()) {
+        c = setting.GetValue<double>();
+      }
+      if (!(c > 0.0) && session_search_mode_is_approx(_context)) { c = default_vector_join_probes; }
     }
     // Negative and NaN values are refused by the SET; any that reach here run the exact join.
-    auto const c = setting.GetValue<double>();
     if (!(c > 0.0)) { return false; }
     bool const cosine           = req.metric == "cosine";
     bool const ip               = req.metric == "ip";
     auto const n_rows           = static_cast<std::int64_t>(rows);
     std::int64_t fixed_clusters = 0;
-    if (_context.TryGetCurrentSetting("vector_join_clusters", setting) && !setting.IsNull()) {
+    if (options.clusters) {
+      fixed_clusters = std::max<std::int64_t>(*options.clusters, 0);
+    } else if (_context.TryGetCurrentSetting("vector_join_clusters", setting) &&
+               !setting.IsNull()) {
       fixed_clusters = std::max<std::int64_t>(setting.GetValue<std::int64_t>(), 0);
     }
     std::optional<exact_lists_choice> choice;
@@ -755,7 +772,8 @@ class corpus_lists_chooser {
                  std::uint64_t rows,
                  double probe_rows,
                  duckdb::TableCatalogEntry* pinned_table,
-                 bool approximate = true)
+                 bool approximate                        = true,
+                 approximate_join_options const& options = {})
   {
     bool const scanned = pinned_table == nullptr;
     auto const* env    = std::getenv("SIRIUS_VSS_REWRITE_LISTS");
@@ -765,11 +783,19 @@ class corpus_lists_chooser {
     if (force == "brute") { return false; }
     auto sirius_ctx = _context.registered_state->Get<duckdb::SiriusContext>("sirius_state");
     if (!sirius_ctx) { return false; }
-    if (approximate &&
-        use_approximate_lists(
-          req, *sirius_ctx, catalog, schema, table_name, column, rows, probe_rows, scanned)) {
+    if (approximate && use_approximate_lists(req,
+                                             *sirius_ctx,
+                                             catalog,
+                                             schema,
+                                             table_name,
+                                             column,
+                                             rows,
+                                             probe_rows,
+                                             scanned,
+                                             options)) {
       return true;
     }
+    if (options.required) { return false; }
     bool const cosine = req.metric == "cosine";
     bool const ip     = req.metric == "ip";
     // INT8 codes answer an l2 join through the bounded search, re-scored in FP32; of the joins
@@ -3349,7 +3375,8 @@ bool choose_corpus_lists(duckdb::ClientContext& context,
                          duckdb::TableCatalogEntry* pinned_corpus,
                          std::uint64_t rows,
                          double probe_rows,
-                         bool approximate)
+                         bool approximate,
+                         approximate_join_options const& options)
 {
   corpus_lists_chooser chooser{context};
   if (pinned_corpus != nullptr) {
@@ -3361,10 +3388,19 @@ bool choose_corpus_lists(duckdb::ClientContext& context,
                              rows,
                              probe_rows,
                              pinned_corpus,
-                             approximate);
+                             approximate,
+                             options);
   }
-  return chooser.use_lists(
-    req, "", "", req.right.table, req.right.column, rows, probe_rows, nullptr, approximate);
+  return chooser.use_lists(req,
+                           "",
+                           "",
+                           req.right.table,
+                           req.right.column,
+                           rows,
+                           probe_rows,
+                           nullptr,
+                           approximate,
+                           options);
 }
 
 bool plan_has_vector_distance(LogicalOperator& plan)
@@ -3496,7 +3532,9 @@ std::size_t push_count_into_vector_joins(LogicalOperator& plan)
   if ((*slot)->type != duckdb::LogicalOperatorType::LOGICAL_GET) { return n; }
   auto& get = (*slot)->Cast<duckdb::LogicalGet>();
   if (get.function.GetName() != "sirius_knn_join" &&
-      get.function.GetName() != "sirius_knn_join_rel") {
+      get.function.GetName() != "sirius_knn_join_rel" &&
+      get.function.GetName() != "sirius_vector_join" &&
+      get.function.GetName() != "sirius_vector_join_rel") {
     return n;
   }
   auto* bind = dynamic_cast<SiriusVectorJoinBindData*>(get.bind_data.get());
