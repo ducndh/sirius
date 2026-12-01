@@ -4211,6 +4211,10 @@ struct sirius_physical_vector_join_stream::block_state {
     /// Of those, the rows read from the stored table (half_corpus_table()).
     std::int64_t half_table_rows{0};
     double half_table_seconds{0};
+    /// The two-stage filter's projections of probe rows and chunks (time, synchronized), and the
+    /// chunks it left to one stage for a projection outside half's range.
+    double prefix_seconds{0};
+    std::int64_t prefix_chunks_one_stage{0};
 
     // What the search did.
     std::int64_t scanned_pairs{0};
@@ -4344,6 +4348,14 @@ struct sirius_physical_vector_join_stream::block_state {
     std::vector<std::vector<chunk_cluster_run>> po_runs;
     float probe_half_error_max{0.f};
     float probe_norm_max{0.f};
+
+    /// The two-stage filter (vss::f16_prefix_filter) over a half-stored corpus with a fitted
+    /// prefix basis (_prefix_rotation): the probe rows' projections' half copies, their norms and
+    /// errors, each row's stage-1 limit, and the basis on the device for the chunks.
+    std::unique_ptr<vss::f16_prefix_filter> prefix_filter;
+    std::optional<rmm::device_uvector<std::uint16_t>> probe_prefix;
+    std::optional<rmm::device_uvector<float>> probe_prefix_sq, probe_prefix_error, prefix_limit;
+    std::optional<vss::pca_rotation::device_basis> prefix_basis;
 
     search_run run;
   };
@@ -6417,6 +6429,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       }
       s.half_intervals = s.scan_f16;
       s.fp32_corpus    = !s.scan_f16;
+      if (s.half_intervals && s.f16_bounded) { start_prefix_filter(); }
       // The candidates' re-score would bring FP32 probe rows over from the host, a gather and a
       // copy per chunk. It reads the half copies the device already holds instead, as it does
       // for rows that equal them (probe_exact_in_half), and the intervals allow for what those
@@ -6921,6 +6934,127 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     return in_range;
   }
 
+  /// The two-stage filter for this block, when the corpus's prefix basis was fitted: the probe
+  /// rows' projections, from their FP32 rows. Without a basis, or with a projection outside
+  /// half's range, the block filters in one stage.
+  void start_prefix_filter()
+  {
+    auto const* rotation = _op._prefix_rotation.get();
+    if (rotation == nullptr || rotation->prefix() >= dim) { return; }
+    if (!rotation->fitted()) {
+      SIRIUS_LOG_INFO(
+        "[sirius_physical_vector_join_stream] no prefix basis was fitted for this corpus; "
+        "filtering in one stage");
+      return;
+    }
+    auto const t0 = std::chrono::steady_clock::now();
+    auto const w_ = rotation->prefix();
+    s.prefix_basis.emplace(rotation->to_device(stream, mr));
+    s.probe_prefix.emplace(static_cast<std::size_t>(n_left * w_), stream, mr);
+    s.probe_prefix_sq.emplace(static_cast<std::size_t>(n_left), stream, mr);
+    s.probe_prefix_error.emplace(static_cast<std::size_t>(n_left), stream, mr);
+    s.prefix_limit.emplace(static_cast<std::size_t>(n_left), stream, mr);
+    rmm::device_uvector<unsigned int> maxima(2, stream, mr);
+    CUDF_CUDA_TRY(cudaMemsetAsync(maxima.data(), 0, 2 * sizeof(unsigned int), stream.get()));
+    vss::prefix_rows_out out;
+    out.max_error_bits = maxima.data();
+    out.max_sq_bits    = maxima.data() + 1;
+    auto code = [&](float const* rows, std::int64_t at, std::int64_t n) {
+      auto piece  = out;
+      piece.error = s.probe_prefix_error->data() + at;
+      piece.sq    = s.probe_prefix_sq->data() + at;
+      vss::rotate_prefix_rows(
+        *s.prefix_basis, rows, n, nullptr, s.probe_prefix->data() + at * w_, piece, res, stream, mr);
+    };
+    if (st.probe_rows_on_host) {
+      for_each_host_piece(code);
+    } else {
+      code(s.search_queries.data_handle(), 0, n_left);
+    }
+    unsigned int bits[2] = {0, 0};
+    CUDF_CUDA_TRY(
+      cudaMemcpyAsync(bits, maxima.data(), sizeof(bits), cudaMemcpyDeviceToHost, stream.get()));
+    stream.sync();
+    float max_error = 0, max_sq = 0;
+    std::memcpy(&max_error, &bits[0], sizeof(float));
+    std::memcpy(&max_sq, &bits[1], sizeof(float));
+    w.prefix_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    if (!(max_error < std::numeric_limits<float>::infinity()) || !(std::sqrt(max_sq) < 65504.f)) {
+      SIRIUS_LOG_INFO(
+        "[sirius_physical_vector_join_stream] a probe row's prefix projection (norm {}, error {}) "
+        "is outside float16's range; filtering this block of {} rows in one stage",
+        std::sqrt(max_sq),
+        max_error,
+        n_left);
+      s.probe_prefix.reset();
+      s.probe_prefix_sq.reset();
+      s.probe_prefix_error.reset();
+      s.prefix_limit.reset();
+      s.prefix_basis.reset();
+      return;
+    }
+    auto const min_pairs = [] {
+      auto const* v = std::getenv("SIRIUS_VSS_HALF_PREFIX_MIN_PAIRS");
+      return v != nullptr ? std::strtoll(v, nullptr, 10) : vss::f16_prefix_filter::kMinPairs;
+    }();
+    auto const scratch_pairs = [] {
+      auto const* v = std::getenv("SIRIUS_VSS_HALF_PREFIX_SCRATCH");
+      return v != nullptr ? std::max<std::int64_t>(1, std::strtoll(v, nullptr, 10))
+                          : vss::f16_prefix_filter::kScratch;
+    }();
+    s.prefix_filter =
+      std::make_unique<vss::f16_prefix_filter>(w_, stream, mr, min_pairs, scratch_pairs);
+    s.prefix_filter->set_probe(
+      s.probe_prefix->data(), s.probe_prefix_sq->data(), s.prefix_limit->data());
+  }
+
+  /// The staged chunk's projections for the two-stage filter, from its half rows widened
+  /// (@p chunk_data) and their rounding errors (chunk_error): the filter reads them until the next
+  /// chunk. A chunk with a projection outside half's range is filtered in one stage.
+  void stage_chunk_prefix(float const* chunk_data,
+                          std::uint16_t const* half_rows,
+                          std::int64_t chunk_n,
+                          std::optional<rmm::device_uvector<std::uint16_t>>& rows_out,
+                          std::optional<rmm::device_uvector<float>>& sq_out)
+  {
+    auto const t0 = std::chrono::steady_clock::now();
+    auto const w_ = s.prefix_filter->width();
+    rows_out.emplace(static_cast<std::size_t>(chunk_n * w_), stream, mr);
+    sq_out.emplace(static_cast<std::size_t>(chunk_n), stream, mr);
+    rmm::device_uvector<unsigned int> maxima(2, stream, mr);
+    CUDF_CUDA_TRY(cudaMemsetAsync(maxima.data(), 0, 2 * sizeof(unsigned int), stream.get()));
+    vss::prefix_rows_out out;
+    out.sq             = sq_out->data();
+    out.max_error_bits = maxima.data();
+    out.max_sq_bits    = maxima.data() + 1;
+    vss::rotate_prefix_rows(*s.prefix_basis,
+                            chunk_data,
+                            chunk_n,
+                            chunk_error->data(),
+                            rows_out->data(),
+                            out,
+                            res,
+                            stream,
+                            mr);
+    unsigned int bits[2] = {0, 0};
+    CUDF_CUDA_TRY(
+      cudaMemcpyAsync(bits, maxima.data(), sizeof(bits), cudaMemcpyDeviceToHost, stream.get()));
+    stream.sync();
+    float max_sq = 0;
+    std::memcpy(&row_prefix_error, &bits[0], sizeof(float));
+    std::memcpy(&max_sq, &bits[1], sizeof(float));
+    row_prefix_norm = std::sqrt(max_sq);
+    w.prefix_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    if (!(row_prefix_error < std::numeric_limits<float>::infinity()) ||
+        !(row_prefix_norm < 65504.f)) {
+      ++w.prefix_chunks_one_stage;
+      rows_out.reset();
+      sq_out.reset();
+      return;
+    }
+    s.prefix_filter->set_corpus(half_rows, chunk_n, dim, rows_out->data(), sq_out->data());
+  }
+
   void code_limits(float const* bound_rows, float* limit, bool lower)
   {
     if (s.codes_int8) {
@@ -6948,7 +7082,21 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   }
 
   void refresh_code_limit(float const* bound_rows)
-  { code_limits(bound_rows, s.code_limit->data(), false); }
+  {
+    code_limits(bound_rows, s.code_limit->data(), false);
+    // Stage 1's limit: the same bound over the projections (vss::f16_prefix_filter).
+    if (s.prefix_filter && s.prefix_filter->corpus_prefix_rows() != nullptr) {
+      vss::float16_bound_limit(bound_rows,
+                               s.probe_prefix_sq->data(),
+                               s.probe_prefix_error->data(),
+                               row_prefix_error,
+                               row_prefix_norm,
+                               s.prefix_filter->width(),
+                               n_left,
+                               s.prefix_limit->data(),
+                               stream);
+    }
+  }
 
   // The probe norms the filter kernels read: zeros for an inner product (see above).
   [[nodiscard]] float const* probe_filter_sq()
@@ -7779,7 +7927,8 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
                             s.code_limit->data(),
                             vss::float16_slack{},
                             *w.candidates,
-                            stream);
+                            stream,
+                            s.prefix_filter.get());
       return;
     }
     vss::bound_filter_int8(static_cast<std::int8_t const*>(sl.x),
@@ -7837,7 +7986,8 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
         s.f16_bounded || s.codes_int8 ? s.code_limit->data() : s.bound->data(),
         *w.candidates,
         stream,
-        mr);
+        mr,
+        s.f16_bounded ? s.prefix_filter.get() : nullptr);
       deferred.clear();
     }
   }
@@ -9130,6 +9280,10 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     std::optional<rmm::device_uvector<float const*>> scan_blocks;
     std::optional<rmm::device_uvector<std::uint16_t>> scan_f16_rows;
     std::optional<rmm::device_uvector<float>> scan_sqf;
+    // The two-stage filter reads this chunk's projections, and none of an earlier chunk's.
+    std::optional<rmm::device_uvector<std::uint16_t>> chunk_prefix;
+    std::optional<rmm::device_uvector<float>> chunk_prefix_sq;
+    if (s.prefix_filter) { s.prefix_filter->clear_corpus(); }
     auto scan_source = [&](std::size_t block) {
       vss::exact_rows src;
       src.copy_blocks    = scan_blocks->data() + block;
@@ -9217,6 +9371,9 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
             std::to_string(row_norm_max) +
             " is outside float16's range for the bounded search over a scanned corpus; "
             "SIRIUS_VSS_SCAN_BOUNDED=0 searches it in FP32");
+        }
+        if (s.prefix_filter && s.half_intervals) {
+          stage_chunk_prefix(chunk_data, half_rows, chunk_n, chunk_prefix, chunk_prefix_sq);
         }
         refresh_code_limit(s.bound->data());
         compact      = reinterpret_cast<std::byte const*>(half_rows);
@@ -11325,6 +11482,33 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
                        static_cast<long long>(w.budget_flushes),
                        w.host_seconds);
         }
+        if (s.prefix_filter) {
+          auto const t = s.prefix_filter->counts();
+          std::fprintf(stderr,
+                       "[vecjoin-phase] prefix filter (first %lld of %lld components): %lld "
+                       "two-stage pieces, %lld redone in one stage; one stage for %lld launches "
+                       "under the threshold, %lld after the switch-off%s, %lld with no prefix (%lld "
+                       "chunks outside half's range); %lld finite-limit pairs screened, %lld passed "
+                       "the prefix (%.4g%%), %lld the full width; %lld (row, slice) pairs with an "
+                       "infinite limit searched in one stage; projections %.3f s\n",
+                       static_cast<long long>(s.prefix_filter->width()),
+                       static_cast<long long>(dim),
+                       static_cast<long long>(t.launches),
+                       static_cast<long long>(t.redone),
+                       static_cast<long long>(t.below_threshold),
+                       static_cast<long long>(t.after_off),
+                       t.off ? " (switched off)" : "",
+                       static_cast<long long>(t.elsewhere),
+                       static_cast<long long>(w.prefix_chunks_one_stage),
+                       static_cast<long long>(t.pairs),
+                       static_cast<long long>(t.survivors),
+                       t.pairs > 0 ? 100.0 * static_cast<double>(t.survivors) /
+                                       static_cast<double>(t.pairs)
+                                   : 0.0,
+                       static_cast<long long>(t.kept),
+                       static_cast<long long>(t.infinite_rows),
+                       w.prefix_seconds);
+        }
         if (s.f16_bounded) {
           auto const l = vss::f16_filter_launch_counts();
           std::fprintf(stderr,
@@ -11418,6 +11602,9 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   std::optional<rmm::device_uvector<std::int32_t>> routed_sq;
   float row_half_error{0.f};
   float row_norm_max{0.f};
+  /// With the two-stage filter, the staged chunk's largest projection error and norm.
+  float row_prefix_error{0.f};
+  float row_prefix_norm{0.f};
   /// With half_intervals, the staged chunk's per-row rounding errors and its first corpus row.
   std::optional<rmm::device_uvector<float>> chunk_error;
   std::int64_t chunk_error_base{0};
@@ -12298,6 +12485,14 @@ std::size_t sirius_physical_vector_join_stream::estimate_for_rows(std::size_t n_
       auto const half_row = static_cast<std::size_t>(_request.dim) * sizeof(std::uint16_t);
       routed +=
         max_chunk_rows * (half_row + sizeof(float)) + n_left * (half_row + 4 * sizeof(float));
+      if (_prefix_rotation && half_intervals) {
+        // The two-stage filter, as in scanned_block_estimate().
+        auto const d = static_cast<std::size_t>(_request.dim);
+        auto const w = static_cast<std::size_t>(_prefix_rotation->prefix());
+        routed += (n_left + max_chunk_rows) * (w * sizeof(std::uint16_t) + 3 * sizeof(float)) +
+                  (w + 1) * d * 8 + 8192 * (d + w) * 8 +
+                  static_cast<std::size_t>(vss::f16_prefix_filter::kScratch) * 16;
+      }
     }
   }
 
@@ -12407,7 +12602,17 @@ sirius_physical_vector_join_stream::scanned_block_estimate(std::size_t n_left, s
                                     half_intervals,
                                     false) +
                       (std::size_t{256} << 20);
-  auto const chunk_half = max_chunk_rows * (dim * sizeof(std::uint16_t) + 4);
+  auto chunk_half = max_chunk_rows * (dim * sizeof(std::uint16_t) + 4);
+  if (_prefix_rotation && half_intervals) {
+    // The two-stage filter: the probe's projections, their norms, errors and limits, the basis
+    // and the FP64 pieces projecting rows, and the scratch (counted as held); each chunk's
+    // projections and their norms.
+    auto const w = static_cast<std::size_t>(_prefix_rotation->prefix());
+    b.rows += n_left * (w * sizeof(std::uint16_t) + 3 * sizeof(float)) + (w + 1) * dim * 8 +
+              8192 * (dim + w) * 8;
+    b.candidates += static_cast<std::size_t>(vss::f16_prefix_filter::kScratch) * 16 + 64;
+    chunk_half += max_chunk_rows * (w * sizeof(std::uint16_t) + sizeof(float));
+  }
   b.chunk_half          = chunk_half;
   b.transient           = std::max(ranked, flush) + chunk_half;
   if (_pair_once_decided ? _pair_once != nullptr

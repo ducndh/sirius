@@ -176,7 +176,24 @@ struct score_frag {
 // so it always runs; below, kRegisterEpilogue says whether WMMA uses it there
 // (accumulator_layout_is_m16n8 checks on the device), and otherwise each fragment goes through
 // shared memory, whatever its layout.
-template <class T, bool kRegisterEpilogue, bool kGrouped = false>
+// The launches of the two-stage filter (f16_prefix_filter) take a staged instantiation, so the
+// others carry none of this. It runs only when *gate > gate_cap (when gate is given) and
+// *hold <= hold_cap (when hold is given). With full_limit (stage 1), a row whose full_limit is
+// infinite takes no part; the block whose tile starts its slice adds the rows that do times the
+// slice's rows to stats[1], and the others to stats[5] and *infinite. With only_infinite, only rows
+// whose bound is infinite take part, and a block with none leaves at once.
+struct stage_view {
+  unsigned long long const* gate{nullptr};
+  unsigned long long gate_cap{0};
+  unsigned long long const* hold{nullptr};
+  unsigned long long hold_cap{0};
+  float const* full_limit{nullptr};
+  bool only_infinite{false};
+  unsigned long long* stats{nullptr};
+  unsigned long long* infinite{nullptr};
+};
+
+template <class T, bool kRegisterEpilogue, bool kGrouped = false, bool kStaged = false>
 __global__ void __launch_bounds__(kWarps * 32, 2)
   bound_filter_kernel(T const* __restrict__ x,
                       typename mma_traits<T>::norm const* __restrict__ x_sq,
@@ -196,9 +213,14 @@ __global__ void __launch_bounds__(kWarps * 32, 2)
                       unsigned long long* count,
                       unsigned long long capacity,
                       group_view group,
-                      int band)
+                      int band,
+                      stage_view stage)
 {
 #if __CUDA_ARCH__ >= 720
+  if constexpr (kStaged) {
+    if (stage.gate != nullptr && *stage.gate <= stage.gate_cap) { return; }
+    if (stage.hold != nullptr && *stage.hold > stage.hold_cap) { return; }
+  }
   using namespace nvcuda;
   using E = typename mma_traits<T>::element;
   using A = typename mma_traits<T>::accumulator;
@@ -307,6 +329,7 @@ __global__ void __launch_bounds__(kWarps * 32, 2)
   load_xsq(x0, 0);
 #endif
   static_assert(kTileM == kTileN, "the setup loop fills both tiles' per-row values");
+  [[maybe_unused]] int staged_in = 0, staged_out = 0;
   for (int r = threadIdx.x; r < kTileM; r += blockDim.x) {
 #if __CUDA_ARCH__ < 800
     tile_xsq[0][r] = x0 + r < n ? x_sq[x0 + r] : 0;
@@ -329,6 +352,41 @@ __global__ void __launch_bounds__(kWarps * 32, 2)
     } else {
       tile_qsq[r]   = 0.f;
       tile_limit[r] = -INFINITY;
+    }
+    if constexpr (kStaged) {
+      if (row >= 0 && stage.full_limit != nullptr && !(stage.full_limit[row] < INFINITY)) {
+        tile_limit[r] = -INFINITY;
+        staged_out    = 1;
+      } else if (row >= 0 && stage.full_limit != nullptr) {
+        staged_in = 1;
+      }
+      if (row >= 0 && stage.only_infinite) {
+        if (bound[row] < INFINITY) {
+          tile_limit[r] = -INFINITY;
+        } else {
+          staged_in = 1;
+        }
+      }
+    }
+  }
+  if constexpr (kStaged) {
+    int const in  = __syncthreads_count(staged_in);
+    int const out = __syncthreads_count(staged_out);
+    if (stage.full_limit != nullptr && x0 == 0 && threadIdx.x == 0) {
+      if (in > 0) {
+        atomicAdd(stage.stats + 1,
+                  static_cast<unsigned long long>(in) * static_cast<unsigned long long>(n));
+      }
+      if (out > 0) {
+        atomicAdd(stage.stats + 5, static_cast<unsigned long long>(out));
+        atomicAdd(stage.infinite, static_cast<unsigned long long>(out));
+      }
+    }
+    if (stage.only_infinite && in == 0) {
+#if __CUDA_ARCH__ >= 800
+      cp_async_wait_all();
+#endif
+      return;
     }
   }
   __syncthreads();
@@ -918,6 +976,115 @@ bool launch_small(T const* x,
   return true;
 }
 
+// Stage 2 of the two-stage FP16 filter (f16_prefix_filter): each stage-1 survivor, a probe row
+// and a packed (slice, row) position, gets its full-width distance |q|^2 + |x|^2 - 2 q.x from the
+// half rows, the products exact in FP32 and summed by FMA, and is appended to the output when
+// that is within its row's limit -- the one-stage filter's test on the same rows, norms and limit.
+// Eight lanes take a pair, each 16 bytes of the rows at a time. With more survivors than the
+// scratch held (*c_count > c_cap) nothing is appended: the gated redo searches the piece again.
+// Block 0's first thread adds the launch to stats: survivors (stats[0]), launches (stats[2]) and
+// redone (stats[3]); each warp adds the pairs it keeps (stats[4]).
+constexpr int kPairThreads = 256;
+
+__global__ void __launch_bounds__(kPairThreads)
+  prefix_pairs_kernel(int32_t const* __restrict__ c_rows,
+                      int64_t const* __restrict__ c_ids,
+                      unsigned long long const* c_count,
+                      unsigned long long c_cap,
+                      bound_slice const* __restrict__ table,
+                      bound_slice single,
+                      __half const* __restrict__ probe,
+                      float const* __restrict__ probe_sq,
+                      int d,
+                      float const* __restrict__ bound,
+                      int32_t* out_rows,
+                      int64_t* out_ids,
+                      float* out_d,
+                      unsigned long long* count,
+                      unsigned long long capacity,
+                      unsigned long long* stats)
+{
+  auto const total = *c_count;
+  if (blockIdx.x == 0 && threadIdx.x == 0) {
+    stats[0] += total;
+    stats[2] += 1;
+    stats[3] += total > c_cap ? 1 : 0;
+  }
+  if (total > c_cap) { return; }
+  auto const n     = static_cast<int64_t>(total);
+  int const lane   = threadIdx.x % 32;
+  int const sub    = lane % 8;
+  auto const warps = static_cast<int64_t>(gridDim.x) * (blockDim.x / 32);
+  int const chunks = d / 8;
+  for (int64_t p0 = (static_cast<int64_t>(blockIdx.x) * (blockDim.x / 32) + threadIdx.x / 32) * 4;
+       p0 < n;
+       p0 += warps * 4) {
+    int64_t const p = p0 + lane / 8;
+    bool const live = p < n;
+    float dot       = 0.f;
+    int32_t r       = 0;
+    int64_t j       = 0;
+    bound_slice const* sl = &single;
+    if (live) {
+      r            = c_rows[p];
+      auto const c = c_ids[p];
+      if (table != nullptr) { sl = table + (c >> 32); }
+      j             = c & 0xffffffffll;
+      auto const* a = reinterpret_cast<int4 const*>(probe + static_cast<int64_t>(r) * d);
+      auto const* b =
+        reinterpret_cast<int4 const*>(static_cast<__half const*>(sl->x) + j * static_cast<int64_t>(d));
+      for (int k = sub; k < chunks; k += 8) {
+        int4 const va  = __ldg(a + k);
+        int4 const vb  = __ldg(b + k);
+        auto const* ha = reinterpret_cast<__half2 const*>(&va);
+        auto const* hb = reinterpret_cast<__half2 const*>(&vb);
+#pragma unroll
+        for (int t = 0; t < 4; ++t) {
+          float2 const fa = __half22float2(ha[t]);
+          float2 const fb = __half22float2(hb[t]);
+          dot             = fmaf(fa.x, fb.x, dot);
+          dot             = fmaf(fa.y, fb.y, dot);
+        }
+      }
+    }
+#pragma unroll
+    for (int o = 4; o > 0; o >>= 1) {
+      dot += __shfl_down_sync(0xffffffffu, dot, o, 8);
+    }
+    bool keep  = false;
+    float dist = 0.f;
+    if (live && sub == 0) {
+      dist = probe_sq[r] + static_cast<float const*>(sl->x_sq)[j] - 2.f * dot;
+      keep = dist <= bound[r];
+    }
+    unsigned const mask = __ballot_sync(0xffffffffu, keep);
+    if (mask == 0) { continue; }
+    int const leader        = __ffs(mask) - 1;
+    unsigned long long base = 0;
+    if (lane == leader) {
+      base = atomicAdd(count, static_cast<unsigned long long>(__popc(mask)));
+      atomicAdd(stats + 4, static_cast<unsigned long long>(__popc(mask)));
+    }
+    base = __shfl_sync(0xffffffffu, base, leader);
+    if (keep) {
+      auto const q = base + __popc(mask & ((1u << lane) - 1));
+      if (q < capacity) {
+        out_rows[q] = r;
+        out_ids[q]  = sl->id_map != nullptr ? sl->id_map[j] : sl->id_base + j;
+        out_d[q]    = dist;
+      }
+    }
+  }
+}
+
+int device_sms()
+{
+  int device = 0, sms = 0;
+  CUDF_CUDA_TRY(cudaGetDevice(&device));
+  CUDF_CUDA_TRY(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device));
+  return sms;
+}
+
 // A row of the pinned column as exact_rows describes it: the blocks of its chunk and the byte
 // offset of its first float in them.
 struct pinned_row {
@@ -1408,9 +1575,366 @@ void bound_filter_int8(int8_t const* x,
     out.count.data(),
     static_cast<unsigned long long>(out.capacity()),
     group_view{},
-    plan.band);
+    plan.band,
+    stage_view{});
   CUDF_CUDA_TRY(cudaGetLastError());
 }
+
+f16_prefix_filter::f16_prefix_filter(int64_t width,
+                                     rmm::cuda_stream_view stream,
+                                     rmm::device_async_resource_ref mr,
+                                     int64_t min_pairs,
+                                     int64_t scratch_pairs)
+  : _width(width),
+    _min_pairs(min_pairs),
+    _scratch_pairs(scratch_pairs),
+    _stream(stream),
+    _mr(mr)
+{
+  CUDF_EXPECTS(width > 0 && width % 16 == 0, "f16_prefix_filter: width must be a multiple of 16");
+}
+
+f16_prefix_filter::~f16_prefix_filter()
+{
+  if (_event != nullptr) {
+    // A copy into the host counters may still be queued.
+    cudaEventSynchronize(static_cast<cudaEvent_t>(_event));
+    cudaEventDestroy(static_cast<cudaEvent_t>(_event));
+  }
+  if (_host_stats != nullptr) { cudaFreeHost(_host_stats); }
+}
+
+void f16_prefix_filter::set_probe(std::uint16_t const* rows, float const* sq, float const* limit)
+{
+  _probe_rows  = rows;
+  _probe_sq    = sq;
+  _probe_limit = limit;
+}
+
+void f16_prefix_filter::set_corpus(std::uint16_t const* half_rows,
+                                   int64_t n,
+                                   int64_t dim,
+                                   std::uint16_t const* prefix_rows,
+                                   float const* prefix_sq)
+{
+  _half_base   = half_rows;
+  _corpus_n    = n;
+  _dim         = dim;
+  _prefix_rows = prefix_rows;
+  _prefix_sq   = prefix_sq;
+}
+
+void f16_prefix_filter::clear_corpus()
+{
+  _half_base   = nullptr;
+  _corpus_n    = 0;
+  _prefix_rows = nullptr;
+  _prefix_sq   = nullptr;
+}
+
+bool f16_prefix_filter::locate(void const* x, int64_t n, int64_t& first) const
+{
+  if (_half_base == nullptr || x == nullptr) { return false; }
+  auto const at = static_cast<std::uint16_t const*>(x) - _half_base;
+  if (at < 0 || at % _dim != 0 || at / _dim + n > _corpus_n) { return false; }
+  first = at / _dim;
+  return true;
+}
+
+bool f16_prefix_filter::wants(int64_t pairs, int64_t dim)
+{
+  if (_probe_rows == nullptr || _half_base == nullptr || dim != _dim || dim <= _width) {
+    ++_elsewhere;
+    return false;
+  }
+  // The counters of the launches before the last copy, read only once that copy has landed.
+  if (_copy_pending && cudaEventQuery(static_cast<cudaEvent_t>(_event)) == cudaSuccess) {
+    _copy_pending = false;
+    if (_host_stats[2] >= 2 &&
+        _host_stats[0] > _host_stats[1] / static_cast<unsigned long long>(kOffRatio)) {
+      _off = true;
+    }
+  }
+  if (_off) {
+    ++_after_off;
+    return false;
+  }
+  if (pairs < _min_pairs) {
+    ++_below_threshold;
+    return false;
+  }
+  return true;
+}
+
+bound_candidates& f16_prefix_filter::scratch()
+{
+  if (!_scratch) {
+    _scratch = std::make_unique<bound_candidates>(_scratch_pairs, _stream, _mr);
+    _stats   = std::make_unique<rmm::device_uvector<unsigned long long>>(7, _stream, _mr);
+    CUDF_CUDA_TRY(
+      cudaMemsetAsync(_stats->data(), 0, 7 * sizeof(unsigned long long), _stream.get()));
+    void* pinned = nullptr;
+    CUDF_CUDA_TRY(cudaMallocHost(&pinned, 6 * sizeof(unsigned long long)));
+    _host_stats = static_cast<unsigned long long*>(pinned);
+    std::memset(_host_stats, 0, 6 * sizeof(unsigned long long));
+    cudaEvent_t event = nullptr;
+    CUDF_CUDA_TRY(cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
+    _event = event;
+  }
+  return *_scratch;
+}
+
+unsigned long long* f16_prefix_filter::stats()
+{
+  scratch();
+  return _stats->data();
+}
+
+void f16_prefix_filter::launched(rmm::cuda_stream_view stream)
+{
+  if (_copy_pending) { return; }
+  CUDF_CUDA_TRY(cudaMemcpyAsync(_host_stats,
+                                _stats->data(),
+                                6 * sizeof(unsigned long long),
+                                cudaMemcpyDeviceToHost,
+                                stream.get()));
+  CUDF_CUDA_TRY(cudaEventRecord(static_cast<cudaEvent_t>(_event), stream.get()));
+  _copy_pending = true;
+}
+
+f16_prefix_filter::totals f16_prefix_filter::counts()
+{
+  totals t{};
+  t.below_threshold = _below_threshold;
+  t.after_off       = _after_off;
+  t.elsewhere       = _elsewhere;
+  t.off             = _off;
+  if (!_scratch) { return t; }
+  unsigned long long h[6] = {0, 0, 0, 0, 0, 0};
+  CUDF_CUDA_TRY(
+    cudaMemcpyAsync(h, _stats->data(), sizeof(h), cudaMemcpyDeviceToHost, _stream.get()));
+  _stream.synchronize();
+  t.survivors      = static_cast<int64_t>(h[0]);
+  t.pairs          = static_cast<int64_t>(h[1]);
+  t.launches       = static_cast<int64_t>(h[2]);
+  t.redone         = static_cast<int64_t>(h[3]);
+  t.kept           = static_cast<int64_t>(h[4]);
+  t.infinite_rows  = static_cast<int64_t>(h[5]);
+  return t;
+}
+
+namespace {
+
+/// One piece of a two-stage launch after its stage 1 filled the scratch: stage 2 over the
+/// survivors (@p table, device, or @p single says which corpus rows their positions point into),
+/// then the rows with an infinite limit in one stage (unless the piece is redone), then the redo
+/// of the whole piece in one stage when the scratch overflowed. @p full runs a one-stage launch of
+/// the piece with the given stage view.
+template <class Full>
+void finish_prefix_launch(f16_prefix_filter& prefix,
+                          bound_slice const* table,
+                          bound_slice const& single,
+                          __half const* probe,
+                          float const* probe_sq,
+                          int64_t dim,
+                          float const* bound,
+                          bound_candidates& out,
+                          rmm::cuda_stream_view stream,
+                          Full&& full)
+{
+  auto& sc          = prefix.scratch();
+  auto const cap    = static_cast<unsigned long long>(sc.capacity());
+  auto const blocks = static_cast<unsigned>(device_sms() * 8);
+  prefix_pairs_kernel<<<blocks, kPairThreads, 0, stream.get()>>>(
+    sc.rows.data(),
+    sc.ids.data(),
+    sc.count.data(),
+    cap,
+    table,
+    single,
+    probe,
+    probe_sq,
+    static_cast<int>(dim),
+    bound,
+    out.rows.data(),
+    out.ids.data(),
+    out.distances.data(),
+    out.count.data(),
+    static_cast<unsigned long long>(out.capacity()),
+    prefix.stats());
+  CUDF_CUDA_TRY(cudaGetLastError());
+  stage_view infinite{};
+  infinite.gate          = prefix.launch_infinite();
+  infinite.gate_cap      = 0;
+  infinite.hold          = sc.count.data();
+  infinite.hold_cap      = cap;
+  infinite.only_infinite = true;
+  full(infinite);
+  CUDF_CUDA_TRY(cudaGetLastError());
+  stage_view redo{};
+  redo.gate     = sc.count.data();
+  redo.gate_cap = cap;
+  full(redo);
+  CUDF_CUDA_TRY(cudaGetLastError());
+  prefix.launched(stream);
+}
+
+/// Stage 1's view: rows with an infinite limit take no part, and are counted.
+stage_view stage_one(f16_prefix_filter& prefix, float const* bound)
+{
+  stage_view v{};
+  v.full_limit = bound;
+  v.stats      = prefix.stats();
+  v.infinite   = prefix.launch_infinite();
+  return v;
+}
+
+void reset_launch(f16_prefix_filter& prefix, rmm::cuda_stream_view stream)
+{
+  CUDF_CUDA_TRY(cudaMemsetAsync(
+    prefix.scratch().count.data(), 0, sizeof(unsigned long long), stream.get()));
+  CUDF_CUDA_TRY(
+    cudaMemsetAsync(prefix.launch_infinite(), 0, sizeof(unsigned long long), stream.get()));
+}
+
+/// The tile class of a grouped FP16 launch in two stages (f16_prefix_filter), in batches of at
+/// most kPiecePairs pairs, a slice past that cut along its corpus rows. @p first holds each
+/// slice's first row in the filter's corpus chunk.
+void prefix_group(std::vector<bound_slice> const& v,
+                  std::vector<int64_t> const& first,
+                  __half const* probe,
+                  float const* probe_sq,
+                  int64_t dim,
+                  float const* bound,
+                  bound_candidates& out,
+                  f16_prefix_filter& prefix,
+                  rmm::cuda_stream_view stream,
+                  rmm::device_async_resource_ref mr)
+{
+  auto const kernel = accumulator_layout_is_m16n8<float>()
+                        ? bound_filter_kernel<__half, true, true, true>
+                        : bound_filter_kernel<__half, false, true, true>;
+  auto const width  = prefix.width();
+  auto const* prefix_rows = reinterpret_cast<__half const*>(prefix.corpus_prefix_rows());
+  std::vector<bound_slice> pieces;
+  std::vector<int64_t> piece_first;
+  for (std::size_t i = 0; i < v.size(); ++i) {
+    auto const& sl = v[i];
+    auto const step =
+      std::max<int64_t>(kTileN, f16_prefix_filter::kPiecePairs / std::max<int64_t>(sl.m, 1) /
+                                  kTileN * kTileN);
+    for (int64_t o = 0; o < sl.n; o += step) {
+      auto piece = sl;
+      piece.x    = static_cast<__half const*>(sl.x) + o * dim;
+      piece.x_sq = static_cast<float const*>(sl.x_sq) + o;
+      piece.n    = std::min(step, sl.n - o);
+      piece.id_base += o;
+      if (piece.id_map != nullptr) { piece.id_map += o; }
+      pieces.push_back(piece);
+      piece_first.push_back(first[i] + o);
+    }
+  }
+  int const walk_1 = group_walk(width * 2, 2), walk_full = group_walk(dim * 2, 2);
+  auto prefix_of = [&](std::vector<bound_slice> const& b, int walk) {
+    std::vector<int64_t> p(b.size() + 1, 0);
+    for (std::size_t i = 0; i < b.size(); ++i) {
+      auto const n_tiles = (b[i].n + kTileN - 1) / kTileN;
+      p[i + 1] = p[i] + ((b[i].m + kTileM - 1) / kTileM) * ((n_tiles + walk - 1) / walk);
+    }
+    CUDF_EXPECTS(p.back() <= std::numeric_limits<int>::max(),
+                 "bound_filter_group: too many blocks for one launch");
+    return p;
+  };
+  for (std::size_t from = 0; from < pieces.size();) {
+    std::vector<bound_slice> batch, stage1;
+    int64_t pairs = 0;
+    auto to       = from;
+    for (; to < pieces.size(); ++to) {
+      auto const p = pieces[to].n * pieces[to].m;
+      if (!batch.empty() && pairs + p > f16_prefix_filter::kPiecePairs) { break; }
+      pairs += p;
+      batch.push_back(pieces[to]);
+      // Stage 1 reads the slice's prefix rows and their norms, and leaves (slice, row) positions
+      // for stage 2 to resolve against the batch's table.
+      auto s1    = pieces[to];
+      s1.x       = prefix_rows + piece_first[to] * width;
+      s1.x_sq    = prefix.corpus_prefix_sq() + piece_first[to];
+      s1.id_base = static_cast<int64_t>(batch.size() - 1) << 32;
+      s1.id_map  = nullptr;
+      stage1.push_back(s1);
+    }
+    from = to;
+    auto const p1 = prefix_of(stage1, walk_1), pf = prefix_of(batch, walk_full);
+    auto const table_bytes  = batch.size() * sizeof(bound_slice);
+    auto const prefix_bytes = p1.size() * sizeof(int64_t);
+    rmm::device_buffer tables(2 * table_bytes + 2 * prefix_bytes, stream, mr);
+    auto* base     = static_cast<std::byte*>(tables.data());
+    auto* d_batch  = reinterpret_cast<bound_slice*>(base);
+    auto* d_stage1 = reinterpret_cast<bound_slice*>(base + table_bytes);
+    auto* d_p1     = reinterpret_cast<int64_t*>(base + 2 * table_bytes);
+    auto* d_pf     = reinterpret_cast<int64_t*>(base + 2 * table_bytes + prefix_bytes);
+    // From pageable vectors, so each copy has completed when its call returns.
+    CUDF_CUDA_TRY(
+      cudaMemcpyAsync(d_batch, batch.data(), table_bytes, cudaMemcpyHostToDevice, stream.get()));
+    CUDF_CUDA_TRY(
+      cudaMemcpyAsync(d_stage1, stage1.data(), table_bytes, cudaMemcpyHostToDevice, stream.get()));
+    CUDF_CUDA_TRY(
+      cudaMemcpyAsync(d_p1, p1.data(), prefix_bytes, cudaMemcpyHostToDevice, stream.get()));
+    CUDF_CUDA_TRY(
+      cudaMemcpyAsync(d_pf, pf.data(), prefix_bytes, cudaMemcpyHostToDevice, stream.get()));
+    reset_launch(prefix, stream);
+    auto& sc            = prefix.scratch();
+    auto const n_slices = static_cast<int>(batch.size());
+    kernel<<<static_cast<unsigned>(p1.back()), kWarps * 32, 0, stream.get()>>>(
+      nullptr,
+      nullptr,
+      0,
+      0,
+      nullptr,
+      reinterpret_cast<__half const*>(prefix.probe_prefix_rows()),
+      prefix.probe_prefix_sq(),
+      nullptr,
+      0,
+      static_cast<int>(width),
+      prefix.probe_prefix_limit(),
+      slack_terms{},
+      sc.rows.data(),
+      sc.ids.data(),
+      sc.distances.data(),
+      sc.count.data(),
+      static_cast<unsigned long long>(sc.capacity()),
+      group_view{d_stage1, d_p1, n_slices, walk_1},
+      1,
+      stage_one(prefix, bound));
+    CUDF_CUDA_TRY(cudaGetLastError());
+    finish_prefix_launch(
+      prefix, d_batch, bound_slice{}, probe, probe_sq, dim, bound, out, stream, [&](stage_view v) {
+        kernel<<<static_cast<unsigned>(pf.back()), kWarps * 32, 0, stream.get()>>>(
+          nullptr,
+          nullptr,
+          0,
+          0,
+          nullptr,
+          probe,
+          probe_sq,
+          nullptr,
+          0,
+          static_cast<int>(dim),
+          bound,
+          slack_terms{},
+          out.rows.data(),
+          out.ids.data(),
+          out.distances.data(),
+          out.count.data(),
+          static_cast<unsigned long long>(out.capacity()),
+          group_view{d_batch, d_pf, n_slices, walk_full},
+          1,
+          v);
+      });
+  }
+}
+
+}  // namespace
 
 void bound_filter_group(std::vector<bound_slice> const& slices,
                         bool f16,
@@ -1420,7 +1944,8 @@ void bound_filter_group(std::vector<bound_slice> const& slices,
                         float const* bound,
                         bound_candidates& out,
                         rmm::cuda_stream_view stream,
-                        rmm::device_async_resource_ref mr)
+                        rmm::device_async_resource_ref mr,
+                        f16_prefix_filter* prefix)
 {
   // Classes 0..4 go to the few-rows kernel with M = 1, 2, 4, 8, 16 probe rows; class 5 to tiles.
   std::array<std::vector<bound_slice>, 6> classes;
@@ -1501,6 +2026,24 @@ void bound_filter_group(std::vector<bound_slice> const& slices,
     small(2, bound_filter_small_kernel<T, 4, true>);
     small(3, bound_filter_small_kernel<T, 8, true>);
     small(4, bound_filter_small_kernel<T, 16, true>);
+    if constexpr (std::is_same_v<T, __half>) {
+      // Two stages on the fused kernel, on compute capability 8 too.
+      if (prefix != nullptr && !classes[5].empty()) {
+        int64_t pairs = 0;
+        for (auto const& sl : classes[5]) {
+          pairs += sl.n * sl.m;
+        }
+        std::vector<int64_t> first(classes[5].size());
+        bool located = true;
+        for (std::size_t i = 0; i < classes[5].size() && located; ++i) {
+          located = prefix->locate(classes[5][i].x, classes[5][i].n, first[i]);
+        }
+        if (located && prefix->wants(pairs, dim)) {
+          prefix_group(classes[5], first, p, psq, dim, bound, out, *prefix, stream, mr);
+          return;
+        }
+      }
+    }
     if (cutlass) {
       launch(classes[5], true, [&](unsigned blocks, group_view g) {
         bound_filter_f16_cutlass_group(
@@ -1546,7 +2089,8 @@ void bound_filter_group(std::vector<bound_slice> const& slices,
         out.count.data(),
         static_cast<unsigned long long>(out.capacity()),
         g,
-        1);
+        1,
+        stage_view{});
     });
   };
   if (f16) {
@@ -1600,7 +2144,8 @@ void bound_filter_f16(std::uint16_t const* x,
                       float const* bound,
                       float16_slack const& slack,
                       bound_candidates& out,
-                      rmm::cuda_stream_view stream)
+                      rmm::cuda_stream_view stream,
+                      f16_prefix_filter* prefix)
 {
   if (n == 0 || m == 0) { return; }
   CUDF_EXPECTS(bound_filter_f16_supports(dim), "bound_filter_f16: unsupported vector width");
@@ -1618,6 +2163,78 @@ void bound_filter_f16(std::uint16_t const* x,
                    slack_terms{slack.a, slack.b, slack.c, slack.x_max},
                    out,
                    stream)) {
+    return;
+  }
+  bool const no_slack = slack.a == 0.f && slack.b == 0.f && slack.c == 0.f;
+  int64_t first        = 0;
+  if (prefix != nullptr && no_slack && prefix->locate(x, n, first) && prefix->wants(n * m, dim)) {
+    // Two stages on the fused kernel, on compute capability 8 too.
+    auto const kernel  = accumulator_layout_is_m16n8<float>()
+                           ? bound_filter_kernel<__half, true, false, true>
+                           : bound_filter_kernel<__half, false, false, true>;
+    auto const width   = prefix->width();
+    auto const m_tiles = (m + kTileM - 1) / kTileM;
+    auto const step =
+      std::max<int64_t>(kTileN, f16_prefix_filter::kPiecePairs / m / kTileN * kTileN);
+    auto const* hx = reinterpret_cast<__half const*>(x);
+    auto const* hp = reinterpret_cast<__half const*>(probe);
+    auto const* px = reinterpret_cast<__half const*>(prefix->corpus_prefix_rows());
+    for (int64_t o = 0; o < n; o += step) {
+      auto const pn      = std::min(step, n - o);
+      auto const n_tiles = (pn + kTileN - 1) / kTileN;
+      CUDF_EXPECTS(n_tiles <= 65535, "bound_filter_f16: too many corpus rows");
+      reset_launch(*prefix, stream);
+      auto& sc      = prefix->scratch();
+      auto const p1 = plan_tiles(m_tiles, n_tiles, width * static_cast<int64_t>(sizeof(__half)));
+      kernel<<<p1.grid, kWarps * 32, 0, stream.get()>>>(
+        px + (first + o) * width,
+        prefix->corpus_prefix_sq() + first + o,
+        pn,
+        0,
+        nullptr,
+        reinterpret_cast<__half const*>(prefix->probe_prefix_rows()),
+        prefix->probe_prefix_sq(),
+        rows,
+        m,
+        static_cast<int>(width),
+        prefix->probe_prefix_limit(),
+        slack_terms{},
+        sc.rows.data(),
+        sc.ids.data(),
+        sc.distances.data(),
+        sc.count.data(),
+        static_cast<unsigned long long>(sc.capacity()),
+        group_view{},
+        p1.band,
+        stage_one(*prefix, bound));
+      CUDF_CUDA_TRY(cudaGetLastError());
+      auto const piece = bound_slice{hx + o * dim, x_sq + o, pn, id_base + o, nullptr, rows, m};
+      auto const pf = plan_tiles(m_tiles, n_tiles, dim * static_cast<int64_t>(sizeof(__half)));
+      finish_prefix_launch(
+        *prefix, nullptr, piece, hp, probe_sq, dim, bound, out, stream, [&](stage_view v) {
+          kernel<<<pf.grid, kWarps * 32, 0, stream.get()>>>(hx + o * dim,
+                                                             x_sq + o,
+                                                             pn,
+                                                             id_base + o,
+                                                             nullptr,
+                                                             hp,
+                                                             probe_sq,
+                                                             rows,
+                                                             m,
+                                                             static_cast<int>(dim),
+                                                             bound,
+                                                             slack_terms{},
+                                                             out.rows.data(),
+                                                             out.ids.data(),
+                                                             out.distances.data(),
+                                                             out.count.data(),
+                                                             static_cast<unsigned long long>(
+                                                               out.capacity()),
+                                                             group_view{},
+                                                             pf.band,
+                                                             v);
+        });
+    }
     return;
   }
   if (bound_filter_f16_uses_cutlass(dim)) {
@@ -1663,7 +2280,8 @@ void bound_filter_f16(std::uint16_t const* x,
     out.count.data(),
     static_cast<unsigned long long>(out.capacity()),
     group_view{},
-    plan.band);
+    plan.band,
+    stage_view{});
   CUDF_CUDA_TRY(cudaGetLastError());
 }
 

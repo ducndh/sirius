@@ -23,6 +23,7 @@
 #include "telemetry/data_batch_probe.hpp"
 #include "vss/join_result_shaping.hpp"
 #include "vss/pair_schedule.hpp"
+#include "vss/pca_rotation.hpp"
 #include "vss/table_rows.hpp"
 #include "vss/vector_join.hpp"
 #include "vss/vector_join_materialized_side.hpp"
@@ -666,6 +667,13 @@ class sirius_physical_vector_join_stream : public sirius_physical_partition_cons
   {
     _half_table = std::move(rows);
   }
+  /// With half_corpus_columns() or half_corpus_side(): the bounded filter screens pairs first on
+  /// the rows' projections onto @p rotation's first rotation->prefix() directions
+  /// (vss::f16_prefix_filter), fitted by the label operator
+  /// (sirius_physical_vector_cluster_label::fit_rotation()). The answer is the one-stage filter's;
+  /// a block filters in one stage when the basis was not fitted.
+  void prefix_rotation(std::shared_ptr<sirius::vss::pca_rotation> rotation)
+  { _prefix_rotation = std::move(rotation); }
 
  private:
   /// A threshold task's pairs, a task's probe rows and what its search holds across corpus chunks,
@@ -889,6 +897,8 @@ class sirius_physical_vector_join_stream : public sirius_physical_partition_cons
   std::optional<std::size_t> _half_error_column;
   std::vector<float> _half_row_error;
   std::vector<float> _half_chunk_error;
+  /// Set by prefix_rotation().
+  std::shared_ptr<sirius::vss::pca_rotation> _prefix_rotation;
   /// Set by half_corpus_side(); with them, where each corpus row's FP32 row is in the side
   /// (in corpus row order, read with the cluster index), the side's batches as a chunk source,
   /// and the chunk each of its batch numbers is there (-1 for a number without a batch).

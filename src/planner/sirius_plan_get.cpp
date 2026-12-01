@@ -1807,6 +1807,25 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
             types.push_back(types[0]);
             types.push_back(sirius::from_duckdb(duckdb::LogicalType::FLOAT));
           }
+          // SIRIUS_VSS_HALF_PREFIX=<d'>: the bounded filter screens pairs on their first d'
+          // components rotated onto the corpus's principal directions before the full width
+          // (vss::pca_rotation, vss::f16_prefix_filter); the label operator fits the basis.
+          if (auto const* prefix = std::getenv("SIRIUS_VSS_HALF_PREFIX"); prefix != nullptr) {
+            auto const width = std::strtoll(prefix, nullptr, 10);
+            if (width > 0) {
+              if (width % 16 != 0 || width >= static_cast<long long>(req.dim)) {
+                throw duckdb::InvalidInputException(
+                  "SIRIUS_VSS_HALF_PREFIX=%lld: the prefix must be a multiple of 16 below the "
+                  "vectors' width (%lld)",
+                  static_cast<long long>(width),
+                  static_cast<long long>(req.dim));
+              }
+              auto rotation = std::make_shared<sirius::vss::pca_rotation>(
+                static_cast<std::int64_t>(req.dim), static_cast<std::int64_t>(width));
+              label_ptr->fit_rotation(rotation);
+              stream_op->prefix_rotation(std::move(rotation));
+            }
+          }
           label_ptr->types = types;
         }
       }

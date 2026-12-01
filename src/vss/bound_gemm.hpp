@@ -22,6 +22,8 @@
 #include <rmm/device_uvector.hpp>
 #include <rmm/resource_ref.hpp>
 
+#include <atomic>
+#include <memory>
 #include <cstdint>
 #include <vector>
 
@@ -87,6 +89,116 @@ struct bound_slice {
 };
 
 /**
+ * @brief Two-stage bounded FP16 search: stage 1 screens each pair on a few components that carry
+ * most of the rows' spread -- the half copies of their projections onto principal directions
+ * (vss::pca_rotation), set with set_probe() and set_corpus() -- under a limit of their own; stage
+ * 2 computes the full-width distance of each survivor from the half rows themselves and applies
+ * the one-stage filter's test, so the pairs appended are the one-stage filter's up to the FP32
+ * summation order of pairs at the limit.
+ *
+ * Stage 1 drops no pair within the bound. The probe-side limit (set_probe) is
+ * float16_bound_limit over the projections: their norms, their errors e' (pca_rotation's class
+ * comment) and the corpus chunk's largest e' and projection norm, at the prefix's width w. A pair
+ * whose rows are within distance r has projections within r + e'_q + e'_x, so the projections'
+ * squared distance is within (r + e'_q + e'_x)^2, and stage 1's FP32 value of it, from the
+ * projections' norms and dot over w terms, within 2 w u (|h'_q| + max |h'_x|)^2 more (u = 2^-24;
+ * twice the textbook bound, as for the full width, for the tensor cores' unspecified order): the
+ * terms float16_bound_limit adds.
+ *
+ * Rows whose full-width limit is infinite take no part in stage 1 and are searched one-stage. A
+ * launch of fewer than min_pairs() pairs, one the few-rows kernel takes, one with a nonzero slack
+ * or with corpus rows outside the chunk set_corpus() names runs one-stage. Stage 1 appends to a
+ * scratch buffer of kScratch pairs, a launch at most kPiecePairs pairs at a time; a piece with
+ * more survivors is searched again one-stage (gated on the device). Once the survivors are more
+ * than 1/kOffRatio of the finite-limit pairs screened over at least two launches the filter
+ * switches itself off: past that, stage 2 costs more than stage 1 saves. Each filter decides for
+ * itself; a join makes one per probe block.
+ */
+class f16_prefix_filter {
+ public:
+  static constexpr int64_t kMinPairs   = int64_t{4} << 20;
+  static constexpr int64_t kPiecePairs = int64_t{1} << 29;
+  static constexpr int64_t kScratch    = int64_t{1} << 22;
+  static constexpr int64_t kOffRatio   = 128;
+
+  /// @p width components first, a multiple of 16.
+  f16_prefix_filter(int64_t width,
+                    rmm::cuda_stream_view stream,
+                    rmm::device_async_resource_ref mr,
+                    int64_t min_pairs     = kMinPairs,
+                    int64_t scratch_pairs = kScratch);
+  ~f16_prefix_filter();
+  f16_prefix_filter(f16_prefix_filter const&)            = delete;
+  f16_prefix_filter& operator=(f16_prefix_filter const&) = delete;
+
+  /// The probe side, indexed as the probe rows are: the projections' half copies (width() wide),
+  /// their FP32 norms, and each row's stage-1 limit.
+  void set_probe(std::uint16_t const* rows, float const* sq, float const* limit);
+  /// The corpus chunk the next launches read: its @p n half rows from @p half_rows, @p dim wide,
+  /// and their projections' half copies and norms.
+  void set_corpus(std::uint16_t const* half_rows,
+                  int64_t n,
+                  int64_t dim,
+                  std::uint16_t const* prefix_rows,
+                  float const* prefix_sq);
+  void clear_corpus();
+
+  [[nodiscard]] int64_t width() const { return _width; }
+  [[nodiscard]] int64_t min_pairs() const { return _min_pairs; }
+  /// Whether a launch of @p pairs pairs over rows @p dim wide runs in two stages (and counts the
+  /// launches that do not).
+  [[nodiscard]] bool wants(int64_t pairs, int64_t dim);
+  /// The row of the corpus chunk at which @p n half rows from @p x start, when they lie in it.
+  [[nodiscard]] bool locate(void const* x, int64_t n, int64_t& first) const;
+
+  struct totals {
+    /// Device side: stage-1 survivors, finite-limit pairs screened, two-stage launch pieces,
+    /// pieces redone in one stage, pairs stage 2 kept, and (row, slice) pairs routed one-stage for
+    /// an infinite limit.
+    int64_t survivors{0}, pairs{0}, launches{0}, redone{0}, kept{0}, infinite_rows{0};
+    /// Host side: launches left one-stage under min_pairs(), after the switch-off, and for want
+    /// of a probe, a chunk or rows inside it.
+    int64_t below_threshold{0}, after_off{0}, elsewhere{0};
+    bool off{false};
+  };
+  /// The launches so far (waits for them).
+  [[nodiscard]] totals counts();
+
+  /// Internal to bound_filter_f16 / bound_filter_group.
+  bound_candidates& scratch();
+  unsigned long long* stats();
+  unsigned long long* launch_infinite() { return stats() + 6; }
+  void launched(rmm::cuda_stream_view stream);
+  [[nodiscard]] std::uint16_t const* probe_prefix_rows() const { return _probe_rows; }
+  [[nodiscard]] float const* probe_prefix_sq() const { return _probe_sq; }
+  [[nodiscard]] float const* probe_prefix_limit() const { return _probe_limit; }
+  [[nodiscard]] std::uint16_t const* corpus_prefix_rows() const { return _prefix_rows; }
+  [[nodiscard]] float const* corpus_prefix_sq() const { return _prefix_sq; }
+
+ private:
+  int64_t _width;
+  int64_t _min_pairs;
+  int64_t _scratch_pairs;
+  rmm::cuda_stream_view _stream;
+  rmm::device_async_resource_ref _mr;
+  std::uint16_t const* _probe_rows{nullptr};
+  float const* _probe_sq{nullptr};
+  float const* _probe_limit{nullptr};
+  std::uint16_t const* _half_base{nullptr};
+  int64_t _corpus_n{0};
+  int64_t _dim{0};
+  std::uint16_t const* _prefix_rows{nullptr};
+  float const* _prefix_sq{nullptr};
+  bool _off{false};
+  int64_t _below_threshold{0}, _after_off{0}, _elsewhere{0};
+  std::unique_ptr<bound_candidates> _scratch;
+  std::unique_ptr<rmm::device_uvector<unsigned long long>> _stats;
+  unsigned long long* _host_stats{nullptr};
+  void* _event{nullptr};
+  bool _copy_pending{false};
+};
+
+/**
  * @brief bound_filter_int8 (or, with @p f16, bound_filter_f16 with no slack) over many slices in
  * a handful of launches -- one per kernel shape -- instead of one per slice: a batch of few probe
  * rows spread over many clusters makes thousands of slices, each too small to amortize a launch.
@@ -100,7 +212,8 @@ void bound_filter_group(std::vector<bound_slice> const& slices,
                         float const* bound,
                         bound_candidates& out,
                         rmm::cuda_stream_view stream,
-                        rmm::device_async_resource_ref mr);
+                        rmm::device_async_resource_ref mr,
+                        f16_prefix_filter* prefix = nullptr);
 
 /// True when bound_filter_f16 can search vectors of this width.
 bool bound_filter_f16_supports(int64_t dim);
@@ -137,7 +250,9 @@ struct float16_slack {
  * A pair passes when its distance, computed from the half rows, is <= bound[row] plus
  * slack.a |q| x_max + slack.b (|q| + x_max)^2 + slack.c (|q| + x_max). Callers pass a bound that
  * already covers the rounding (float16_bound_limit) and a zero slack; what passes are the
- * candidates exact_distances re-scores. Ids are id_base + j (layout rows).
+ * candidates exact_distances re-scores. Ids are id_base + j (layout rows). With @p prefix, a
+ * large enough launch runs in two stages (f16_prefix_filter) and appends the same pairs up to the
+ * summation order of pairs at the limit.
  */
 void bound_filter_f16(std::uint16_t const* x,
                       float const* x_sq,
@@ -151,7 +266,8 @@ void bound_filter_f16(std::uint16_t const* x,
                       float const* bound,
                       float16_slack const& slack,
                       bound_candidates& out,
-                      rmm::cuda_stream_view stream);
+                      rmm::cuda_stream_view stream,
+                      f16_prefix_filter* prefix = nullptr);
 
 /**
  * @brief distances[i] = |probe[r] - x[ids[i]]|^2 in FP32, r = rows[i] (or i / k when @p rows is

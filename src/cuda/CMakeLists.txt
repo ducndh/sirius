@@ -28,6 +28,7 @@ target_sources(
           vss/brute_force_search.cu
           vss/brute_force_threshold.cu
           vss/cluster_fold.cu
+          vss/pca_rotation.cu
           vss/device_rates.cu
           vss/gemm_topk.cu
           vss/knn_merge.cu

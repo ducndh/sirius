@@ -17,6 +17,7 @@
 #pragma once
 
 #include "op/sirius_physical_operator.hpp"
+#include "vss/pca_rotation.hpp"
 #include "vss/table_rows.hpp"
 #include "vss/vector_join_materialized_side.hpp"
 
@@ -113,16 +114,23 @@ class sirius_physical_vector_cluster_label : public sirius_physical_operator {
     _rowid_column = rowid_column;
   }
   [[nodiscard]] std::shared_ptr<vss::table_rows> const& table_rows() const { return _table_rows; }
+  /// With store_half_with_exact() or store_half_beside(): the first batch with rows fits
+  /// @p rotation (vss::pca_rotation) from its FP32 rows, for the join's prefix filter. What the
+  /// batches carry does not change.
+  void fit_rotation(std::shared_ptr<vss::pca_rotation> rotation) { _rotation = std::move(rotation); }
 
   /// The labeler holds a half-precision copy of a batch's vectors and the candidates of its rows;
   /// a sorted batch is a second copy of it while the input is still held. A batch that keeps its
   /// FP32 rows beside their half copy is half as large again, and so is its sorted copy.
   [[nodiscard]] std::size_t no_history_peak_memory_estimate(const input_stats& stats) const override
   {
+    // A rotation's fit: the covariance, its eigensolver's workspace and a piece of centred rows.
+    auto const d       = static_cast<std::size_t>(_dim);
+    auto const fitting = _rotation && !_rotation->fitted() ? std::size_t{8192} * d * 8 + 4 * d * d * 8 : 0;
     if (_keep_exact && !_exact_side) {
-      return memory::saturating_mul(stats.bytes, _sort_by_label ? 3 : 2);
+      return memory::saturating_mul(stats.bytes, _sort_by_label ? 3 : 2) + fitting;
     }
-    return _sort_by_label ? memory::saturating_mul(stats.bytes, 2) : stats.bytes;
+    return (_sort_by_label ? memory::saturating_mul(stats.bytes, 2) : stats.bytes) + fitting;
   }
 
   std::unique_ptr<operator_data> execute(const operator_data& input_data,
@@ -138,6 +146,7 @@ class sirius_physical_vector_cluster_label : public sirius_physical_operator {
   bool _store_half{false};
   bool _keep_exact{false};
   std::shared_ptr<vss::exact_rows_side> _exact_side;
+  std::shared_ptr<vss::pca_rotation> _rotation;
   duckdb::SiriusContext* _exact_side_context{nullptr};
   const sirius_physical_operator* _exact_side_reader{nullptr};
   std::shared_ptr<vss::table_rows> _table_rows;

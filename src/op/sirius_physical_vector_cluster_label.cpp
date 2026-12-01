@@ -20,6 +20,7 @@
 #include "pipeline/sirius_pipeline.hpp"
 #include "sirius/exception.hpp"
 #include "sirius_context.hpp"
+#include "log/logging.hpp"
 #include "telemetry/nvtx.hpp"
 #include "vss/cluster_lists.hpp"
 #include "vss/vector_clustering.hpp"
@@ -48,6 +49,7 @@
 
 #include <cstdint>
 #include <cstring>
+#include <exception>
 #include <memory>
 #include <optional>
 #include <vector>
@@ -132,6 +134,34 @@ std::unique_ptr<operator_data> sirius_physical_vector_cluster_label::execute(
       rmm::device_uvector<float> norms(rows, task_stream, mr);
       rmm::device_uvector<unsigned int> worst(1, task_stream, mr);
       CUDF_CUDA_TRY(cudaMemsetAsync(worst.data(), 0, sizeof(unsigned int), task_stream.get()));
+      if (_rotation && _keep_exact) {
+        // The basis only lets the join screen on fewer components; without it the join filters
+        // in one stage, so a fit that fails does not fail the query.
+        bool fitted_here = false;
+        try {
+          fitted_here = _rotation->fit_once(
+            values.data<float>(), static_cast<std::int64_t>(rows), res, task_stream, mr);
+        } catch (std::exception const& e) {
+          SIRIUS_LOG_WARN(
+            "[sirius_physical_vector_cluster_label] the prefix-filter basis could not be fitted "
+            "({}); the join filters in one stage",
+            e.what());
+        }
+        if (fitted_here) {
+          SIRIUS_LOG_INFO(
+            "[sirius_physical_vector_cluster_label] prefix-filter basis: {} from {} rows in "
+            "{:.3f} s, {:.4f} of the variance in the first {} of {} components, defect {:.3g}, "
+            "error allowance {:.3g} |x - mu|",
+            _rotation->principal() ? "principal" : "random (the eigensolver failed)",
+            _rotation->fit_rows(),
+            _rotation->fit_seconds(),
+            _rotation->prefix_variance(),
+            _rotation->prefix(),
+            _dim,
+            _rotation->defect(),
+            _rotation->allowance());
+        }
+      }
       auto* const bits = reinterpret_cast<std::uint16_t*>(half.data());
       vss::narrow_to_float16(
         values.data<float>(), static_cast<std::int64_t>(n), bits, task_stream);
