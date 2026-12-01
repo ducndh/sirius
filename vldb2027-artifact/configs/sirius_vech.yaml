@@ -1,0 +1,31 @@
+# Sirius configuration of the Vec-H runs (Section 6.5). The same as sirius.yaml
+# except for a larger host memory pool (140 GB).
+# Point SIRIUS_CONFIG_FILE at this file; run_vech.sh does so by default.
+sirius:
+  telemetry:
+    enable_quent: false
+  topology:
+    num_gpus: 1
+  memory:
+    gpu:
+      usage_limit_fraction: 0.94
+      reservation_limit_fraction: 1.0
+    host:
+      capacity_bytes: 140000000000
+      initial_number_pools: 10
+      pool_size: 512
+      block_size: 1048576
+  executor:
+    pipeline:
+      num_threads: 8
+    task_creator:
+      num_threads: 4
+    downgrade:
+      num_threads: 1
+      monitor_period: 10ms
+  operator_params:
+    scan_task_batch_size: 100000000
+    max_sort_partition_bytes: 0
+    hash_partition_bytes: 100000000
+    concat_batch_bytes: 100000000
+    max_build_hash_table_bytes: 90000000

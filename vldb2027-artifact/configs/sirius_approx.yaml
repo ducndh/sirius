@@ -1,0 +1,31 @@
+# Sirius configuration of the approximate-join runs (Section 6.3): configs/sirius.yaml
+# with Sirius's host memory capacity at 140 GB, as in the runs (the corpus and the probe
+# tables are pinned in host memory). approx_sirius.py --config points at it.
+sirius:
+  telemetry:
+    enable_quent: false
+  topology:
+    num_gpus: 1
+  memory:
+    gpu:
+      usage_limit_fraction: 0.94
+      reservation_limit_fraction: 1.0
+    host:
+      capacity_bytes: 140000000000
+      initial_number_pools: 10
+      pool_size: 512
+      block_size: 1048576
+  executor:
+    pipeline:
+      num_threads: 8
+    task_creator:
+      num_threads: 4
+    downgrade:
+      num_threads: 1
+      monitor_period: 10ms
+  operator_params:
+    scan_task_batch_size: 100000000
+    max_sort_partition_bytes: 0
+    hash_partition_bytes: 100000000
+    concat_batch_bytes: 100000000
+    max_build_hash_table_bytes: 90000000

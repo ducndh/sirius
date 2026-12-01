@@ -1,0 +1,705 @@
+diff --git a/src/cuda/vss/bound_gemm.cu b/src/cuda/vss/bound_gemm.cu
+index 76738b1..b79e47e 100644
+--- a/src/cuda/vss/bound_gemm.cu
++++ b/src/cuda/vss/bound_gemm.cu
+@@ -18,8 +18,10 @@
+ #include "vss/bound_gemm_cutlass.hpp"
+ 
+ #include <cudf/utilities/error.hpp>
++#include <cudf/utilities/memory_resource.hpp>
+ 
+ #include <rmm/device_buffer.hpp>
++#include <rmm/device_uvector.hpp>
+ 
+ #include <cub/device/device_radix_sort.cuh>
+ #include <cub/device/device_scan.cuh>
+@@ -60,7 +62,8 @@ constexpr int kWarps = 8;
+ // 1.08-1.24x from 768.
+ constexpr int64_t kCutlassMinDim = 192;
+ 
+-std::atomic<int64_t> n_cutlass_single{0}, n_cutlass_group{0}, n_fused_single{0};
++std::atomic<int64_t> n_cutlass_single{0}, n_cutlass_group{0}, n_fused_single{0}, n_small_slices{0};
++std::atomic<int64_t> n_int8_single{0}, n_int8_group{0}, n_int8_unfused{0};
+ 
+ template <class T>
+ struct mma_traits;
+@@ -176,7 +179,11 @@ struct score_frag {
+ // so it always runs; below, kRegisterEpilogue says whether WMMA uses it there
+ // (accumulator_layout_is_m16n8 checks on the device), and otherwise each fragment goes through
+ // shared memory, whatever its layout.
+-template <class T, bool kRegisterEpilogue, bool kGrouped = false>
++//
++// kStore (INT8, single slice): write every pair's code distance, rounded up to float as the fused
++// epilogue writes a survivor's, to store + i * store_ld + j (i, j the pair's probe and corpus
++// positions in the slice) instead of screening it; the mainloop is the fused kernel's.
++template <class T, bool kRegisterEpilogue, bool kGrouped = false, bool kStore = false>
+ __global__ void __launch_bounds__(kWarps * 32, 2)
+   bound_filter_kernel(T const* __restrict__ x,
+                       typename mma_traits<T>::norm const* __restrict__ x_sq,
+@@ -196,7 +203,9 @@ __global__ void __launch_bounds__(kWarps * 32, 2)
+                       unsigned long long* count,
+                       unsigned long long capacity,
+                       group_view group,
+-                      int band)
++                      int band,
++                      float* store,
++                      int64_t store_ld)
+ {
+ #if __CUDA_ARCH__ >= 720
+   using namespace nvcuda;
+@@ -447,7 +456,35 @@ __global__ void __launch_bounds__(kWarps * 32, 2)
+     }
+ #endif
+ 
+-    if constexpr (kRegisterScores) {
++    if constexpr (kStore && kRegisterScores) {
++      int const g = lane / 4, q = lane % 4;
++#pragma unroll
++      for (int i = 0; i < 4; ++i) {
++#pragma unroll
++        for (int h = 0; h < 2; ++h) {
++          int const r = wm * 64 + i * 16 + g + 8 * h;
++          if (tile_rows[r] < 0) { continue; }
++          int32_t const qs = __float_as_int(tile_qsq[r]);
++          float* const out = store + (q0 + r) * store_ld;
++#pragma unroll
++          for (int j = 0; j < 2; ++j) {
++#pragma unroll
++            for (int u = 0; u < 2; ++u) {
++              int const t = 4 * u + 2 * h, col = wn * 32 + j * 16 + 8 * u + 2 * q;
++              int64_t const xj = x0 + col;
++              if (xj + 1 < n) {
++                *reinterpret_cast<float2*>(out + xj) =
++                  make_float2(__int2float_ru(qs + tile_xsq[tile & 1][col] - 2 * acc[i][j].x[t]),
++                              __int2float_ru(qs + tile_xsq[tile & 1][col + 1] -
++                                             2 * acc[i][j].x[t + 1]));
++              } else if (xj < n) {
++                out[xj] = __int2float_ru(qs + tile_xsq[tile & 1][col] - 2 * acc[i][j].x[t]);
++              }
++            }
++          }
++        }
++      }
++    } else if constexpr (kRegisterScores) {
+       // Each lane scores its own elements of each fragment: its 8 columns' |x|^2 are loaded once,
+       // and 16 rows of the warp's tile with no survivor cost one vote. A column past the slice gets
+       // a norm no pair passes with: NaN for half; for int8 the lane holds -|x|^2, and -2^30 there.
+@@ -561,6 +598,13 @@ __global__ void __launch_bounds__(kWarps * 32, 2)
+             int const e = t * 32 + lane, r = rb + e / 16;
+             int64_t const xj  = xb + e % 16;
+             int64_t const row = tile_rows[r];
++            if constexpr (kStore) {
++              if (row >= 0 && xj < n) {
++                store[(q0 + r) * store_ld + xj] =
++                  __int2float_ru(__float_as_int(tile_qsq[r]) + x_sq[xj] - 2 * scores[warp][e]);
++              }
++              continue;
++            }
+             bool keep         = false;
+             float dist        = 0.f;
+             if (row >= 0 && xj < n) {
+@@ -880,6 +924,7 @@ bool launch_small(T const* x,
+                   rmm::cuda_stream_view stream)
+ {
+   if (m > small_m_limit() || dim > kSmallMaxDim) { return false; }
++  ++n_small_slices;
+   auto const grid =
+     static_cast<unsigned>(std::clamp<int64_t>((n + kSmallThreads - 1) / kSmallThreads, 1, 65535));
+   auto go = [&](auto kernel) {
+@@ -1236,6 +1281,98 @@ bool bound_filter_int8_supports(int64_t dim, bool rescored)
+   return dim <= (rescored ? int64_t{15'360} : int64_t{256});
+ }
+ 
++namespace {
++
++// bound_filter_int8's tiles with the screen taken out (SIRIUS_VSS_UNFUSED_SCREEN=1): the same
++// mainloop writes every code distance, rounded up to float, to a scratch block of at most
++// SIRIUS_VSS_UNFUSED_SCRATCH_MB (default 512), and the FP16 variant's screen compares them with
++// the limits. For an integer c and a float limit, c <= limit iff ru(c) <= limit, which is the
++// fused integer test (codes keep c under its 10^9 clamp), so the same pairs pass with the same
++// distances.
++void bound_filter_int8_unfused(int8_t const* x,
++                               int32_t const* x_sq,
++                               int64_t n,
++                               int64_t id_base,
++                               int64_t const* id_map,
++                               int8_t const* probe,
++                               int32_t const* probe_sq,
++                               int64_t const* rows,
++                               int64_t m,
++                               int64_t dim,
++                               float const* bound,
++                               bound_candidates& out,
++                               rmm::cuda_stream_view stream)
++{
++  ++n_int8_unfused;
++  static int64_t const budget = [] {
++    auto const* v    = std::getenv("SIRIUS_VSS_UNFUSED_SCRATCH_MB");
++    int64_t const mb = v == nullptr ? 512 : std::max<int64_t>(16, std::atoll(v));
++    return mb * (int64_t{1} << 20) / static_cast<int64_t>(sizeof(float));
++  }();
++  constexpr int64_t kChunk = int64_t{1} << 18;
++  int64_t const m_sub      = std::min<int64_t>(m, 8192);
++  int64_t n_sub    = std::max<int64_t>(kTileN, budget / m_sub / kTileN * kTileN);
++  n_sub            = std::min({n_sub, n, kChunk});
++  int64_t const ld = (n_sub + 3) / 4 * 4;
++  rmm::device_uvector<float> scratch(
++    static_cast<std::size_t>(m_sub * ld), stream, cudf::get_current_device_resource_ref());
++  auto const kernel = accumulator_layout_is_m16n8<typename mma_traits<int8_t>::accumulator>()
++                        ? bound_filter_kernel<int8_t, true, false, true>
++                        : bound_filter_kernel<int8_t, false, false, true>;
++  for (int64_t r0 = 0; r0 < m; r0 += m_sub) {
++    int64_t const mm = std::min(m_sub, m - r0);
++    for (int64_t c0 = 0; c0 < n; c0 += n_sub) {
++      int64_t const nn = std::min(n_sub, n - c0);
++      auto const* map  = id_map != nullptr ? id_map + c0 : nullptr;
++      auto const plan  = plan_tiles((mm + kTileM - 1) / kTileM, (nn + kTileN - 1) / kTileN, dim);
++      kernel<<<plan.grid, kWarps * 32, 0, stream.get()>>>(
++        x + c0 * dim,
++        x_sq + c0,
++        nn,
++        id_base + c0,
++        map,
++        probe,
++        probe_sq,
++        rows + r0,
++        mm,
++        static_cast<int>(dim),
++        bound,
++        slack_terms{},
++        out.rows.data(),
++        out.ids.data(),
++        out.distances.data(),
++        out.count.data(),
++        static_cast<unsigned long long>(out.capacity()),
++        group_view{},
++        plan.band,
++        scratch.data(),
++        ld);
++      CUDF_CUDA_TRY(cudaGetLastError());
++      screen_scores(scratch.data(),
++                    ld,
++                    mm,
++                    nn,
++                    rows + r0,
++                    id_base + c0,
++                    map,
++                    cutlass_filter_args{probe,
++                                        nullptr,
++                                        bound,
++                                        float16_slack{},
++                                        static_cast<int>(dim),
++                                        out.rows.data(),
++                                        out.ids.data(),
++                                        out.distances.data(),
++                                        out.count.data(),
++                                        static_cast<unsigned long long>(out.capacity())},
++                    stream);
++      CUDF_CUDA_TRY(cudaGetLastError());
++    }
++  }
++}
++
++}  // namespace
++
+ void bound_filter_int8(int8_t const* x,
+                        int32_t const* x_sq,
+                        int64_t n,
+@@ -1270,6 +1407,12 @@ void bound_filter_int8(int8_t const* x,
+     return;
+   }
+   CUDF_EXPECTS((n + kTileN - 1) / kTileN <= 65535, "bound_filter_int8: too many corpus rows");
++  if (bound_filter_f16_unfused()) {
++    bound_filter_int8_unfused(
++      x, x_sq, n, id_base, id_map, probe, probe_sq, rows, m, dim, bound, out, stream);
++    return;
++  }
++  ++n_int8_single;
+   auto const plan   = plan_tiles((m + kTileM - 1) / kTileM, (n + kTileN - 1) / kTileN, dim);
+   auto const kernel = accumulator_layout_is_m16n8<typename mma_traits<int8_t>::accumulator>()
+                         ? bound_filter_kernel<int8_t, true>
+@@ -1293,7 +1436,9 @@ void bound_filter_int8(int8_t const* x,
+     out.count.data(),
+     static_cast<unsigned long long>(out.capacity()),
+     group_view{},
+-    plan.band);
++    plan.band,
++    nullptr,
++    0);
+   CUDF_CUDA_TRY(cudaGetLastError());
+ }
+ 
+@@ -1381,11 +1526,27 @@ void bound_filter_group(std::vector<bound_slice> const& slices,
+           g);
+       });
+     };
++    for (std::size_t c = 0; c < 5; ++c) { n_small_slices += static_cast<int64_t>(classes[c].size()); }
+     small(0, bound_filter_small_kernel<T, 1, true>);
+     small(1, bound_filter_small_kernel<T, 2, true>);
+     small(2, bound_filter_small_kernel<T, 4, true>);
+     small(3, bound_filter_small_kernel<T, 8, true>);
+     small(4, bound_filter_small_kernel<T, 16, true>);
++    if (cutlass && bound_filter_f16_unfused()) {
++      // The unfused variant has no grouped form: each slice on its own.
++      auto const args = cutlass_filter_args{probe,
++                                            static_cast<float const*>(probe_sq),
++                                            bound,
++                                            float16_slack{},
++                                            static_cast<int>(dim),
++                                            out.rows.data(),
++                                            out.ids.data(),
++                                            out.distances.data(),
++                                            out.count.data(),
++                                            static_cast<unsigned long long>(out.capacity())};
++      for (auto const& sl : classes[5]) { bound_filter_f16_cutlass_unfused(sl, args, stream); }
++      return;
++    }
+     if (cutlass) {
+       launch(classes[5], true, [&](unsigned blocks, group_view g) {
+         bound_filter_f16_cutlass_group(
+@@ -1408,6 +1569,28 @@ void bound_filter_group(std::vector<bound_slice> const& slices,
+       });
+       return;
+     }
++    if constexpr (sizeof(T) == 1) {
++      if (bound_filter_f16_unfused()) {
++        // The unfused variant has no grouped form: each slice on its own.
++        for (auto const& sl : classes[5]) {
++          bound_filter_int8_unfused(static_cast<int8_t const*>(sl.x),
++                                    static_cast<int32_t const*>(sl.x_sq),
++                                    sl.n,
++                                    sl.id_base,
++                                    sl.id_map,
++                                    p,
++                                    psq,
++                                    sl.rows,
++                                    sl.m,
++                                    dim,
++                                    bound,
++                                    out,
++                                    stream);
++        }
++        return;
++      }
++      if (!classes[5].empty()) { ++n_int8_group; }
++    }
+     auto const kernel = accumulator_layout_is_m16n8<typename mma_traits<T>::accumulator>()
+                           ? bound_filter_kernel<T, true, true>
+                           : bound_filter_kernel<T, false, true>;
+@@ -1431,7 +1614,9 @@ void bound_filter_group(std::vector<bound_slice> const& slices,
+         out.count.data(),
+         static_cast<unsigned long long>(out.capacity()),
+         g,
+-        1);
++        1,
++        nullptr,
++        0);
+     });
+   };
+   if (f16) {
+@@ -1453,7 +1638,13 @@ int64_t bound_filter_f16_group_slice_bytes()
+ 
+ f16_filter_launches f16_filter_launch_counts()
+ {
+-  return {n_cutlass_single.load(), n_cutlass_group.load(), n_fused_single.load()};
++  return {n_cutlass_single.load(),
++          n_cutlass_group.load(),
++          n_fused_single.load(),
++          n_small_slices.load(),
++          n_int8_single.load(),
++          n_int8_group.load(),
++          n_int8_unfused.load()};
+ }
+ 
+ bool bound_filter_f16_uses_cutlass(int64_t dim)
+@@ -1507,18 +1698,22 @@ void bound_filter_f16(std::uint16_t const* x,
+   }
+   if (bound_filter_f16_uses_cutlass(dim)) {
+     ++n_cutlass_single;
+-    bound_filter_f16_cutlass(bound_slice{x, x_sq, n, id_base, nullptr, rows, m},
+-                             cutlass_filter_args{probe,
+-                                                 probe_sq,
+-                                                 bound,
+-                                                 slack,
+-                                                 static_cast<int>(dim),
+-                                                 out.rows.data(),
+-                                                 out.ids.data(),
+-                                                 out.distances.data(),
+-                                                 out.count.data(),
+-                                                 static_cast<unsigned long long>(out.capacity())},
+-                             stream);
++    auto const slice = bound_slice{x, x_sq, n, id_base, nullptr, rows, m};
++    auto const args  = cutlass_filter_args{probe,
++                                          probe_sq,
++                                          bound,
++                                          slack,
++                                          static_cast<int>(dim),
++                                          out.rows.data(),
++                                          out.ids.data(),
++                                          out.distances.data(),
++                                          out.count.data(),
++                                          static_cast<unsigned long long>(out.capacity())};
++    if (bound_filter_f16_unfused()) {
++      bound_filter_f16_cutlass_unfused(slice, args, stream);
++    } else {
++      bound_filter_f16_cutlass(slice, args, stream);
++    }
+     return;
+   }
+   ++n_fused_single;
+@@ -1548,7 +1743,9 @@ void bound_filter_f16(std::uint16_t const* x,
+     out.count.data(),
+     static_cast<unsigned long long>(out.capacity()),
+     group_view{},
+-    plan.band);
++    plan.band,
++    nullptr,
++    0);
+   CUDF_CUDA_TRY(cudaGetLastError());
+ }
+ 
+diff --git a/src/cuda/vss/bound_gemm_cutlass.cu b/src/cuda/vss/bound_gemm_cutlass.cu
+index 06fb12c..8974295 100644
+--- a/src/cuda/vss/bound_gemm_cutlass.cu
++++ b/src/cuda/vss/bound_gemm_cutlass.cu
+@@ -20,11 +20,16 @@
+ #include "vss/bound_gemm_cutlass.hpp"
+ 
+ #include <cudf/utilities/error.hpp>
++#include <cudf/utilities/memory_resource.hpp>
++
++#include <rmm/device_uvector.hpp>
+ 
+ #include <cuda_runtime_api.h>
+ 
+ #include <algorithm>
+ #include <cstdint>
++#include <cstdlib>
++#include <string_view>
+ 
+ namespace sirius::vss {
+ namespace {
+@@ -32,7 +37,9 @@ namespace {
+ // CUTLASS's multistage mainloop with the filter applied to its accumulators in registers: no
+ // distance reaches memory. Shared memory also holds the tile's per-row values, staged before the
+ // mainloop so that their loads hide under it.
+-template <class TB, class WS, int Stages>
++// kStore: write every score of the tile to Params::scores instead of screening it (the unfused
++// variant); the mainloop and the score expression are the fused kernel's.
++template <class TB, class WS, int Stages, bool kStore = false>
+ struct tile_filter {
+   using Swizzle = cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<8>;
+   using EpOp    = cutlass::epilogue::thread::LinearCombination<float, 4, float, float>;
+@@ -90,6 +97,8 @@ struct tile_filter {
+     int64_t const* prefix;
+     int n_slices;  // 0: a single-slice launch
+     int walk;
++    float* scores;  // kStore only: row i of the slice at scores + i * ld
++    int64_t ld;
+   };
+ 
+ #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+@@ -197,6 +206,31 @@ struct tile_filter {
+         xs[n][0] = smem.xsq[wc + n * 8 + 2 * q];
+         xs[n][1] = smem.xsq[wc + n * 8 + 2 * q + 1];
+       }
++      if constexpr (kStore) {
++        CUTLASS_PRAGMA_UNROLL
++        for (int m = 0; m < kMI; ++m) {
++          CUTLASS_PRAGMA_UNROLL
++          for (int h = 0; h < 2; ++h) {
++            int const r = wr + m * 16 + g + 8 * h;
++            int const i = m0 + r;
++            if (i >= sl.m) { continue; }
++            float const qs = smem.qsq[r];
++            float* const out = p.scores + static_cast<int64_t>(i) * p.ld;
++            CUTLASS_PRAGMA_UNROLL
++            for (int n = 0; n < kNI; ++n) {
++              int const j    = n0 + wc + n * 8 + 2 * q;
++              float const s0 = qs + xs[n][0] - 2.f * acc[(m + n * kMI) * 4 + 2 * h];
++              float const s1 = qs + xs[n][1] - 2.f * acc[(m + n * kMI) * 4 + 2 * h + 1];
++              if (j + 1 < sl.n) {
++                *reinterpret_cast<float2*>(out + j) = make_float2(s0, s1);
++              } else if (j < sl.n) {
++                out[j] = s0;
++              }
++            }
++          }
++        }
++        continue;
++      }
+       CUTLASS_PRAGMA_UNROLL
+       for (int m = 0; m < kMI; ++m) {
+         int const r0        = wr + m * 16 + g;
+@@ -258,6 +292,74 @@ using filter_128x256 = tile_filter<cutlass::gemm::GemmShape<kCutlassTileM, kCutl
+                                    cutlass::gemm::GemmShape<64, 64, 32>,
+                                    3>;
+ static_assert(filter_128x256::kThreads == kCutlassThreads);
++using store_128x256 = tile_filter<cutlass::gemm::GemmShape<kCutlassTileM, kCutlassTileN, 32>,
++                                  cutlass::gemm::GemmShape<64, 64, 32>,
++                                  3,
++                                  true>;
++
++// The fused epilogue's comparison and append, over scores already in memory: row i of the block
++// is blockIdx.y, each lane takes four consecutive scores, one atomic per warp.
++__global__ void __launch_bounds__(256) screen_scores_kernel(float const* __restrict__ scores,
++                                                            int64_t ld,
++                                                            int64_t n,
++                                                            int64_t const* __restrict__ rows,
++                                                            float const* __restrict__ probe_sq,
++                                                            float const* __restrict__ bound,
++                                                            float16_slack slack,
++                                                            bool has_slack,
++                                                            int64_t id_base,
++                                                            int64_t const* __restrict__ id_map,
++                                                            int32_t* out_rows,
++                                                            int64_t* out_ids,
++                                                            float* out_d,
++                                                            unsigned long long* count,
++                                                            unsigned long long capacity)
++{
++  int64_t const i = blockIdx.y;
++  auto const row  = rows[i];
++  float limit     = __ldg(bound + row);
++  if (has_slack) {
++    auto const qn = sqrtf(__ldg(probe_sq + row));
++    auto const x  = slack.x_max;
++    limit += slack.a * qn * x + slack.b * (qn + x) * (qn + x) + slack.c * (qn + x);
++  }
++  float const* const s = scores + i * ld;
++  int const lane       = threadIdx.x & 31;
++  int64_t const stride = static_cast<int64_t>(gridDim.x) * blockDim.x * 4;
++  for (int64_t jb = (static_cast<int64_t>(blockIdx.x) * blockDim.x + (threadIdx.x & ~31)) * 4;
++       jb < n;
++       jb += stride) {
++    int64_t const j = jb + lane * 4;
++    float v[4];
++    if (j + 3 < n) {
++      auto const t = *reinterpret_cast<float4 const*>(s + j);
++      v[0] = t.x, v[1] = t.y, v[2] = t.z, v[3] = t.w;
++    } else {
++      for (int c = 0; c < 4; ++c) { v[c] = j + c < n ? s[j + c] : __int_as_float(0x7fc00000); }
++    }
++    unsigned keep = 0;
++    for (int c = 0; c < 4; ++c) { keep |= v[c] <= limit ? (1u << c) : 0u; }
++    if (!__any_sync(0xffffffffu, keep != 0)) { continue; }
++    int const own = __popc(keep);
++    int before    = own;
++    for (int o = 1; o < 32; o <<= 1) {
++      int const t = __shfl_up_sync(0xffffffffu, before, o);
++      if (lane >= o) { before += t; }
++    }
++    unsigned long long base = 0;
++    if (lane == 31) { base = atomicAdd(count, static_cast<unsigned long long>(before)); }
++    auto pos = __shfl_sync(0xffffffffu, base, 31) + static_cast<unsigned long long>(before - own);
++    for (int c = 0; c < 4; ++c) {
++      if (((keep >> c) & 1u) == 0) { continue; }
++      if (pos < capacity) {
++        out_rows[pos] = static_cast<int32_t>(row);
++        out_ids[pos]  = id_map != nullptr ? id_map[j + c] : id_base + j + c;
++        out_d[pos]    = v[c];
++      }
++      ++pos;
++    }
++  }
++}
+ 
+ template <class K>
+ int shared_bytes()
+@@ -312,6 +414,109 @@ void bound_filter_f16_cutlass(bound_slice const& s,
+   }
+ }
+ 
++bool bound_filter_f16_unfused()
++{
++  static bool const on = [] {
++    auto const* v = std::getenv("SIRIUS_VSS_UNFUSED_SCREEN");
++    return v != nullptr && std::string_view{v} == "1";
++  }();
++  return on;
++}
++
++void bound_filter_f16_cutlass_unfused(bound_slice const& s,
++                                      cutlass_filter_args const& a,
++                                      rmm::cuda_stream_view stream)
++{
++  if (s.n == 0 || s.m == 0) { return; }
++  using K         = store_128x256;
++  auto const smem = shared_bytes<K>();
++  static int64_t const budget = [] {
++    auto const* v  = std::getenv("SIRIUS_VSS_UNFUSED_SCRATCH_MB");
++    int64_t const mb = v == nullptr ? 512 : std::max<int64_t>(16, std::atoll(v));
++    return mb * (int64_t{1} << 20) / static_cast<int64_t>(sizeof(float));
++  }();
++  constexpr int64_t kChunk = int64_t{1} << 18;
++  int64_t const m_sub      = std::min<int64_t>(s.m, 8192);
++  int64_t n_sub = std::max<int64_t>(kCutlassTileN, budget / m_sub / kCutlassTileN * kCutlassTileN);
++  n_sub         = std::min({n_sub, s.n, kChunk});
++  int64_t const ld = (n_sub + 3) / 4 * 4;
++  rmm::device_uvector<float> scores(
++    static_cast<std::size_t>(m_sub * ld), stream, cudf::get_current_device_resource_ref());
++  bool const has_slack = a.slack.a != 0.f || a.slack.b != 0.f || a.slack.c != 0.f;
++  for (int64_t r0 = 0; r0 < s.m; r0 += m_sub) {
++    int64_t const mm = std::min(m_sub, s.m - r0);
++    for (int64_t c0 = 0; c0 < s.n; c0 += n_sub) {
++      int64_t const nn = std::min(n_sub, s.n - c0);
++      auto p           = base_params<K>(a);
++      p.single         = s;
++      p.single.x       = static_cast<std::uint16_t const*>(s.x) + c0 * a.dim;
++      p.single.x_sq    = static_cast<float const*>(s.x_sq) + c0;
++      p.single.n       = nn;
++      p.single.id_base = s.id_base + c0;
++      p.single.id_map  = s.id_map != nullptr ? s.id_map + c0 : nullptr;
++      p.single.rows    = s.rows + r0;
++      p.single.m       = mm;
++      p.scores         = scores.data();
++      p.ld             = ld;
++      typename K::Swizzle sw;
++      cutlass::gemm::GemmCoord const problem(static_cast<int>(mm), static_cast<int>(nn), a.dim);
++      p.grid_tiled       = sw.get_tiled_shape(problem, {kCutlassTileM, kCutlassTileN, 32}, 1);
++      p.swizzle_log_tile = sw.get_log_tile(p.grid_tiled);
++      tile_filter_kernel<K><<<sw.get_grid_shape(p.grid_tiled), K::kThreads, smem, stream.get()>>>(p);
++      CUDF_CUDA_TRY(cudaGetLastError());
++      auto const gx = static_cast<unsigned>(std::clamp<int64_t>((nn + 1023) / 1024, 1, 65535));
++      screen_scores_kernel<<<dim3(gx, static_cast<unsigned>(mm)), 256, 0, stream.get()>>>(
++        scores.data(),
++        ld,
++        nn,
++        s.rows + r0,
++        static_cast<float const*>(a.probe_sq),
++        a.bound,
++        a.slack,
++        has_slack,
++        s.id_base + c0,
++        s.id_map != nullptr ? s.id_map + c0 : nullptr,
++        a.out_rows,
++        a.out_ids,
++        a.out_d,
++        a.count,
++        a.capacity);
++      CUDF_CUDA_TRY(cudaGetLastError());
++    }
++  }
++}
++
++void screen_scores(float const* scores,
++                   int64_t ld,
++                   int64_t m,
++                   int64_t n,
++                   int64_t const* rows,
++                   int64_t id_base,
++                   int64_t const* id_map,
++                   cutlass_filter_args const& a,
++                   rmm::cuda_stream_view stream)
++{
++  if (m == 0 || n == 0) { return; }
++  bool const has_slack = a.slack.a != 0.f || a.slack.b != 0.f || a.slack.c != 0.f;
++  auto const gx        = static_cast<unsigned>(std::clamp<int64_t>((n + 1023) / 1024, 1, 65535));
++  screen_scores_kernel<<<dim3(gx, static_cast<unsigned>(m)), 256, 0, stream.get()>>>(scores,
++                                                                                     ld,
++                                                                                     n,
++                                                                                     rows,
++                                                                                     a.probe_sq,
++                                                                                     a.bound,
++                                                                                     a.slack,
++                                                                                     has_slack,
++                                                                                     id_base,
++                                                                                     id_map,
++                                                                                     a.out_rows,
++                                                                                     a.out_ids,
++                                                                                     a.out_d,
++                                                                                     a.count,
++                                                                                     a.capacity);
++  CUDF_CUDA_TRY(cudaGetLastError());
++}
++
+ void bound_filter_f16_cutlass_group(bound_slice const* slices,
+                                     int64_t const* prefix,
+                                     int n_slices,
+diff --git a/src/op/sirius_physical_vector_join_stream.cpp b/src/op/sirius_physical_vector_join_stream.cpp
+index 5f20453..7ba3764 100644
+--- a/src/op/sirius_physical_vector_join_stream.cpp
++++ b/src/op/sirius_physical_vector_join_stream.cpp
+@@ -5102,10 +5102,21 @@ std::unique_ptr<operator_data> sirius_physical_vector_join_stream::execute(
+           auto const l = vss::f16_filter_launch_counts();
+           std::fprintf(stderr,
+                        "[vecjoin-phase] FP16 filter launches so far in this process: CUTLASS %lld "
+-                       "single, %lld grouped; fused %lld single\n",
++                       "single, %lld grouped; fused %lld single; few-row %lld slices%s\n",
+                        static_cast<long long>(l.cutlass_single),
+                        static_cast<long long>(l.cutlass_group),
+-                       static_cast<long long>(l.fused_single));
++                       static_cast<long long>(l.fused_single),
++                       static_cast<long long>(l.small_slices),
++                       vss::bound_filter_f16_unfused() ? " (CUTLASS launches unfused)" : "");
++        } else {
++          auto const l = vss::f16_filter_launch_counts();
++          std::fprintf(stderr,
++                       "[vecjoin-phase] INT8 filter launches so far in this process: tile %lld "
++                       "single, %lld grouped, %lld unfused; few-row %lld slices\n",
++                       static_cast<long long>(l.int8_single),
++                       static_cast<long long>(l.int8_group),
++                       static_cast<long long>(l.int8_unfused),
++                       static_cast<long long>(l.small_slices));
+         }
+         if (best_only) {
+           std::fprintf(stderr,
+diff --git a/src/vss/bound_gemm.hpp b/src/vss/bound_gemm.hpp
+index 2ad5d72..438eb06 100644
+--- a/src/vss/bound_gemm.hpp
++++ b/src/vss/bound_gemm.hpp
+@@ -119,12 +119,19 @@ bool bound_filter_f16_uses_cutlass(int64_t dim);
+ /// tiles.
+ int64_t bound_filter_f16_group_slice_bytes();
+ 
+-/// FP16 filter launches so far in this process, by kernel. The join's phase debug prints them.
++/// FP16 and INT8 filter launches so far in this process, by kernel. The join's phase debug prints
++/// them.
+ struct f16_filter_launches {
+-  int64_t cutlass_single, cutlass_group, fused_single;
++  int64_t cutlass_single, cutlass_group, fused_single, small_slices;
++  int64_t int8_single, int8_group, int8_unfused;
+ };
+ f16_filter_launches f16_filter_launch_counts();
+ 
++/// Experimental (SIRIUS_VSS_UNFUSED_SCREEN=1): CUTLASS FP16 launches and INT8 tile launches write
++/// every score and screen them in a second kernel; see bound_filter_f16_cutlass_unfused and
++/// bound_filter_int8.
++bool bound_filter_f16_unfused();
++
+ /// The per-row slack a bounded FP16 search adds to its bound; see bound_filter_f16.
+ struct float16_slack {
+   float a{0}, b{0}, c{0}, x_max{0};
+diff --git a/src/vss/bound_gemm_cutlass.hpp b/src/vss/bound_gemm_cutlass.hpp
+index 5d92e8e..7c37494 100644
+--- a/src/vss/bound_gemm_cutlass.hpp
++++ b/src/vss/bound_gemm_cutlass.hpp
+@@ -49,6 +49,28 @@ void bound_filter_f16_cutlass(bound_slice const& slice,
+                               cutlass_filter_args const& args,
+                               rmm::cuda_stream_view stream);
+ 
++/// bound_filter_f16_cutlass with the screen taken out of the GEMM: the same CUTLASS mainloop, so
++/// the same scores bit for bit, written as FP32 to a scratch block of at most
++/// SIRIUS_VSS_UNFUSED_SCRATCH_MB (default 512), then compared with the limits by a separate kernel,
++/// which appends the same pairs.
++void bound_filter_f16_cutlass_unfused(bound_slice const& slice,
++                                      cutlass_filter_args const& args,
++                                      rmm::cuda_stream_view stream);
++
++/// The second kernel of bound_filter_f16_cutlass_unfused on its own: compares the @p n scores of
++/// row i < @p m of @p scores (row stride @p ld) with probe row rows[i]'s limit (args.bound, plus
++/// args.slack when it is not zero) and appends the pairs that pass, with ids id_base + j, or
++/// id_map[j] when @p id_map is given.
++void screen_scores(float const* scores,
++                   int64_t ld,
++                   int64_t m,
++                   int64_t n,
++                   int64_t const* rows,
++                   int64_t id_base,
++                   int64_t const* id_map,
++                   cutlass_filter_args const& args,
++                   rmm::cuda_stream_view stream);
++
+ /// Many slices in one launch of @p blocks blocks. Block b is the (b - prefix[s])-th of slice s with
+ /// prefix[s] <= b < prefix[s + 1]; a slice takes ceil(m / kCutlassTileM) x
+ /// ceil(ceil(n / kCutlassTileN) / walk) blocks, each walking @p walk of its corpus tiles for one

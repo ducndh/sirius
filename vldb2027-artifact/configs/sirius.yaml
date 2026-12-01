@@ -1,0 +1,38 @@
+# Sirius configuration of the exact-join runs (Section 6.2) on an RTX A5000 24 GB with
+# 240 GB host memory. The other files in this folder differ from it only where they say so.
+# Point SIRIUS_CONFIG_FILE at the file before starting duckdb.
+#
+# usage_limit_fraction is a fraction of total device memory. Much above ~0.94 the
+# pool can fail to allocate at extension load, and the failure only shows later as
+# an illegal-address error inside the first GPU call.
+#
+# host.capacity_bytes must leave room for the DuckDB database files and the page
+# cache under the machine's memory limit; MS MARCO-10M pins about 41 GB of host memory.
+sirius:
+  telemetry:
+    enable_quent: false
+  topology:
+    num_gpus: 1
+  memory:
+    gpu:
+      usage_limit_fraction: 0.94
+      reservation_limit_fraction: 1.0
+    host:
+      capacity_bytes: 110000000000
+      initial_number_pools: 10
+      pool_size: 512
+      block_size: 1048576
+  executor:
+    pipeline:
+      num_threads: 8
+    task_creator:
+      num_threads: 4
+    downgrade:
+      num_threads: 1
+      monitor_period: 10ms
+  operator_params:
+    scan_task_batch_size: 100000000
+    max_sort_partition_bytes: 0
+    hash_partition_bytes: 100000000
+    concat_batch_bytes: 100000000
+    max_build_hash_table_bytes: 90000000

@@ -2,20 +2,26 @@
 
 This folder accompanies the PVLDB submission "Vector Joins in a GPU SQL Engine".
 The vector join is implemented in this repository (a fork of
-[sirius-db/sirius](https://github.com/sirius-db/sirius)); the numbers in the paper
-were measured at commit `41a7dc4e` of this branch, which is the parent of the commit
-that adds this folder. No engine source file is changed by this folder.
+[sirius-db/sirius](https://github.com/sirius-db/sirius)). Commit `41a7dc4e` of this
+branch is the engine version the paper describes. The measurements in the paper were
+taken on builds of this branch up to that commit, not all on one binary;
+`REPRODUCE.md` names the build behind each experiment. The commits that add this
+folder change no engine source file.
 
 ## Contents
 
 | Path | What it is |
 |---|---|
 | `supplement.pdf` | Supplemental material: the eight Vec-H statements of Section 6.5 and the proof that the join over quantized vectors returns the exact answer (Section 3.4). |
-| `queries/` | The eight Vec-H statements as SQL files, as run on every system. |
+| `queries/` | The eight Vec-H statements as SQL files, as run on Sirius. |
+| `queries_duckdb/` | The forms DuckDB ran where they differ: equivalent rewrites of QF, J1 and J2, and the sampled variants behind the projected bars. |
 | `results/paper_numbers.md` | The measured values behind the figures and tables of Section 6. |
+| `REPRODUCE.md` | One section per experiment of Section 6: the command, what it prints, and how long it takes. Ends with a list of what has not been verified. |
+| `scripts/`, `configs/` | Drivers for every experiment and baseline, dataset staging, and the Sirius configurations of the runs. |
+| `patches/` | A switch used only for two bars of Figure 10(a) (the filter as a separate step on quantized vectors); it is not part of the engine. |
 
-The driver scripts that produced each figure are not in this folder yet; the sections
-below give the statements and settings needed to repeat each experiment by hand.
+The drivers were assembled from the scripts that produced the paper's numbers and have
+been checked for syntax only; `REPRODUCE.md` lists what has not been re-run.
 
 ## Where the code is
 
