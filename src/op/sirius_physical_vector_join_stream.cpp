@@ -1322,11 +1322,12 @@ class source_chunk_source : public vector_chunk_source {
   {
     return i < _splits.size() ? _splits[i].rows : _parked->chunk_rows(i - _splits.size());
   }
-  /// A deferred chunk's bytes are what the scan estimates its decode holds.
+  /// A deferred chunk's bytes are what its decode holds at once: the bytes read and the columns
+  /// decoded from them, each what the scan estimates for the decoded columns.
   [[nodiscard]] std::size_t chunk_bytes(std::size_t i) const override
   {
     if (i >= _splits.size()) { return _parked->chunk_bytes(i - _splits.size()); }
-    return std::max(_splits[i].working_set_bytes,
+    return std::max(2 * _splits[i].working_set_bytes,
                     _splits[i].rows * static_cast<std::size_t>(_dim) * sizeof(float));
   }
 
