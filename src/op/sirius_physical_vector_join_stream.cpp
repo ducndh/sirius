@@ -12139,6 +12139,12 @@ bool sirius_physical_vector_join_stream::scanned_search_reads_half(
          vss::bound_filter_f16_supports(request.dim);
 }
 
+bool sirius_physical_vector_join_stream::probe_direct_enabled()
+{
+  auto const* v = std::getenv("SIRIUS_VSS_PROBE_DIRECT");
+  return v == nullptr || std::string_view{v} != "0";
+}
+
 bool sirius_physical_vector_join_stream::block_rows_on_host() const
 {
   auto const* off = std::getenv("SIRIUS_VSS_BLOCK_ROWS_ON_HOST");

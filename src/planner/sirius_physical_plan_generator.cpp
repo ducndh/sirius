@@ -1796,10 +1796,7 @@ void wrap_vector_join_child(sirius::op::sirius_physical_operator& join_op,
   // tasks hand the join their splits instead of reading them, so nothing is parked for it, and a
   // split the scan cannot hand over (a filter, a visibility mask, an insert delta) is parked as
   // before. SIRIUS_VSS_PROBE_DIRECT=0 parks every split.
-  if (!is_build && [] {
-        auto const* v = std::getenv("SIRIUS_VSS_PROBE_DIRECT");
-        return v == nullptr || std::string_view{v} != "0";
-      }()) {
+  if (!is_build && sirius::op::sirius_physical_vector_join_stream::probe_direct_enabled()) {
     auto& join = join_op.Cast<sirius::op::sirius_physical_vector_join_stream>();
     auto& scan = join_op.children[child_idx]->Cast<sirius::op::scan::sirius_gpu_scan_operator>();
     if (!join.request().probe_shares_build &&

@@ -1492,16 +1492,61 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
   // batches, so the table is materialized -- and past memory spilled -- once rather than twice
   // (a Deep10M self-join put ~25x a one-sided join's bytes on the disk tier). The corpus scan
   // carries the probe's output columns as well, after its own and the cluster column.
-  // SIRIUS_VSS_SELF_JOIN_SHARE=0 gives each side its own scan.
+  // SIRIUS_VSS_SELF_JOIN_SHARE=0 gives each side its own scan, =1 shares it.
+  //
+  // SIRIUS_VSS_TIER_HALF=2 keeps the corpus's FP32 rows beside its half-rounded batches only when
+  // the probe does not read those batches (general_half_beside()). A shared probe does, so the FP32
+  // rows would ride through the corpus's sort, partition and spill with it, three times the half
+  // rows' bytes. Unless set, a self-join in that mode gets its own probe scan when the join reads
+  // that probe's blocks from the table: then neither side moves the FP32 rows through the build.
+  auto const general_half_beside = [&](bool probe_shares_build) {
+    auto const* half = std::getenv("SIRIUS_VSS_TIER_HALF");
+    if (half == nullptr || std::string_view{half} != "2" || req.metric != "l2" ||
+        req.mode != sirius::vss::vector_join_mode::per_row_top_k || !req.build_from_scan ||
+        !req.cluster_on_ingest || probe_shares_build || req.clustering.empty()) {
+      return false;
+    }
+    auto ctx = context.registered_state->Get<duckdb::SiriusContext>("sirius_state");
+    if (!ctx) { return false; }
+    auto const* cents   = sirius::vss::find_clustering_centroids(*ctx, req.clustering);
+    auto const* beside  = std::getenv("SIRIUS_VSS_HALF_SIDE");
+    auto const* general = std::getenv("SIRIUS_VSS_INGEST_SORT");
+    return cents != nullptr &&
+           sirius::op::sirius_physical_vector_join_stream::scanned_search_reads_half(
+             req, static_cast<std::int64_t>(cents->size())) &&
+           !(beside != nullptr && std::string_view{beside} == "0") &&
+           !(general != nullptr && std::string_view{general} == "1");
+  };
   std::vector<std::string> probe_only_columns;
-  if (req.probe_from_scan && req.build_from_scan && !bind_data.probe_is_relation &&
-      !req.left.from_relation && !req.right.from_relation && !req.left.is_view &&
-      !req.right.is_view && req.left.catalog == req.right.catalog &&
-      req.left.schema == req.right.schema && req.left.table == req.right.table &&
-      req.left.column == req.right.column && [] {
-        auto const* v = std::getenv("SIRIUS_VSS_SELF_JOIN_SHARE");
-        return v == nullptr || std::string_view{v} != "0";
-      }()) {
+  duckdb::unique_ptr<sirius::op::sirius_physical_operator> separate_probe_scan;
+  bool const one_table_self_join =
+    req.probe_from_scan && req.build_from_scan && !bind_data.probe_is_relation &&
+    !req.left.from_relation && !req.right.from_relation && !req.left.is_view &&
+    !req.right.is_view && req.left.catalog == req.right.catalog &&
+    req.left.schema == req.right.schema && req.left.table == req.right.table &&
+    req.left.column == req.right.column;
+  bool share_scan = one_table_self_join;
+  if (one_table_self_join) {
+    if (auto const* v = std::getenv("SIRIUS_VSS_SELF_JOIN_SHARE"); v != nullptr) {
+      share_scan = std::string_view{v} != "0";
+    } else if (sirius::op::sirius_physical_vector_join_stream::probe_direct_enabled() &&
+               general_half_beside(false)) {
+      // The join reads a probe from the table only through the duckdb-native scan; any other scan
+      // of it would park the probe's rows, a pass over them that the shared scan saves.
+      auto probe_scan  = make_side_scan(context, req.left);
+      auto& table_scan = probe_scan->Cast<sirius::op::sirius_physical_table_scan>();
+      auto const* conn = lookup_connector(table_scan.function, table_scan.bind_data.get(), context);
+      if (conn != nullptr && conn->kind == sirius::op::scan::source_kind::duckdb_native &&
+          conn->certify != nullptr &&
+          conn->certify(
+                sirius::op::scan::bound_table_scan{}, table_scan, context, contract_provenance)
+              .verdict == sirius::op::scan::eligibility_verdict::supported) {
+        share_scan          = false;
+        separate_probe_scan = std::move(probe_scan);
+      }
+    }
+  }
+  if (share_scan) {
     req.probe_shares_build  = true;
     auto const& corpus_cols = req.right.output_columns;
     bool const has_cluster  = !req.build_cluster_column.empty() || req.cluster_on_ingest;
@@ -1651,6 +1696,8 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
     if (req.probe_from_scan && !req.probe_shares_build) {
       stream_op->children.push_back(probe_child.has_value()
                                       ? std::move(*probe_child)
+                                    : separate_probe_scan
+                                      ? wired_side_scan(std::move(separate_probe_scan))
                                       : wired_side_scan(make_side_scan(context, req.left)));
     }
     if (req.build_from_scan && req.cluster_on_ingest) {
@@ -1699,13 +1746,7 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
           // reads half rows (one probe, a width or a switch that rules it out): that one reads
           // the FP32 rows as the corpus, from its batches. SIRIUS_VSS_HALF_SIDE=0 keeps them in
           // the corpus batches.
-          auto const* beside  = std::getenv("SIRIUS_VSS_HALF_SIDE");
-          auto const* general = std::getenv("SIRIUS_VSS_INGEST_SORT");
-          if (!req.probe_shares_build && prune_stats != nullptr &&
-              sirius::op::sirius_physical_vector_join_stream::scanned_search_reads_half(
-                req, static_cast<std::int64_t>(centroids->size())) &&
-              !(beside != nullptr && std::string_view{beside} == "0") &&
-              !(general != nullptr && std::string_view{general} == "1")) {
+          if (prune_stats != nullptr && general_half_beside(req.probe_shares_build)) {
             auto side = std::make_shared<sirius::vss::exact_rows_side>();
             label_ptr->store_half_beside(side, prune_stats, stream_op.get());
             stored_value_bytes = 2;

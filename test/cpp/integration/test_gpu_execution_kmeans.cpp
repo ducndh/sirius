@@ -4949,6 +4949,60 @@ TEST_CASE("a scanned probe block's device peak stays within its modeled peak",
   WARN("modeled / observed at most " << stats.model_over_observed_permille << "/1000");
 }
 
+TEST_CASE("a general half-tier self-join reads its probe from the table, answering as a shared one",
+          "[vss][kmeans][approx][scan_bounded][isolated_context]")
+{
+  // SIRIUS_VSS_TIER_HALF=2 over rows half precision cannot hold. Unset, SIRIUS_VSS_SELF_JOIN_SHARE
+  // gives the self-join its own probe scan, read from the table, so the corpus keeps its FP32 rows
+  // beside it; =1 shares the corpus scan, its batches carrying the FP32 rows. The neighbours are
+  // the same pair by pair; the half-derived distances need not be.
+  struct unset_on_exit {
+    ~unset_on_exit()
+    {
+      for (char const* v : {"SIRIUS_VSS_PROBE_BLOCK_ROWS",
+                            "SIRIUS_VSS_TIER_HALF",
+                            "SIRIUS_VSS_SELF_JOIN_SHARE",
+                            "SIRIUS_VECTOR_JOIN_PHASE_DEBUG"}) {
+        ::unsetenv(v);
+      }
+    }
+  } unset_env;
+  sirius::test::scratch_dir scratch{"half_self"};
+  sirius::test::shared_test_env env(write_block_rows_yaml(scratch, 4000000000, 4000000000, ""));
+  auto con = env.make_connection();
+  ok_rows(con, "ATTACH " + scratch.file_literal("half_self.db") + " AS hsf;");
+  ok_rows(con, "USE hsf;");
+  create_scanned_join_tables(con, "hsf", 300000, 256, false);
+  ::setenv("SIRIUS_VSS_PROBE_BLOCK_ROWS", "100000", 1);
+  ::setenv("SIRIUS_VSS_TIER_HALF", "2", 1);
+  ::setenv("SIRIUS_VECTOR_JOIN_PHASE_DEBUG", "1", 1);
+  auto const run = [&](char const* share, bool& read_from_table) {
+    if (share == nullptr) {
+      ::unsetenv("SIRIUS_VSS_SELF_JOIN_SHARE");
+    } else {
+      ::setenv("SIRIUS_VSS_SELF_JOIN_SHARE", share, 1);
+    }
+    std::string log;
+    std::vector<std::vector<std::string>> rows;
+    {
+      stderr_to_string capture(log);
+      rows = ok_rows(con, scanned_join_sql("hsf", "hsf_corpus", "left_id, right_id"));
+    }
+    read_from_table = log.find("probe read from its source") != std::string::npos;
+    return rows;
+  };
+  bool shared_direct = true, default_direct = false, separate_direct = false;
+  auto const shared = run("1", shared_direct);
+  REQUIRE(shared.size() == 300000u * 10u);
+  CHECK_FALSE(shared_direct);
+  auto const by_default = run(nullptr, default_direct);
+  CHECK(default_direct);
+  CHECK(by_default == shared);
+  auto const separate = run("0", separate_direct);
+  CHECK(separate_direct);
+  CHECK(separate == shared);
+}
+
 TEST_CASE("a scanned probe block stays within its model where the data and read-ahead push it",
           "[vss][kmeans][approx][scan_bounded][isolated_context]")
 {
