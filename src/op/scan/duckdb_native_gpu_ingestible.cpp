@@ -430,9 +430,15 @@ duckdb_native_gpu_ingestible::next_split_provider(io::ioctx_resolver resolve)
     ensure_metadata_prepared();
   }
 
-  auto const idx = _next_range_idx.fetch_add(1, std::memory_order_relaxed);
+  auto idx = _next_range_idx.fetch_add(1, std::memory_order_relaxed);
   if (idx >= _num_ranges.load(std::memory_order_relaxed)) {
     return nullptr;  // lost the race for the final range
+  }
+  // SIRIUS_TEST_NATIVE_RANGES_REVERSED=1 (tests only): ranges are walked last first, so the
+  // coalescer's carried-over row groups meet earlier ones in one split.
+  if (auto const* reversed = std::getenv("SIRIUS_TEST_NATIVE_RANGES_REVERSED");
+      reversed != nullptr && std::string_view{reversed} == "1") {
+    idx = _num_ranges.load(std::memory_order_relaxed) - 1 - idx;
   }
 
   auto const rg_begin = idx * _chunk_row_groups;

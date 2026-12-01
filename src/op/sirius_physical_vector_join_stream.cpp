@@ -1302,33 +1302,49 @@ std::size_t split_read_bytes(op::scan::deferred_splits::split const& split, std:
   return 2 * split.working_set_bytes + others + (std::size_t{1} << 20);
 }
 
-/// The splits a probe's scan deferred, in table order, cover disjoint row ranges of the table's
-/// persisted row groups, and all of them when the scan parked none (@p parked_chunks): a split
-/// recorded twice, or one its scan also parked, would join its rows twice.
-void check_deferred_splits(std::vector<op::scan::deferred_splits::split> const& splits,
-                           op::scan::sirius_gpu_scan_operator& scan,
-                           std::size_t parked_chunks)
+/// The row groups of a probe's deferred splits are disjoint row ranges of the table's persisted
+/// row groups, all of them when the scan parked none (@p parked_chunks): a row group recorded
+/// twice, or one its scan also parked, would join its rows twice. A split's row groups need not
+/// be one run of the table (the scan coalesces them in the order its metadata walks finish).
+/// Returns how many splits are not one ascending run. Nothing to check when nothing was deferred.
+std::size_t check_deferred_splits(std::vector<op::scan::deferred_splits::split> const& splits,
+                                  op::scan::sirius_gpu_scan_operator& scan,
+                                  std::size_t parked_chunks)
 {
+  if (splits.empty()) { return 0; }
   auto const* native =
     dynamic_cast<op::scan::duckdb_native_gpu_ingestible const*>(&scan.get_ingestible());
   if (native == nullptr) {
     throw std::logic_error("[sirius_physical_vector_join_stream] deferred probe splits of a scan "
                            "that does not read a stored DuckDB table");
   }
+  std::size_t not_one_run = 0;
+  std::vector<std::pair<std::uint64_t, std::uint64_t>> row_groups;
+  for (auto const& split : splits) {
+    for (std::size_t g = 1; g < split.row_groups.size(); ++g) {
+      if (split.row_groups[g].first !=
+          split.row_groups[g - 1].first + split.row_groups[g - 1].second) {
+        ++not_one_run;
+        break;
+      }
+    }
+    row_groups.insert(row_groups.end(), split.row_groups.begin(), split.row_groups.end());
+  }
+  std::sort(row_groups.begin(), row_groups.end());
   auto const table_rows = native->persisted_row_count();
   std::uint64_t end = 0, rows = 0;
-  for (auto const& split : splits) {
-    if (split.first_row < end || split.first_row + split.rows > table_rows) {
+  for (auto const& [start, count] : row_groups) {
+    if (start < end || start + count > table_rows) {
       throw std::logic_error(std::format(
-        "[sirius_physical_vector_join_stream] a deferred probe split of rows [{}, {}) overlaps the "
-        "one before it (ending at row {}) or passes the table's {} rows",
-        split.first_row,
-        split.first_row + split.rows,
+        "[sirius_physical_vector_join_stream] a deferred probe row group of rows [{}, {}) overlaps "
+        "another (ending at row {}) or passes the table's {} rows",
+        start,
+        start + count,
         end,
         table_rows));
     }
-    end = split.first_row + split.rows;
-    rows += split.rows;
+    end = start + count;
+    rows += count;
   }
   if (parked_chunks == 0 && rows != table_rows) {
     throw std::logic_error(
@@ -1337,6 +1353,7 @@ void check_deferred_splits(std::vector<op::scan::deferred_splits::split> const& 
                   rows,
                   table_rows));
   }
+  return not_one_run;
 }
 
 /// A probe side read from its table when a task needs its rows: chunk i < the deferred splits'
@@ -1374,6 +1391,8 @@ class source_chunk_source : public vector_chunk_source {
   {
     return i < _splits.size() ? _splits[i].rows : _parked->chunk_rows(i - _splits.size());
   }
+  /// Whether chunk @p i is a split read from the table rather than a parked batch.
+  [[nodiscard]] bool deferred(std::size_t i) const { return i < _splits.size(); }
   /// A deferred chunk's bytes are what its read holds at once (split_read_bytes()).
   [[nodiscard]] std::size_t chunk_bytes(std::size_t i) const override
   {
@@ -2534,7 +2553,7 @@ void sirius_physical_vector_join_stream::initialize_locked()
           "[sirius_physical_vector_join_stream] the probe's deferred splits have no scan");
       }
       auto splits = _probe_splits->sorted();
-      check_deferred_splits(splits, *scan, _probe->num_chunks());
+      auto const not_one_run = check_deferred_splits(splits, *scan, _probe->num_chunks());
       _probe_read_bytes = 0;
       for (auto const& split : splits) {
         _probe_read_bytes = std::max(_probe_read_bytes, split_read_bytes(split, _request.dim));
@@ -2566,10 +2585,11 @@ void sirius_physical_vector_join_stream::initialize_locked()
       if (std::getenv("SIRIUS_VECTOR_JOIN_PHASE_DEBUG") != nullptr) {
         std::fprintf(stderr,
                      "[vecjoin-phase] probe read from its source: %zu splits deferred, %zu parked; "
-                     "a split's read modeled at %.2f GiB\n",
+                     "a split's read modeled at %.2f GiB; %zu splits not one run of row groups\n",
                      deferred,
                      _probe->num_chunks() - deferred,
-                     static_cast<double>(_probe_read_bytes) / 1073741824.0);
+                     static_cast<double>(_probe_read_bytes) / 1073741824.0,
+                     not_one_run);
       }
     }
   } else if (left_pin->tier == cucascade::memory::Tier::HOST) {
@@ -4435,17 +4455,20 @@ class sirius_physical_vector_join_stream::block_task {
       auto const* no_room   = std::getenv("SIRIUS_VSS_TEST_NO_HOST_ROOM");
       st.probe_rows_on_host = (no_room == nullptr || std::string_view{no_room} != "1") &&
                               st.host_rows->make_room_for_block();
+      std::size_t reading = 0;
       try {
         for (auto piece = block->pieces.begin();
              st.probe_rows_on_host && piece != block->pieces.end();
              ++piece) {
+          reading          = piece->chunk;
           auto const chunk = _op._probe->stage_for_task(piece->chunk, *mem_space, stream);
           auto const rows  = vss::list_column_as_dataset_view(chunk.view, dim);
           st.probe_rows_on_host = st.host_rows->append(rows.data_handle() + piece->begin * dim,
                                                        piece->end - piece->begin);
         }
       } catch (rmm::out_of_memory const&) {
-        tl_probe_split_read_failed = _op._probe_splits != nullptr;
+        auto const* source         = dynamic_cast<source_chunk_source const*>(_op._probe.get());
+        tl_probe_split_read_failed = source != nullptr && source->deferred(reading);
         throw;
       }
       // No room in the pool, even after spilling what the engine may: the search is the same with
@@ -4504,6 +4527,12 @@ class sirius_physical_vector_join_stream::block_task {
   /// engine to give it more room or cut it: unlike a split's read, its rows shrink with a cut.
   void room_for_rows_on_device()
   {
+    // A block that cannot be cut runs as it is, as admission lets it: the model is a bound, and
+    // only the allocation itself can tell that the device cannot hold it.
+    {
+      std::lock_guard<std::mutex> lg(_op._op_mutex);
+      if (_op.block_cut_refusal_locked(*join_in->block()) != nullptr) { return; }
+    }
     auto const rows = static_cast<std::size_t>(block->rows);
     auto const need = _op.estimate_for_rows(rows) + rows * static_cast<std::size_t>(dim) * sizeof(float);
     auto const acct = vss::read_device_accounting(*mem_space, ::cuda::stream_ref{stream.value()});
@@ -11816,9 +11845,19 @@ void sirius_physical_vector_join_stream::note_block_out_of_memory(
       block.rows);
     return;
   }
+  auto const slack = whole_device_slack(acct.max);
+  auto const others =
+    acct.reserved > admitted.reservation ? acct.reserved - admitted.reservation : 0;
+  // Less than the device could give it, or another task took some while it ran: the engine's
+  // retry asks for more, short of the third failure at these rows.
+  if ((!admitted.whole_device || others > slack) && block.ooms < kMostRetries) {
+    note(event::ordinary_retry);
+    return;
+  }
   // A split of a probe read from its table is read whole whatever the block's size, and a block
-  // with its rows on the host holds nothing else while it reads one: neither a larger reservation
-  // nor a cut changes what failed. Retried as it is once, for memory that others may let go.
+  // with its rows on the host holds nothing else while it reads one: once it has failed holding all
+  // the device it could be given, a cut changes nothing. Retried as it is once, for memory that
+  // others may let go.
   if (split_read) {
     if (!block.identical_retry && block.ooms <= kMostRetries) {
       block.identical_retry = true;
@@ -11844,15 +11883,6 @@ void sirius_physical_vector_join_stream::note_block_out_of_memory(
       admitted.reservation,
       acct.max,
       acct.outside));
-  }
-  auto const slack = whole_device_slack(acct.max);
-  auto const others =
-    acct.reserved > admitted.reservation ? acct.reserved - admitted.reservation : 0;
-  // Less than the device could give it, or another task took some while it ran: the engine's
-  // retry asks for more, short of the third failure at these rows.
-  if ((!admitted.whole_device || others > slack) && block.ooms < kMostRetries) {
-    note(event::ordinary_retry);
-    return;
   }
   note(event::whole_device_failure);
   auto const rows = block.rows;

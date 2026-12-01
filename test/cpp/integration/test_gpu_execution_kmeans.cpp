@@ -6535,8 +6535,9 @@ TEST_CASE("a probe block read from the table with its rows on the device stays w
 TEST_CASE("a probe block that runs out of memory reading a split is not cut",
           "[vss][kmeans][approx][scan_bounded][probe_direct][isolated_context]")
 {
-  // A split is read whole whatever the block's size, so a block that cannot read one is retried as
-  // it is once and then fails the query, saying so, instead of being cut down to nothing.
+  // A split is read whole whatever the block's size, so a block that cannot read one holding all
+  // the device it could be given is retried as it is once and then fails the query, saying so,
+  // instead of being cut down to nothing.
   sirius::test::scratch_dir scratch{"probe_direct_read_oom"};
   sirius::test::shared_test_env env(write_block_rows_yaml(scratch, 4000000000, 4000000000, ""));
   auto con = env.make_connection();
@@ -6554,9 +6555,78 @@ TEST_CASE("a probe block that runs out of memory reading a split is not cut",
   CHECK(failed->GetError().find("reading a split of the probe table") != std::string::npos);
   CHECK(failed->GetError().find("SIRIUS_VSS_PROBE_DIRECT=0") != std::string::npos);
   auto const b = sirius::test::get_vector_join_block_stats(con);
-  CHECK(b.attempts - a.attempts == 2);
+  // An attempt short of the whole device gets the engine's ordinary retries with more room first.
+  CHECK(b.attempts - a.attempts == (b.ordinary_retries - a.ordinary_retries) + 2);
   CHECK(b.identical_retries - a.identical_retries == 1);
   CHECK(b.failures - a.failures == 1);
   CHECK(b.failure_cuts == a.failure_cuts);
   CHECK(b.admission_cuts == a.admission_cuts);
+}
+
+TEST_CASE("a probe split whose row groups are not one run of the table is read as it was decoded",
+          "[vss][kmeans][approx][scan_bounded][probe_direct][isolated_context]")
+{
+  // The scan coalesces row groups into splits in the order its metadata walks finish, carrying
+  // what is left of one walk into the next, so a split can hold row groups from far apart in the
+  // table. SIRIUS_TEST_NATIVE_RANGES_REVERSED=1 walks the last ranges first, which makes such
+  // splits; with ~3 row groups a split, the join still reads each split as it decodes it.
+  sirius::test::scratch_dir scratch{"probe_direct_scattered"};
+  sirius::test::shared_test_env env(write_block_rows_yaml(scratch, 4000000000, 4000000000, ""));
+  auto con = env.make_connection();
+  attach_with_small_chunks(con, scratch, "probe_direct_scattered.db", "pds");
+  ok_rows(con, "USE pds;");
+  create_distinct_join_tables(con, "pds");
+  ok_rows(con,
+          "CREATE TABLE pds_wide AS SELECT i::BIGINT AS id, list_transform(range(128), lambda d: "
+          "(hash(i * 131 + d + 7) % 256)::FLOAT / 256.0)::FLOAT[128] AS vec FROM range(81920) "
+          "t(i);");
+  ok_rows(con, "CHECKPOINT;");
+  scoped_env vars;
+  vars.set("SIRIUS_VSS_PROBE_BLOCK_ROWS", "20000");
+  auto const sql = distinct_join_sql("pds", "pds_wide");
+  std::string parked_phases, direct_phases;
+  auto const parked = rows_probe_direct(con, sql, false, parked_phases);
+  REQUIRE(parked.size() == 81920u * 10u);
+  ok_rows(con, "SET scan_task_batch_size = 3300000;");
+  vars.set("SIRIUS_TEST_NATIVE_RANGES_REVERSED", "1");
+  auto const direct = rows_probe_direct(con, sql, true, direct_phases);
+  INFO(direct_phases.substr(0, 2000));
+  auto const at = direct_phases.find("splits not one run of row groups");
+  REQUIRE(at != std::string::npos);
+  auto const from = direct_phases.rfind("; ", at);
+  CHECK(std::stol(direct_phases.substr(from + 2, at - from - 2)) > 0);
+  CHECK(probe_rows_differing(parked, direct) == 0);
+}
+
+TEST_CASE("a two-table join whose probe filter leaves few or no rows answers",
+          "[vss][kmeans][approx][scan_bounded][probe_direct][isolated_context]")
+{
+  // A filtered probe is a relation: it arrives under a projection, is parked as before, and joins
+  // with no rows or a few, the switch on or off.
+  sirius::test::scratch_dir scratch{"probe_direct_filter"};
+  sirius::test::shared_test_env env(write_block_rows_yaml(scratch, 4000000000, 4000000000, ""));
+  auto con = env.make_connection();
+  attach_with_small_chunks(con, scratch, "probe_direct_filter.db", "pdq");
+  ok_rows(con, "USE pdq;");
+  create_distinct_join_tables(con, "pdq");
+  for (auto const& [where, expect] : {std::pair<std::string, std::size_t>{"id < 0", 0},
+                                      std::pair<std::string, std::size_t>{"id < 5", 50}}) {
+    DYNAMIC_SECTION(where)
+    {
+      auto const sql =
+        "SELECT left_id, right_id, distance FROM sirius_knn_join_rel((SELECT id, vec FROM "
+        "pdq_probe WHERE " +
+        where +
+        "), 'vec', 'pdq_corpus', 'vec', search_mode => 'approx', metric => 'l2', k => 10, "
+        "clustering => 'pdq_c', n_probes => 64, left_output_columns => ['id'], "
+        "right_output_columns => ['id'], build_source => 'scan');";
+      std::string parked_phases, direct_phases;
+      auto const p = rows_probe_direct(con, sql, false, parked_phases);
+      auto const d = rows_probe_direct(con, sql, true, direct_phases);
+      INFO(direct_phases.substr(0, 1500));
+      CHECK(p.size() == expect);
+      CHECK(probe_rows_differing(p, d) == 0);
+      CHECK(deferred_and_parked(direct_phases).first <= 0);
+    }
+  }
 }

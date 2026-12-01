@@ -877,6 +877,7 @@ std::unique_ptr<op::operator_data> sirius_gpu_scan_operator::execute(
     for (auto const& rg : native.row_groups) {
       split.rows += rg.row_count;
       split.first_row = std::min<std::uint64_t>(split.first_row, rg.row_group_start);
+      split.row_groups.emplace_back(rg.row_group_start, rg.row_count);
     }
     split.working_set_bytes = split.info->estimated_working_set_bytes();
     _deferred_splits->add(std::move(split));

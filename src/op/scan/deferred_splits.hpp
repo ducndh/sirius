@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <utility>
 #include <vector>
 
 namespace sirius::op::scan {
@@ -48,8 +49,11 @@ class deferred_splits {
     std::size_t rows{0};
     /// The scan's own estimate of the device memory one decode of the split takes.
     std::size_t working_set_bytes{0};
-    /// The table row the split starts at; splits are ordered by it.
+    /// The lowest table row of the split; splits are ordered by it. A split's row groups need not
+    /// be one run of the table: it decodes them in the order of @c row_groups.
     std::uint64_t first_row{0};
+    /// Each row group's first table row and row count, in the order the split decodes them.
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> row_groups;
     /// Reads of one split are serialized; a split's read state belongs to one read at a time.
     std::shared_ptr<std::mutex> read_lock = std::make_shared<std::mutex>();
   };
