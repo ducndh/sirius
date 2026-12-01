@@ -2326,6 +2326,18 @@ bool no_rescore()
   return on;
 }
 
+/// SIRIUS_VSS_TEST_NO_SETTLE=1 (measurement only), with SIRIUS_VSS_TIER_HALF=2: no FP32 corpus row
+/// is read to settle a pair; each row keeps the k pairs nearest by their distance to the
+/// half-rounded rows, and reports those distances. The answer is no longer exact.
+bool no_settle()
+{
+  static bool const on = [] {
+    auto const* v = std::getenv("SIRIUS_VSS_TEST_NO_SETTLE");
+    return v != nullptr && std::string_view{v} == "1";
+  }();
+  return on;
+}
+
 /// SIRIUS_VSS_COUNTS=1 (measurement only, no change to the answer): the bounded FP16 search
 /// records each filter launch, its pairs and tiles, the candidates it passes and keeps, which of
 /// a row's probed clusters reach its answer, and how much pair work a centroid-radius lower bound
@@ -6095,7 +6107,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     }();
     phase("assign probe->clusters");
     if (po_seeded() && po_check_routing()) { po_use_stored_routing(edge_clusters); }
-    first_met_rule(edge_clusters);
+    // Before first_met_rule, which may put a row's first-met cluster first.
     if (cnt.sink != nullptr) {
       cnt.probes.resize(edge_clusters.size());
       CUDF_CUDA_TRY(cudaMemcpyAsync(cnt.probes.data(),
@@ -6106,6 +6118,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       stream.sync();
       cnt_po_block();
     }
+    first_met_rule(edge_clusters);
 
     // A row whose clusters cannot supply k is refused before a single search is issued, rather
     // than after the merge has silently padded its answer out with misses.
@@ -7872,7 +7885,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       }
     }
     if (crowded.empty()) { return; }
-    read_exact(unread);
+    if (!no_settle()) { read_exact(unread); }
     std::sort(crowded.begin(), crowded.end(), [&](std::uint32_t a, std::uint32_t b) {
       if (w.half_rows[a] != w.half_rows[b]) { return w.half_rows[a] < w.half_rows[b]; }
       if (w.half_distances[a] != w.half_distances[b]) {
@@ -11787,6 +11800,49 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       for (std::size_t i = 0; i < total; ++i) {
         order[at[static_cast<std::size_t>(rows[i])]++] = static_cast<std::uint32_t>(i);
       }
+    }
+    if (no_settle()) {
+      using scored = std::pair<float, std::int64_t>;
+      std::vector<scored> row_pairs;
+      for (std::size_t r = 0; r < n; ++r) {
+        row_pairs.clear();
+        for (auto x = row_begin[r]; x < row_begin[r + 1]; ++x) {
+          row_pairs.emplace_back(dist[order[x]], ids[order[x]]);
+        }
+        auto const take = std::min(k, row_pairs.size());
+        std::partial_sort(row_pairs.begin(),
+                          row_pairs.begin() + static_cast<std::ptrdiff_t>(take),
+                          row_pairs.end());
+        for (std::size_t c = 0; c < k; ++c) {
+          acc_d[r * k + c] =
+            c < take ? row_pairs[c].first : std::numeric_limits<float>::infinity();
+          acc_n[r * k + c] = c < take ? row_pairs[c].second : std::int64_t{-1};
+        }
+      }
+      CUDF_CUDA_TRY(cudaMemcpyAsync(st.acc_distances->mutable_view().data<float>(),
+                                    acc_d.data(),
+                                    acc_d.size() * sizeof(float),
+                                    cudaMemcpyHostToDevice,
+                                    stream.get()));
+      CUDF_CUDA_TRY(cudaMemcpyAsync(st.acc_neighbors->mutable_view().data<std::int64_t>(),
+                                    acc_n.data(),
+                                    acc_n.size() * sizeof(std::int64_t),
+                                    cudaMemcpyHostToDevice,
+                                    stream.get()));
+      stream.sync();
+      if (dbg) {
+        std::fprintf(stderr,
+                     "[vecjoin-phase] half intervals (not settled): %lld pairs logged, %zu held "
+                     "at the end, %lld rows trimmed early; ranked by distance to the half rows\n",
+                     static_cast<long long>(w.half_logged),
+                     total,
+                     static_cast<long long>(w.half_rows_settled_early));
+      }
+      rows = {};
+      ids  = {};
+      dist = {};
+      w.half_exact = {};
+      return;
     }
     enum : std::uint8_t { kOut, kIn, kOpen, kOpenExact };
     std::vector<std::uint8_t> state(total, kOut);
