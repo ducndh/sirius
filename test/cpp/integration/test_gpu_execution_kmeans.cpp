@@ -6643,13 +6643,21 @@ TEST_CASE("a probe split whose row groups are not one run of the table is read a
   REQUIRE(parked.size() == 81920u * 10u);
   ok_rows(con, "SET scan_task_batch_size = 3300000;");
   vars.set("SIRIUS_TEST_NATIVE_RANGES_REVERSED", "1");
-  auto const direct = rows_probe_direct(con, sql, true, direct_phases);
-  INFO(direct_phases.substr(0, 2000));
-  auto const at = direct_phases.find("splits not one run of row groups");
-  REQUIRE(at != std::string::npos);
-  auto const from = direct_phases.rfind("; ", at);
-  CHECK(std::stol(direct_phases.substr(from + 2, at - from - 2)) > 0);
-  CHECK(probe_rows_differing(parked, direct) == 0);
+  // The ranges are walked concurrently and the splits follow the order the walks finish in, so a
+  // run is left with scattered splits most of the time, not every time. Every run's answer is
+  // checked; at least one of them has to have read scattered splits.
+  long scattered = 0;
+  for (int run = 0; run < 8 && scattered == 0; ++run) {
+    direct_phases.clear();
+    auto const direct = rows_probe_direct(con, sql, true, direct_phases);
+    INFO("run " << run << ": " << direct_phases.substr(0, 2000));
+    auto const at = direct_phases.find("splits not one run of row groups");
+    REQUIRE(at != std::string::npos);
+    auto const from = direct_phases.rfind("; ", at);
+    scattered       = std::stol(direct_phases.substr(from + 2, at - from - 2));
+    CHECK(probe_rows_differing(parked, direct) == 0);
+  }
+  CHECK(scattered > 0);
 }
 
 TEST_CASE("a two-table join whose probe filter leaves few or no rows answers",
