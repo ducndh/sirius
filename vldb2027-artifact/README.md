@@ -16,12 +16,13 @@ folder change no engine source file.
 | `queries/` | The eight Vec-H statements as SQL files, as run on Sirius. |
 | `queries_duckdb/` | The forms DuckDB ran where they differ: equivalent rewrites of QF, J1 and J2, and the sampled variants behind the projected bars. |
 | `results/paper_numbers.md` | The measured values behind the figures and tables of Section 6. |
-| `REPRODUCE.md` | One section per experiment of Section 6: the command, what it prints, and how long it takes. Ends with a list of what has not been verified. |
+| `REPRODUCE.md` | One section per experiment of Section 6: the command, what it prints, and how long it takes. Ends with the limitations. |
+| `MEASUREMENT_NOTES.md` | Per experiment, which build and which protocol produced each value. |
 | `scripts/`, `configs/` | Drivers for every experiment and baseline, dataset staging, and the Sirius configurations of the runs. |
 | `patches/` | A switch used only for two bars of Figure 10(a) (the filter as a separate step on quantized vectors); it is not part of the engine. |
 
 The drivers were assembled from the scripts that produced the paper's numbers and have
-been checked for syntax only; `REPRODUCE.md` lists what has not been re-run.
+been checked for syntax only; see the limitations in `REPRODUCE.md`.
 
 ## Where the code is
 
