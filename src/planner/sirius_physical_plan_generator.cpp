@@ -76,6 +76,7 @@
 #include "op/sirius_physical_ungrouped_aggregate.hpp"
 #include "op/sirius_physical_ungrouped_aggregate_merge.hpp"
 #include "op/sirius_physical_union.hpp"
+#include "op/sirius_physical_vector_cluster_label.hpp"
 #include "op/sirius_physical_vector_threshold_join.hpp"
 #include "op/sirius_physical_vector_topk_join.hpp"
 #include "op/sirius_physical_window.hpp"
@@ -1770,6 +1771,24 @@ void bind_wrapped_join(sirius::op::sirius_physical_operator& join_op, bool probe
 //! to park it again, writing a corpus larger than host memory to disk twice. A relation or a view
 //! always arrives under a projection and keeps that chain, whose CONCAT coalesces the small batches
 //! a filter leaves.
+//! A half-precision corpus that reads its FP32 rows from the stored table: its scan records the row
+//! groups it reads as stored in the label operator's vss::table_rows.
+void connect_table_rows(sirius::op::sirius_physical_operator& op)
+{
+  if (op.type == sirius::op::SiriusPhysicalOperatorType::VECTOR_CLUSTER_LABEL) {
+    auto& label = op.Cast<sirius::op::sirius_physical_vector_cluster_label>();
+    if (label.table_rows() && !label.children.empty() &&
+        label.children[0]->type == sirius::op::SiriusPhysicalOperatorType::GPU_SCAN) {
+      label.children[0]->Cast<sirius::op::scan::sirius_gpu_scan_operator>().record_table_rows(
+        label.table_rows());
+    }
+    return;
+  }
+  for (auto& child : op.children) {
+    connect_table_rows(*child);
+  }
+}
+
 void wrap_vector_join_child(sirius::op::sirius_physical_operator& join_op,
                             std::size_t child_idx,
                             bool is_build,
@@ -1791,7 +1810,10 @@ void wrap_vector_join_child(sirius::op::sirius_physical_operator& join_op,
     return;
   }
   // MERGE_SORT ends its own pipeline; its output is the port's input as it stands.
-  if (child_type == sirius::op::SiriusPhysicalOperatorType::MERGE_SORT) { return; }
+  if (child_type == sirius::op::SiriusPhysicalOperatorType::MERGE_SORT) {
+    if (is_build) { connect_table_rows(*join_op.children[child_idx]); }
+    return;
+  }
   // A probe scanned from a stored DuckDB table is read by the join a block at a time: its scan's
   // tasks hand the join their splits instead of reading them, so nothing is parked for it, and a
   // split the scan cannot hand over (a filter, a visibility mask, an insert delta) is parked as

@@ -741,6 +741,48 @@ void sirius_gpu_scan_operator::defer_fresh_splits(std::shared_ptr<deferred_split
   if (_deferred_splits) { _deferred_splits->bind(this); }
 }
 
+void sirius_gpu_scan_operator::record_row_groups(duckdb_native_scan_info const& native) const
+{
+  auto const all_valid = [](std::vector<duckdb_segment_descriptor> const& segments) {
+    return std::all_of(segments.begin(), segments.end(), [](duckdb_segment_descriptor const& s) {
+      return s.compression == duckdb::CompressionType::COMPRESSION_CONSTANT && !s.all_null &&
+             !s.is_transient && s.host_ptr == nullptr;
+    });
+  };
+  for (auto const& rg : native.row_groups) {
+    auto const column = std::find_if(rg.columns.begin(), rg.columns.end(), [&](auto const& c) {
+      return c.is_array && c.column_id == _table_rows->vector_column();
+    });
+    if (column == rg.columns.end() || !all_valid(column->data_segments) ||
+        !all_valid(column->array_child_validity_segments)) {
+      continue;
+    }
+    std::vector<vss::table_rows::segment> segments;
+    segments.reserve(column->array_child_data_segments.size());
+    bool readable = true;
+    for (auto const& s : column->array_child_data_segments) {
+      if (s.block_id < 0 || s.is_transient || s.host_ptr != nullptr ||
+          !s.additional_blocks.empty() ||
+          (s.compression != duckdb::CompressionType::COMPRESSION_UNCOMPRESSED &&
+           s.compression != duckdb::CompressionType::COMPRESSION_ALPRD)) {
+        readable = false;
+        break;
+      }
+      segments.push_back({s.block_id,
+                          static_cast<std::uint64_t>(s.block_offset),
+                          static_cast<std::uint64_t>(s.segment_start),
+                          static_cast<std::uint64_t>(s.segment_count),
+                          s.compression == duckdb::CompressionType::COMPRESSION_ALPRD
+                            ? vss::table_rows::codec::alprd
+                            : vss::table_rows::codec::uncompressed});
+    }
+    if (!readable) { continue; }
+    _table_rows->add_row_group(static_cast<std::uint64_t>(rg.row_group_start),
+                               static_cast<std::uint64_t>(rg.row_count),
+                               std::move(segments));
+  }
+}
+
 bool sirius_gpu_scan_operator::may_defer(scan_operator_input const& input) const
 {
   if (!input.has_scan_metadata() || input.is_resident() || input.mvcc_keep_mask.has_mask() ||
@@ -883,6 +925,9 @@ std::unique_ptr<op::operator_data> sirius_gpu_scan_operator::execute(
     _deferred_splits->add(std::move(split));
     return std::make_unique<pipelineable_operator_data>(
       std::vector<std::shared_ptr<::cucascade::data_batch>>{});
+  }
+  if (_table_rows != nullptr && may_defer(*scan_input)) {
+    record_row_groups(static_cast<duckdb_native_scan_info const&>(scan_input->get_scan_info()));
   }
   // Prepared GPU inputs must belong to the executing device. Reject a known mismatch
   // before assembly; preparation handles cross-device copies.

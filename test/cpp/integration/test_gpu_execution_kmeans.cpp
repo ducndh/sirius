@@ -6660,6 +6660,123 @@ TEST_CASE("a probe split whose row groups are not one run of the table is read a
   CHECK(scattered > 0);
 }
 
+namespace {
+
+/// (probe id, distance as printed) of @p sql, sorted, and the FP32 corpus rows its settles read
+/// from the stored table (the "N from the table" of the join's phase lines, summed over blocks).
+std::pair<std::vector<std::pair<std::string, std::string>>, long> half_table_answer(
+  duckdb::Connection& con, std::string const& sql)
+{
+  std::string phases;
+  std::vector<std::vector<std::string>> rows;
+  {
+    stderr_to_string capture(phases);
+    rows = ok_rows(con, sql);
+  }
+  std::vector<std::pair<std::string, std::string>> out;
+  out.reserve(rows.size());
+  for (auto const& r : rows) {
+    out.emplace_back(r.at(0), r.at(1));
+  }
+  std::sort(out.begin(), out.end());
+  long from_table = 0;
+  for (auto at = phases.find(" from the table in "); at != std::string::npos;
+       at      = phases.find(" from the table in ", at + 1)) {
+    auto const open = phases.rfind('(', at);
+    from_table += std::stol(phases.substr(open + 1, at - open - 1));
+  }
+  return {std::move(out), from_table};
+}
+
+}  // namespace
+
+TEST_CASE("a general half-tier corpus read back from its table answers as one kept beside it",
+          "[vss][kmeans][approx][scan_bounded][isolated_context]")
+{
+  // SIRIUS_VSS_TIER_HALF=2 over rows half precision cannot hold, every reported pair's FP32 row
+  // read (SIRIUS_VSS_HALF_EXACT_DISTANCES=1), so each distance printed is the FP32 one. With
+  // SIRIUS_VSS_HALF_FROM_TABLE=1 the FP32 rows come from the stored table, its vector column
+  // Uncompressed or ALPRD, instead of from copies kept beside the corpus: the same values, so the
+  // same distances to the last digit, for a self-join and a two-table join, and when blocks are
+  // retried or cut. A table whose stored image is not what the query sees keeps the copies.
+  scoped_env vars;
+  vars.set("SIRIUS_VSS_TIER_HALF", "2");
+  vars.set("SIRIUS_VSS_HALF_EXACT_DISTANCES", "1");
+  vars.set("SIRIUS_VSS_PROBE_BLOCK_ROWS", "40000");
+  vars.set("SIRIUS_VECTOR_JOIN_PHASE_DEBUG", "1");
+  for (char const* codec : {"uncompressed", "alprd"}) {
+    DYNAMIC_SECTION("vector column " << codec)
+    {
+      sirius::test::scratch_dir scratch{std::string{"half_table_"} + codec};
+      sirius::test::shared_test_env env(write_block_rows_yaml(scratch, 4000000000, 4000000000, ""));
+      auto con = env.make_connection();
+      attach_with_small_chunks(con, scratch, "half_table.db", "hft");
+      ok_rows(con, "USE hft;");
+      ok_rows(con, std::string{"SET force_compression = '"} + codec + "';");
+      create_scanned_join_tables(con, "hft", 120000, 64, false);
+      ok_rows(con, "SET force_compression = 'auto';");
+      auto const codecs = ok_rows(con,
+                                  "SELECT DISTINCT lower(compression) FROM "
+                                  "pragma_storage_info('hft_corpus') WHERE column_name = 'vec' AND "
+                                  "segment_type = 'FLOAT';");
+      REQUIRE(codecs.size() == 1);
+      REQUIRE(codecs[0][0] == codec);
+      auto const answer = [&](char const* from_table, std::string const& probe) {
+        vars.set("SIRIUS_VSS_HALF_FROM_TABLE", from_table);
+        return half_table_answer(con, scanned_join_sql("hft", probe));
+      };
+      SECTION("as stored")
+      {
+        for (auto const* probe : {"hft_corpus", "hft_probe"}) {
+          INFO("probe " << probe);
+          auto const kept = answer("0", probe);
+          REQUIRE(kept.first.size() ==
+                  (std::string_view{probe} == "hft_corpus" ? 120000u : 60000u) * 10u);
+          CHECK(kept.second == 0);
+          auto const read = answer("1", probe);
+          CHECK(read.second > 0);
+          CHECK(read.first == kept.first);
+          {
+            // Each block's first attempt runs out of memory short of the whole device and runs
+            // again.
+            scoped_env retry;
+            retry.set("SIRIUS_VSS_TEST_BLOCK_OOM_PARTIAL", "1");
+            auto const again = answer("1", probe);
+            CHECK(again.second > 0);
+            CHECK(again.first == kept.first);
+          }
+          {
+            // Blocks of more than 20,000 rows run out of memory at their end and are cut.
+            scoped_env cut;
+            cut.set("SIRIUS_VSS_PROBE_BLOCK_ROWS", "60000");
+            cut.set("SIRIUS_VSS_TEST_BLOCK_OOM_ROWS", "20000");
+            auto const cuts = answer("1", probe);
+            CHECK(cuts.second > 0);
+            CHECK(cuts.first == kept.first);
+          }
+        }
+      }
+      SECTION("deleted rows")
+      {
+        ok_rows(con, "DELETE FROM hft_corpus WHERE id % 97 = 5;");
+        auto const kept = answer("0", "hft_probe");
+        auto const read = answer("1", "hft_probe");
+        CHECK(read.second == 0);
+        CHECK(read.first == kept.first);
+      }
+      SECTION("updated rows")
+      {
+        // An update of the vector column itself is not read by the GPU scan at all; one of another
+        // column leaves the table's stored image out of date all the same.
+        ok_rows(con, "UPDATE hft_corpus SET id = id + 1000000 WHERE id % 89 = 3;");
+        auto const kept = answer("0", "hft_probe");
+        auto const read = answer("1", "hft_probe");
+        CHECK(read.second == 0);
+        CHECK(read.first == kept.first);
+      }
+    }
+  }
+}
 TEST_CASE("a two-table join whose probe filter leaves few or no rows answers",
           "[vss][kmeans][approx][scan_bounded][probe_direct][isolated_context]")
 {

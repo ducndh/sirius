@@ -23,6 +23,7 @@
 #include "telemetry/data_batch_probe.hpp"
 #include "vss/join_result_shaping.hpp"
 #include "vss/pair_schedule.hpp"
+#include "vss/table_rows.hpp"
 #include "vss/vector_join.hpp"
 #include "vss/vector_join_materialized_side.hpp"
 
@@ -659,6 +660,13 @@ class sirius_physical_vector_join_stream : public sirius_physical_partition_cons
     _half_side            = std::move(side);
   }
 
+  /// With half_corpus_side(): rows whose position is a vss::table_rows::locator() are read from
+  /// @p rows (the stored table the corpus scan read) instead of from the side.
+  void half_corpus_table(std::shared_ptr<sirius::vss::table_rows> rows)
+  {
+    _half_table = std::move(rows);
+  }
+
  private:
   /// A threshold task's pairs, a task's probe rows and what its search holds across corpus chunks,
   /// the task's steps over them, and the clustered search among those steps. Defined beside
@@ -886,6 +894,7 @@ class sirius_physical_vector_join_stream : public sirius_physical_partition_cons
   /// and the chunk each of its batch numbers is there (-1 for a number without a batch).
   std::optional<std::size_t> _half_position_column;
   std::shared_ptr<sirius::vss::exact_rows_side> _half_side;
+  std::shared_ptr<sirius::vss::table_rows> _half_table;
   std::vector<std::int64_t> _half_row_source;
   sirius::vss::materialized_side_buffer _exact_side_buffer;
   std::unique_ptr<vector_chunk_source> _exact_rows;

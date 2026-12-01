@@ -17,6 +17,7 @@
 #pragma once
 
 #include "op/sirius_physical_operator.hpp"
+#include "vss/table_rows.hpp"
 #include "vss/vector_join_materialized_side.hpp"
 
 #include <cudf/column/column.hpp>
@@ -25,6 +26,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 
 namespace duckdb {
 class SiriusContext;
@@ -101,6 +103,17 @@ class sirius_physical_vector_cluster_label : public sirius_physical_operator {
     _exact_side_reader  = reader;
   }
 
+  /// With store_half_beside(): the input's column @p rowid_column holds each row's table position
+  /// (it does not pass on). A batch whose rows all lie in row groups @p rows holds (see
+  /// vss::table_rows) keeps no FP32 rows beside it: each row carries table_rows::locator() of its
+  /// position instead, and the join reads the row from the table.
+  void read_exact_from_table(std::shared_ptr<vss::table_rows> rows, std::size_t rowid_column)
+  {
+    _table_rows   = std::move(rows);
+    _rowid_column = rowid_column;
+  }
+  [[nodiscard]] std::shared_ptr<vss::table_rows> const& table_rows() const { return _table_rows; }
+
   /// The labeler holds a half-precision copy of a batch's vectors and the candidates of its rows;
   /// a sorted batch is a second copy of it while the input is still held. A batch that keeps its
   /// FP32 rows beside their half copy is half as large again, and so is its sorted copy.
@@ -127,6 +140,8 @@ class sirius_physical_vector_cluster_label : public sirius_physical_operator {
   std::shared_ptr<vss::exact_rows_side> _exact_side;
   duckdb::SiriusContext* _exact_side_context{nullptr};
   const sirius_physical_operator* _exact_side_reader{nullptr};
+  std::shared_ptr<vss::table_rows> _table_rows;
+  std::optional<std::size_t> _rowid_column;
 };
 
 }  // namespace op

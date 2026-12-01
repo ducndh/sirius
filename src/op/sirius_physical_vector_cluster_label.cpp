@@ -25,7 +25,9 @@
 #include "vss/vector_clustering.hpp"
 
 #include <cudf/column/column.hpp>
+#include <cudf/binaryop.hpp>
 #include <cudf/copying.hpp>
+#include <cudf/reduction.hpp>
 #include <cudf/cudf_utils.hpp>
 #include <cudf/filling.hpp>
 #include <cudf/scalar/scalar.hpp>
@@ -194,6 +196,7 @@ std::unique_ptr<operator_data> sirius_physical_vector_cluster_label::execute(
     cols.reserve(static_cast<std::size_t>(input_view.num_columns()) + 3);
     for (std::size_t i = 0; i < static_cast<std::size_t>(input_view.num_columns()); ++i) {
       if (i == _label_index) { cols.push_back(labels->view()); }
+      if (_rowid_column && i == *_rowid_column) { continue; }
       cols.push_back(half_vectors && i == _vector_column
                        ? *half_vectors
                        : input_view.column(static_cast<cudf::size_type>(i)));
@@ -213,11 +216,37 @@ std::unique_ptr<operator_data> sirius_physical_vector_cluster_label::execute(
             "[sirius_physical_vector_cluster_label] FP32 rows kept beside the batch need the batch "
             "to leave sorted by label.");
         }
-        // The rows go to the side as this input batch; what stays is where each one is there.
-        if (rows > 0) { side_number = _exact_side->next_batch(); }
-        cudf::numeric_scalar<std::int64_t> const first{
-          vss::exact_rows_side::position(side_number.value_or(0), 0), true, task_stream, mr};
-        positions = cudf::sequence(static_cast<cudf::size_type>(rows), first, task_stream, mr);
+        bool in_table = false;
+        if (_table_rows && rows > 0) {
+          auto const rowids = input_view.column(static_cast<cudf::size_type>(*_rowid_column));
+          if (rowids.type().id() != cudf::type_id::INT64 || rowids.has_nulls()) {
+            throw invalid_input_exception(
+              "[sirius_physical_vector_cluster_label] the table positions are not a BIGINT "
+              "column without nulls.");
+          }
+          auto const [lo, hi] = cudf::minmax(rowids, task_stream, mr);
+          auto const low = static_cast<cudf::numeric_scalar<std::int64_t>&>(*lo).value(task_stream);
+          auto const high = static_cast<cudf::numeric_scalar<std::int64_t>&>(*hi).value(task_stream);
+          in_table = low >= 0 && _table_rows->covers(static_cast<std::uint64_t>(low),
+                                                     static_cast<std::uint64_t>(high));
+          if (in_table) {
+            cudf::numeric_scalar<std::int64_t> const flag{
+              vss::table_rows::locator(0), true, task_stream, mr};
+            positions = cudf::binary_operation(rowids,
+                                               flag,
+                                               cudf::binary_operator::BITWISE_OR,
+                                               cudf::data_type{cudf::type_id::INT64},
+                                               task_stream,
+                                               mr);
+          }
+        }
+        if (!in_table) {
+          // The rows go to the side as this input batch; what stays is where each one is there.
+          if (rows > 0) { side_number = _exact_side->next_batch(); }
+          cudf::numeric_scalar<std::int64_t> const first{
+            vss::exact_rows_side::position(side_number.value_or(0), 0), true, task_stream, mr};
+          positions = cudf::sequence(static_cast<cudf::size_type>(rows), first, task_stream, mr);
+        }
         cols.push_back(half_errors->view());
         cols.push_back(positions->view());
       } else {

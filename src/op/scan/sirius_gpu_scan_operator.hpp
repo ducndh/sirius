@@ -23,6 +23,7 @@
 #include <op/scan/table_scan/scan_contract.hpp>
 #include <op/sirius_physical_operator.hpp>
 #include <op/sirius_physical_operator_type.hpp>
+#include <vss/table_rows.hpp>
 
 // cudf
 #include <cudf/types.hpp>
@@ -53,6 +54,7 @@ class SiriusContext;
 
 namespace sirius::op::scan {
 class scan_operator_input;
+class duckdb_native_scan_info;
 namespace detail {
 struct read_retirement_test_hooks;
 }  // namespace detail
@@ -265,6 +267,11 @@ class sirius_gpu_scan_operator : public sirius_physical_operator {
   /// @p splits, for their reader to read through read_deferred(), and passes on no rows for it.
   void defer_fresh_splits(std::shared_ptr<deferred_splits> splits);
 
+  /// From now on a task that reads a split may_defer() admits records its row groups in @p rows,
+  /// with the segments of the rows' vector column (vss::table_rows::vector_column()), when that
+  /// column's values are Uncompressed or ALPRD and it has no nulls.
+  void record_table_rows(std::shared_ptr<vss::table_rows> rows) { _table_rows = std::move(rows); }
+
   /// Whether a task will record @p input in the deferred_splits instead of reading it.
   [[nodiscard]] bool defers(scan_operator_input const& input) const
   {
@@ -291,10 +298,13 @@ class sirius_gpu_scan_operator : public sirius_physical_operator {
   /// no visibility mask, insert delta, host-backed bytes, row filter, decode consumer or late
   /// materialization.
   [[nodiscard]] bool may_defer(scan_operator_input const& input) const;
+  /// The row groups of @p native, a split may_defer() admits, in _table_rows.
+  void record_row_groups(duckdb_native_scan_info const& native) const;
   /// What get_next_task_input_data() sets on every split before its task runs.
   void stamp_input(scan_operator_input& input) const;
 
   std::shared_ptr<deferred_splits> _deferred_splits;
+  std::shared_ptr<vss::table_rows> _table_rows;
   uint64_t _query_token = 0;
   std::optional<key_held_witness> _expected_key;
   std::shared_ptr<gpu_ingestible> _ingestible;

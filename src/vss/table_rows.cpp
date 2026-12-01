@@ -1,0 +1,337 @@
+/*
+ * Copyright 2026, Sirius Contributors.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#include "vss/table_rows.hpp"
+
+#include <fcntl.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cerrno>
+#include <chrono>
+#include <cstdlib>
+#include <cstring>
+#include <stdexcept>
+#include <thread>
+
+namespace sirius::vss {
+
+namespace {
+
+constexpr std::size_t kAlign = 4096;
+/// Values an ALPRD vector holds (DuckDB's AlpRDConstants::ALP_VECTOR_SIZE).
+constexpr std::uint64_t kAlprdVector = 1024;
+/// An ALPRD vector whose exception count is this holds its values as they are.
+constexpr std::uint16_t kAlprdUncompressed = 0xffff;
+/// The cached ALPRD layouts are dropped when they pass this many bytes.
+constexpr std::size_t kLayoutCacheBytes = std::size_t{256} << 20;
+constexpr std::size_t kReadThreads      = 64;
+
+/// Bits [@p bit, @p bit + @p width) of the little-endian bit stream at @p src (@p width at most
+/// 32), which has eight readable bytes from the value's first byte on.
+inline std::uint32_t bits_at(std::uint8_t const* src, std::uint64_t bit, unsigned width)
+{
+  std::uint64_t word = 0;
+  std::memcpy(&word, src + (bit >> 3), sizeof(word));
+  return static_cast<std::uint32_t>((word >> (bit & 7)) & ((std::uint64_t{1} << width) - 1));
+}
+
+/// Bytes DuckDB's bit packing takes for @p count values of @p width bits: whole groups of 32.
+inline std::size_t packed_bytes(std::uint64_t count, unsigned width)
+{
+  return static_cast<std::size_t>((count + 31) / 32 * 32 * width / 8);
+}
+
+}  // namespace
+
+/// A thread's open file and its aligned read buffer.
+struct table_rows::reader {
+  int fd{-1};
+  bool direct{false};
+  std::byte* buffer{nullptr};
+  std::size_t capacity{0};
+  std::uint64_t reads{0};
+
+  explicit reader(std::string const& path)
+  {
+    fd     = ::open(path.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);
+    direct = fd >= 0;
+    if (fd < 0) { fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC); }
+    if (fd < 0) { throw std::runtime_error("[table_rows] cannot open " + path); }
+  }
+  ~reader()
+  {
+    if (fd >= 0) { ::close(fd); }
+    std::free(buffer);
+  }
+  reader(reader const&)            = delete;
+  reader& operator=(reader const&) = delete;
+
+  /// Bytes [offset, offset + size) of the file, with eight readable bytes after them.
+  std::byte const* at(std::uint64_t offset, std::size_t size)
+  {
+    auto const base = direct ? offset / kAlign * kAlign : offset;
+    auto const end  = offset + size + 8;
+    auto const need = direct ? (end + kAlign - 1) / kAlign * kAlign - base : end - base;
+    if (need > capacity) {
+      std::free(buffer);
+      buffer    = nullptr;
+      capacity  = 0;
+      void* raw = nullptr;
+      if (::posix_memalign(&raw, kAlign, need) != 0) {
+        throw std::runtime_error("[table_rows] no memory for a read buffer");
+      }
+      buffer   = static_cast<std::byte*>(raw);
+      capacity = need;
+    }
+    std::size_t got = 0;
+    while (got < need) {
+      auto const r = ::pread(fd, buffer + got, need - got, static_cast<off_t>(base + got));
+      if (r < 0 && errno == EINTR) { continue; }
+      if (r <= 0) { break; }
+      got += static_cast<std::size_t>(r);
+    }
+    // The eight bytes past the range may lie past the end of the file.
+    if (got < offset + size - base) {
+      throw std::runtime_error("[table_rows] a read of the database file came back short");
+    }
+    std::memset(buffer + got, 0, need - got);
+    ++reads;
+    return buffer + (offset - base);
+  }
+};
+
+table_rows::table_rows(std::uint64_t vector_column,
+                       std::int64_t dim,
+                       std::string path,
+                       std::size_t block_alloc_size,
+                       std::size_t block_header_size,
+                       std::size_t file_header_bytes)
+  : _vector_column(vector_column),
+    _dim(dim),
+    _path(std::move(path)),
+    _block_alloc_size(block_alloc_size),
+    _block_header_size(block_header_size),
+    _file_header_bytes(file_header_bytes)
+{
+}
+
+void table_rows::add_row_group(std::uint64_t first_row,
+                               std::uint64_t rows,
+                               std::vector<segment> segments)
+{
+  std::lock_guard<std::mutex> lg(_mutex);
+  _row_groups.try_emplace(first_row, row_group{rows, std::move(segments)});
+}
+
+bool table_rows::covers(std::uint64_t lo, std::uint64_t hi) const
+{
+  std::lock_guard<std::mutex> lg(_mutex);
+  auto at = lo;
+  while (at <= hi) {
+    auto it = _row_groups.upper_bound(at);
+    if (it == _row_groups.begin()) { return false; }
+    --it;
+    auto const end = it->first + it->second.rows;
+    if (at >= end) { return false; }
+    at = end;
+  }
+  return true;
+}
+
+std::uint64_t table_rows::file_offset(segment const& s) const
+{
+  return _file_header_bytes +
+         static_cast<std::uint64_t>(s.block_id) * static_cast<std::uint64_t>(_block_alloc_size) +
+         _block_header_size + s.block_offset;
+}
+
+std::shared_ptr<table_rows::alprd_layout const> table_rows::layout_of(reader& r,
+                                                                      segment const& s) const
+{
+  auto const key = file_offset(s);
+  {
+    std::lock_guard<std::mutex> lg(_layout_mutex);
+    if (auto it = _layouts.find(key); it != _layouts.end()) { return it->second; }
+  }
+  // Header: the end of the offsets (4 bytes), right and left bit widths, the dictionary's size
+  // and its entries (2 bytes each, at most 8).
+  auto const* head          = reinterpret_cast<std::uint8_t const*>(r.at(key, 7 + 16));
+  auto layout               = std::make_shared<alprd_layout>();
+  std::uint32_t offsets_end = 0;
+  std::memcpy(&offsets_end, head, sizeof(offsets_end));
+  layout->right_bit_width = head[4];
+  layout->left_bit_width  = head[5];
+  auto const entries      = head[6];
+  if (layout->right_bit_width > 31 || layout->left_bit_width > 3 || entries > 8) {
+    throw std::runtime_error("[table_rows] an ALPRD segment's header is out of range");
+  }
+  std::memcpy(layout->dictionary, head + 7, std::size_t{2} * entries);
+  auto const vectors = (s.count + kAlprdVector - 1) / kAlprdVector;
+  if (offsets_end < 7 + 2 * entries + 4 * vectors) {
+    throw std::runtime_error("[table_rows] an ALPRD segment's offsets do not fit it");
+  }
+  layout->offsets_start = static_cast<std::uint32_t>(offsets_end - 4 * vectors);
+  layout->offsets.resize(vectors);
+  std::memcpy(layout->offsets.data(), r.at(key + layout->offsets_start, 4 * vectors), 4 * vectors);
+  std::lock_guard<std::mutex> lg(_layout_mutex);
+  auto const bytes = sizeof(alprd_layout) + 4 * vectors;
+  if (_layout_bytes + bytes > kLayoutCacheBytes) {
+    _layouts.clear();
+    _layout_bytes = 0;
+  }
+  auto [it, inserted] = _layouts.try_emplace(key, std::move(layout));
+  if (inserted) { _layout_bytes += bytes; }
+  return it->second;
+}
+
+void table_rows::read_row(reader& r, std::int64_t rowid, float* out) const
+{
+  row_group const* group = nullptr;
+  std::uint64_t first    = 0;
+  {
+    std::lock_guard<std::mutex> lg(_mutex);
+    auto it = _row_groups.upper_bound(static_cast<std::uint64_t>(rowid));
+    if (it != _row_groups.begin()) {
+      --it;
+      if (static_cast<std::uint64_t>(rowid) < it->first + it->second.rows) {
+        group = &it->second;
+        first = it->first;
+      }
+    }
+  }
+  if (group == nullptr) {
+    throw std::runtime_error("[table_rows] table row " + std::to_string(rowid) +
+                             " is in no row group the corpus scan recorded");
+  }
+  auto const dim   = static_cast<std::uint64_t>(_dim);
+  auto const value = (static_cast<std::uint64_t>(rowid) - first) * dim;
+  auto const& segs = group->segments;
+  for (std::uint64_t done = 0; done < dim;) {
+    auto const at = value + done;
+    auto it       = std::upper_bound(
+      segs.begin(), segs.end(), at, [](std::uint64_t v, segment const& s) { return v < s.start; });
+    if (it == segs.begin() || at >= std::prev(it)->start + std::prev(it)->count) {
+      throw std::runtime_error("[table_rows] table row " + std::to_string(rowid) +
+                               " has values in no recorded segment");
+    }
+    auto const& s     = *std::prev(it);
+    auto const within = at - s.start;
+    auto take         = std::min(dim - done, s.count - within);
+    if (s.kind == codec::uncompressed) {
+      std::memcpy(out + done,
+                  r.at(file_offset(s) + within * sizeof(float), take * sizeof(float)),
+                  take * sizeof(float));
+      done += take;
+      continue;
+    }
+    auto const layout  = layout_of(r, s);
+    auto const vectors = layout->offsets.size();
+    auto const v       = within / kAlprdVector;
+    auto const first_v = v * kAlprdVector;
+    auto const n       = std::min<std::uint64_t>(kAlprdVector, s.count - first_v);
+    take               = std::min(take, first_v + n - within);
+    // The offsets are stored last vector first; a vector ends where the next one starts, the last
+    // where the offsets do.
+    auto const begin = layout->offsets[vectors - 1 - v];
+    auto const end   = v + 1 < vectors ? layout->offsets[vectors - 2 - v] : layout->offsets_start;
+    if (end <= begin || end - begin < 2) {
+      throw std::runtime_error("[table_rows] an ALPRD vector's offsets are out of order");
+    }
+    auto const* p =
+      reinterpret_cast<std::uint8_t const*>(r.at(file_offset(s) + begin, end - begin));
+    std::uint16_t exceptions = 0;
+    std::memcpy(&exceptions, p, sizeof(exceptions));
+    p += sizeof(exceptions);
+    auto const from = within - first_v;
+    auto* dst       = reinterpret_cast<std::uint32_t*>(out + done);
+    if (exceptions == kAlprdUncompressed) {
+      if (end - begin < 2 + n * sizeof(float)) {
+        throw std::runtime_error("[table_rows] an ALPRD vector is shorter than its values");
+      }
+      std::memcpy(dst, p + from * sizeof(float), take * sizeof(float));
+      done += take;
+      continue;
+    }
+    unsigned const lw   = layout->left_bit_width;
+    unsigned const rw   = layout->right_bit_width;
+    auto const left_sz  = packed_bytes(n, lw);
+    auto const right_sz = packed_bytes(n, rw);
+    if (exceptions > n || end - begin < 2 + left_sz + right_sz + 4 * std::size_t{exceptions}) {
+      throw std::runtime_error("[table_rows] an ALPRD vector is shorter than its parts");
+    }
+    for (std::uint64_t i = 0; i < take; ++i) {
+      auto const j     = from + i;
+      auto const left  = lw == 0 ? 0u : bits_at(p, j * lw, lw);
+      auto const right = rw == 0 ? 0u : bits_at(p + left_sz, j * rw, rw);
+      dst[i]           = (static_cast<std::uint32_t>(layout->dictionary[left & 7]) << rw) | right;
+    }
+    // Exceptions replace the left part of the values they name.
+    auto const* values    = p + left_sz + right_sz;
+    auto const* positions = values + 2 * std::size_t{exceptions};
+    for (std::uint16_t e = 0; e < exceptions; ++e) {
+      std::uint16_t left = 0, pos = 0;
+      std::memcpy(&left, values + 2 * std::size_t{e}, 2);
+      std::memcpy(&pos, positions + 2 * std::size_t{e}, 2);
+      if (pos >= n) { throw std::runtime_error("[table_rows] an ALPRD exception is out of range"); }
+      if (pos < from || pos >= from + take) { continue; }
+      auto const right = rw == 0 ? 0u : bits_at(p + left_sz, std::uint64_t{pos} * rw, rw);
+      dst[pos - from]  = (static_cast<std::uint32_t>(left) << rw) | right;
+    }
+    done += take;
+  }
+}
+
+double table_rows::read(std::vector<std::int64_t> const& rowids, float* out) const
+{
+  auto const from = std::chrono::steady_clock::now();
+  if (rowids.empty()) { return 0.0; }
+  std::atomic<std::size_t> next{0};
+  std::atomic<bool> failed{false};
+  std::string error;
+  std::mutex error_mutex;
+  auto const dim  = static_cast<std::size_t>(_dim);
+  auto const work = [&] {
+    try {
+      reader r(_path);
+      constexpr std::size_t kStride = 16;
+      for (auto i = next.fetch_add(kStride); i < rowids.size() && !failed;
+           i      = next.fetch_add(kStride)) {
+        for (auto j = i; j < std::min(rowids.size(), i + kStride); ++j) {
+          read_row(r, rowids[j], out + j * dim);
+        }
+      }
+      _file_reads += r.reads;
+    } catch (std::exception const& e) {
+      std::lock_guard<std::mutex> lg(error_mutex);
+      if (!failed.exchange(true)) { error = e.what(); }
+    }
+  };
+  std::vector<std::thread> threads;
+  auto const n_threads = std::min(kReadThreads, (rowids.size() + 63) / 64);
+  for (std::size_t t = 1; t < n_threads; ++t) {
+    threads.emplace_back(work);
+  }
+  work();
+  for (auto& t : threads) {
+    t.join();
+  }
+  if (failed) { throw std::runtime_error(error); }
+  _rows_read += rowids.size();
+  return std::chrono::duration<double>(std::chrono::steady_clock::now() - from).count();
+}
+
+}  // namespace sirius::vss

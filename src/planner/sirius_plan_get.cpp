@@ -57,7 +57,9 @@
 #include "op/sirius_physical_vector_cluster_label.hpp"
 #include "vss/distance_metric.hpp"
 #include "op/sirius_physical_top_n.hpp"
+#include "op/scan/duckdb_block_layout.hpp"
 #include "planner/connector_registry.hpp"
+#include "vss/table_rows.hpp"
 #include "planner/scan_returned_types.hpp"
 #include "planner/sirius_physical_plan_generator.hpp"
 #include "planner/sirius_plan_projection_utils.hpp"
@@ -391,11 +393,13 @@ void reject_untranslatable_table_filter(duckdb::TableFilter const& filter,
 ///                      putting it last is what keeps materialize's column positions unchanged.
 /// @param trailing_columns  Appended after that: a self-join's probe output columns the corpus
 ///                      does not emit, read from the corpus scan's batches.
+/// @param with_rowid    Appended last: each row's table position (rowid).
 duckdb::unique_ptr<sirius::op::sirius_physical_operator> make_side_scan(
   duckdb::ClientContext& context,
   const sirius::vss::vector_join_side& side,
   const std::string& extra_column                  = {},
-  const std::vector<std::string>& trailing_columns = {})
+  const std::vector<std::string>& trailing_columns = {},
+  bool with_rowid                                  = false)
 {
   auto& entry_base =
     duckdb::Catalog::GetEntry(context,
@@ -455,6 +459,10 @@ duckdb::unique_ptr<sirius::op::sirius_physical_operator> make_side_scan(
     auto const idx = static_cast<duckdb::idx_t>(std::distance(names.begin(), trailing_it));
     column_ids.emplace_back(idx);
     projected_types.push_back(types[idx]);
+  }
+  if (with_rowid) {
+    column_ids.emplace_back(duckdb::COLUMN_IDENTIFIER_ROW_ID);
+    projected_types.push_back(duckdb::LogicalType::ROW_TYPE);
   }
 
   auto const projected_output_count = projected_types.size();
@@ -1704,7 +1712,40 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
       // No cluster column to read: the rows are labelled as they are scanned, and an ORDER BY on
       // the label (the engine's sample, partition and merge on the device) leaves the batches the
       // join reads in cluster order, the label where a cluster column would be.
-      auto scan = wired_side_scan(make_side_scan(context, req.right, {}, probe_only_columns));
+      // SIRIUS_VSS_HALF_FROM_TABLE=1, with the FP32 rows kept beside a half-precision corpus: the
+      // corpus rows read as they are stored keep no FP32 copy, and the join reads theirs from the
+      // table (vss::table_rows). The scan then also reads each row's table position. Not for a
+      // table whose stored image differs from what this transaction sees (deletes, updates,
+      // appends not checkpointed): those rows keep their copies.
+      std::shared_ptr<sirius::vss::table_rows> half_table;
+      if (auto const* from_table = std::getenv("SIRIUS_VSS_HALF_FROM_TABLE");
+          from_table != nullptr && std::string_view{from_table} == "1" && prune_stats != nullptr &&
+          general_half_beside(req.probe_shares_build)) {
+        auto& table =
+          duckdb::Catalog::GetEntry(context,
+                                    duckdb::CatalogType::TABLE_ENTRY,
+                                    duckdb::QualifiedName(duckdb::Identifier(req.right.catalog),
+                                                          duckdb::Identifier(req.right.schema),
+                                                          duckdb::Identifier(req.right.table)))
+            .Cast<duckdb::DuckTableEntry>();
+        auto& manager     = table.GetStorage().GetAttached().GetStorageManager();
+        auto const* blocks =
+          dynamic_cast<duckdb::SingleFileBlockManager const*>(&manager.GetBlockManager());
+        auto const names  = table.GetColumns().GetColumnNames();
+        auto const vec_it = std::find(names.begin(), names.end(), req.right.column);
+        if (blocks != nullptr && !manager.IsEncrypted() && vec_it != names.end() &&
+            !diverges_from_checkpointed_image(context, table)) {
+          half_table = std::make_shared<sirius::vss::table_rows>(
+            static_cast<std::uint64_t>(std::distance(names.begin(), vec_it)),
+            static_cast<std::int64_t>(req.dim),
+            manager.GetDBPath(),
+            static_cast<std::size_t>(blocks->GetBlockSize() + blocks->GetBlockHeaderSize()),
+            static_cast<std::size_t>(blocks->GetBlockHeaderSize()),
+            sirius::op::scan::DUCKDB_BLOCK_START);
+        }
+      }
+      auto scan = wired_side_scan(
+        make_side_scan(context, req.right, {}, probe_only_columns, half_table != nullptr));
       auto& corpus_scan = scan->Cast<sirius::op::sirius_physical_table_scan>();
       // Bytes per vector value in the batches the label operator passes on.
       std::uint64_t stored_value_bytes = sizeof(float);
@@ -1713,6 +1754,8 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
       auto types             = scan->types;
       types.insert(types.begin() + static_cast<std::ptrdiff_t>(label_index),
                    sirius::from_duckdb(duckdb::LogicalType::INTEGER));
+      // The label operator consumes the table positions (the scan's last column).
+      if (half_table) { types.pop_back(); }
       auto label = duckdb::make_uniq<sirius::op::sirius_physical_vector_cluster_label>(
         types,
         std::size_t{0},
@@ -1751,6 +1794,10 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
             label_ptr->store_half_beside(side, prune_stats, stream_op.get());
             stored_value_bytes = 2;
             stream_op->half_corpus_side(types.size(), types.size() + 1, std::move(side));
+            if (half_table) {
+              label_ptr->read_exact_from_table(half_table, scan->types.size() - 1);
+              stream_op->half_corpus_table(half_table);
+            }
             types.push_back(sirius::from_duckdb(duckdb::LogicalType::FLOAT));
             types.push_back(sirius::from_duckdb(duckdb::LogicalType::BIGINT));
           } else {
