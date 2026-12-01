@@ -3568,10 +3568,24 @@ void create_scanned_join_tables(duckdb::Connection& con,
                                 std::string const& prefix,
                                 int n,
                                 int n_clusters  = 512,
-                                bool half_exact = true)
+                                bool half_exact = true,
+                                bool decaying   = false,
+                                bool flat_noise = false)
 {
-  // Not half-exact: thousandths, which half precision rounds.
-  auto const gen = [&](std::string const& seed) {
+  // Not half-exact: thousandths, which half precision rounds. Decaying: component d scaled by
+  // exp(-d / 16), so the first few carry most of the spread; with flat_noise only the row's group
+  // (i % 2048) is, and its own part is not, so rows of a group differ mostly past the first few.
+  auto const gen = [&](std::string const& seed) -> std::string {
+    if (decaying && flat_noise) {
+      return "list_transform(range(128), lambda d: ((hash((i % 2048) * 1000 + d) % 750)::DOUBLE / "
+             "1000.0 * exp(-d / 16.0) + (hash(i * 131 + d + " +
+             seed + ") % 250)::DOUBLE / 4000.0)::FLOAT)::FLOAT[128]";
+    }
+    if (decaying) {
+      return "list_transform(range(128), lambda d: (((hash((i % 2048) * 1000 + d) % 750) + "
+             "(hash(i * 131 + d + " +
+             seed + ") % 250))::DOUBLE / 1000.0 * exp(-d / 16.0))::FLOAT)::FLOAT[128]";
+    }
     return half_exact
              ? "list_transform(range(128), lambda d: ((hash((i % 2048) * 1000 + d) % 192) + "
                "(hash(i * 131 + d + " +
@@ -5118,6 +5132,108 @@ TEST_CASE("a scanned probe block stays within its model where the data and read-
     CHECK(b.ordinary_retries - a.ordinary_retries == b.read_ahead_retries - a.read_ahead_retries);
     CHECK(b.read_ahead_retries - a.read_ahead_retries <= 2);
     WARN("retries without reading ahead: " << b.read_ahead_retries - a.read_ahead_retries);
+  }
+}
+
+TEST_CASE("the prefix filter gives the general mode's answer",
+          "[vss][kmeans][approx][scan_bounded][isolated_context][prefix]")
+{
+  struct unset_on_exit {
+    ~unset_on_exit()
+    {
+      for (char const* v : {"SIRIUS_VSS_PROBE_BLOCK_ROWS",
+                            "SIRIUS_VSS_READ_AHEAD_DEPTH",
+                            "SIRIUS_VSS_TIER_HALF",
+                            "SIRIUS_VSS_SCAN_BOUNDED",
+                            "SIRIUS_VSS_HALF_PREFIX",
+                            "SIRIUS_VSS_HALF_PREFIX_MIN_PAIRS",
+                            "SIRIUS_VSS_HALF_PREFIX_SCRATCH",
+                            "SIRIUS_VSS_HALF_EXACT_DISTANCES",
+                            "SIRIUS_VSS_BLOCK_ROWS_ON_HOST",
+                            "SIRIUS_VECTOR_JOIN_PHASE_DEBUG"}) {
+        ::unsetenv(v);
+      }
+    }
+  } unset_env;
+  sirius::test::scratch_dir scratch{"prefix_filter"};
+  sirius::test::shared_test_env env(write_block_rows_yaml(scratch, 4000000000, 4000000000, ""));
+  auto con = env.make_connection();
+  ok_rows(con, "ATTACH " + scratch.file_literal("prefix_filter.db") + " AS rpx;");
+  ok_rows(con, "USE rpx;");
+  // Rows half precision does not hold, with a decaying spectrum: the first of the projected
+  // components carry most of each distance, and the filter screens on them. And rows whose groups
+  // differ in those components but whose members differ mostly past them, searched with a
+  // scratch too small for what passes stage 1, so pieces are redone in one stage.
+  create_scanned_join_tables(con, "rpx", 300000, 256, false, true);
+  create_scanned_join_tables(con, "rnd", 200000, 256, false, true, true);
+  ::setenv("SIRIUS_VSS_PROBE_BLOCK_ROWS", "100000", 1);
+  ::setenv("SIRIUS_VSS_READ_AHEAD_DEPTH", "1", 1);
+  // Every reported distance read from the FP32 rows, so the answers compare exactly.
+  ::setenv("SIRIUS_VSS_HALF_EXACT_DISTANCES", "1", 1);
+  // Every launch large enough for two stages, whatever this small corpus makes of them.
+  ::setenv("SIRIUS_VSS_HALF_PREFIX_MIN_PAIRS", "0", 1);
+  struct shape {
+    char const* prefix;
+    char const* probe;
+    char const* on_host;
+    char const* scratch;
+  };
+  for (auto const& sh : {shape{"rpx", "rpx_corpus", "1", nullptr},
+                         shape{"rpx", "rpx_corpus", "0", nullptr},
+                         shape{"rpx", "rpx_probe", "1", nullptr},
+                         shape{"rpx", "rpx_probe", "0", nullptr},
+                         shape{"rnd", "rnd_probe", "1", "20000"}}) {
+    INFO(sh.probe << ", block rows on the host " << sh.on_host
+                  << (sh.scratch != nullptr ? ", small scratch" : ""));
+    ::setenv("SIRIUS_VSS_BLOCK_ROWS_ON_HOST", sh.on_host, 1);
+    ::setenv("SIRIUS_VSS_TIER_HALF", "0", 1);
+    ::setenv("SIRIUS_VSS_SCAN_BOUNDED", "0", 1);
+    auto const reference = distance_multiset(con, scanned_join_sql(sh.prefix, sh.probe));
+    ::unsetenv("SIRIUS_VSS_SCAN_BOUNDED");
+    ::setenv("SIRIUS_VSS_TIER_HALF", "2", 1);
+    ::unsetenv("SIRIUS_VSS_HALF_PREFIX");
+    auto const general = distance_multiset(con, scanned_join_sql(sh.prefix, sh.probe));
+    ::setenv("SIRIUS_VSS_HALF_PREFIX", "48", 1);
+    if (sh.scratch != nullptr) { ::setenv("SIRIUS_VSS_HALF_PREFIX_SCRATCH", sh.scratch, 1); }
+    ::setenv("SIRIUS_VECTOR_JOIN_PHASE_DEBUG", "1", 1);
+    std::string log;
+    std::vector<std::pair<std::string, long long>> two_stage;
+    {
+      stderr_to_string capture{log};
+      two_stage = distance_multiset(con, scanned_join_sql(sh.prefix, sh.probe));
+    }
+    ::unsetenv("SIRIUS_VECTOR_JOIN_PHASE_DEBUG");
+    ::unsetenv("SIRIUS_VSS_HALF_PREFIX_SCRATCH");
+    REQUIRE(general.size() == reference.size());
+    REQUIRE(two_stage.size() == reference.size());
+    // The same neighbours as the general mode, ties aside: the same multiset of (probe row,
+    // distance). Against the FP32 ranked search, whose GEMM leaves a row's distance to itself a
+    // few hundredths from zero, the distances past that.
+    CHECK(distance_mismatches(two_stage, general) == 0);
+    auto past_zero = [&](std::vector<std::pair<std::string, long long>> const& got) {
+      std::size_t mismatched = 0;
+      for (std::size_t i = 0; i < got.size(); ++i) {
+        auto const& [id, dist] = got[i];
+        mismatched += id != reference[i].first ||
+                      (reference[i].second >= 100 && std::llabs(dist - reference[i].second) > 1);
+      }
+      return mismatched;
+    };
+    CHECK(past_zero(general) == 0);
+    CHECK(past_zero(two_stage) == 0);
+    // The two-stage filter ran in every block, and with the small scratch redid pieces.
+    std::size_t blocks = 0, two_stage_blocks = 0, redone_blocks = 0;
+    for (auto at = log.find("[vecjoin-phase] prefix filter"); at != std::string::npos;
+         at      = log.find("[vecjoin-phase] prefix filter", at + 1)) {
+      ++blocks;
+      auto const line = log.substr(at, log.find('\n', at) - at);
+      two_stage_blocks += line.find(": 0 two-stage pieces") == std::string::npos ? 1 : 0;
+      redone_blocks += line.find("pieces, 0 redone") == std::string::npos ? 1 : 0;
+      WARN(line);
+    }
+    CHECK(blocks > 0);
+    CHECK(two_stage_blocks == blocks);
+    if (sh.scratch != nullptr) { CHECK(redone_blocks > 0); }
   }
 }
 
