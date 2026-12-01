@@ -462,4 +462,46 @@ radius_pairs take_within(bound_candidates const& candidates,
                          rmm::cuda_stream_view stream,
                          rmm::device_async_resource_ref mr);
 
+// Measurement only (SIRIUS_VSS_COUNTS=1 in the join); none of these change an answer.
+
+/**
+ * @brief For each of the @p m probe rows @p rows (indices into the half rows @p probe), the
+ * centroid distance dc = |q - @p centroid| (FP32 sums) and the lower bounds max(0, dc - r)^2 on
+ * the squared distance to any row within radius r of the centroid, for r = @p r_max and @p r_p99,
+ * compared with the row's squared bound @p bound[row * bound_stride]. Adds, each times
+ * @p weight: counters[0] rows seen, [1] rows whose bound is not finite, [2] rows with the r_max
+ * bound past theirs, [3] the same for r_p99; counters[4] adds the rows seen, unweighted.
+ */
+void count_prune_rows(std::uint16_t const* probe,
+                      int64_t const* rows,
+                      int64_t m,
+                      int64_t dim,
+                      float const* centroid,
+                      float r_max,
+                      float r_p99,
+                      float const* bound,
+                      int64_t bound_stride,
+                      int64_t weight,
+                      unsigned long long* counters,
+                      rmm::cuda_stream_view stream);
+
+/// @p out[i] = |x_i - @p centroid| for the @p n FP32 rows @p x.
+void centroid_distances(float const* x,
+                        int64_t n,
+                        int64_t dim,
+                        float const* centroid,
+                        float* out,
+                        rmm::cuda_stream_view stream);
+
+/// Adds to @p counter the candidates whose distance is within their row's @p bound.
+void count_within_bound(int32_t const* rows,
+                        float const* distances,
+                        int64_t n,
+                        float const* bound,
+                        unsigned long long* counter,
+                        rmm::cuda_stream_view stream);
+
+/// d[i] = max(d[i], 0).
+void clamp_nonnegative(float* d, int64_t n, rmm::cuda_stream_view stream);
+
 }  // namespace sirius::vss

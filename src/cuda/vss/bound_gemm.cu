@@ -3188,4 +3188,169 @@ radius_pairs take_within(bound_candidates const& candidates,
   return out;
 }
 
+namespace {
+
+__device__ __forceinline__ float warp_total(float v)
+{
+  for (int o = 16; o > 0; o >>= 1) {
+    v += __shfl_xor_sync(0xffffffffu, v, o);
+  }
+  return v;
+}
+
+__global__ void prune_count_kernel(__half const* __restrict__ probe,
+                                   int64_t const* __restrict__ rows,
+                                   int64_t m,
+                                   int dim,
+                                   float const* __restrict__ centroid,
+                                   float r_max,
+                                   float r_p99,
+                                   float const* __restrict__ bound,
+                                   int64_t bound_stride,
+                                   unsigned long long weight,
+                                   unsigned long long* counters)
+{
+  int const lane     = threadIdx.x & 31;
+  int64_t const warp = (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
+  int64_t const step = (static_cast<int64_t>(gridDim.x) * blockDim.x) >> 5;
+  unsigned long long seen = 0, open = 0, past_max = 0, past_p99 = 0;
+  for (int64_t i = warp; i < m; i += step) {
+    auto const r   = rows[i];
+    auto const* q  = probe + r * dim;
+    float acc      = 0.f;
+    for (int d = lane; d < dim; d += 32) {
+      float const t = __half2float(q[d]) - centroid[d];
+      acc           = fmaf(t, t, acc);
+    }
+    acc = warp_total(acc);
+    if (lane == 0) {
+      float const b  = bound[r * bound_stride];
+      float const dc = sqrtf(acc);
+      float const a  = fmaxf(0.f, dc - r_max);
+      float const c  = fmaxf(0.f, dc - r_p99);
+      ++seen;
+      if (!(b < INFINITY)) {
+        ++open;
+      } else {
+        past_max += a * a > b ? 1 : 0;
+        past_p99 += c * c > b ? 1 : 0;
+      }
+    }
+  }
+  if (lane == 0 && seen > 0) {
+    atomicAdd(counters + 0, seen * weight);
+    atomicAdd(counters + 1, open * weight);
+    atomicAdd(counters + 2, past_max * weight);
+    atomicAdd(counters + 3, past_p99 * weight);
+    atomicAdd(counters + 4, seen);
+  }
+}
+
+__global__ void centroid_distance_kernel(
+  float const* __restrict__ x, int64_t n, int dim, float const* __restrict__ centroid, float* out)
+{
+  int const lane     = threadIdx.x & 31;
+  int64_t const warp = (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
+  int64_t const step = (static_cast<int64_t>(gridDim.x) * blockDim.x) >> 5;
+  for (int64_t i = warp; i < n; i += step) {
+    float acc = 0.f;
+    for (int d = lane; d < dim; d += 32) {
+      float const t = x[i * dim + d] - centroid[d];
+      acc           = fmaf(t, t, acc);
+    }
+    acc = warp_total(acc);
+    if (lane == 0) { out[i] = sqrtf(acc); }
+  }
+}
+
+__global__ void count_within_kernel(int32_t const* __restrict__ rows,
+                                    float const* __restrict__ distances,
+                                    int64_t n,
+                                    float const* __restrict__ bound,
+                                    unsigned long long* counter)
+{
+  unsigned long long kept = 0;
+  for (int64_t i = blockIdx.x * static_cast<int64_t>(blockDim.x) + threadIdx.x; i < n;
+       i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+    kept += distances[i] <= bound[rows[i]] ? 1 : 0;
+  }
+  for (int o = 16; o > 0; o >>= 1) {
+    kept += __shfl_xor_sync(0xffffffffu, kept, o);
+  }
+  if ((threadIdx.x & 31) == 0 && kept > 0) { atomicAdd(counter, kept); }
+}
+
+__global__ void clamp_nonnegative_kernel(float* d, int64_t n)
+{
+  for (int64_t i = blockIdx.x * static_cast<int64_t>(blockDim.x) + threadIdx.x; i < n;
+       i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+    d[i] = fmaxf(d[i], 0.f);
+  }
+}
+
+int warp_grid(int64_t rows) { return static_cast<int>(std::clamp<int64_t>((rows + 7) / 8, 1, 4096)); }
+
+}  // namespace
+
+void count_prune_rows(std::uint16_t const* probe,
+                      int64_t const* rows,
+                      int64_t m,
+                      int64_t dim,
+                      float const* centroid,
+                      float r_max,
+                      float r_p99,
+                      float const* bound,
+                      int64_t bound_stride,
+                      int64_t weight,
+                      unsigned long long* counters,
+                      rmm::cuda_stream_view stream)
+{
+  if (m <= 0) { return; }
+  prune_count_kernel<<<warp_grid(m), 256, 0, stream.get()>>>(
+    reinterpret_cast<__half const*>(probe),
+    rows,
+    m,
+    static_cast<int>(dim),
+    centroid,
+    r_max,
+    r_p99,
+    bound,
+    bound_stride,
+    static_cast<unsigned long long>(weight),
+    counters);
+  CUDF_CUDA_TRY(cudaGetLastError());
+}
+
+void centroid_distances(float const* x,
+                        int64_t n,
+                        int64_t dim,
+                        float const* centroid,
+                        float* out,
+                        rmm::cuda_stream_view stream)
+{
+  if (n <= 0) { return; }
+  centroid_distance_kernel<<<warp_grid(n), 256, 0, stream.get()>>>(
+    x, n, static_cast<int>(dim), centroid, out);
+  CUDF_CUDA_TRY(cudaGetLastError());
+}
+
+void count_within_bound(int32_t const* rows,
+                        float const* distances,
+                        int64_t n,
+                        float const* bound,
+                        unsigned long long* counter,
+                        rmm::cuda_stream_view stream)
+{
+  if (n <= 0) { return; }
+  count_within_kernel<<<grid_for(n), 256, 0, stream.get()>>>(rows, distances, n, bound, counter);
+  CUDF_CUDA_TRY(cudaGetLastError());
+}
+
+void clamp_nonnegative(float* d, int64_t n, rmm::cuda_stream_view stream)
+{
+  if (n <= 0) { return; }
+  clamp_nonnegative_kernel<<<grid_for(n), 256, 0, stream.get()>>>(d, n);
+  CUDF_CUDA_TRY(cudaGetLastError());
+}
+
 }  // namespace sirius::vss

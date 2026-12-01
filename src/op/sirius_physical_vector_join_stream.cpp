@@ -2314,6 +2314,88 @@ class account_scope {
   int _previous{vector_join_account::other};
 };
 
+/// SIRIUS_VSS_TEST_NO_RESCORE=1 (measurement only): the bounded FP16 search keeps its filter's
+/// distances (FP16 products, FP32 sums, clamped at 0) instead of re-scoring its candidates, so the
+/// top-k and the reported distances are the filter's. The answer is no longer exact.
+bool no_rescore()
+{
+  static bool const on = [] {
+    auto const* v = std::getenv("SIRIUS_VSS_TEST_NO_RESCORE");
+    return v != nullptr && std::string_view{v} == "1";
+  }();
+  return on;
+}
+
+/// SIRIUS_VSS_COUNTS=1 (measurement only, no change to the answer): the bounded FP16 search
+/// records each filter launch, its pairs and tiles, the candidates it passes and keeps, which of
+/// a row's probed clusters reach its answer, and how much pair work a centroid-radius lower bound
+/// would skip. Files go to SIRIUS_VSS_COUNTS_DIR (default "."); per-block totals go to stderr as
+/// [vecjoin-counts] lines. SIRIUS_VSS_COUNTS_RADII names a file of float32 (max, p99) radius pairs,
+/// one per cluster; without it each corpus row's distance to its centroid is written instead
+/// (radius_rows.f32, radius_cluster.i32, in corpus row order), from which that file is made.
+struct join_counts_sink {
+  static join_counts_sink* get()
+  {
+    static join_counts_sink* const sink = []() -> join_counts_sink* {
+      auto const* v = std::getenv("SIRIUS_VSS_COUNTS");
+      if (v == nullptr || std::string_view{v} != "1") { return nullptr; }
+      auto* made      = new join_counts_sink();
+      auto const* dir = std::getenv("SIRIUS_VSS_COUNTS_DIR");
+      made->dir       = dir != nullptr ? dir : ".";
+      made->launches  = std::fopen((made->dir + "/launches.tsv").c_str(), "a");
+      made->overlap   = std::fopen((made->dir + "/po_overlap.tsv").c_str(), "a");
+      if (auto const* r = std::getenv("SIRIUS_VSS_COUNTS_RADII"); r != nullptr) {
+        if (auto* f = std::fopen(r, "rb"); f != nullptr) {
+          float pair[2];
+          while (std::fread(pair, sizeof(float), 2, f) == 2) {
+            made->radii.push_back(pair[0]);
+            made->radii.push_back(pair[1]);
+          }
+          std::fclose(f);
+        }
+      }
+      return made;
+    }();
+    return sink;
+  }
+
+  void write_radius_rows()
+  {
+    std::lock_guard<std::mutex> const lock(mutex);
+    auto put = [&](char const* name, void const* data, std::size_t bytes) {
+      if (auto* f = std::fopen((dir + "/" + name).c_str(), "wb"); f != nullptr) {
+        std::fwrite(data, 1, bytes, f);
+        std::fclose(f);
+      }
+    };
+    put("radius_rows.f32", row_distance.data(), row_distance.size() * sizeof(float));
+    put("radius_cluster.i32", row_cluster.data(), row_cluster.size() * sizeof(std::int32_t));
+  }
+
+  std::mutex mutex;
+  std::string dir;
+  std::FILE* launches{nullptr};
+  std::FILE* overlap{nullptr};
+  std::vector<float> radii;
+  std::vector<float> row_distance;
+  std::vector<std::int32_t> row_cluster;
+  std::vector<char> chunk_seen;
+  std::atomic<int> tasks{0};
+};
+
+/// Device counters of one block task's counts, freed with it.
+struct count_slots {
+  static constexpr int n = 24;
+  unsigned long long* data{nullptr};
+  count_slots() = default;
+  count_slots(count_slots const&)            = delete;
+  count_slots& operator=(count_slots const&) = delete;
+  ~count_slots()
+  {
+    if (data != nullptr) { cudaFree(data); }
+  }
+};
+
 }  // namespace
 
 char const* vector_join_account::name(int s)
@@ -5710,6 +5792,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       building_for_pairs(pair_step != nullptr)
   {
     if (acct != nullptr) { read_ahead.report_to(&acct->acc); }
+    cnt_start();
   }
 
   /// An attempt that throws holding chunks read ahead past the next may be retried without them
@@ -6013,6 +6096,16 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     phase("assign probe->clusters");
     if (po_seeded() && po_check_routing()) { po_use_stored_routing(edge_clusters); }
     first_met_rule(edge_clusters);
+    if (cnt.sink != nullptr) {
+      cnt.probes.resize(edge_clusters.size());
+      CUDF_CUDA_TRY(cudaMemcpyAsync(cnt.probes.data(),
+                                    edge_clusters.data(),
+                                    edge_clusters.size() * sizeof(std::int32_t),
+                                    cudaMemcpyDeviceToHost,
+                                    stream.get()));
+      stream.sync();
+      cnt_po_block();
+    }
 
     // A row whose clusters cannot supply k is refused before a single search is issued, rather
     // than after the merge has silently padded its answer out with misses.
@@ -7430,12 +7523,16 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       done();
       return;
     }
+    if (cnt.sink != nullptr && !radius_join) { cnt.passed += w.pending; }
     if (!radius_join) { gap_trim(); }
+    if (cnt.sink != nullptr && !radius_join) { cnt.rescored += w.pending; }
     w.gap_rescored += s.rescore ? w.pending : 0;
     std::optional<account_scope> rescore_stage;
     rescore_stage.emplace(acct, in_sweep(vector_join_account::rescore_trim), true);
     auto const t_rescore = debug_mark();
-    if (s.rescore && st.probe_rows_on_host) {
+    if (s.rescore && !radius_join && no_rescore()) {
+      vss::clamp_nonnegative(w.candidates->distances.data(), w.pending, stream);
+    } else if (s.rescore && st.probe_rows_on_host) {
       rescore_from_host_rows();
     } else if (s.rescore) {
       vss::exact_distances(s.search_queries.data_handle(),
@@ -7520,6 +7617,14 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
                                 s.bound->data(),
                                 stream,
                                 mr);
+    if (cnt.sink != nullptr) {
+      vss::count_within_bound(w.candidates->rows.data(),
+                              w.candidates->distances.data(),
+                              w.pending,
+                              s.bound->data(),
+                              cnt.dev.data + 15,
+                              stream);
+    }
     refresh_code_limit(s.bound->data());
     if (to_half) { keep_half_contenders(*to_half); }
     CUDF_CUDA_TRY(
@@ -7915,6 +8020,13 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   void launch_bounded_untimed(bounded_slice const& sl)
   {
     if (s.f16_bounded) {
+      cnt_launch(sweep == 0 ? 0 : 1,
+                 sl.id_base,
+                 sl.n,
+                 sl.rows,
+                 sl.m,
+                 s.probe_f16->data(),
+                 s.bound ? s.bound->data() : nullptr);
       vss::bound_filter_f16(static_cast<std::uint16_t const*>(sl.x),
                             static_cast<float const*>(sl.x_sq),
                             sl.n,
@@ -7975,6 +8087,17 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   void launch_deferred_untimed()
   {
     if (!deferred.empty()) {
+      if (s.f16_bounded) {
+        for (auto const& sl : deferred) {
+          cnt_launch(sweep == 0 ? 0 : 1,
+                     sl.id_base,
+                     sl.n,
+                     sl.rows,
+                     sl.m,
+                     s.probe_f16->data(),
+                     s.bound ? s.bound->data() : nullptr);
+        }
+      }
       vss::bound_filter_group(
         deferred,
         s.f16_bounded,
@@ -8230,7 +8353,10 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   void replay_slice(bounded_slice const& sl)
   {
     while (true) {
+      auto const was_replay = cnt.replay;
+      cnt.replay            = true;
       launch_bounded(sl);
+      cnt.replay = was_replay;
       ++w.replay_launches;
       w.replay_padded += ((sl.n + 127) / 128) * ((sl.m + 127) / 128);
       auto const total = read_count();
@@ -9223,6 +9349,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     auto const& edge_begin    = s.routed->edge_begin;
     auto const& nearest_edges = s.routed->nearest_edges;
     auto const j              = (*chunks)[ci];
+    cnt.chunk                 = j;
     auto staged               = take_prefetched();
     read_further(ci);
     // Only sweep 1's filter over a scanned corpus reads the rows as stored.
@@ -9382,6 +9509,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       }
     }
 
+    cnt_radius_rows(j, chunk_data, chunk_n);
     auto const& runs     = grouped_sweep0 ? no_runs : runs_of(j);
     auto const first_run = pair_step != nullptr ? pair_step->run : std::size_t{0};
     for (auto run = first_run; run < runs.size(); ++run) {
@@ -10360,6 +10488,10 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     auto const max_rows = po_gather_rows();
     std::vector<std::int64_t> distinct;
     std::vector<std::int64_t> slots(ids.size());
+    if (no_rescore()) {
+      vss::clamp_nonnegative(cand.distances.data(), pending, stream);
+      ids.clear();
+    }
     for (std::size_t from = 0; from < ids.size();) {
       distinct.clear();
       auto to = from;
@@ -10417,6 +10549,11 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
                                 rv.bound.data(),
                                 stream,
                                 mr);
+    if (cnt.sink != nullptr) {
+      cnt.rev_passed += pending;
+      vss::count_within_bound(
+        cand.rows.data(), cand.distances.data(), pending, rv.bound.data(), cnt.dev.data + 16, stream);
+    }
     po_limits(rv);
     CUDF_CUDA_TRY(cudaMemsetAsync(cand.count.data(), 0, sizeof(unsigned long long), stream.get()));
     pos.rev_candidates += pending;
@@ -10461,6 +10598,8 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       account_scope const in_stage{acct, vector_join_account::rev_route, true};
       po_route_chunk(j, chunk_base, chunk_data, chunk_n);
     }
+    cnt.chunk = j;
+    cnt_po_chunk(j, g0, g1);
     if (dbg) { pos.route_s += std::chrono::duration<double>(debug_mark() - t_start).count(); }
     auto const r0 = g0 - chunk_base;
     account_scope const in_stage{acct, vector_join_account::rev_filter, true};
@@ -10644,6 +10783,13 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
         return static_cast<std::int64_t>(total);
       };
       auto const issue = [&](launch const& l) {
+        cnt_launch(2,
+                   po_start + l.xa,
+                   l.xn,
+                   device_edges.data() + l.edge,
+                   l.m,
+                   rows16,
+                   rv.bound.data());
         auto const filter = [&] {
           vss::bound_filter_f16(s.probe_f16->data() + l.xa * dim,
                                 s.probe_sqf->data() + l.xa,
@@ -10683,6 +10829,13 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
         std::vector<vss::bound_slice> slices;
         slices.reserve(group.size());
         for (auto const& l : group) {
+          cnt_launch(2,
+                     po_start + l.xa,
+                     l.xn,
+                     device_edges.data() + l.edge,
+                     l.m,
+                     rows16,
+                     rv.bound.data());
           slices.push_back(vss::bound_slice{s.probe_f16->data() + l.xa * dim,
                                             s.probe_sqf->data() + l.xa,
                                             l.xn,
@@ -10713,6 +10866,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
           }
         } else {
           ++pos.rev_replays;
+          cnt.replay = true;
           set_count(group_from);
           po_flush(rv, group_from);
           std::int64_t pending = 0;
@@ -10729,6 +10883,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
             }
           }
           group_from = read_count();
+          cnt.replay = false;
         }
         group.clear();
         group_worst = 0;
@@ -11132,6 +11287,369 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     }
   }
 
+  [[nodiscard]] long long block_index() const
+  {
+    return block != nullptr ? static_cast<long long>(block - _op._blocks.data()) : -1;
+  }
+
+  [[nodiscard]] float const* cnt_centroids() const
+  {
+    return vss::list_column_as_dataset_view(_op._centroids->view(), dim).data_handle();
+  }
+
+  /// The cluster of corpus row @p row, from the chunks' cluster runs.
+  [[nodiscard]] std::int32_t cnt_cluster_of(std::int64_t row)
+  {
+    if (cnt.run_begin.empty()) {
+      for (std::size_t j = 0; j < _op._chunk_cluster_runs.size(); ++j) {
+        for (auto const& run : _op._chunk_cluster_runs[j]) {
+          cnt.run_begin.push_back(_op._chunk_row_base[j] + run.begin);
+          cnt.run_cluster.push_back(run.cluster);
+        }
+      }
+    }
+    auto const it = std::upper_bound(cnt.run_begin.begin(), cnt.run_begin.end(), row);
+    if (it == cnt.run_begin.begin()) { return -1; }
+    return cnt.run_cluster[static_cast<std::size_t>(it - cnt.run_begin.begin() - 1)];
+  }
+
+  void cnt_start()
+  {
+    cnt.sink = join_counts_sink::get();
+    if (cnt.sink == nullptr) { return; }
+    cnt.task = ++cnt.sink->tasks;
+    CUDF_CUDA_TRY(cudaMalloc(&cnt.dev.data, count_slots::n * sizeof(unsigned long long)));
+    CUDF_CUDA_TRY(cudaMemset(cnt.dev.data, 0, count_slots::n * sizeof(unsigned long long)));
+  }
+
+  /// One FP16 filter launch: @p n corpus rows from corpus row @p id_base, against the @p m probe
+  /// rows @p rows of the half rows @p probe, whose squared bounds are @p bound.
+  void cnt_launch(int kind,
+                  std::int64_t id_base,
+                  std::int64_t n,
+                  std::int64_t const* rows,
+                  std::int64_t m,
+                  std::uint16_t const* probe,
+                  float const* bound)
+  {
+    if (cnt.sink == nullptr || n <= 0 || m <= 0) { return; }
+    auto const cluster = cnt_cluster_of(id_base);
+    auto const kd      = static_cast<std::size_t>(cnt.replay ? 3 : kind);
+    ++cnt.launches[kd];
+    cnt.pairs[kd] += n * m;
+    cnt.tiles[kd] += ((n + 127) / 128) * ((m + 127) / 128);
+    {
+      std::lock_guard<std::mutex> const lock(cnt.sink->mutex);
+      if (cnt.sink->launches != nullptr) {
+        std::fprintf(cnt.sink->launches,
+                     "%d\t%lld\t%zu\t%zu\t%d\t%lld\t%lld\n",
+                     cnt.task,
+                     block_index(),
+                     kd,
+                     cnt.chunk,
+                     cluster,
+                     static_cast<long long>(n),
+                     static_cast<long long>(m));
+      }
+    }
+    auto const& radii = cnt.sink->radii;
+    if (!cnt.replay && bound != nullptr && probe != nullptr && cluster >= 0 &&
+        2 * static_cast<std::size_t>(cluster) + 1 < radii.size()) {
+      auto const c = static_cast<std::size_t>(cluster);
+      vss::count_prune_rows(probe,
+                            rows,
+                            m,
+                            dim,
+                            cnt_centroids() + c * static_cast<std::size_t>(dim),
+                            radii[2 * c],
+                            radii[2 * c + 1],
+                            bound,
+                            1,
+                            n,
+                            cnt.dev.data + (kind == 2 ? 5 : 0),
+                            stream);
+    }
+  }
+
+  /// Each row of chunk @p j's distance to its cluster's centroid, the first time any block reads
+  /// the chunk in sweep 1 (only while no radii were given).
+  void cnt_radius_rows(std::size_t j, float const* chunk_data, std::int64_t chunk_n)
+  {
+    auto* const sink = cnt.sink;
+    if (sink == nullptr || !sink->radii.empty() || po != nullptr || chunk_data == nullptr ||
+        chunk_n <= 0 || sweep != 1) {
+      return;
+    }
+    {
+      std::lock_guard<std::mutex> const lock(sink->mutex);
+      if (sink->chunk_seen.size() < _op._chunk_cluster_runs.size()) {
+        sink->chunk_seen.resize(_op._chunk_cluster_runs.size(), 0);
+      }
+      if (sink->chunk_seen[j] != 0) { return; }
+    }
+    rmm::device_uvector<float> d(static_cast<std::size_t>(chunk_n), stream, mr);
+    auto const* cents = cnt_centroids();
+    for (auto const& run : _op._chunk_cluster_runs[j]) {
+      vss::centroid_distances(chunk_data + run.begin * dim,
+                              run.end - run.begin,
+                              dim,
+                              cents + static_cast<std::size_t>(run.cluster) * dim,
+                              d.data() + run.begin,
+                              stream);
+    }
+    std::vector<float> host(static_cast<std::size_t>(chunk_n));
+    CUDF_CUDA_TRY(cudaMemcpyAsync(
+      host.data(), d.data(), host.size() * sizeof(float), cudaMemcpyDeviceToHost, stream.get()));
+    stream.sync();
+    std::lock_guard<std::mutex> const lock(sink->mutex);
+    auto const total = static_cast<std::size_t>(_op._right_total_rows);
+    if (sink->row_distance.size() < total) {
+      sink->row_distance.resize(total, std::numeric_limits<float>::quiet_NaN());
+      sink->row_cluster.resize(total, -1);
+    }
+    auto const base = static_cast<std::size_t>(_op._chunk_row_base[j]);
+    for (auto const& run : _op._chunk_cluster_runs[j]) {
+      for (auto r = run.begin; r < run.end; ++r) {
+        sink->row_distance[base + static_cast<std::size_t>(r)] = host[static_cast<std::size_t>(r)];
+        sink->row_cluster[base + static_cast<std::size_t>(r)]  = run.cluster;
+      }
+    }
+    sink->chunk_seen[j] = 1;
+  }
+
+  /// Pair-once: the block's rows by own cluster, and per corpus cluster B the own clusters of the
+  /// block rows that probe B; then the pairs the forward direction meets inside the block, and of
+  /// those the ones whose rows probe each other's cluster (met twice).
+  void cnt_po_block()
+  {
+    if (cnt.sink == nullptr || po == nullptr) { return; }
+    auto const nc = static_cast<std::size_t>(_op._n_clusters);
+    auto const np = static_cast<std::size_t>(s.n_probes);
+    if (cnt.probes.size() != static_cast<std::size_t>(n_left) * np) { return; }
+    std::vector<std::int32_t> own(static_cast<std::size_t>(n_left), -1);
+    cnt.own_rows.assign(nc, 0);
+    for (std::size_t c = 0; c < nc; ++c) {
+      for (auto r = po_range_at[c]; r < po_range_at[c + 1]; ++r) {
+        auto const [lo, hi] = po_ranges[static_cast<std::size_t>(r)];
+        for (auto b = lo; b < hi; ++b) {
+          own[static_cast<std::size_t>(b)] = static_cast<std::int32_t>(c);
+        }
+        cnt.own_rows[c] += hi - lo;
+      }
+    }
+    cnt.f_at.assign(nc + 1, 0);
+    for (std::size_t b = 0; b < own.size(); ++b) {
+      if (own[b] < 0) { continue; }
+      for (std::size_t p = 0; p < np; ++p) {
+        ++cnt.f_at[static_cast<std::size_t>(cnt.probes[b * np + p]) + 1];
+      }
+    }
+    std::partial_sum(cnt.f_at.begin(), cnt.f_at.end(), cnt.f_at.begin());
+    cnt.f_own.assign(static_cast<std::size_t>(cnt.f_at.back()), 0);
+    auto fill = cnt.f_at;
+    for (std::size_t b = 0; b < own.size(); ++b) {
+      if (own[b] < 0) { continue; }
+      for (std::size_t p = 0; p < np; ++p) {
+        auto const B = static_cast<std::size_t>(cnt.probes[b * np + p]);
+        cnt.f_own[static_cast<std::size_t>(fill[B]++)] = own[b];
+      }
+    }
+    cnt.dense.assign(nc, 0);
+    for (std::size_t B = 0; B < nc; ++B) {
+      auto const edges = cnt.f_at[B + 1] - cnt.f_at[B];
+      cnt.in_fwd += edges * cnt.own_rows[B];
+      if (edges == 0 || cnt.own_rows[B] == 0) { continue; }
+      for (auto e = cnt.f_at[B]; e < cnt.f_at[B + 1]; ++e) {
+        ++cnt.dense[static_cast<std::size_t>(cnt.f_own[static_cast<std::size_t>(e)])];
+      }
+      for (auto r = po_range_at[B]; r < po_range_at[B + 1]; ++r) {
+        auto const [lo, hi] = po_ranges[static_cast<std::size_t>(r)];
+        for (auto c = lo; c < hi; ++c) {
+          for (std::size_t p = 0; p < np; ++p) {
+            cnt.in_both +=
+              cnt.dense[static_cast<std::size_t>(cnt.probes[static_cast<std::size_t>(c) * np + p])];
+          }
+        }
+      }
+      for (auto e = cnt.f_at[B]; e < cnt.f_at[B + 1]; ++e) {
+        cnt.dense[static_cast<std::size_t>(cnt.f_own[static_cast<std::size_t>(e)])] = 0;
+      }
+    }
+  }
+
+  /// Pair-once: chunk @p j's rows [g0, g1), all past the block. Forward pairs (the row's cluster
+  /// is among a block row's probes), reverse pairs (a block row's cluster is among the row's
+  /// probes), and both.
+  void cnt_po_chunk(std::size_t j, std::int64_t g0, std::int64_t g1)
+  {
+    if (cnt.sink == nullptr || po == nullptr || cnt.f_at.empty()) { return; }
+    auto const base = _op._chunk_row_base[j];
+    long long fwd = 0, rev = 0, both = 0;
+    for (auto const& run : _op._chunk_cluster_runs[j]) {
+      auto const a = std::max(base + run.begin, g0);
+      auto const b = std::min(base + run.end, g1);
+      if (a >= b) { continue; }
+      auto const B     = static_cast<std::size_t>(run.cluster);
+      auto const edges = cnt.f_at[B + 1] - cnt.f_at[B];
+      fwd += (b - a) * edges;
+      for (auto e = cnt.f_at[B]; e < cnt.f_at[B + 1]; ++e) {
+        ++cnt.dense[static_cast<std::size_t>(cnt.f_own[static_cast<std::size_t>(e)])];
+      }
+      for (auto g = a; g < b; ++g) {
+        for (std::int64_t p = 0; p < po->probes; ++p) {
+          auto const A = static_cast<std::size_t>(po->cluster(g, p));
+          both += cnt.dense[A];
+          rev += cnt.own_rows[A];
+        }
+      }
+      for (auto e = cnt.f_at[B]; e < cnt.f_at[B + 1]; ++e) {
+        cnt.dense[static_cast<std::size_t>(cnt.f_own[static_cast<std::size_t>(e)])] = 0;
+      }
+    }
+    cnt.ov_fwd += fwd;
+    cnt.ov_rev += rev;
+    cnt.ov_both += both;
+    ++cnt.ov_chunks;
+    std::lock_guard<std::mutex> const lock(cnt.sink->mutex);
+    if (cnt.sink->overlap != nullptr) {
+      std::fprintf(cnt.sink->overlap,
+                   "%d\t%lld\t%zu\t%lld\t%lld\t%lld\n",
+                   cnt.task,
+                   block_index(),
+                   j,
+                   fwd,
+                   rev,
+                   both);
+    }
+  }
+
+  /// At the block's end, before ids and distances take their final form: which of each row's
+  /// probed clusters reached its top-k, the pair work spent on those that did not, and the pair
+  /// work the radius bound would skip against the row's final k-th distance. Then the block's
+  /// totals.
+  void cnt_finish()
+  {
+    if (cnt.sink == nullptr) { return; }
+    auto const np = static_cast<std::size_t>(s.n_probes);
+    auto const kk = static_cast<std::size_t>(k_join);
+    auto const n  = static_cast<std::size_t>(n_left);
+    bool const rows_final = po == nullptr && !radius_join && !best_only && !keyed &&
+                            st.acc_neighbors && cnt.probes.size() == n * np;
+    std::string probes_line;
+    if (rows_final) {
+      std::vector<std::int64_t> ids(n * kk);
+      CUDF_CUDA_TRY(cudaMemcpyAsync(ids.data(),
+                                    st.acc_neighbors->view().data<std::int64_t>(),
+                                    ids.size() * sizeof(std::int64_t),
+                                    cudaMemcpyDeviceToHost,
+                                    stream.get()));
+      stream.sync();
+      std::vector<long long> contrib(np + 1, 0), farthest(np + 1, 0), at_rank(np + 1, 0);
+      long long outside = 0, missing = 0;
+      long double work = 0, dead = 0;
+      for (std::size_t r = 0; r < n; ++r) {
+        std::uint64_t mask = 0;
+        auto const* pr     = cnt.probes.data() + r * np;
+        for (std::size_t i = 0; i < kk; ++i) {
+          auto const id = ids[r * kk + i];
+          if (id < 0) {
+            ++missing;
+            continue;
+          }
+          auto const c = cnt_cluster_of(id);
+          std::size_t p = 0;
+          while (p < np && pr[p] != c) {
+            ++p;
+          }
+          if (p == np) {
+            ++outside;
+          } else {
+            mask |= std::uint64_t{1} << p;
+          }
+        }
+        ++contrib[static_cast<std::size_t>(__builtin_popcountll(mask))];
+        ++farthest[mask == 0 ? 0 : 64 - static_cast<std::size_t>(__builtin_clzll(mask))];
+        for (std::size_t p = 0; p < np; ++p) {
+          auto const rows_c = static_cast<long double>(_op._cluster_rows[static_cast<std::size_t>(pr[p])]);
+          work += rows_c;
+          if (((mask >> p) & 1U) == 0) {
+            dead += rows_c;
+          } else {
+            ++at_rank[p + 1];
+          }
+        }
+      }
+      auto list = [](std::vector<long long> const& v) {
+        std::string out;
+        for (std::size_t i = 0; i < v.size(); ++i) {
+          out += (i == 0 ? "" : ",") + std::to_string(v[i]);
+        }
+        return out;
+      };
+      probes_line = "contrib=" + list(contrib) + " farthest=" + list(farthest) +
+                    " rank_contributes=" + list(at_rank) +
+                    std::format(" probe_work={:.0f} dead_work={:.0f} outside={} missing={}",
+                                static_cast<double>(work),
+                                static_cast<double>(dead),
+                                outside,
+                                missing);
+      auto const& radii = cnt.sink->radii;
+      if (!radii.empty() && s.probe_f16) {
+        auto const& edge_begin = s.routed->edge_begin;
+        auto const* cents      = cnt_centroids();
+        auto const* kth        = st.acc_distances->view().data<float>() + (kk - 1);
+        for (std::size_t c = 0; c + 1 < edge_begin.size() && 2 * c + 1 < radii.size(); ++c) {
+          auto const m = edge_begin[c + 1] - edge_begin[c];
+          if (m == 0) { continue; }
+          vss::count_prune_rows(s.probe_f16->data(),
+                                s.routed_rows + edge_begin[c],
+                                m,
+                                dim,
+                                cents + c * static_cast<std::size_t>(dim),
+                                radii[2 * c],
+                                radii[2 * c + 1],
+                                kth,
+                                k_join,
+                                _op._cluster_rows[c],
+                                cnt.dev.data + 10,
+                                stream);
+        }
+      }
+    }
+    std::array<unsigned long long, count_slots::n> v{};
+    CUDF_CUDA_TRY(cudaMemcpyAsync(
+      v.data(), cnt.dev.data, sizeof(v), cudaMemcpyDeviceToHost, stream.get()));
+    stream.sync();
+    std::string line = std::format("[vecjoin-counts] block {} task {} rows {}:", block_index(), cnt.task, n_left);
+    char const* kinds[] = {"f0", "f1", "rev", "replay"};
+    for (std::size_t kd = 0; kd < 4; ++kd) {
+      line += std::format(" {}_launches={} {}_pairs={} {}_tiles={}",
+                          kinds[kd], cnt.launches[kd], kinds[kd], cnt.pairs[kd], kinds[kd], cnt.tiles[kd]);
+    }
+    line += std::format(
+      " passed={} rescored={} survived={} rev_passed={} rev_survived={}"
+      " now_work={} now_open={} now_skip_max={} now_skip_p99={} now_edges={}"
+      " rev_now_work={} rev_now_open={} rev_now_skip_max={} rev_now_skip_p99={} rev_now_edges={}"
+      " fin_work={} fin_open={} fin_skip_max={} fin_skip_p99={} fin_edges={}",
+      cnt.passed, cnt.rescored, v[15], cnt.rev_passed, v[16],
+      v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9],
+      v[10], v[11], v[12], v[13], v[14]);
+    if (po != nullptr) {
+      line += std::format(" po_after_fwd={} po_after_rev={} po_after_both={} po_chunks={} po_in_fwd={} po_in_both={}",
+                          cnt.ov_fwd, cnt.ov_rev, cnt.ov_both, cnt.ov_chunks, cnt.in_fwd, cnt.in_both);
+    }
+    std::fprintf(stderr, "%s\n", line.c_str());
+    if (!probes_line.empty()) {
+      std::fprintf(stderr, "[vecjoin-counts] block %lld probes: %s\n", block_index(), probes_line.c_str());
+    }
+    {
+      std::lock_guard<std::mutex> const lock(cnt.sink->mutex);
+      if (cnt.sink->launches != nullptr) { std::fflush(cnt.sink->launches); }
+      if (cnt.sink->overlap != nullptr) { std::fflush(cnt.sink->overlap); }
+    }
+    if (cnt.sink->radii.empty() && !cnt.sink->row_distance.empty()) { cnt.sink->write_radius_rows(); }
+  }
+
   void po_report()
   {
     std::fprintf(stderr,
@@ -11436,6 +11954,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
         bring_pairs_back();
       }
       if (s.half_intervals) { settle_half_intervals(); }
+      cnt_finish();
       // Lists hold layout rows; a scanned corpus's candidates already carry corpus rows.
       if (s.rescore && !radius_join && _lists != nullptr) {
         vss::map_ids(st.acc_neighbors->mutable_view().data<std::int64_t>(),
@@ -11692,6 +12211,26 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     std::int64_t route_checked{0};
     double reverse_s{0}, route_s{0}, first_s{0}, rescore_s{0}, merge_s{0};
   } pos;
+  // SIRIUS_VSS_COUNTS=1 (join_counts_sink). Kinds of filter launch: 0 forward in sweep 0, 1 forward
+  // in sweep 1, 2 pair-once reverse, 3 a replay after the candidate buffer overflowed.
+  struct counts_state {
+    join_counts_sink* sink{nullptr};
+    int task{0};
+    count_slots dev;
+    std::vector<std::int32_t> probes;
+    std::vector<std::int64_t> run_begin;
+    std::vector<std::int32_t> run_cluster;
+    std::size_t chunk{0};
+    bool replay{false};
+    std::array<long long, 4> launches{}, pairs{}, tiles{};
+    long long passed{0}, rescored{0}, rev_passed{0};
+    // Pair-once: per corpus cluster B, the own clusters of the block rows that probe B.
+    std::vector<std::int64_t> f_at;
+    std::vector<std::int32_t> f_own;
+    std::vector<std::int64_t> own_rows;
+    std::vector<std::int64_t> dense;
+    long long ov_fwd{0}, ov_rev{0}, ov_both{0}, in_fwd{0}, in_both{0}, ov_chunks{0};
+  } cnt;
 };
 
 std::unique_ptr<operator_data> sirius_physical_vector_join_stream::next_pair_step_locked()
