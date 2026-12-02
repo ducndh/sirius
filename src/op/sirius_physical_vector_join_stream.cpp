@@ -5096,11 +5096,12 @@ class sirius_physical_vector_join_stream::block_task {
     st.n_left  = n_left;
   }
 
-  /// The block's pieces read by @p reads threads at once, all on the task's stream, and appended
-  /// to the host rows in order on this thread as each comes in. A piece read ahead holds its split's
-  /// decode on the device until it is appended, so at most @p reads are held at once
-  /// (probe_load_bytes() counts that many). A read's error is rethrown here, @p reading naming its
-  /// chunk.
+  /// The block's pieces read by up to @p reads threads at once, and appended to the host rows in
+  /// order on this thread as each comes in. A thread's read is charged to no reservation where the
+  /// engine tracks reservations per thread, so a thread starts one only while the device has room
+  /// for it, and those in flight, outside every reservation; a piece no thread has taken when this
+  /// thread needs it is read here, under the block's reservation, as without the switch. A read's
+  /// error is rethrown here, @p reading naming its chunk.
   void load_pieces_concurrently(std::size_t first_piece,
                                 std::size_t reads,
                                 std::size_t& reading,
@@ -5112,34 +5113,44 @@ class sirius_physical_vector_join_stream::block_task {
     CUDF_CUDA_TRY(cudaGetDevice(&device));
     std::mutex m;
     std::condition_variable cv;
-    std::size_t next_read = first_piece, next_append = first_piece;
+    std::size_t next_read = first_piece, next_append = first_piece, in_flight = 0;
     bool stop = false;
     auto const n_threads = std::min(reads, pieces.size() - first_piece);
+    auto const one_read  = std::max<std::size_t>(_op._probe_read_bytes, 1);
     std::map<std::size_t, staged_vector_chunk> done;
     std::exception_ptr error;
     std::size_t error_piece = 0;
     double busy             = 0.0;
-    auto work               = [&](rmm::cuda_stream_view own) {
+    // Called under m.
+    auto room = [&] {
+      auto const dev = vss::read_device_accounting(*mem_space, ::cuda::stream_ref{stream.value()});
+      return dev.max >= dev.reserved + dev.outside + (in_flight + 2) * one_read;
+    };
+    auto work = [&] {
       cudaSetDevice(device);
       for (;;) {
         std::size_t i = 0;
         {
           std::unique_lock<std::mutex> lock(m);
-          cv.wait(lock, [&] {
-            return stop || next_read >= pieces.size() || next_read < next_append + reads;
-          });
-          if (stop || next_read >= pieces.size()) { return; }
+          for (;;) {
+            if (stop || next_read >= pieces.size()) { return; }
+            if (next_read < next_append + reads && room()) { break; }
+            cv.wait_for(lock, std::chrono::milliseconds(20));
+          }
           i = next_read++;
+          ++in_flight;
         }
         auto const t0 = std::chrono::steady_clock::now();
         try {
-          auto chunk = _op._probe->stage_for_task(pieces[i].chunk, *mem_space, own);
-          own.synchronize();
+          auto chunk = _op._probe->stage_for_task(pieces[i].chunk, *mem_space, stream);
+          stream.synchronize();
           std::lock_guard<std::mutex> lock(m);
           busy += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
           done.emplace(i, std::move(chunk));
+          --in_flight;
         } catch (...) {
           std::lock_guard<std::mutex> lock(m);
+          --in_flight;
           if (!error) {
             error       = std::current_exception();
             error_piece = i;
@@ -5162,22 +5173,31 @@ class sirius_physical_vector_join_stream::block_task {
       done.clear();
     };
     try {
-      // Every read runs on the task's stream, so its device memory is charged to the block's
-      // reservation, which counts that many reads; what overlaps is each read's wait for the drive.
-      for (std::size_t t = 0; t < n_threads; ++t) { pool.emplace_back(work, stream); }
+      for (std::size_t t = 0; t < n_threads; ++t) { pool.emplace_back(work); }
       for (std::size_t i = first_piece; i < pieces.size() && st.probe_rows_on_host; ++i) {
         staged_vector_chunk chunk;
+        bool here = false;
         {
           std::unique_lock<std::mutex> lock(m);
-          cv.wait(lock, [&] { return error != nullptr || done.count(i) > 0; });
+          cv.wait(lock, [&] { return error != nullptr || done.count(i) > 0 || next_read == i; });
           if (error) {
             reading = pieces[error_piece].chunk;
             break;
           }
-          chunk = std::move(done.at(i));
-          done.erase(i);
+          if (done.count(i) > 0) {
+            chunk = std::move(done.at(i));
+            done.erase(i);
+          } else {
+            ++next_read;
+            here = true;
+          }
         }
-        reading         = pieces[i].chunk;
+        reading = pieces[i].chunk;
+        if (here) {
+          auto const t0 = std::chrono::steady_clock::now();
+          chunk         = _op._probe->stage_for_task(pieces[i].chunk, *mem_space, stream);
+          read_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        }
         auto const t1   = std::chrono::steady_clock::now();
         auto const rows = vss::list_column_as_dataset_view(chunk.view, dim);
         st.probe_rows_on_host =
@@ -14903,10 +14923,10 @@ std::size_t sirius_physical_vector_join_stream::probe_load_bytes(std::int64_t ro
                                                                  bool on_device) const
 {
   if (_probe_splits == nullptr) { return 0; }
-  // probe_load_reads() splits' reads at once into host rows, one into rows kept on the device,
-  // which are copied out of each into the block's matrix, allocated first.
-  auto const reads = on_device ? std::size_t{1} : probe_load_reads();
-  return reads * _probe_read_bytes +
+  // One split's read at a time under the block's reservation (reads beside it run only in room
+  // outside every reservation); rows kept on the device are copied out of each into the block's
+  // matrix, allocated first.
+  return _probe_read_bytes +
          (on_device ? static_cast<std::size_t>(rows) * static_cast<std::size_t>(_request.dim) *
                         sizeof(float)
                     : 0);
