@@ -12114,10 +12114,81 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     }
     if (half_times()) { w.ht_classify += since(from); }
     auto const read_before = w.half_pairs_read;
+    // SIRIUS_VSS_HALF_SETTLE_ROUNDS=R > 0: the OPEN pairs are read in up to R + 1 rounds instead
+    // of all at once. Each round first drops every unread OPEN pair p of a row whose lower end
+    // is past U', the k-th smallest upper end among the row's other pairs still in play (a read
+    // pair's upper end is its FP32 distance): k pairs are then strictly nearer than p, so p is
+    // not among the k nearest. Then each row reads its unread OPEN pairs of smallest lower end,
+    // as many as it has places beyond its IN pairs (at least one); after R rounds one more drop,
+    // then all that remain are read. A pair dropped is one the single round would have read and
+    // then not taken.
+    static int const settle_rounds = [] {
+      auto const* v = std::getenv("SIRIUS_VSS_HALF_SETTLE_ROUNDS");
+      return v != nullptr ? std::max(0, std::atoi(v)) : 0;
+    }();
+    std::size_t dropped_unread = 0;
+    for (int round = 0; settle_rounds > 0 && round <= settle_rounds && !open.empty(); ++round) {
+      // The last round only drops: what is left is read below.
+      bool const picks = round < settle_rounds;
+      std::vector<std::vector<std::uint32_t>> pick_of(n_threads);
+      std::vector<std::size_t> dropped_of(n_threads, 0);
+      over_rows([&](std::size_t first, std::size_t last, std::size_t t) {
+        std::vector<double> uppers;
+        std::vector<std::pair<double, std::uint32_t>> unread;
+        for (auto r = first; r < last; ++r) {
+          uppers.clear();
+          unread.clear();
+          std::size_t in_row = 0;
+          for (auto x = row_begin[r]; x < row_begin[r + 1]; ++x) {
+            auto const i = order[x];
+            if (state[i] == kOut) { continue; }
+            auto const v = logged_interval(i);
+            uppers.push_back(v.upper);
+            if (state[i] == kIn) { ++in_row; }
+            if (state[i] == kOpen) { unread.emplace_back(v.lower, i); }
+          }
+          if (unread.empty()) { continue; }
+          if (uppers.size() > k) {
+            std::nth_element(uppers.begin(), uppers.begin() + static_cast<std::ptrdiff_t>(k - 1), uppers.end());
+            auto const kth = uppers[k - 1];
+            std::size_t to = 0;
+            for (auto const& u : unread) {
+              if (u.first > kth) {
+                state[u.second] = kOut;
+                ++dropped_of[t];
+              } else {
+                unread[to++] = u;
+              }
+            }
+            unread.resize(to);
+          }
+          auto const places =
+            picks ? std::min(unread.size(), std::max<std::size_t>(1, k > in_row ? k - in_row : 0)) : 0;
+          std::partial_sort(unread.begin(), unread.begin() + static_cast<std::ptrdiff_t>(places), unread.end());
+          for (std::size_t c = 0; c < places; ++c) {
+            pick_of[t].push_back(unread[c].second);
+          }
+        }
+      });
+      std::vector<std::uint32_t> pick;
+      for (std::size_t t = 0; t < n_threads; ++t) {
+        pick.insert(pick.end(), pick_of[t].begin(), pick_of[t].end());
+        dropped_unread += dropped_of[t];
+      }
+      read_exact(pick);
+      for (auto const i : pick) {
+        state[i] = kOpenExact;
+      }
+      open.erase(std::remove_if(open.begin(), open.end(), [&](std::uint32_t i) { return state[i] != kOpen; }),
+                 open.end());
+    }
     read_exact(open);
     auto const f0 = std::chrono::steady_clock::now();
     for (auto const i : open) {
       state[i] = kOpenExact;
+    }
+    if (dbg && settle_rounds > 0) {
+      std::fprintf(stderr, "[vecjoin-phase] half settle rounds: %zu open pairs dropped unread\n", dropped_unread);
     }
 
     std::atomic<bool> inconsistent{false};
