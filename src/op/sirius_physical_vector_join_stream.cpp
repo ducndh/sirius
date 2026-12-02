@@ -671,6 +671,29 @@ struct row_read_shape {
   }
 };
 
+/// Host rows a settle piece stages for the device: in pinned memory when it has room, so the
+/// copies run at the link's speed, else in a vector.
+class staging_rows {
+ public:
+  staging_rows(float* pinned, std::size_t capacity)
+    : _pinned(pinned), _capacity(pinned != nullptr ? capacity : 0)
+  {
+  }
+  void resize(std::size_t n)
+  {
+    _size = n;
+    if (n > _capacity) { _fallback.resize(n); }
+  }
+  [[nodiscard]] float* data() { return _size > _capacity ? _fallback.data() : _pinned; }
+  [[nodiscard]] std::size_t size() const { return _size; }
+
+ private:
+  float* _pinned;
+  std::size_t _capacity;
+  std::size_t _size{0};
+  std::vector<float> _fallback;
+};
+
 /// Build phase: the corpus is whatever the child scan deposited in the build port, walked in
 /// the shared snapshot's order. A batch still device-resident is borrowed in place under a
 /// read lock; one the downgrade executor has spilled is copied back device-side for the fold
@@ -7800,7 +7823,47 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     };
     std::vector<vector_chunk_source::chunk_row> refs;
     std::vector<std::int64_t> table_rowids;
-    std::vector<float> corpus_rows, probe_rows, exact;
+    // Pinned buffers of piece_rows rows each for the corpus and the probe rows, from the
+    // operator's spares (SIRIUS_VSS_HALF_PINNED_STAGING=0: pageable vectors).
+    static bool const pinned_on = [] {
+      auto const* v = std::getenv("SIRIUS_VSS_HALF_PINNED_STAGING");
+      return v == nullptr || std::string_view{v} != "0";
+    }();
+    auto const pinned_floats = piece_rows * row_floats;
+    std::shared_ptr<void> pinned;
+    if (pinned_on) {
+      {
+        std::lock_guard<std::mutex> const lock(_op._half_log_mutex);
+        if (!_op._settle_pinned_spare.empty()) {
+          pinned = std::move(_op._settle_pinned_spare.back());
+          _op._settle_pinned_spare.pop_back();
+        }
+      }
+      if (!pinned) {
+        void* raw = nullptr;
+        if (cudaMallocHost(&raw, 2 * pinned_floats * sizeof(float)) == cudaSuccess) {
+          pinned = std::shared_ptr<void>(raw, [](void* p) { cudaFreeHost(p); });
+        } else {
+          cudaGetLastError();
+        }
+      }
+    }
+    // Every piece ends in a stream sync, so no copy reads the buffers once they go back.
+    struct pinned_return {
+      sirius_physical_vector_join_stream& op;
+      std::shared_ptr<void>& buffer;
+      ~pinned_return()
+      {
+        if (!buffer) { return; }
+        std::lock_guard<std::mutex> const lock(op._half_log_mutex);
+        if (op._settle_pinned_spare.size() < 4) { op._settle_pinned_spare.push_back(std::move(buffer)); }
+      }
+    } returned{_op, pinned};
+    auto* const pinned_rows = static_cast<float*>(pinned.get());
+    staging_rows corpus_rows(pinned_rows, pinned_floats);
+    staging_rows probe_rows(pinned_rows != nullptr ? pinned_rows + pinned_floats : nullptr,
+                            pinned_floats);
+    std::vector<float> exact;
     std::vector<std::int64_t> corpus_slot;
     std::vector<std::int32_t> probe_slot, distinct_probe;
     auto const& chunk_base = _op._chunk_row_base;
@@ -7888,7 +7951,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
         probe_rows.resize(distinct_probe.size() * row_floats);
         st.host_rows->gather(distinct_probe.data(), distinct_probe.size(), probe_rows.data());
         device_probe.resize(probe_rows.size(), stream);
-        // From pageable vectors, here and below: each copy has completed when its call returns.
+        // The rows' buffers are written again only after the piece's stream sync below.
         CUDF_CUDA_TRY(cudaMemcpyAsync(device_probe.data(),
                                       probe_rows.data(),
                                       probe_rows.size() * sizeof(float),

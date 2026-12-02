@@ -919,6 +919,8 @@ class sirius_physical_vector_join_stream : public sirius_physical_partition_cons
   };
   std::mutex _half_log_mutex;
   std::vector<half_log_storage> _half_log_spare;
+  /// Pinned host buffers a half-tier settle stages its pieces' rows in, kept for later ones.
+  std::vector<std::shared_ptr<void>> _settle_pinned_spare;
   std::int64_t _n_clusters{0};
   bool _cluster_index_built{false};
   std::mutex _op_mutex;
