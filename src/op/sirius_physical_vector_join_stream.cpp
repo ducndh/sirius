@@ -12940,7 +12940,8 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     auto const from = std::chrono::steady_clock::now();
     auto const n    = static_cast<std::size_t>(n_left);
     auto const k    = static_cast<std::size_t>(k_join);
-    static bool const exact_distances = [] {
+    // Read per block, not once per process: a test sets it for some joins only.
+    bool const exact_distances = [] {
       auto const* v = std::getenv("SIRIUS_VSS_HALF_EXACT_DISTANCES");
       return v != nullptr && std::string_view{v} == "1";
     }();
