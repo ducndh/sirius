@@ -25,9 +25,13 @@
 #include <cucascade/memory/memory_reservation.hpp>
 #include <cucascade/memory/memory_space.hpp>
 
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <memory>
+#include <mutex>
+#include <thread>
 #include <vector>
 
 namespace duckdb {
@@ -81,6 +85,11 @@ class block_host_rows {
   [[nodiscard]] bool make_room_for_block();
   /// The same for the block's rows past the first @p held, which this object already holds.
   [[nodiscard]] bool make_room_for_rest(std::int64_t held);
+  /// The same, made on a thread of its own one part at a time while append() fills the parts made
+  /// room for, so that what the engine spills for the block overlaps the block's reads. Each part's
+  /// room is held as a reservation until append() opens that part. False, making no room, where
+  /// the pool has no disk tier to spill to; append() then fails once a part's room cannot be made.
+  [[nodiscard]] bool make_room_ahead(std::int64_t held);
 
   /// Rows appended so far.
   [[nodiscard]] std::int64_t rows_held() const noexcept
@@ -109,6 +118,10 @@ class block_host_rows {
 
  private:
   [[nodiscard]] bool make_room(std::size_t bytes);
+  /// Waits for the room of the next part made by make_room_ahead() and gives it up for the part's
+  /// allocation; false when it could not be made.
+  [[nodiscard]] bool spend_room_ahead();
+  void stop_room_ahead() noexcept;
   void seal_open_part();
   void hold(std::size_t part);
   void release_holds() noexcept;
@@ -134,6 +147,15 @@ class block_host_rows {
   std::int64_t _open_capacity{0};
   std::int64_t _open_rows{0};
   std::int64_t _appended{0};
+  // make_room_ahead(): reservations of parts' room in part order, not yet spent.
+  bool _room_ahead{false};
+  std::thread _room_thread;
+  std::mutex _room_mutex;
+  std::condition_variable _room_cv;
+  std::deque<std::unique_ptr<cucascade::memory::reservation>> _room;
+  bool _room_stop{false};
+  bool _room_failed{false};
+  bool _room_done{false};
 };
 
 }  // namespace sirius::vss

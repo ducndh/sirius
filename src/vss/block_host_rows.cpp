@@ -154,6 +154,7 @@ block_host_rows::block_host_rows(cucascade::shared_data_repository& repository,
 
 block_host_rows::~block_host_rows()
 {
+  stop_room_ahead();
   // A task that failed with a batch half written may have copies running into its blocks.
   if (_open) { _stream.synchronize_no_throw(); }
   release_holds();
@@ -204,6 +205,68 @@ bool block_host_rows::make_room_for_rest(std::int64_t held)
   return make_room(static_cast<std::size_t>(_rows - held) * _row_bytes);
 }
 
+bool block_host_rows::make_room_ahead(std::int64_t held)
+{
+  if (held >= _rows) { return true; }
+  auto const& spiller = _ctx.get_downgrade_executor(_host_space.get_id());
+  auto const rest     = static_cast<std::size_t>(_rows - held) * _row_bytes;
+  // Room already free, or no disk tier to spill to: nothing to overlap. SIRIUS_VSS_TEST_ROOM_AHEAD=1
+  // (tests only) takes the room ahead even where it is free.
+  auto const* test = std::getenv("SIRIUS_VSS_TEST_ROOM_AHEAD");
+  bool const always = test != nullptr && std::string_view{test} == "1";
+  if (!spiller.has_disk_tier() || (!always && _host_space.get_available_memory() >= rest) ||
+      rest > _host_space.get_max_memory() || _open || held % _rows_per_part != 0) {
+    return false;
+  }
+  _room_ahead  = true;
+  _room_thread = std::thread([this, held] {
+    for (auto at = held; at < _rows; at += _rows_per_part) {
+      auto const bytes = static_cast<std::size_t>(std::min(_rows_per_part, _rows - at)) * _row_bytes;
+      {
+        std::unique_lock<std::mutex> lock(_room_mutex);
+        if (_room_stop) { break; }
+      }
+      auto r = reserve_or_spill(&_ctx, _host_space, bytes);
+      std::lock_guard<std::mutex> lock(_room_mutex);
+      if (r == nullptr) {
+        _room_failed = true;
+        break;
+      }
+      _room.push_back(std::move(r));
+      _room_cv.notify_all();
+    }
+    std::lock_guard<std::mutex> lock(_room_mutex);
+    _room_done = true;
+    _room_cv.notify_all();
+  });
+  return true;
+}
+
+bool block_host_rows::spend_room_ahead()
+{
+  std::unique_ptr<cucascade::memory::reservation> spent;
+  {
+    std::unique_lock<std::mutex> lock(_room_mutex);
+    _room_cv.wait(lock, [this] { return !_room.empty() || _room_done; });
+    if (_room.empty()) { return false; }
+    spent = std::move(_room.front());
+    _room.pop_front();
+  }
+  return true;
+}
+
+void block_host_rows::stop_room_ahead() noexcept
+{
+  if (!_room_ahead) { return; }
+  {
+    std::lock_guard<std::mutex> lock(_room_mutex);
+    _room_stop = true;
+  }
+  if (_room_thread.joinable()) { _room_thread.join(); }
+  _room.clear();
+  _room_ahead = false;
+}
+
 bool block_host_rows::append(float const* device_rows, std::int64_t rows)
 {
   auto* const host_mr =
@@ -214,6 +277,10 @@ bool block_host_rows::append(float const* device_rows, std::int64_t rows)
       auto const already = static_cast<std::int64_t>(_parts.size()) * _rows_per_part;
       _open_capacity     = std::min(_rows_per_part, _rows - already);
       _open_rows         = 0;
+      if (_room_ahead && !spend_room_ahead()) {
+        release_holds();
+        return false;
+      }
       try {
         _open =
           host_mr->allocate_multiple_blocks(static_cast<std::size_t>(_open_capacity) * _row_bytes);
