@@ -4798,7 +4798,8 @@ double probe_prefetch_keep()
 /// only while the pool keeps its share free after it, so the read-ahead never makes the engine
 /// spill; the rows are engine batches like any block's, held from the spill sweep. The block's own
 /// task stops the reader and reads the pieces left. Its splits' decodes run on this object's
-/// stream, which no reservation tracks, one at a time.
+/// stream, which no reservation tracks, one at a time, and only while the device has room for
+/// them outside every reservation.
 class sirius_physical_vector_join_stream::probe_prefetch {
  public:
   explicit probe_prefetch(std::size_t b) : block(b) {}
@@ -4857,6 +4858,10 @@ void sirius_physical_vector_join_stream::start_probe_prefetch(
         auto const n     = piece.end - piece.begin;
         auto const bytes = static_cast<double>(n) * static_cast<double>(dim) * sizeof(float);
         if (static_cast<double>(host->get_available_memory()) < bytes + keep) { break; }
+        // The split's decode is charged to no reservation: read only while the device has room
+        // for two such reads beyond what every reservation and other allocation holds.
+        auto const dev = vss::read_device_accounting(space, ::cuda::stream_ref{raw->stream.value()});
+        if (dev.max < dev.reserved + dev.outside + 2 * _probe_read_bytes) { break; }
         auto const chunk = _probe->stage_for_task(piece.chunk, space, raw->stream.view());
         raw->stream.synchronize();
         auto const view = vss::list_column_as_dataset_view(chunk.view, dim);
@@ -5091,7 +5096,7 @@ class sirius_physical_vector_join_stream::block_task {
     st.n_left  = n_left;
   }
 
-  /// The block's pieces read by @p reads threads at once, each on a stream of its own, and appended
+  /// The block's pieces read by @p reads threads at once, all on the task's stream, and appended
   /// to the host rows in order on this thread as each comes in. A piece read ahead holds its split's
   /// decode on the device until it is appended, so at most @p reads are held at once
   /// (probe_load_bytes() counts that many). A read's error is rethrown here, @p reading naming its
@@ -5109,9 +5114,7 @@ class sirius_physical_vector_join_stream::block_task {
     std::condition_variable cv;
     std::size_t next_read = first_piece, next_append = first_piece;
     bool stop = false;
-    // Declared before the reads they hold: a piece's device memory is freed on its read's stream.
     auto const n_threads = std::min(reads, pieces.size() - first_piece);
-    std::vector<rmm::cuda_stream> streams(n_threads);
     std::map<std::size_t, staged_vector_chunk> done;
     std::exception_ptr error;
     std::size_t error_piece = 0;
@@ -5159,7 +5162,9 @@ class sirius_physical_vector_join_stream::block_task {
       done.clear();
     };
     try {
-      for (std::size_t t = 0; t < n_threads; ++t) { pool.emplace_back(work, streams[t].view()); }
+      // Every read runs on the task's stream, so its device memory is charged to the block's
+      // reservation, which counts that many reads; what overlaps is each read's wait for the drive.
+      for (std::size_t t = 0; t < n_threads; ++t) { pool.emplace_back(work, stream); }
       for (std::size_t i = first_piece; i < pieces.size() && st.probe_rows_on_host; ++i) {
         staged_vector_chunk chunk;
         {
