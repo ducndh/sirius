@@ -8020,6 +8020,68 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     compact_half_log(keep);
   }
 
+  static bool half_log_reuse()
+  {
+    static bool const on = [] {
+      auto const* v = std::getenv("SIRIUS_VSS_HALF_LOG_REUSE");
+      return v == nullptr || std::string_view{v} != "0";
+    }();
+    return on;
+  }
+
+  /// Makes room in the log for @p need pairs before it grows: a finished block's log when there
+  /// is one, and room for at least @p limit_pairs (what the log is held to) or twice what it has,
+  /// so its pairs are not moved again and again as it grows. SIRIUS_VSS_HALF_LOG_REUSE=0 lets the
+  /// log grow as a vector does and frees it at the block's end.
+  void grow_half_log(std::size_t need, std::size_t limit_pairs)
+  {
+    if (!half_log_reuse()) { return; }
+    if (w.half_rows.capacity() == 0) {
+      std::lock_guard<std::mutex> const lock(_op._half_log_mutex);
+      if (!_op._half_log_spare.empty()) {
+        auto& spare = _op._half_log_spare.back();
+        w.half_rows.swap(spare.rows);
+        w.half_ids.swap(spare.ids);
+        w.half_distances.swap(spare.distances);
+        w.half_exact.swap(spare.exact);
+        _op._half_log_spare.pop_back();
+      }
+    }
+    if (need <= w.half_rows.capacity()) { return; }
+    auto const room = std::max({need, limit_pairs, 2 * w.half_rows.capacity()});
+    w.half_rows.reserve(room);
+    w.half_ids.reserve(room);
+    w.half_distances.reserve(room);
+    w.half_exact.reserve(room);
+  }
+
+  /// Empties the log, and keeps its storage for a later block (grow_half_log()).
+  void release_half_log()
+  {
+    if (!half_log_reuse() || w.half_rows.capacity() == 0) {
+      w.half_rows      = {};
+      w.half_ids       = {};
+      w.half_distances = {};
+      w.half_exact     = {};
+      return;
+    }
+    w.half_rows.clear();
+    w.half_ids.clear();
+    w.half_distances.clear();
+    w.half_exact.clear();
+    std::lock_guard<std::mutex> const lock(_op._half_log_mutex);
+    // As many as blocks run at once, at most.
+    if (_op._half_log_spare.size() >= 4) { return; }
+    _op._half_log_spare.push_back({std::move(w.half_rows),
+                                   std::move(w.half_ids),
+                                   std::move(w.half_distances),
+                                   std::move(w.half_exact)});
+    w.half_rows      = {};
+    w.half_ids       = {};
+    w.half_distances = {};
+    w.half_exact     = {};
+  }
+
   /// After a merge over half-rounded rows: the merged candidates that may still be among their
   /// row's k nearest -- the lower end of the interval within the row's bound -- go to the host
   /// log with their distances to the half rows (@p to_half, as the re-score left them). The test
@@ -8084,6 +8146,16 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
         " probe rows over half-precision rows; use smaller probe blocks or unset "
         "SIRIUS_VSS_TIER_HALF");
     }
+    auto const k     = static_cast<std::size_t>(k_join);
+    auto const n     = static_cast<std::size_t>(n_left);
+    // SIRIUS_VSS_HALF_LOG_PAIRS sets the limit itself (tests: a small one settles rows early).
+    static std::size_t const forced_limit = [] {
+      auto const* v = std::getenv("SIRIUS_VSS_HALF_LOG_PAIRS");
+      return v != nullptr ? static_cast<std::size_t>(std::strtoull(v, nullptr, 10)) : std::size_t{0};
+    }();
+    auto const limit_pairs =
+      forced_limit > 0 ? forced_limit : std::max<std::size_t>(std::size_t{1} << 22, 3 * k * n);
+    grow_half_log(held + kept, limit_pairs);
     w.half_rows.resize(held + kept);
     w.half_ids.resize(held + kept);
     w.half_distances.resize(held + kept);
@@ -8115,15 +8187,6 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     // under an earlier, looser one go; then a row still holding more than 2 k is settled to k
     // (settle_crowded_rows()), and if that leaves more than half the limit, every row holding
     // more than k is, which leaves at most k a row.
-    auto const k     = static_cast<std::size_t>(k_join);
-    auto const n     = static_cast<std::size_t>(n_left);
-    // SIRIUS_VSS_HALF_LOG_PAIRS sets the limit itself (tests: a small one settles rows early).
-    static std::size_t const forced_limit = [] {
-      auto const* v = std::getenv("SIRIUS_VSS_HALF_LOG_PAIRS");
-      return v != nullptr ? static_cast<std::size_t>(std::strtoull(v, nullptr, 10)) : std::size_t{0};
-    }();
-    auto const limit_pairs =
-      forced_limit > 0 ? forced_limit : std::max<std::size_t>(std::size_t{1} << 22, 3 * k * n);
     if (w.half_rows.size() < limit_pairs) { return; }
     std::vector<float> bound(n);
     CUDF_CUDA_TRY(cudaMemcpyAsync(bound.data(),
@@ -12137,10 +12200,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
         w.half_table_seconds,
         std::chrono::duration<double>(std::chrono::steady_clock::now() - from).count());
     }
-    rows = {};
-    ids  = {};
-    dist = {};
-    w.half_exact = {};
+    release_half_log();
   }
 
   /// Takes in what is still waiting, and leaves the accumulators as the answer reads them.

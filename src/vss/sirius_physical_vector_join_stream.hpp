@@ -909,6 +909,16 @@ class sirius_physical_vector_join_stream : public sirius_physical_partition_cons
   sirius::vss::materialized_side_buffer _exact_side_buffer;
   std::unique_ptr<vector_chunk_source> _exact_rows;
   std::vector<std::int32_t> _half_side_chunk;
+  /// Finished blocks' contender logs, emptied but keeping their capacity, for later blocks: a log
+  /// reaches gigabytes, and growing a new one costs more than copying its pairs from the device.
+  struct half_log_storage {
+    std::vector<std::int32_t> rows;
+    std::vector<std::int64_t> ids;
+    std::vector<float> distances;
+    std::vector<std::uint8_t> exact;
+  };
+  std::mutex _half_log_mutex;
+  std::vector<half_log_storage> _half_log_spare;
   std::int64_t _n_clusters{0};
   bool _cluster_index_built{false};
   std::mutex _op_mutex;
