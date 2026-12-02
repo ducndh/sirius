@@ -4309,6 +4309,10 @@ struct sirius_physical_vector_join_stream::block_state {
     /// chunks it left to one stage for a projection outside half's range.
     double prefix_seconds{0};
     std::int64_t prefix_chunks_one_stage{0};
+    // SIRIUS_VSS_HALF_TIMES=1 (measurement only): where the contender log and the settle spend.
+    double ht_merge{0}, ht_log_select{0}, ht_log_copy{0}, ht_log_prune{0}, ht_log_crowded{0};
+    double ht_read_probe{0}, ht_read_kernel{0}, ht_classify{0}, ht_final{0};
+    std::int64_t ht_flushes{0}, ht_log_kept{0}, ht_read_pieces{0}, ht_probe_rows_moved{0};
 
     // What the search did.
     std::int64_t scanned_pairs{0};
@@ -7639,6 +7643,11 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
                               stream);
     }
     refresh_code_limit(s.bound->data());
+    if (to_half && half_times()) {
+      stream.sync();
+      w.ht_merge += std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count();
+      ++w.ht_flushes;
+    }
     if (to_half) { keep_half_contenders(*to_half); }
     CUDF_CUDA_TRY(
       cudaMemsetAsync(w.candidates->count.data(), 0, sizeof(unsigned long long), stream.get()));
@@ -7766,6 +7775,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       w.half_rows_read += static_cast<std::int64_t>(table_rowids.size() + refs.size());
       w.half_pairs_read += static_cast<std::int64_t>(n);
 
+      auto const r0 = std::chrono::steady_clock::now();
       probe_slot.resize(n);
       float const* probe = nullptr;
       rmm::device_uvector<float> device_probe(0, stream, mr);
@@ -7798,6 +7808,13 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
         }
         probe = s.search_queries.data_handle();
       }
+      if (half_times()) {
+        stream.sync();
+        w.ht_read_probe += since(r0);
+        ++w.ht_read_pieces;
+        w.ht_probe_rows_moved += st.probe_rows_on_host ? static_cast<std::int64_t>(distinct_probe.size()) : 0;
+      }
+      auto const r1 = std::chrono::steady_clock::now();
       rmm::device_uvector<float> device_corpus(corpus_rows.size(), stream, mr);
       rmm::device_uvector<std::int32_t> device_rows(n, stream, mr);
       rmm::device_uvector<std::int64_t> device_ids(n, stream, mr);
@@ -7841,6 +7858,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
                                     cudaMemcpyDeviceToHost,
                                     stream.get()));
       stream.sync();
+      if (half_times()) { w.ht_read_kernel += since(r1); }
       for (std::size_t p = 0; p < n; ++p) {
         dist[pairs[at + p]]         = exact[p];
         w.half_exact[pairs[at + p]] = 1;
@@ -7914,8 +7932,22 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   /// log with their distances to the half rows (@p to_half, as the re-score left them). The test
   /// here uses the chunk's largest error and a wider margin, so it keeps a superset of them;
   /// settle_half_intervals() applies each row's own.
+  static bool half_times()
+  {
+    static bool const on = [] {
+      auto const* v = std::getenv("SIRIUS_VSS_HALF_TIMES");
+      return v != nullptr && std::string_view{v} == "1";
+    }();
+    return on;
+  }
+  static double since(std::chrono::steady_clock::time_point t)
+  {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count();
+  }
+
   void keep_half_contenders(rmm::device_uvector<float> const& to_half)
   {
+    auto const h0 = std::chrono::steady_clock::now();
     CUDF_CUDA_TRY(cudaMemcpyAsync(w.candidates->distances.data(),
                                   to_half.data(),
                                   static_cast<std::size_t>(w.pending) * sizeof(float),
@@ -7947,6 +7979,8 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
                                                                           nullptr,
                                                                           stream,
                                                                           mr));
+    if (half_times()) { w.ht_log_select += since(h0); w.ht_log_kept += static_cast<std::int64_t>(kept); }
+    auto const h1 = std::chrono::steady_clock::now();
     if (kept == 0) { return; }
     auto const held = w.half_rows.size();
     // Pairs are addressed by 32-bit positions in the log, which the bound below keeps far smaller.
@@ -7978,6 +8012,12 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
                                   cudaMemcpyDeviceToHost,
                                   stream.get()));
     stream.sync();
+    if (half_times()) { w.ht_log_copy += since(h1); }
+    auto const h2 = std::chrono::steady_clock::now();
+    struct prune_time {
+      bool on; double& sum; std::chrono::steady_clock::time_point t;
+      ~prune_time() { if (on) { sum += std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count(); } }
+    } prune_timer{half_times(), w.ht_log_prune, h2};
     // The log is held to 3 k pairs a probe row. Past that: the bounds only fall, so pairs logged
     // under an earlier, looser one go; then a row still holding more than 2 k is settled to k
     // (settle_crowded_rows()), and if that leaves more than half the limit, every row holding
@@ -8011,8 +8051,10 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     }
     compact_half_log(keep);
     ++w.half_prunes;
+    auto const c0 = std::chrono::steady_clock::now();
     settle_crowded_rows(per_row, 2 * k);
     if (w.half_rows.size() > limit_pairs / 2) { settle_crowded_rows(per_row, k); }
+    if (half_times()) { w.ht_log_crowded += since(c0); }
   }
 
   [[nodiscard]] bool joins_group(std::int64_t m, std::int64_t n)
@@ -11914,8 +11956,10 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       contenders += contenders_of[t];
       open_rows += open_rows_of[t];
     }
+    if (half_times()) { w.ht_classify += since(from); }
     auto const read_before = w.half_pairs_read;
     read_exact(open);
+    auto const f0 = std::chrono::steady_clock::now();
     for (auto const i : open) {
       state[i] = kOpenExact;
     }
@@ -11954,6 +11998,19 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       throw std::logic_error(
         "[sirius_physical_vector_join_stream] more than k pairs were certain to be among a row's "
         "k nearest");
+    }
+    if (half_times()) {
+      w.ht_final += since(f0);
+      std::fprintf(stderr,
+                   "[vecjoin-phase] half times: merge %.3f s over %lld flushes; log select %.3f s, "
+                   "copy %.3f s (%lld pairs kept), prune %.3f s (crowded %.3f s); settle classify "
+                   "%.3f s, reads %.3f s, probe rows %.3f s (%lld rows in %lld pieces), kernel "
+                   "%.3f s, final %.3f s\n",
+                   w.ht_merge, static_cast<long long>(w.ht_flushes), w.ht_log_select,
+                   w.ht_log_copy, static_cast<long long>(w.ht_log_kept), w.ht_log_prune,
+                   w.ht_log_crowded, w.ht_classify, w.half_read_seconds, w.ht_read_probe,
+                   static_cast<long long>(w.ht_probe_rows_moved),
+                   static_cast<long long>(w.ht_read_pieces), w.ht_read_kernel, w.ht_final);
     }
     CUDF_CUDA_TRY(cudaMemcpyAsync(st.acc_distances->mutable_view().data<float>(),
                                   acc_d.data(),
