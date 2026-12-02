@@ -691,6 +691,16 @@ class sirius_physical_vector_join_stream : public sirius_physical_partition_cons
   }
 
  private:
+  /// The FP32 rows of corpus chunk @p chunk, read row by row from the side batches or the stored
+  /// table (half_corpus_side(), half_corpus_table()) into @p out, @p dim floats a row.
+  void read_exact_chunk(std::size_t chunk,
+                        float* out,
+                        rmm::cuda_stream_view stream,
+                        rmm::device_async_resource_ref mr);
+
+ public:
+
+ private:
   /// A threshold task's pairs, a task's probe rows and what its search holds across corpus chunks,
   /// the task's steps over them, and the clustered search among those steps. Defined beside
   /// execute().

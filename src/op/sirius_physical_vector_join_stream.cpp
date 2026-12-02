@@ -381,6 +381,104 @@ class gpu_pinned_chunk_source : public vector_chunk_source {
 /// HOST-tier pin: each chunk is copied device-side on demand through the same converter
 /// the scan path uses, and freed when the caller drops the returned owner. Peak device
 /// memory is therefore set by the chunks in flight, not by the corpus size.
+/// The FP32 rows of a corpus whose batches hold half-precision rows and keep the FP32 ones elsewhere
+/// (beside the corpus or in its stored table), as chunks of the half source's rows: each chunk read
+/// row by row through @p read. For a block the bounded half-precision search cannot take (a probe
+/// row outside half's range), which then searches in FP32 as over a corpus stored in FP32.
+class gathered_exact_chunk_source : public vector_chunk_source {
+ public:
+  using reader = std::function<void(
+    std::size_t chunk, float* out, rmm::cuda_stream_view, rmm::device_async_resource_ref)>;
+  gathered_exact_chunk_source(vector_chunk_source const& half, std::int64_t dim, reader read)
+    : _half(half), _dim(static_cast<std::size_t>(dim)), _read(std::move(read))
+  {
+  }
+
+  [[nodiscard]] std::size_t num_chunks() const override { return _half.num_chunks(); }
+  [[nodiscard]] bool is_streaming() const override { return true; }
+  [[nodiscard]] std::size_t chunk_rows(std::size_t i) const override { return _half.chunk_rows(i); }
+  [[nodiscard]] std::size_t chunk_bytes(std::size_t i) const override
+  {
+    return values_bytes(i) + (chunk_rows(i) + 1) * sizeof(std::int32_t);
+  }
+
+  staged_vector_chunk stage(std::size_t i,
+                            cucascade::memory::memory_space& space,
+                            rmm::cuda_stream_view stream) override
+  {
+    return gather(i, space, stream, /*own_reservation=*/true);
+  }
+  staged_vector_chunk stage_for_task(std::size_t i,
+                                     cucascade::memory::memory_space& space,
+                                     rmm::cuda_stream_view stream) override
+  {
+    return gather(i, space, stream, /*own_reservation=*/false);
+  }
+
+ private:
+  [[nodiscard]] std::size_t values_bytes(std::size_t i) const
+  {
+    return rmm::align_up(chunk_rows(i) * _dim * sizeof(float), std::size_t{256});
+  }
+
+  staged_vector_chunk gather(std::size_t i,
+                             cucascade::memory::memory_space& space,
+                             rmm::cuda_stream_view stream,
+                             bool own_reservation)
+  {
+    auto const rows = chunk_rows(i);
+    staged_vector_chunk out;
+    if (own_reservation &&
+        !vss::make_staging_room(nullptr, space, stream, chunk_bytes(i), out.reservation)) {
+      vss::throw_staging_shortfall(space,
+                                   chunk_bytes(i),
+                                   "[sirius_physical_vector_join_stream] FP32 rows of chunk " +
+                                     std::to_string(i));
+    }
+    auto const mr =
+      out.reservation ? out.reservation->get_memory_resource() : space.get_default_allocator();
+    std::vector<float> values(rows * _dim);
+    _read(i, values.data(), stream, mr);
+    std::vector<std::int32_t> offsets(rows + 1);
+    for (std::size_t r = 0; r <= rows; ++r) {
+      offsets[r] = static_cast<std::int32_t>(r * _dim);
+    }
+    out.buffer       = std::make_unique<rmm::device_buffer>(chunk_bytes(i), stream, mr);
+    auto* const base = static_cast<std::byte*>(out.buffer->data());
+    // From pageable vectors: each copy has completed when its call returns.
+    CUDF_CUDA_TRY(cudaMemcpyAsync(
+      base, values.data(), values.size() * sizeof(float), cudaMemcpyHostToDevice, stream.value()));
+    CUDF_CUDA_TRY(cudaMemcpyAsync(base + values_bytes(i),
+                                  offsets.data(),
+                                  offsets.size() * sizeof(std::int32_t),
+                                  cudaMemcpyHostToDevice,
+                                  stream.value()));
+    stream.synchronize();
+    cudf::column_view const offsets_view(cudf::data_type{cudf::type_id::INT32},
+                                         static_cast<cudf::size_type>(rows + 1),
+                                         base + values_bytes(i),
+                                         nullptr,
+                                         0);
+    cudf::column_view const values_view(cudf::data_type{cudf::type_id::FLOAT32},
+                                        static_cast<cudf::size_type>(rows * _dim),
+                                        base,
+                                        nullptr,
+                                        0);
+    out.view = cudf::column_view(cudf::data_type{cudf::type_id::LIST},
+                                 static_cast<cudf::size_type>(rows),
+                                 nullptr,
+                                 nullptr,
+                                 0,
+                                 0,
+                                 {offsets_view, values_view});
+    return out;
+  }
+
+  vector_chunk_source const& _half;
+  std::size_t _dim;
+  reader _read;
+};
+
 class host_pinned_chunk_source : public vector_chunk_source {
  public:
   host_pinned_chunk_source(const scan_manager::pinned_entry& pin,
@@ -2795,6 +2893,15 @@ void sirius_physical_vector_join_stream::initialize_locked()
         _exact_side_buffer.adopt(*_half_side->repo(), std::move(present));
         _exact_rows = make_materialized_chunk_source(
           _exact_side_buffer, /*column_index=*/0, _request.dim, batch_telemetry(), _sirius_ctx);
+      }
+      if (!_corpus_exact) {
+        _corpus_exact = std::make_unique<gathered_exact_chunk_source>(
+          *_corpus,
+          _request.dim,
+          [this](std::size_t chunk,
+                 float* out,
+                 rmm::cuda_stream_view stream,
+                 rmm::device_async_resource_ref mr) { read_exact_chunk(chunk, out, stream, mr); });
       }
     }
     for (std::size_t i = 0; i < _corpus->num_chunks(); ++i) {
@@ -14221,6 +14328,66 @@ bool sirius_physical_vector_join_stream::scanned_search_reads_half(
          gemm_search_enabled() && scan_bounded_enabled() &&
          (bounded == nullptr || std::strcmp(bounded, "0") != 0) &&
          vss::bound_filter_f16_supports(request.dim);
+}
+
+void sirius_physical_vector_join_stream::read_exact_chunk(std::size_t chunk,
+                                                          float* out,
+                                                          rmm::cuda_stream_view stream,
+                                                          rmm::device_async_resource_ref mr)
+{
+  auto const dim   = static_cast<std::size_t>(_request.dim);
+  auto const first = static_cast<std::size_t>(_chunk_row_base.at(chunk));
+  auto const rows  = _corpus->chunk_rows(chunk);
+  if (_half_row_source.size() < first + rows) {
+    throw std::logic_error(
+      "[sirius_physical_vector_join_stream] corpus rows without a place for their FP32 copy");
+  }
+  // Rows read from the table, then from the side, each in place order, and where each one goes.
+  std::vector<std::pair<std::int64_t, std::size_t>> table, side;
+  for (std::size_t r = 0; r < rows; ++r) {
+    auto const place = _half_row_source[first + r];
+    if (_half_table != nullptr && vss::table_rows::is_table_locator(place)) {
+      table.emplace_back(vss::table_rows::rowid_of(place), r);
+    } else {
+      side.emplace_back(place, r);
+    }
+  }
+  std::vector<float> read;
+  if (!table.empty()) {
+    std::sort(table.begin(), table.end());
+    std::vector<std::int64_t> rowids(table.size());
+    for (std::size_t t = 0; t < table.size(); ++t) {
+      rowids[t] = table[t].first;
+    }
+    read.resize(table.size() * dim);
+    _half_table->read(rowids, read.data());
+    for (std::size_t t = 0; t < table.size(); ++t) {
+      std::memcpy(out + table[t].second * dim, read.data() + t * dim, dim * sizeof(float));
+    }
+  }
+  if (!side.empty()) {
+    if (!_exact_rows) {
+      throw std::logic_error(
+        "[sirius_physical_vector_join_stream] no FP32 rows were kept beside the corpus");
+    }
+    std::sort(side.begin(), side.end());
+    std::vector<vector_chunk_source::chunk_row> refs(side.size());
+    for (std::size_t t = 0; t < side.size(); ++t) {
+      auto const number = static_cast<std::size_t>(side[t].first >> 32);
+      if (number >= _half_side_chunk.size() || _half_side_chunk[number] < 0) {
+        throw std::runtime_error(
+          "[sirius_physical_vector_join_stream] a corpus row points at a batch of FP32 rows that "
+          "was never stored");
+      }
+      refs[t] = {static_cast<std::size_t>(_half_side_chunk[number]),
+                 side[t].first & std::int64_t{0xffffffff}};
+    }
+    read.resize(side.size() * dim);
+    _exact_rows->read_rows(0, refs, read.data(), stream, mr);
+    for (std::size_t t = 0; t < side.size(); ++t) {
+      std::memcpy(out + side[t].second * dim, read.data() + t * dim, dim * sizeof(float));
+    }
+  }
 }
 
 bool sirius_physical_vector_join_stream::probe_direct_enabled()

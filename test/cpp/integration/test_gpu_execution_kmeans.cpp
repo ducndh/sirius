@@ -5017,6 +5017,58 @@ TEST_CASE("a general half-tier self-join reads its probe from the table, answeri
   CHECK(separate == shared);
 }
 
+TEST_CASE("a general half-tier self-join with a probe row outside half's range searches it in FP32",
+          "[vss][kmeans][approx][scan_bounded][isolated_context]")
+{
+  // One row has a component below 2^-63, which the probe's half copy cannot carry: its block cannot
+  // take the bounded half-precision search, and searches the FP32 rows, read from where they are
+  // kept (beside the corpus, or in the table), as a corpus stored in FP32 would be searched. The
+  // reference is the FP32 corpus with the same probe blocks (its own probe scan): that block's
+  // FP32 search rounds the same way there.
+  struct unset_on_exit {
+    ~unset_on_exit()
+    {
+      for (char const* v : {"SIRIUS_VSS_PROBE_BLOCK_ROWS",
+                            "SIRIUS_VSS_TIER_HALF",
+                            "SIRIUS_VSS_HALF_FROM_TABLE",
+                            "SIRIUS_VSS_HALF_EXACT_DISTANCES",
+                            "SIRIUS_VSS_SELF_JOIN_SHARE"}) {
+        ::unsetenv(v);
+      }
+    }
+  } unset_env;
+  sirius::test::scratch_dir scratch{"half_tiny"};
+  sirius::test::shared_test_env env(write_block_rows_yaml(scratch, 4000000000, 4000000000, ""));
+  auto con = env.make_connection();
+  ok_rows(con, "ATTACH " + scratch.file_literal("half_tiny.db") + " AS hty;");
+  ok_rows(con, "USE hty;");
+  ok_rows(con,
+          "CREATE TABLE hty_corpus AS SELECT i::BIGINT AS id, list_transform(range(128), lambda d: "
+          "CASE WHEN i = 777 AND d = 5 THEN 1e-20 ELSE ((hash((i % 2048) * 1000 + d) % 750) + "
+          "(hash(i * 131 + d) % 250))::FLOAT / 1000.0 END)::FLOAT[128] AS vec FROM range(60000) "
+          "t(i);");
+  ok_rows(con, "CHECKPOINT;");
+  ok_rows(con, "CREATE TABLE hty_sample AS SELECT id, vec FROM hty_corpus WHERE id % 20 = 0;");
+  ok_rows(con, "CHECKPOINT;");
+  ok_rows(con, "SELECT * FROM pin_table(name => 'hty_sample', tier => 'gpu', format => 'duckdb');");
+  ok_rows(con, "SELECT * FROM sirius_kmeans_fit('hty_sample','vec', name => 'hty_c', n_clusters => 64);");
+  ok_rows(con, "SELECT * FROM unpin_table('hty_sample');");
+  ::setenv("SIRIUS_VSS_PROBE_BLOCK_ROWS", "20000", 1);
+  ::setenv("SIRIUS_VSS_HALF_EXACT_DISTANCES", "1", 1);
+  ::setenv("SIRIUS_VSS_TIER_HALF", "0", 1);
+  ::setenv("SIRIUS_VSS_SELF_JOIN_SHARE", "0", 1);
+  auto const reference = distance_multiset(con, scanned_join_sql("hty", "hty_corpus"));
+  REQUIRE(reference.size() == 60000u * 10u);
+  ::unsetenv("SIRIUS_VSS_SELF_JOIN_SHARE");
+  ::setenv("SIRIUS_VSS_TIER_HALF", "2", 1);
+  for (char const* from_table : {"0", "1"}) {
+    INFO("SIRIUS_VSS_HALF_FROM_TABLE=" << from_table);
+    ::setenv("SIRIUS_VSS_HALF_FROM_TABLE", from_table, 1);
+    CHECK(distance_mismatches(distance_multiset(con, scanned_join_sql("hty", "hty_corpus")),
+                              reference) == 0);
+  }
+}
+
 TEST_CASE("a scanned probe block stays within its model where the data and read-ahead push it",
           "[vss][kmeans][approx][scan_bounded][isolated_context]")
 {
