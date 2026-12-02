@@ -5069,6 +5069,46 @@ TEST_CASE("a general half-tier self-join with a probe row outside half's range s
   }
 }
 
+TEST_CASE("a general half-tier join over rows half precision holds settles nothing",
+          "[vss][kmeans][approx][scan_bounded][isolated_context]")
+{
+  // Every row equals its half copy: SIRIUS_VSS_TIER_HALF=2 keeps no interval, log or settle, and
+  // answers as SIRIUS_VSS_TIER_HALF=1 does.
+  struct unset_on_exit {
+    ~unset_on_exit()
+    {
+      for (char const* v :
+           {"SIRIUS_VSS_PROBE_BLOCK_ROWS", "SIRIUS_VSS_TIER_HALF", "SIRIUS_VECTOR_JOIN_PHASE_DEBUG"}) {
+        ::unsetenv(v);
+      }
+    }
+  } unset_env;
+  sirius::test::scratch_dir scratch{"half_exact_data"};
+  sirius::test::shared_test_env env(write_block_rows_yaml(scratch, 4000000000, 4000000000, ""));
+  auto con = env.make_connection();
+  ok_rows(con, "ATTACH " + scratch.file_literal("half_exact_data.db") + " AS hxd;");
+  ok_rows(con, "USE hxd;");
+  create_scanned_join_tables(con, "hxd", 120000, 64);
+  ::setenv("SIRIUS_VSS_PROBE_BLOCK_ROWS", "40000", 1);
+  ::setenv("SIRIUS_VSS_TIER_HALF", "1", 1);
+  for (auto const* probe : {"hxd_corpus", "hxd_probe"}) {
+    INFO("probe " << probe);
+    ::setenv("SIRIUS_VSS_TIER_HALF", "1", 1);
+    auto const reference = distance_multiset(con, scanned_join_sql("hxd", probe));
+    ::setenv("SIRIUS_VSS_TIER_HALF", "2", 1);
+    ::setenv("SIRIUS_VECTOR_JOIN_PHASE_DEBUG", "1", 1);
+    std::string phases;
+    std::vector<std::pair<std::string, long long>> general;
+    {
+      stderr_to_string capture(phases);
+      general = distance_multiset(con, scanned_join_sql("hxd", probe));
+    }
+    ::unsetenv("SIRIUS_VECTOR_JOIN_PHASE_DEBUG");
+    CHECK(distance_mismatches(general, reference) == 0);
+    CHECK(phases.find("half intervals:") == std::string::npos);
+  }
+}
+
 TEST_CASE("a scanned probe block stays within its model where the data and read-ahead push it",
           "[vss][kmeans][approx][scan_bounded][isolated_context]")
 {

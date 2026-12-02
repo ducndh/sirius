@@ -7173,7 +7173,14 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
           "outside half precision's range. SIRIUS_VSS_HALF_SIDE=0 keeps the FP32 rows in the "
           "corpus batches, which any search can read");
       }
-      s.half_intervals = s.scan_f16;
+      // Every corpus row equal to its half copy (each chunk's largest rounding error zero): the
+      // half rows are the rows, and the block searches them as a corpus stored in half precision
+      // without the intervals, their log or a settle.
+      bool const corpus_exact =
+        std::all_of(_op._half_chunk_error.begin(), _op._half_chunk_error.end(), [](float e) {
+          return e == 0.f;
+        });
+      s.half_intervals = s.scan_f16 && !corpus_exact;
       s.fp32_corpus    = !s.scan_f16;
       if (s.half_intervals && s.f16_bounded) { start_prefix_filter(); }
       // The candidates' re-score would bring FP32 probe rows over from the host, a gather and a
