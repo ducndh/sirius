@@ -26,6 +26,8 @@
 #include "vss/vector_clustering.hpp"
 
 #include <cudf/column/column.hpp>
+#include <cudf/column/column_factories.hpp>
+#include <cudf/unary.hpp>
 #include <cudf/binaryop.hpp>
 #include <cudf/copying.hpp>
 #include <cudf/reduction.hpp>
@@ -283,6 +285,40 @@ std::unique_ptr<operator_data> sirius_physical_vector_cluster_label::execute(
         cols.push_back(input_view.column(static_cast<cudf::size_type>(_vector_column)));
         cols.push_back(half_errors->view());
       }
+    }
+    std::unique_ptr<cudf::column> routes;
+    if (_route_probes > 0) {
+      if (!_sort_by_label) {
+        throw invalid_input_exception(
+          "[sirius_physical_vector_cluster_label] carried routes need the batch to leave sorted by "
+          "label.");
+      }
+      auto const probes = static_cast<cudf::size_type>(_route_probes);
+      std::unique_ptr<cudf::column> values;
+      if (rows > 0) {
+        auto const vectors = input_view.column(static_cast<cudf::size_type>(_vector_column));
+        auto ids           = vss::nearest_centroid_ids(res,
+                                             vss::list_column_as_dataset_view(vectors, _dim),
+                                             _centroids->view(),
+                                             _dim,
+                                             _route_probes,
+                                             _metric,
+                                             task_stream,
+                                             mr);
+        cudf::column const as_ints{std::move(ids), rmm::device_buffer{0, task_stream, mr}, 0};
+        values = cudf::cast(as_ints.view(), cudf::data_type{cudf::type_id::FLOAT32}, task_stream, mr);
+      } else {
+        values = cudf::make_empty_column(cudf::data_type{cudf::type_id::FLOAT32});
+      }
+      cudf::numeric_scalar<std::int32_t> const zero{0, true, task_stream, mr};
+      cudf::numeric_scalar<std::int32_t> const step{probes, true, task_stream, mr};
+      auto offsets = cudf::sequence(static_cast<cudf::size_type>(rows) + 1, zero, step, task_stream, mr);
+      routes       = cudf::make_lists_column(static_cast<cudf::size_type>(rows),
+                                       std::move(offsets),
+                                       std::move(values),
+                                       0,
+                                       rmm::device_buffer{0, task_stream, mr});
+      cols.push_back(routes->view());
     }
     cudf::table_view out_view(cols);
 

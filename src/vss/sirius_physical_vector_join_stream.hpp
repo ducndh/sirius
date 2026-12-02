@@ -678,6 +678,18 @@ class sirius_physical_vector_join_stream : public sirius_physical_partition_cons
   void prefix_rotation(std::shared_ptr<sirius::vss::pca_rotation> rotation)
   { _prefix_rotation = std::move(rotation); }
 
+  /// A self-join whose probe reads the corpus scan's half-precision batches with the FP32 rows
+  /// beside them (half_corpus_side()): each batch carries in @p route_column each row's
+  /// @p probes nearest centroids, ranked from its FP32 row (see
+  /// sirius_physical_vector_cluster_label::carry_routes()). Every probe block then takes its rows'
+  /// routing from there, its rows are their half copies with their recorded rounding errors, and
+  /// only a pair's settle reads the FP32 rows, from the side or the table.
+  void carried_routes(std::size_t route_column, std::int64_t probes)
+  {
+    _route_column = route_column;
+    _route_probes = probes;
+  }
+
  private:
   /// A threshold task's pairs, a task's probe rows and what its search holds across corpus chunks,
   /// the task's steps over them, and the clustered search among those steps. Defined beside
@@ -924,6 +936,12 @@ class sirius_physical_vector_join_stream : public sirius_physical_partition_cons
   std::vector<half_log_storage> _half_log_spare;
   /// Pinned host buffers a half-tier settle stages its pieces' rows in, kept for later ones.
   std::vector<std::shared_ptr<void>> _settle_pinned_spare;
+  /// Set by carried_routes(); with them, each corpus row's routing, read with the cluster index:
+  /// [rows x probes], 16 bits a cluster when there are at most 65,536, else 32.
+  std::optional<std::size_t> _route_column;
+  std::int64_t _route_probes{0};
+  std::vector<std::uint16_t> _carried_route16;
+  std::vector<std::int32_t> _carried_route32;
   std::int64_t _n_clusters{0};
   bool _cluster_index_built{false};
   std::mutex _op_mutex;

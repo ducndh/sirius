@@ -119,6 +119,12 @@ class sirius_physical_vector_cluster_label : public sirius_physical_operator {
   /// batches carry does not change.
   void fit_rotation(std::shared_ptr<vss::pca_rotation> rotation) { _rotation = std::move(rotation); }
 
+  /// Each batch also carries, last, each row's @p probes nearest centroids from its FP32 row,
+  /// nearest first, as a FLOAT list (ids below 2^24 are exact): the clusters a join routes the row
+  /// to, as vss::nearest_centroid_ids() ranks them, so the join need not hold the FP32 rows to
+  /// route them. Needs sort_by_label().
+  void carry_routes(std::int64_t probes) { _route_probes = probes; }
+
   /// The labeler holds a half-precision copy of a batch's vectors and the candidates of its rows;
   /// a sorted batch is a second copy of it while the input is still held. A batch that keeps its
   /// FP32 rows beside their half copy is half as large again, and so is its sorted copy.
@@ -151,6 +157,7 @@ class sirius_physical_vector_cluster_label : public sirius_physical_operator {
   const sirius_physical_operator* _exact_side_reader{nullptr};
   std::shared_ptr<vss::table_rows> _table_rows;
   std::optional<std::size_t> _rowid_column;
+  std::int64_t _route_probes{0};
 };
 
 }  // namespace op

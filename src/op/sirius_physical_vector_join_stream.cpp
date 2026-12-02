@@ -2777,7 +2777,7 @@ void sirius_physical_vector_join_stream::initialize_locked()
         *_build_side, *_half_exact_column, _request.dim, batch_telemetry(), _sirius_ctx);
     }
     if (_half_side) {
-      if (_request.probe_shares_build) {
+      if (_request.probe_shares_build && !_route_column) {
         throw std::logic_error(
           "[sirius_physical_vector_join_stream] a probe that reads the corpus scan's batches "
           "needs their FP32 rows in them");
@@ -3056,8 +3056,18 @@ struct sirius_physical_vector_join_stream::pair_once_state {
   std::size_t blocks_finished{0};
   bool allocated{false};
 
+  /// Rows that carry their routing (carried_routes()): the operator's table of it, over every row,
+  /// in place of route16 and route32.
+  std::uint16_t const* carried16{nullptr};
+  std::int32_t const* carried32{nullptr};
+
+  [[nodiscard]] bool routes_carried() const { return carried16 != nullptr || carried32 != nullptr; }
   [[nodiscard]] std::int32_t cluster(std::int64_t row, std::int64_t p) const
   {
+    if (routes_carried()) {
+      auto const at = static_cast<std::size_t>(row * probes + p);
+      return carried16 != nullptr ? static_cast<std::int32_t>(carried16[at]) : carried32[at];
+    }
     auto const at = static_cast<std::size_t>((row - block_start[1]) * probes + p);
     return route32.empty() ? static_cast<std::int32_t>(route16[at]) : route32[at];
   }
@@ -3103,8 +3113,11 @@ sirius_physical_vector_join_stream::pair_once_host_check(std::int64_t routed_row
   // Over a corpus stored in half precision beside its FP32 rows a row keeps its open pairs
   // (pair_once_state::slot_ids) in place of its top-k.
   auto const per_row = _half_error_column ? pair_once_state::slots_per_k * k * 8 + 4 : k * 8 + 4;
+  // Rows that carry their routing hold it for the whole table, pair-once or not.
+  auto const routed = _route_column ? static_cast<std::size_t>(_right_total_rows)
+                                    : static_cast<std::size_t>(routed_rows);
   out.bytes = static_cast<std::size_t>(_right_total_rows) * per_row +
-              static_cast<std::size_t>(routed_rows) * probes * (n_cents <= 65536 ? 2 : 4);
+              routed * probes * (n_cents <= 65536 ? 2 : 4);
   out.process_limit     = process_memory_limit();
   auto const* share_env = std::getenv("SIRIUS_VSS_PAIR_ONCE_HOST_SHARE");
   double const asked    = share_env != nullptr ? std::atof(share_env) : 0.25;
@@ -3148,8 +3161,9 @@ char const* sirius_physical_vector_join_stream::pair_once_shape_refusal() const
     return "the corpus is stored in half precision beside its FP32 rows (SIRIUS_VSS_TIER_HALF=2) "
            "and SIRIUS_VSS_PAIR_ONCE_GENERAL=0";
   }
-  if (_half_error_column && (!_half_exact_column || _half_side)) {
-    return "the corpus is stored in half precision with its FP32 rows outside its batches";
+  if (_half_error_column && !_half_exact_column && !_route_column) {
+    return "the corpus is stored in half precision with its FP32 rows outside its batches and its "
+           "rows carry no routing";
   }
   if (scanned_block_tasks() != 1 || pair_tasks_wanted()) { return "blocks run concurrently"; }
   // What the bounded FP16 search over a scanned corpus needs that is known before any row is read
@@ -3972,6 +3986,16 @@ void sirius_physical_vector_join_stream::ensure_cluster_index(
     _half_row_source.clear();
   }
 
+  // And each row's routing, when the rows carry it: probes ids a row, two bytes each up to
+  // 65,536 clusters.
+  std::unique_ptr<vector_chunk_source> build_routes;
+  if (_build_side && _route_column) {
+    build_routes = make_materialized_chunk_source(
+      *_build_side, *_route_column, _route_probes, batch_telemetry(), _sirius_ctx);
+    _carried_route16.clear();
+    _carried_route32.clear();
+  }
+
   auto const n_chunks = build_labels
                           ? build_labels->num_chunks()
                           : vss::pinned_column_chunk_count(*pin, _request.build_cluster_column);
@@ -4078,6 +4102,32 @@ void sirius_physical_vector_join_stream::ensure_cluster_index(
                                     cudaMemcpyDeviceToHost,
                                     stream.get()));
       stream.sync();
+    }
+    if (build_routes) {
+      auto const staged_routes = stage_for_fold(*build_routes, j, space, stream, stream);
+      auto const view          = vss::list_column_as_dataset_view(staged_routes.view, _route_probes);
+      if (static_cast<std::size_t>(view.extent(0)) != rows) {
+        throw std::runtime_error("[sirius_physical_vector_join_stream] corpus batch " +
+                                 std::to_string(j) + " does not carry its rows' routing");
+      }
+      std::vector<float> ids(rows * static_cast<std::size_t>(_route_probes));
+      CUDF_CUDA_TRY(cudaMemcpyAsync(
+        ids.data(), view.data_handle(), ids.size() * sizeof(float), cudaMemcpyDeviceToHost, stream.get()));
+      stream.sync();
+      bool const narrow = _n_clusters <= 65536;
+      for (auto const f : ids) {
+        auto const c = static_cast<std::int64_t>(f);
+        if (!(f >= 0.f) || static_cast<float>(c) != f || c >= _n_clusters) {
+          throw std::runtime_error("[sirius_physical_vector_join_stream] corpus batch " +
+                                   std::to_string(j) + " routes a row to cluster " +
+                                   std::to_string(f));
+        }
+        if (narrow) {
+          _carried_route16.push_back(static_cast<std::uint16_t>(c));
+        } else {
+          _carried_route32.push_back(static_cast<std::int32_t>(c));
+        }
+      }
     }
 
     // A chunk is read as runs of one cluster each, and a cluster may come as several runs --
@@ -4403,6 +4453,8 @@ struct sirius_physical_vector_join_stream::block_state {
     double half_read_seconds{0};
     /// Of those, the rows read from the stored table (half_corpus_table()).
     std::int64_t half_table_rows{0};
+    /// Probe rows' FP32 rows read for the settle (carried_routes()).
+    std::int64_t half_probe_rows_read{0};
     double half_table_seconds{0};
     /// The two-stage filter's projections of probe rows and chunks (time, synchronized), and the
     /// chunks it left to one stage for a projection outside half's range.
@@ -6114,6 +6166,55 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     }
   }
 
+  /// The corpus row of each of this block's rows: its pieces' rows, in order (a self-join whose
+  /// probe reads the corpus scan's batches).
+  [[nodiscard]] std::vector<std::int64_t> block_corpus_rows() const
+  {
+    std::vector<std::int64_t> out;
+    out.reserve(static_cast<std::size_t>(n_left));
+    if (block == nullptr) {
+      throw std::logic_error(
+        "[sirius_physical_vector_join_stream] carried routing needs the probe in blocks");
+    }
+    for (auto const& piece : block->pieces) {
+      for (auto r = piece.begin; r < piece.end; ++r) {
+        out.push_back(_op._chunk_row_base[piece.chunk] + r);
+      }
+    }
+    if (static_cast<std::int64_t>(out.size()) != n_left) {
+      throw std::logic_error("[sirius_physical_vector_join_stream] a block's pieces hold " +
+                             std::to_string(out.size()) + " rows, the block " +
+                             std::to_string(n_left));
+    }
+    return out;
+  }
+
+  /// This block's rows' routing as the rows carry it (carried_routes()), [n_left x n_probes] on
+  /// the device: ranked from their FP32 rows as they were labelled, which the block does not hold.
+  [[nodiscard]] rmm::device_uvector<std::int32_t> carried_routing()
+  {
+    if (_op._route_probes != s.n_probes) {
+      throw std::logic_error("[sirius_physical_vector_join_stream] the rows carry routing for " +
+                             std::to_string(_op._route_probes) + " probes, the join probes " +
+                             std::to_string(s.n_probes));
+    }
+    auto const rows = block_corpus_rows();
+    std::vector<std::int32_t> host(static_cast<std::size_t>(n_left * s.n_probes));
+    for (std::size_t r = 0; r < rows.size(); ++r) {
+      auto const from = static_cast<std::size_t>(rows[r] * s.n_probes);
+      for (std::int64_t p = 0; p < s.n_probes; ++p) {
+        host[r * static_cast<std::size_t>(s.n_probes) + static_cast<std::size_t>(p)] =
+          _op._carried_route16.empty() ? _op._carried_route32[from + static_cast<std::size_t>(p)]
+                                       : static_cast<std::int32_t>(_op._carried_route16[from + static_cast<std::size_t>(p)]);
+      }
+    }
+    rmm::device_uvector<std::int32_t> out(host.size(), stream, mr);
+    // From a pageable vector, so the copy has completed when the call returns.
+    CUDF_CUDA_TRY(cudaMemcpyAsync(
+      out.data(), host.data(), host.size() * sizeof(std::int32_t), cudaMemcpyHostToDevice, stream.get()));
+    return out;
+  }
+
   /// Each probe row's clusters, sorted by cluster, and the corpus chunks they need.
   void route_block()
   {
@@ -6175,6 +6276,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     // Routing prepares a copy of the rows it is given, so a block on the device is routed a piece at
     // a time too: in one call a 7.1M-row block at 1,024-d asked for its own 27 GiB again.
     auto edge_clusters = [&] {
+      if (_op._route_column) { return carried_routing(); }
       if (po_seeded() && !po_check_routing()) { return po_stored_routing(); }
       if (!st.probe_rows_on_host && n_left <= kRoutedPieceRows) {
         return vss::nearest_centroid_ids(
@@ -6209,7 +6311,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       return all;
     }();
     phase("assign probe->clusters");
-    if (po_seeded() && po_check_routing()) { po_use_stored_routing(edge_clusters); }
+    if (po_seeded() && po_check_routing() && !_op._route_column) { po_use_stored_routing(edge_clusters); }
     // Before first_met_rule, which may put a row's first-met cluster first.
     if (cnt.sink != nullptr) {
       cnt.probes.resize(edge_clusters.size());
@@ -6614,6 +6716,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     bool probe_in_f16_range = true;
     if (!scan_f16_shape) { block_rows_to_device(); }
     if (scan_f16_shape || f16_lists_shape) { probe_in_f16_range = code_probe_f16(); }
+    if (probe_in_f16_range && s.probe_half_error && _op._route_column) { use_recorded_probe_errors(); }
     s.scan_f16    = scan_f16_shape && probe_in_f16_range;
     s.f16_bounded = s.scan_f16 || (f16_lists_shape && probe_in_f16_range);
     if (_op._half_error_column) {
@@ -6647,8 +6750,9 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
         auto const* v = std::getenv("SIRIUS_VSS_RESCORE_FROM_HALF");
         return v == nullptr || std::string_view{v} != "0";
       }();
-      if (s.half_intervals && st.probe_rows_on_host && !s.probe_exact_in_half &&
-          s.probe_f16.has_value() && from_half_on) {
+      // Probe rows that are half copies (carried_routes()) are re-scored as such wherever they are.
+      if (s.half_intervals && !s.probe_exact_in_half && s.probe_f16.has_value() &&
+          ((st.probe_rows_on_host && from_half_on) || _op._route_column)) {
         s.half_probe = true;
         w.half_probe_error.resize(static_cast<std::size_t>(n_left));
         CUDF_CUDA_TRY(cudaMemcpyAsync(w.half_probe_error.data(),
@@ -7057,6 +7161,35 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
 
   /// The probe rounded to FP16, with its norms and rounding error. False, with its FP32 rows on the
   /// device, when a row is outside FP16's range.
+  /// A probe block read from the corpus scan's half-precision batches (carried_routes()) holds its
+  /// rows' half copies, which measure no rounding error: each row's own is on record. The bounds
+  /// and limits that count the probe rows' errors read these.
+  void use_recorded_probe_errors()
+  {
+    auto const rows = block_corpus_rows();
+    std::vector<float> error(rows.size());
+    float largest = 0.f;
+    for (std::size_t r = 0; r < rows.size(); ++r) {
+      error[r] = _op._half_row_error[static_cast<std::size_t>(rows[r])];
+      largest  = std::max(largest, error[r]);
+    }
+    // From a pageable vector, so the copy has completed when the call returns.
+    CUDF_CUDA_TRY(cudaMemcpyAsync(s.probe_half_error->data(),
+                                  error.data(),
+                                  error.size() * sizeof(float),
+                                  cudaMemcpyHostToDevice,
+                                  stream.get()));
+    s.probe_half_error_max = largest;
+    s.probe_exact_in_half  = s.probe_exact_in_half && largest == 0.f;
+  }
+
+  /// What a bound from this block's rows to chunk @p j's half rows allows for: the chunk's largest
+  /// rounding error, and the block's own when its rows are half copies too.
+  [[nodiscard]] float bound_rounding(std::size_t j) const
+  {
+    return _op._half_chunk_error[j] + (_op._route_column ? s.probe_half_error_max : 0.f);
+  }
+
   [[nodiscard]] bool code_probe_f16()
   {
     s.probe_f16.emplace(static_cast<std::size_t>(n_left * dim), stream, mr);
@@ -7829,7 +7962,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     // The pairs' own device arrays (16 bytes a pair) stay at 16 MiB.
     auto const piece_pairs = by_rows ? std::max(piece_rows, std::size_t{1} << 20) : piece_rows;
     std::vector<std::uint32_t> probe_stamp(
-      by_rows && st.probe_rows_on_host ? static_cast<std::size_t>(n_left) : 0, 0);
+      by_rows && (st.probe_rows_on_host || _op._route_column) ? static_cast<std::size_t>(n_left) : 0, 0);
     std::vector<std::int32_t> piece_probe, slot_of(probe_stamp.size());
     std::uint32_t piece_number = 0;
     auto const piece_size      = [&](std::size_t at) {
@@ -7899,6 +8032,31 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     std::vector<std::int64_t> corpus_slot;
     std::vector<std::int32_t> probe_slot, distinct_probe;
     auto const& chunk_base = _op._chunk_row_base;
+    // A block that holds its rows' half copies (carried_routes()) reads their FP32 rows as corpus
+    // rows: each distinct one once for all the pairs here, while that stays within 4 GiB, since
+    // the pairs come by corpus row and a probe row recurs across their pieces.
+    std::vector<std::int32_t> cached_probe;
+    std::vector<float> cached_rows;
+    if (_op._route_column) {
+      if (settle_probe_rows.empty()) { settle_probe_rows = block_corpus_rows(); }
+      cached_probe.reserve(pairs.size());
+      for (auto const i : pairs) {
+        cached_probe.push_back(rows[i]);
+      }
+      std::sort(cached_probe.begin(), cached_probe.end());
+      cached_probe.erase(std::unique(cached_probe.begin(), cached_probe.end()), cached_probe.end());
+      if (cached_probe.size() * row_floats * sizeof(float) <= (std::size_t{4} << 30)) {
+        std::vector<std::int64_t> ids(cached_probe.size());
+        for (std::size_t p = 0; p < ids.size(); ++p) {
+          ids[p] = settle_probe_rows[static_cast<std::size_t>(cached_probe[p])];
+        }
+        cached_rows.resize(ids.size() * row_floats);
+        w.half_read_seconds += read_fp32_rows(ids, cached_rows.data());
+        w.half_probe_rows_read += static_cast<std::int64_t>(ids.size());
+      } else {
+        cached_probe.clear();
+      }
+    }
     for (std::size_t at = 0; at < pairs.size();) {
       auto const n = piece_size(at);
       refs.clear();
@@ -7956,7 +8114,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       probe_slot.resize(n);
       float const* probe = nullptr;
       rmm::device_uvector<float> device_probe(0, stream, mr);
-      if (st.probe_rows_on_host && !probe_stamp.empty()) {
+      if ((st.probe_rows_on_host || _op._route_column) && !probe_stamp.empty()) {
         distinct_probe = piece_probe;
         std::sort(distinct_probe.begin(), distinct_probe.end());
         for (std::size_t d = 0; d < distinct_probe.size(); ++d) {
@@ -7965,7 +8123,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
         for (std::size_t p = 0; p < n; ++p) {
           probe_slot[p] = slot_of[static_cast<std::size_t>(rows[pairs[at + p]])];
         }
-      } else if (st.probe_rows_on_host) {
+      } else if (st.probe_rows_on_host || _op._route_column) {
         distinct_probe.resize(n);
         for (std::size_t p = 0; p < n; ++p) {
           distinct_probe[p] = rows[pairs[at + p]];
@@ -7979,9 +8137,26 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
             distinct_probe.begin());
         }
       }
-      if (st.probe_rows_on_host) {
+      if (st.probe_rows_on_host || _op._route_column) {
         probe_rows.resize(distinct_probe.size() * row_floats);
-        st.host_rows->gather(distinct_probe.data(), distinct_probe.size(), probe_rows.data());
+        if (!cached_probe.empty()) {
+          for (std::size_t p = 0; p < distinct_probe.size(); ++p) {
+            auto const c = static_cast<std::size_t>(
+              std::lower_bound(cached_probe.begin(), cached_probe.end(), distinct_probe[p]) -
+              cached_probe.begin());
+            std::copy_n(cached_rows.data() + c * row_floats, row_floats, probe_rows.data() + p * row_floats);
+          }
+        } else if (_op._route_column) {
+          std::vector<std::int64_t> ids(distinct_probe.size());
+          for (std::size_t p = 0; p < ids.size(); ++p) {
+            ids[p] = settle_probe_rows[static_cast<std::size_t>(distinct_probe[p])];
+          }
+          auto const seconds = read_fp32_rows(ids, probe_rows.data());
+          w.half_read_seconds += seconds;
+          w.half_probe_rows_read += static_cast<std::int64_t>(ids.size());
+        } else {
+          st.host_rows->gather(distinct_probe.data(), distinct_probe.size(), probe_rows.data());
+        }
         device_probe.resize(probe_rows.size(), stream);
         // The rows' buffers are written again only after the piece's stream sync below.
         CUDF_CUDA_TRY(cudaMemcpyAsync(device_probe.data(),
@@ -9021,11 +9196,13 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   {
     std::size_t bytes = 0;
     if (po != nullptr && !po_cand) { bytes += static_cast<std::size_t>(kPoCandidates) * 16; }
-    if (po != nullptr && po_block == 0 && !po_piece) {
+    if (po != nullptr && po_block == 0 && !po_piece && !po->routes_carried()) {
       bytes += static_cast<std::size_t>(kRoutedPieceRows * dim) * sizeof(float);
     }
     // The first block stages a chunk's FP32 rows beside its half rows to route the later rows.
-    if (po != nullptr && po_block == 0 && po->general) { bytes += po_fp32_chunk_bytes; }
+    if (po != nullptr && po_block == 0 && po->general && !po->routes_carried()) {
+      bytes += po_fp32_chunk_bytes;
+    }
     return bytes;
   }
 
@@ -9664,7 +9841,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
                                    nullptr,
                                    0,
                                    nullptr,
-                                   _op._half_chunk_error[j],
+                                   bound_rounding(j),
                                    vss::half_interval_widening(dim),
                                    m * knn.k,
                                    stream);
@@ -9773,7 +9950,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
                                  nullptr,
                                  0,
                                  nullptr,
-                                 _op._half_chunk_error[j],
+                                 bound_rounding(j),
                                  vss::half_interval_widening(dim),
                                  n * knn.k,
                                  stream);
@@ -10340,7 +10517,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
                                  nullptr,
                                  0,
                                  nullptr,
-                                 _op._half_chunk_error[j],
+                                 bound_rounding(j),
                                  vss::half_interval_widening(dim),
                                  m * knn.k,
                                  stream);
@@ -10392,7 +10569,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
                                    std::to_string(j) + " is empty but its cluster chunk is not");
           }
           po->chunk_routed[j] = true;
-        } else if (po != nullptr && po_block == 0 && po->general) {
+        } else if (po != nullptr && po_block == 0 && po->general && !po->routes_carried()) {
           // The staged rows are half copies; the later rows are routed from their FP32 rows, as
           // their own blocks would route them without pair-once.
           if (chunk_base + chunk_n > po->block_start[1]) {
@@ -10408,7 +10585,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
             po_feed_pieces(chunk_base, view.data_handle(), chunk_n);
             release_staged(fp32);
           }
-        } else if (po != nullptr && po_block == 0) {
+        } else if (po != nullptr && po_block == 0 && !po->routes_carried()) {
           account_scope const in_stage{acct, vector_join_account::rev_route, true};
           po_feed_pieces(chunk_base, chunk_data, chunk_n);
         } else if (po != nullptr) {
@@ -10514,7 +10691,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     po = block != nullptr && pair_step == nullptr && !building_for_pairs ? _op._pair_once.get()
                                                                           : nullptr;
     if (po == nullptr) { return; }
-    if (_op._half_error_column && (!_op._corpus_exact || !_op._half_exact_column)) {
+    if (_op._half_error_column && !_op._corpus_exact && !_op._route_column) {
       throw std::logic_error(
         "[sirius_physical_vector_join_stream] pair-once taken over a corpus stored in half "
         "precision with its FP32 rows outside its batches");
@@ -10565,7 +10742,18 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       }
       po->bound.assign(static_cast<std::size_t>(po->rows), std::numeric_limits<float>::infinity());
       auto const routed = static_cast<std::size_t>((po->rows - po->block_start[1]) * s.n_probes);
-      if (n_clusters <= 65536) {
+      if (_op._route_column) {
+        if (_op._route_probes != s.n_probes ||
+            _op._carried_route16.size() + _op._carried_route32.size() !=
+              static_cast<std::size_t>(po->rows * s.n_probes)) {
+          throw std::logic_error(
+            "[sirius_physical_vector_join_stream] pair-once: the rows carry routing for " +
+            std::to_string(_op._route_probes) + " probes, the join probes " +
+            std::to_string(s.n_probes));
+        }
+        po->carried16 = _op._carried_route16.empty() ? nullptr : _op._carried_route16.data();
+        po->carried32 = _op._carried_route32.empty() ? nullptr : _op._carried_route32.data();
+      } else if (n_clusters <= 65536) {
         po->route16.assign(routed, 0);
       } else {
         po->route32.assign(routed, 0);
@@ -10573,13 +10761,37 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       po->chunk_routed.assign(n_chunks, false);
       po->chunk_probes.assign(
         n_chunks, std::vector<std::uint64_t>(static_cast<std::size_t>((n_clusters + 63) / 64), 0));
+      if (po->routes_carried()) {
+        // Every row's routing is at hand: each chunk's clusters probed past the first block, a
+        // thread over a share of the chunks.
+        auto const n_threads = std::clamp<std::size_t>(std::thread::hardware_concurrency(), 1, 16);
+        std::vector<std::thread> pool;
+        for (std::size_t t = 0; t < n_threads; ++t) {
+          pool.emplace_back([&, t] {
+            for (std::size_t j = t; j < n_chunks; j += n_threads) {
+              auto& bits = po->chunk_probes[j];
+              for (auto g = std::max(_op._chunk_row_base[j], po->block_start[1]); g < chunk_end_row(j); ++g) {
+                for (std::int64_t p = 0; p < po->probes; ++p) {
+                  auto const c = static_cast<std::size_t>(po->cluster(g, p));
+                  bits[c / 64] |= std::uint64_t{1} << (c % 64);
+                }
+              }
+            }
+          });
+        }
+        for (auto& thread : pool) {
+          thread.join();
+        }
+        // A vector<bool> packs its elements: set after the threads, not by them.
+        po->chunk_routed.assign(n_chunks, true);
+      }
       po->allocated = true;
     } else if (po->k != k_join || po->probes != s.n_probes || po->n_clusters != n_clusters) {
       throw std::logic_error("[sirius_physical_vector_join_stream] pair-once: blocks disagree on k, "
                              "probes or clusters");
     }
     po_fp32_chunk_bytes = 0;
-    if (po->general) {
+    if (po->general && !po->routes_carried()) {
       for (std::size_t j = 0; j < n_chunks; ++j) {
         po_fp32_chunk_bytes = std::max(po_fp32_chunk_bytes, _op._corpus_exact->chunk_bytes(j));
       }
@@ -10637,7 +10849,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     for (std::size_t j = 0; j < n_chunks; ++j) {
       bool reverse = false;
       if (chunk_end_row(j) > po_end) {
-        if (po_block == 0 || !po->chunk_routed[j]) {
+        if ((po_block == 0 && !po->routes_carried()) || !po->chunk_routed[j]) {
           reverse = true;
         } else {
           auto const& probed = po->chunk_probes[j];
@@ -13021,7 +13233,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
         "[vecjoin-phase] half intervals: %lld pairs logged, %zu held at the end, %.2f contenders "
         "a row, %zu rows left open, %lld pairs read at the end and %lld before (%lld rows settled "
         "early in %lld prunes), %lld FP32 corpus rows read in %.3f s (%lld from the table in "
-        "%.3f s); settled in %.3f s\n",
+        "%.3f s), %lld FP32 probe rows read; settled in %.3f s\n",
         static_cast<long long>(w.half_logged),
         total,
         n == 0 ? 0.0 : static_cast<double>(contenders) / static_cast<double>(n),
@@ -13034,6 +13246,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
         w.half_read_seconds,
         static_cast<long long>(w.half_table_rows),
         w.half_table_seconds,
+        static_cast<long long>(w.half_probe_rows_read),
         std::chrono::duration<double>(std::chrono::steady_clock::now() - from).count());
     }
     release_half_log();
@@ -13042,7 +13255,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   /// Takes in what is still waiting, and leaves the accumulators as the answer reads them.
   void finish()
   {
-    if (po != nullptr && po_block == 0) { po_check_pieces(); }
+    if (po != nullptr && po_block == 0 && !po->routes_carried()) { po_check_pieces(); }
     if (s.any_bounded && !kept.empty()) { check_group(); }
     for (auto& entry : kept) {
       release_staged(entry.second);
@@ -13288,6 +13501,8 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   static constexpr std::int64_t kPoCandidates = std::int64_t{1} << 24;
   std::optional<vss::bound_candidates> po_cand;
   std::vector<std::int32_t> po_slot;
+  /// The block's rows as corpus rows, for the settle's reads of their FP32 rows (read_exact()).
+  std::vector<std::int64_t> settle_probe_rows;
   /// The pairs a reverse chunk's merges kept for its rows' slots (po_keep_open()): reverse rows,
   /// block corpus rows and distances as re-scored.
   std::vector<std::int32_t> po_kept_rows;
@@ -14174,7 +14389,7 @@ std::size_t sirius_physical_vector_join_stream::estimate_for_rows(std::size_t n_
                                           static_cast<std::size_t>(_request.dim + 4) * 4) +
                 (std::size_t{256} << 20) +
                 (std::size_t{1} << 16) * (2 * row + static_cast<std::size_t>(_request.dim) * 2) +
-                (half_intervals ? max_chunk_rows * row : 0);
+                (half_intervals && !_route_column ? max_chunk_rows * row : 0);
   }
 
   if (rows_on_host && scanned_model_applies()) { return scanned_block_estimate(n_left, k).total(); }
@@ -14282,7 +14497,7 @@ sirius_physical_vector_join_stream::scanned_block_estimate(std::size_t n_left, s
                   static_cast<std::size_t>(kRoutedPieceRows) * f32_row;
     // Over a corpus stored in half precision beside its FP32 rows the first block stages a
     // chunk's FP32 rows to route them.
-    if (half_intervals) { b.pair_once += max_chunk_rows * f32_row; }
+    if (half_intervals && !_route_column) { b.pair_once += max_chunk_rows * f32_row; }
     auto const reverse_piece = static_cast<std::size_t>(kRoutedPieceRows);
     auto const reverse_routing = reverse_piece * (f32_row + prep_row + probes * per_piece_edge) +
                                  std::min(tile, reverse_piece * n_clusters * sizeof(float)) +

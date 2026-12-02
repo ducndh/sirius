@@ -1556,6 +1556,17 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
       }
     }
   }
+  // A shared self-join over such a corpus may still keep the FP32 rows beside it: each row then
+  // carries its routing, ranked from its FP32 row as it is labelled, and the join's probe blocks
+  // read the half rows only. Taken for SIRIUS_VSS_PAIR_ONCE=1 (SIRIUS_VSS_PAIR_ONCE_ROUTES=0 keeps
+  // the FP32 rows in the batches instead) and for SIRIUS_VSS_HALF_ROUTES=1.
+  bool const carry_routes = share_scan && general_half_beside(false) && [] {
+    auto const* routes = std::getenv("SIRIUS_VSS_HALF_ROUTES");
+    if (routes != nullptr) { return std::string_view{routes} == "1"; }
+    auto const* po_routes = std::getenv("SIRIUS_VSS_PAIR_ONCE_ROUTES");
+    return sirius::op::sirius_physical_vector_join_stream::pair_once_general_enabled() &&
+           !(po_routes != nullptr && std::string_view{po_routes} == "0");
+  }();
   if (share_scan) {
     req.probe_shares_build  = true;
     auto const& corpus_cols = req.right.output_columns;
@@ -1722,7 +1733,7 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
       std::shared_ptr<sirius::vss::table_rows> half_table;
       if (auto const* from_table = std::getenv("SIRIUS_VSS_HALF_FROM_TABLE");
           from_table != nullptr && std::string_view{from_table} == "1" && prune_stats != nullptr &&
-          general_half_beside(req.probe_shares_build)) {
+          (general_half_beside(req.probe_shares_build) || carry_routes)) {
         auto& table =
           duckdb::Catalog::GetEntry(context,
                                     duckdb::CatalogType::TABLE_ENTRY,
@@ -1791,7 +1802,7 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
           // reads half rows (one probe, a width or a switch that rules it out): that one reads
           // the FP32 rows as the corpus, from its batches. SIRIUS_VSS_HALF_SIDE=0 keeps them in
           // the corpus batches.
-          if (prune_stats != nullptr && general_half_beside(req.probe_shares_build)) {
+          if (prune_stats != nullptr && (general_half_beside(req.probe_shares_build) || carry_routes)) {
             auto side = std::make_shared<sirius::vss::exact_rows_side>();
             label_ptr->store_half_beside(side, prune_stats, stream_op.get());
             stored_value_bytes = 2;
@@ -1802,6 +1813,14 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
             }
             types.push_back(sirius::from_duckdb(duckdb::LogicalType::FLOAT));
             types.push_back(sirius::from_duckdb(duckdb::LogicalType::BIGINT));
+            if (carry_routes) {
+              auto const probes = std::clamp<std::int64_t>(
+                req.n_probes, 1, static_cast<std::int64_t>(centroids->size()));
+              label_ptr->carry_routes(probes);
+              stream_op->carried_routes(types.size(), probes);
+              types.push_back(
+                sirius::from_duckdb(duckdb::LogicalType::LIST(duckdb::LogicalType::FLOAT)));
+            }
           } else {
             label_ptr->store_half_with_exact(true);
             stored_value_bytes = 2 + sizeof(float);

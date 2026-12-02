@@ -6997,6 +6997,15 @@ TEST_CASE("pair-once over a general half-tier corpus answers as the join without
       auto const general = run(corpus);
       CHECK(general.distances == fp32.distances);
       CHECK(general.inside == fp32.inside);
+      {
+        // The rows carry their routing and the probe blocks hold their half copies.
+        scoped_env routes;
+        routes.set("SIRIUS_VSS_HALF_ROUTES", "1");
+        auto const carried = run(corpus);
+        CHECK(count_of(carried.log, " FP32 probe rows read") > 0);
+        CHECK(carried.distances == fp32.distances);
+        CHECK(carried.inside == fp32.inside);
+      }
       ::unsetenv("SIRIUS_VSS_SELF_JOIN_SHARE");
       vars.set("SIRIUS_VSS_PAIR_ONCE", "1");
       {
@@ -7004,6 +7013,24 @@ TEST_CASE("pair-once over a general half-tier corpus answers as the join without
         CHECK(po.log.find("pair-once block 3 half intervals") != std::string::npos);
         CHECK(count_of(po.log, " slots loaded") > 0);
         CHECK(count_of(po.log, " reverse pairs kept") > 0);
+        CHECK(count_of(po.log, " FP32 chunks staged to route") == 0);
+        CHECK(count_of(po.log, " FP32 probe rows read") > 0);
+        CHECK(po.distances == fp32.distances);
+        CHECK(po.inside == fp32.inside);
+      }
+      {
+        // The FP32 rows in the corpus batches, the first block routing the later rows from them.
+        scoped_env in_batches;
+        in_batches.set("SIRIUS_VSS_PAIR_ONCE_ROUTES", "0");
+        auto const po = run(corpus);
+        CHECK(count_of(po.log, " FP32 chunks staged to route") > 0);
+        CHECK(po.distances == fp32.distances);
+        CHECK(po.inside == fp32.inside);
+      }
+      {
+        scoped_env from_table;
+        from_table.set("SIRIUS_VSS_HALF_FROM_TABLE", "1");
+        auto const po = run(corpus);
         CHECK(po.distances == fp32.distances);
         CHECK(po.inside == fp32.inside);
       }
