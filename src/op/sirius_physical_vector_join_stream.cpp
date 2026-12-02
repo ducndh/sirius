@@ -7763,8 +7763,41 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       return place(a) != place(b) ? place(a) < place(b) : rows[a] < rows[b];
     });
     auto const row_floats = static_cast<std::size_t>(dim);
-    auto const piece_pairs =
+    // A piece holds up to piece_rows distinct corpus rows and as many distinct probe rows (128 MiB
+    // of each), and up to piece_pairs pairs: rows near duplicates of each other give many pairs
+    // over few rows, which would otherwise take a piece each few rows.
+    static bool const by_rows = [] {
+      auto const* v = std::getenv("SIRIUS_VSS_HALF_PIECE_BY_ROWS");
+      return v == nullptr || std::string_view{v} != "0";
+    }();
+    auto const piece_rows =
       std::max<std::size_t>(1, (std::size_t{128} << 20) / (row_floats * sizeof(float)));
+    auto const piece_pairs = by_rows ? std::max(piece_rows, std::size_t{1} << 23) : piece_rows;
+    std::vector<std::uint32_t> probe_stamp(
+      by_rows && st.probe_rows_on_host ? static_cast<std::size_t>(n_left) : 0, 0);
+    std::vector<std::int32_t> piece_probe, slot_of(probe_stamp.size());
+    std::uint32_t piece_number = 0;
+    auto const piece_size      = [&](std::size_t at) {
+      auto const most = std::min(piece_pairs, pairs.size() - at);
+      if (!by_rows) { return most; }
+      ++piece_number;
+      piece_probe.clear();
+      std::size_t corpus = 0, probe = 0, p = 0;
+      for (; p < most; ++p) {
+        auto const i = pairs[at + p];
+        bool const new_corpus = p == 0 || ids[i] != ids[pairs[at + p - 1]];
+        bool const new_probe  = !probe_stamp.empty() &&
+                               probe_stamp[static_cast<std::size_t>(rows[i])] != piece_number;
+        if ((new_corpus && corpus == piece_rows) || (new_probe && probe == piece_rows)) { break; }
+        corpus += new_corpus ? 1 : 0;
+        if (new_probe) {
+          probe_stamp[static_cast<std::size_t>(rows[i])] = piece_number;
+          piece_probe.push_back(rows[i]);
+          ++probe;
+        }
+      }
+      return p;
+    };
     std::vector<vector_chunk_source::chunk_row> refs;
     std::vector<std::int64_t> table_rowids;
     std::vector<float> corpus_rows, probe_rows, exact;
@@ -7772,7 +7805,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     std::vector<std::int32_t> probe_slot, distinct_probe;
     auto const& chunk_base = _op._chunk_row_base;
     for (std::size_t at = 0; at < pairs.size();) {
-      auto const n = std::min(piece_pairs, pairs.size() - at);
+      auto const n = piece_size(at);
       refs.clear();
       table_rowids.clear();
       corpus_slot.resize(n);
@@ -7828,7 +7861,16 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       probe_slot.resize(n);
       float const* probe = nullptr;
       rmm::device_uvector<float> device_probe(0, stream, mr);
-      if (st.probe_rows_on_host) {
+      if (st.probe_rows_on_host && !probe_stamp.empty()) {
+        distinct_probe = piece_probe;
+        std::sort(distinct_probe.begin(), distinct_probe.end());
+        for (std::size_t d = 0; d < distinct_probe.size(); ++d) {
+          slot_of[static_cast<std::size_t>(distinct_probe[d])] = static_cast<std::int32_t>(d);
+        }
+        for (std::size_t p = 0; p < n; ++p) {
+          probe_slot[p] = slot_of[static_cast<std::size_t>(rows[pairs[at + p]])];
+        }
+      } else if (st.probe_rows_on_host) {
         distinct_probe.resize(n);
         for (std::size_t p = 0; p < n; ++p) {
           distinct_probe[p] = rows[pairs[at + p]];
@@ -7841,6 +7883,8 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
             std::lower_bound(distinct_probe.begin(), distinct_probe.end(), rows[pairs[at + p]]) -
             distinct_probe.begin());
         }
+      }
+      if (st.probe_rows_on_host) {
         probe_rows.resize(distinct_probe.size() * row_floats);
         st.host_rows->gather(distinct_probe.data(), distinct_probe.size(), probe_rows.data());
         device_probe.resize(probe_rows.size(), stream);
@@ -11939,7 +11983,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     std::vector<std::uint8_t> state(total, kOut);
 
     // Host work only: no thread here touches the device.
-    auto const n_threads = std::clamp<std::size_t>(std::thread::hardware_concurrency(), 1, 16);
+    auto const n_threads = std::clamp<std::size_t>(std::thread::hardware_concurrency(), 1, 64);
     auto const over_rows = [&](auto const& body) {
       std::vector<std::thread> pool;
       for (std::size_t t = 1; t < n_threads; ++t) {
