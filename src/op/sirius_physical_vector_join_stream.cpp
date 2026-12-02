@@ -8142,8 +8142,8 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     // A block that holds its rows' half copies (carried_routes()) reads their FP32 rows as corpus
     // rows: each distinct one once for all the pairs here, while that stays within 4 GiB, since
     // the pairs come by corpus row and a probe row recurs across their pieces.
-    std::vector<std::int32_t> cached_probe;
-    std::vector<float> cached_rows;
+    std::vector<std::int32_t> cached_probe, cached_slot;
+    std::unique_ptr<float[]> cached_rows;
     if (_op._route_column) {
       if (settle_probe_rows.empty()) { settle_probe_rows = block_corpus_rows(); }
       cached_probe.reserve(pairs.size());
@@ -8153,12 +8153,22 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       std::sort(cached_probe.begin(), cached_probe.end());
       cached_probe.erase(std::unique(cached_probe.begin(), cached_probe.end()), cached_probe.end());
       if (cached_probe.size() * row_floats * sizeof(float) <= (std::size_t{4} << 30)) {
+        // In the order they are stored, so they are read straight into place.
+        auto const stored = [&](std::int32_t r) {
+          auto const id = settle_probe_rows[static_cast<std::size_t>(r)];
+          return _op._half_position_column ? _op._half_row_source[static_cast<std::size_t>(id)] : id;
+        };
+        std::sort(cached_probe.begin(), cached_probe.end(), [&](std::int32_t a, std::int32_t b) {
+          return stored(a) < stored(b);
+        });
+        cached_slot.assign(static_cast<std::size_t>(n_left), -1);
         std::vector<std::int64_t> ids(cached_probe.size());
         for (std::size_t p = 0; p < ids.size(); ++p) {
           ids[p] = settle_probe_rows[static_cast<std::size_t>(cached_probe[p])];
+          cached_slot[static_cast<std::size_t>(cached_probe[p])] = static_cast<std::int32_t>(p);
         }
-        cached_rows.resize(ids.size() * row_floats);
-        w.half_read_seconds += read_fp32_rows(ids, cached_rows.data());
+        cached_rows.reset(new float[ids.size() * row_floats]);
+        w.half_read_seconds += read_fp32_rows(ids, cached_rows.get());
         w.half_probe_rows_read += static_cast<std::int64_t>(ids.size());
       } else {
         cached_probe.clear();
@@ -8248,10 +8258,8 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
         probe_rows.resize(distinct_probe.size() * row_floats);
         if (!cached_probe.empty()) {
           for (std::size_t p = 0; p < distinct_probe.size(); ++p) {
-            auto const c = static_cast<std::size_t>(
-              std::lower_bound(cached_probe.begin(), cached_probe.end(), distinct_probe[p]) -
-              cached_probe.begin());
-            std::copy_n(cached_rows.data() + c * row_floats, row_floats, probe_rows.data() + p * row_floats);
+            auto const c = static_cast<std::size_t>(cached_slot[static_cast<std::size_t>(distinct_probe[p])]);
+            std::copy_n(cached_rows.get() + c * row_floats, row_floats, probe_rows.data() + p * row_floats);
           }
         } else if (_op._route_column) {
           std::vector<std::int64_t> ids(distinct_probe.size());
@@ -11226,6 +11234,17 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       }
     }
     double seconds = 0;
+    // Rows asked for in the order they are read in (table rows first, then the batches') land in
+    // place.
+    if (std::is_sorted(order.begin(), order.end())) {
+      if (!table_rowids.empty()) { seconds += _op._half_table->read(table_rowids, out); }
+      if (!refs.empty()) {
+        auto* const to = out + table_rowids.size() * row_floats;
+        seconds += beside ? _op._exact_rows->read_rows(0, refs, to, stream, mr)
+                          : _op._corpus->read_rows(*_op._half_exact_column, refs, to, stream, mr);
+      }
+      return seconds;
+    }
     std::vector<float> rows;
     if (!table_rowids.empty()) {
       rows.resize(table_rowids.size() * row_floats);
