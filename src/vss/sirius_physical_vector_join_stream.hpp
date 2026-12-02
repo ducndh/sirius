@@ -876,8 +876,6 @@ class sirius_physical_vector_join_stream : public sirius_physical_partition_cons
   void start_probe_prefetch(std::size_t block, ::cucascade::memory::memory_space& space);
   /// The rows read ahead for @p block, its reader stopped; null when none were.
   std::shared_ptr<probe_prefetch> take_probe_prefetch(std::size_t block);
-  std::shared_ptr<probe_prefetch> _probe_prefetch;
-  std::mutex _probe_prefetch_mutex;
   /// Where the deferred probe chunks' output columns are kept when the query has no repository
   /// manager to register them with.
   std::unique_ptr<::cucascade::shared_data_repository> _probe_columns_repo;
@@ -1036,6 +1034,9 @@ class sirius_physical_vector_join_stream : public sirius_physical_partition_cons
   /// Probe rows in total, counted only when the probe stands in for a scalar subquery.
   std::size_t _scalar_probe_rows{0};
   std::size_t _next_left{0};
+  /// Last, so that its reader thread is joined before any member it reads goes away.
+  std::mutex _probe_prefetch_mutex;
+  std::shared_ptr<probe_prefetch> _probe_prefetch;
 };
 
 }  // namespace sirius::op
