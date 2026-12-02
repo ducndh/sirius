@@ -97,6 +97,8 @@ class table_rows {
   /// Rows read and file reads issued so far, over every call.
   [[nodiscard]] std::uint64_t rows_read() const { return _rows_read; }
   [[nodiscard]] std::uint64_t file_reads() const { return _file_reads; }
+  /// The read and ALPRD layout cache counters so far, as one log line.
+  [[nodiscard]] std::string stats() const;
 
  private:
   struct row_group {
@@ -128,6 +130,12 @@ class table_rows {
   mutable std::mutex _layout_mutex;
   mutable std::unordered_map<std::uint64_t, std::shared_ptr<alprd_layout const>> _layouts;
   mutable std::size_t _layout_bytes{0};
+  /// Bytes the layouts of every recorded ALPRD segment take, counted as _layout_bytes is.
+  std::atomic<std::size_t> _layout_need{0};
+  std::atomic<std::uint64_t> _layout_segments{0};
+  mutable std::atomic<std::uint64_t> _layout_hits{0};
+  mutable std::atomic<std::uint64_t> _layout_misses{0};
+  mutable std::atomic<std::uint64_t> _layout_clears{0};
   mutable std::atomic<std::uint64_t> _rows_read{0};
   mutable std::atomic<std::uint64_t> _file_reads{0};
 };

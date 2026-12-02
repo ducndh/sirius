@@ -23,6 +23,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdlib>
+#include <cstdio>
 #include <cstring>
 #include <stdexcept>
 #include <thread>
@@ -36,8 +37,20 @@ constexpr std::size_t kAlign = 4096;
 constexpr std::uint64_t kAlprdVector = 1024;
 /// An ALPRD vector whose exception count is this holds its values as they are.
 constexpr std::uint16_t kAlprdUncompressed = 0xffff;
-/// The cached ALPRD layouts are dropped when they pass this many bytes.
-constexpr std::size_t kLayoutCacheBytes = std::size_t{256} << 20;
+/// Bytes a cached ALPRD layout takes besides its offsets: the struct, its map entry and control block.
+constexpr std::size_t kLayoutEntryBytes = 160;
+/// The cached ALPRD layouts are all dropped when they would pass the cap. The cap is what every
+/// recorded segment's layout takes, at least 256 MiB and at most 16 GiB; a row read whose
+/// segment's layout is not cached costs two more file reads. SIRIUS_VSS_TABLE_LAYOUT_CACHE_MB sets it.
+std::size_t layout_cache_cap(std::size_t need)
+{
+  static long long const forced = [] {
+    auto const* v = std::getenv("SIRIUS_VSS_TABLE_LAYOUT_CACHE_MB");
+    return v != nullptr ? std::strtoll(v, nullptr, 10) : -1LL;
+  }();
+  if (forced >= 0) { return static_cast<std::size_t>(std::max<long long>(1, forced)) << 20; }
+  return std::clamp(need + need / 8, std::size_t{256} << 20, std::size_t{16} << 30);
+}
 // Synchronous readers: 8 KiB random reads of an NVMe reached ~320k a second on 64 threads and
 // ~370k on 128, none more on 256. SIRIUS_VSS_TABLE_READ_THREADS overrides.
 std::size_t read_threads()
@@ -143,8 +156,18 @@ void table_rows::add_row_group(std::uint64_t first_row,
                                std::uint64_t rows,
                                std::vector<segment> segments)
 {
+  std::size_t need = 0;
+  std::uint64_t alprd = 0;
+  for (auto const& s : segments) {
+    if (s.kind != codec::alprd) { continue; }
+    need += kLayoutEntryBytes + 4 * ((s.count + kAlprdVector - 1) / kAlprdVector);
+    ++alprd;
+  }
   std::lock_guard<std::mutex> lg(_mutex);
-  _row_groups.try_emplace(first_row, row_group{rows, std::move(segments)});
+  if (_row_groups.try_emplace(first_row, row_group{rows, std::move(segments)}).second) {
+    _layout_need += need;
+    _layout_segments += alprd;
+  }
 }
 
 bool table_rows::covers(std::uint64_t lo, std::uint64_t hi) const
@@ -175,8 +198,12 @@ std::shared_ptr<table_rows::alprd_layout const> table_rows::layout_of(reader& r,
   auto const key = file_offset(s);
   {
     std::lock_guard<std::mutex> lg(_layout_mutex);
-    if (auto it = _layouts.find(key); it != _layouts.end()) { return it->second; }
+    if (auto it = _layouts.find(key); it != _layouts.end()) {
+      ++_layout_hits;
+      return it->second;
+    }
   }
+  ++_layout_misses;
   // Header: the end of the offsets (4 bytes), right and left bit widths, the dictionary's size
   // and its entries (2 bytes each, at most 8).
   auto const* head          = reinterpret_cast<std::uint8_t const*>(r.at(key, 7 + 16));
@@ -198,10 +225,11 @@ std::shared_ptr<table_rows::alprd_layout const> table_rows::layout_of(reader& r,
   layout->offsets.resize(vectors);
   std::memcpy(layout->offsets.data(), r.at(key + layout->offsets_start, 4 * vectors), 4 * vectors);
   std::lock_guard<std::mutex> lg(_layout_mutex);
-  auto const bytes = sizeof(alprd_layout) + 4 * vectors;
-  if (_layout_bytes + bytes > kLayoutCacheBytes) {
+  auto const bytes = kLayoutEntryBytes + 4 * vectors;
+  if (_layout_bytes + bytes > layout_cache_cap(_layout_need)) {
     _layouts.clear();
     _layout_bytes = 0;
+    ++_layout_clears;
   }
   auto [it, inserted] = _layouts.try_emplace(key, std::move(layout));
   if (inserted) { _layout_bytes += bytes; }
@@ -342,6 +370,28 @@ double table_rows::read(std::vector<std::int64_t> const& rowids, float* out) con
   if (failed) { throw std::runtime_error(error); }
   _rows_read += rowids.size();
   return std::chrono::duration<double>(std::chrono::steady_clock::now() - from).count();
+}
+
+std::string table_rows::stats() const
+{
+  std::size_t held = 0;
+  {
+    std::lock_guard<std::mutex> lg(_layout_mutex);
+    held = _layout_bytes;
+  }
+  char line[512];
+  std::uint64_t const rows = _rows_read, reads = _file_reads;
+  std::snprintf(line, sizeof(line),
+                "%llu rows in %llu file reads (%.2f a row); ALPRD layouts: %llu hits, %llu misses, "
+                "%llu clears, %.1f MiB held of a %.1f MiB cap, %.1f MiB for all %llu segments; %zu threads",
+                static_cast<unsigned long long>(rows), static_cast<unsigned long long>(reads),
+                rows == 0 ? 0.0 : static_cast<double>(reads) / static_cast<double>(rows),
+                static_cast<unsigned long long>(_layout_hits.load()),
+                static_cast<unsigned long long>(_layout_misses.load()),
+                static_cast<unsigned long long>(_layout_clears.load()), held / 1048576.0,
+                layout_cache_cap(_layout_need) / 1048576.0, _layout_need / 1048576.0,
+                static_cast<unsigned long long>(_layout_segments.load()), read_threads());
+  return line;
 }
 
 }  // namespace sirius::vss

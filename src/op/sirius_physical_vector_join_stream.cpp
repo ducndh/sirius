@@ -13703,6 +13703,9 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
         w.half_table_seconds,
         static_cast<long long>(w.half_probe_rows_read),
         std::chrono::duration<double>(std::chrono::steady_clock::now() - from).count());
+      if (_op._half_table != nullptr) {
+        std::fprintf(stderr, "[vecjoin-phase] table rows so far: %s\n", _op._half_table->stats().c_str());
+      }
     }
     release_half_log();
   }
