@@ -174,21 +174,22 @@ bool chunk_read_ahead_on()
 }
 
 /// Splits of a probe read from its table that a block's load reads at once
-/// (SIRIUS_VSS_PROBE_LOAD_READS). One split's read alternates between the drive and the device, so
-/// a single reader leaves each idle half the time.
+/// (SIRIUS_VSS_PROBE_LOAD_READS, default 3; 1 reads them one by one). One split's read alternates
+/// between the drive and the device, so a single reader leaves each idle half the time.
 std::size_t probe_load_reads()
 {
   auto const* v = std::getenv("SIRIUS_VSS_PROBE_LOAD_READS");
   return v != nullptr ? std::clamp<std::size_t>(std::strtoull(v, nullptr, 10), 1, 8)
-                      : std::size_t{1};
+                      : std::size_t{3};
 }
 
 /// Whether a block's room in the host pool is made while its rows are read rather than before
-/// (SIRIUS_VSS_PROBE_ROOM_AHEAD=1): the spill it takes then overlaps the reads.
+/// (SIRIUS_VSS_PROBE_ROOM_AHEAD, default on; 0 makes it first): the spill it takes then overlaps
+/// the reads.
 bool probe_room_ahead_on()
 {
   auto const* v = std::getenv("SIRIUS_VSS_PROBE_ROOM_AHEAD");
-  return v != nullptr && std::string_view{v} == "1";
+  return v == nullptr || std::string_view{v} != "0";
 }
 
 /// Probe rows of a block routed, or brought back from the host, at once.
