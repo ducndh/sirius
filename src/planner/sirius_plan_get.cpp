@@ -67,6 +67,7 @@
 #include "sirius_context.hpp"
 #include "transparent/read_view_registry.hpp"
 #include "vss/kmeans_functions.hpp"
+#include "vss/run_preset.hpp"
 #include "vss/sirius_physical_vector_join_materialize.hpp"
 #include "vss/sirius_physical_vector_join_reduce_local.hpp"
 #include "vss/sirius_physical_vector_join_select.hpp"
@@ -75,10 +76,12 @@
 #include "vss/vector_join_binding.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <iterator>
@@ -1290,6 +1293,15 @@ sirius_physical_plan_generator::make_view_side(const sirius::vss::vector_join_si
 duckdb::unique_ptr<sirius::op::sirius_physical_operator>
 sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
 {
+  // A statement can be planned more than once; its preset line is printed at the first.
+  static std::atomic<duckdb::idx_t> preset_printed_for{duckdb::DConstants::INVALID_INDEX};
+  if (auto const preset = sirius::vss::preset_summary();
+      !preset.empty() &&
+      preset_printed_for.exchange(context.transaction.GetActiveQuery()) !=
+        context.transaction.GetActiveQuery()) {
+    SIRIUS_LOG_INFO("[sirius_knn_join] {}", preset);
+    std::fprintf(stderr, "[vecjoin-preset] %s\n", preset.c_str());
+  }
   auto const& bind_data_probe = op.bind_data->Cast<sirius::vss::SiriusVectorJoinBindData>();
   if (!op.children.empty() && !bind_data_probe.probe_is_relation) {
     throw duckdb::NotImplementedException("sirius_knn_join does not take table inputs");

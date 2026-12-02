@@ -13,6 +13,7 @@ target_sources(
           vector_join_binding.cpp
           vector_join_rewrite.cpp
           pinned_column.cpp
+          run_preset.cpp
           table_rows.cpp
           vector_search.cpp
           vector_search_ann.cpp
