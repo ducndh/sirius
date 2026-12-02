@@ -646,6 +646,31 @@ cudf::column_view widened_chunk_view(rmm::device_buffer const& buffer,
                            {offsets_view, values_view}};
 }
 
+/// How single rows of a spilled batch are read: on @c threads threads, each read covering rows
+/// up to @c gap_rows apart and spanning fewer than @c span_rows rows. A drive serves many small
+/// reads in flight and a read of a few blocks in about the time of one.
+/// SIRIUS_VSS_ROW_READ_THREADS / _GAP / _SPAN override them; THREADS=16 GAP=0 reads one row a
+/// read on 16 threads.
+struct row_read_shape {
+  std::size_t threads{64};
+  std::int64_t gap_rows{4};
+  std::int64_t span_rows{64};
+
+  static row_read_shape from_env()
+  {
+    row_read_shape s;
+    auto const number = [](char const* name, std::int64_t fallback) {
+      auto const* v = std::getenv(name);
+      return v != nullptr && *v != '\0' ? std::strtoll(v, nullptr, 10) : fallback;
+    };
+    s.threads   = static_cast<std::size_t>(std::max<std::int64_t>(
+      1, number("SIRIUS_VSS_ROW_READ_THREADS", static_cast<std::int64_t>(s.threads))));
+    s.gap_rows  = std::max<std::int64_t>(0, number("SIRIUS_VSS_ROW_READ_GAP", s.gap_rows));
+    s.span_rows = std::max<std::int64_t>(1, number("SIRIUS_VSS_ROW_READ_SPAN", s.span_rows));
+    return s;
+  }
+};
+
 /// Build phase: the corpus is whatever the child scan deposited in the build port, walked in
 /// the shared snapshot's order. A batch still device-resident is borrowed in place under a
 /// read lock; one the downgrade executor has spilled is copied back device-side for the fold
@@ -759,13 +784,18 @@ class materialized_chunk_source : public vector_chunk_source {
     auto const row_size = row_bytes();
     // A spilled batch's rows are read after every batch's place is known, on threads that only
     // read. The batches stay where they are while their read locks are held.
+    // One read covers rows[first, last) of one file: a span from the first row's offset to the end
+    // of the last, the rows landing at to + (j - first) * row_size.
     struct file_read {
       int fd;
       bool direct;
       std::string const* path;
-      std::size_t offset;
+      std::size_t base;
+      std::size_t first;
+      std::size_t last;
       std::byte* to;
     };
+    static row_read_shape const shape = row_read_shape::from_env();
     std::vector<file_read> reads;
     std::vector<cucascade::read_only_data_batch> held;
     struct open_files {
@@ -851,13 +881,18 @@ class materialized_chunk_source : public vector_chunk_source {
             "[sirius_physical_vector_join_stream] cannot open spilled batch " + table.file_path);
         }
         files.fds.push_back(fd);
-        for (std::size_t i = 0; i < n; ++i) {
+        // Rows a few apart are read as one span: a read of a few more blocks costs about what
+        // one of a block does. rows[] holds each chunk's rows in ascending order.
+        for (std::size_t i = 0; i < n;) {
+          auto j = i + 1;
+          for (; j < n && rows[first + j].row > rows[first + j - 1].row &&
+                 rows[first + j].row - rows[first + j - 1].row <= shape.gap_rows &&
+                 rows[first + j].row - rows[first + i].row < shape.span_rows;
+               ++j) {}
           reads.push_back(
-            {fd,
-             direct,
-             &table.file_path,
-             meta.children[1].data_offset + static_cast<std::size_t>(rows[first + i].row) * row_size,
+            {fd, direct, &table.file_path, meta.children[1].data_offset, first + i, first + j,
              to + i * row_size});
+          i = j;
         }
         note_read(n * row_size);
         held.push_back(std::move(ro));
@@ -884,42 +919,55 @@ class materialized_chunk_source : public vector_chunk_source {
     if (!reads.empty()) {
       std::atomic<std::size_t> next{0};
       std::atomic<bool> failed{false};
+      auto const offset_of = [&](file_read const& read, std::size_t j) {
+        return read.base + static_cast<std::size_t>(rows[j].row) * row_size;
+      };
       auto const read_some = [&] {
-        // A direct read covers whole 4 KiB blocks of the file, into an aligned buffer: a row at
+        // A direct read covers whole 4 KiB blocks of the file, into an aligned buffer: a span at
         // any offset lies within its size rounded up plus one block.
         constexpr std::size_t kAlign = 4096;
+        auto const span_bytes        = static_cast<std::size_t>(shape.span_rows) * row_size;
         void* raw                    = nullptr;
-        if (::posix_memalign(&raw, kAlign, rmm::align_up(row_size, kAlign) + kAlign) != 0) {
+        if (::posix_memalign(&raw, kAlign, rmm::align_up(span_bytes, kAlign) + kAlign) != 0) {
           failed = true;
           return;
         }
         auto* const block = static_cast<std::byte*>(raw);
         for (auto i = next.fetch_add(1); i < reads.size() && !failed; i = next.fetch_add(1)) {
           auto const& read = reads[i];
-          // One direct read of the blocks covering the row; a short or refused one is read again
-          // through the page cache.
+          auto const begin = offset_of(read, read.first);
+          // One direct read of the blocks covering the span; a short or refused one is read
+          // again row by row through the page cache.
           bool done = false;
           if (read.direct) {
-            auto const base = read.offset / kAlign * kAlign;
-            auto const need = read.offset + row_size - base;
+            auto const base = begin / kAlign * kAlign;
+            auto const need = offset_of(read, read.last - 1) + row_size - base;
             ssize_t r       = 0;
             do {
               r = ::pread(read.fd, block, rmm::align_up(need, kAlign), static_cast<off_t>(base));
             } while (r < 0 && errno == EINTR);
             if (r >= static_cast<ssize_t>(need)) {
-              std::memcpy(read.to, block + (read.offset - base), row_size);
+              for (auto j = read.first; j < read.last; ++j) {
+                std::memcpy(
+                  read.to + (j - read.first) * row_size, block + (offset_of(read, j) - base), row_size);
+              }
               done = true;
             }
           }
           if (done) { continue; }
           int const fd = read.direct ? ::open(read.path->c_str(), O_RDONLY | O_CLOEXEC) : read.fd;
-          for (std::size_t got = 0; fd >= 0 && !done;) {
-            auto const r =
-              ::pread(fd, read.to + got, row_size - got, static_cast<off_t>(read.offset + got));
-            if (r < 0 && errno == EINTR) { continue; }
-            if (r <= 0) { break; }
-            got += static_cast<std::size_t>(r);
-            done = got == row_size;
+          for (auto j = read.first; fd >= 0 && j < read.last; ++j) {
+            auto* const to = read.to + (j - read.first) * row_size;
+            done           = false;
+            for (std::size_t got = 0; !done;) {
+              auto const r =
+                ::pread(fd, to + got, row_size - got, static_cast<off_t>(offset_of(read, j) + got));
+              if (r < 0 && errno == EINTR) { continue; }
+              if (r <= 0) { break; }
+              got += static_cast<std::size_t>(r);
+              done = got == row_size;
+            }
+            if (!done) { break; }
           }
           if (read.direct && fd >= 0) { ::close(fd); }
           if (!done) { failed = true; }
@@ -927,7 +975,8 @@ class materialized_chunk_source : public vector_chunk_source {
         std::free(raw);
       };
       std::vector<std::thread> readers;
-      for (std::size_t t = 1; t < std::min<std::size_t>(16, (reads.size() + 63) / 64); ++t) {
+      for (std::size_t t = 1; t < std::min<std::size_t>(shape.threads, (reads.size() + 63) / 64);
+           ++t) {
         readers.emplace_back(read_some);
       }
       read_some();
