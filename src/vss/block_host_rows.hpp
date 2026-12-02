@@ -79,6 +79,21 @@ class block_host_rows {
 
   /// Whether the pool has room for the whole block, spilling for it if a disk tier allows.
   [[nodiscard]] bool make_room_for_block();
+  /// The same for the block's rows past the first @p held, which this object already holds.
+  [[nodiscard]] bool make_room_for_rest(std::int64_t held);
+
+  /// Rows appended so far.
+  [[nodiscard]] std::int64_t rows_held() const noexcept
+  {
+    return _appended;
+  }
+
+  /// Copies from here on run on @p stream, after those already issued on the old one end.
+  void rebind_stream(rmm::cuda_stream_view stream)
+  {
+    _stream.synchronize();
+    _stream = stream;
+  }
 
   /// Appends @p rows device rows in order, complete when the call returns. False, with no error,
   /// when the pool has no room for them. A host shortage is not reported as rmm::out_of_memory,
@@ -118,6 +133,7 @@ class block_host_rows {
   cucascade::memory::fixed_multiple_blocks_allocation _open;
   std::int64_t _open_capacity{0};
   std::int64_t _open_rows{0};
+  std::int64_t _appended{0};
 };
 
 }  // namespace sirius::vss

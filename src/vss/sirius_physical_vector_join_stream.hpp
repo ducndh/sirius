@@ -870,6 +870,14 @@ class sirius_physical_vector_join_stream : public sirius_physical_partition_cons
   std::shared_ptr<op::scan::deferred_splits> _probe_splits;
   /// The most device memory one read of a deferred probe split holds (split_read_bytes()).
   std::size_t _probe_read_bytes{0};
+  /// The next probe block's rows, read into the host pool's free room while a block searches.
+  class probe_prefetch;
+  /// Starts reading block @p block's rows into the host pool on a thread of its own, on @p space.
+  void start_probe_prefetch(std::size_t block, ::cucascade::memory::memory_space& space);
+  /// The rows read ahead for @p block, its reader stopped; null when none were.
+  std::shared_ptr<probe_prefetch> take_probe_prefetch(std::size_t block);
+  std::shared_ptr<probe_prefetch> _probe_prefetch;
+  std::mutex _probe_prefetch_mutex;
   /// Where the deferred probe chunks' output columns are kept when the query has no repository
   /// manager to register them with.
   std::unique_ptr<::cucascade::shared_data_repository> _probe_columns_repo;

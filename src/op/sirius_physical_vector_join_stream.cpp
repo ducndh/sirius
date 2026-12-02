@@ -173,6 +173,16 @@ bool chunk_read_ahead_on()
   return v == nullptr || std::string_view{v} != "0";
 }
 
+/// Splits of a probe read from its table that a block's load reads at once
+/// (SIRIUS_VSS_PROBE_LOAD_READS). One split's read alternates between the drive and the device, so
+/// a single reader leaves each idle half the time.
+std::size_t probe_load_reads()
+{
+  auto const* v = std::getenv("SIRIUS_VSS_PROBE_LOAD_READS");
+  return v != nullptr ? std::clamp<std::size_t>(std::strtoull(v, nullptr, 10), 1, 8)
+                      : std::size_t{1};
+}
+
 /// Probe rows of a block routed, or brought back from the host, at once.
 constexpr std::int64_t kRoutedPieceRows = std::int64_t{1} << 17;
 
@@ -3831,6 +3841,13 @@ void host_pair_block_pool::release()
 
 void sirius_physical_vector_join_stream::on_finalize_operator()
 {
+  {
+    std::shared_ptr<probe_prefetch> pf;
+    {
+      std::lock_guard<std::mutex> lg(_probe_prefetch_mutex);
+      pf = std::move(_probe_prefetch);
+    }
+  }
   std::lock_guard<std::mutex> lg(_op_mutex);
   _index_join.reset();
   _host_pair_blocks.release();
@@ -4724,7 +4741,7 @@ struct sirius_physical_vector_join_stream::block_state {
   /// An exhaustive cosine block's rows as its pair tasks search them.
   std::optional<rmm::device_uvector<float>> unit_rows;
   bool probe_rows_on_host{false};
-  std::optional<vss::block_host_rows> host_rows;
+  std::unique_ptr<vss::block_host_rows> host_rows;
   vss::dataset_matrix_view queries;
 
   // Running [n_left x k_join] accumulator. Seeded by the first right batch, then
@@ -4753,6 +4770,141 @@ struct sirius_physical_vector_join_stream::block_state {
 
   std::optional<search_state> search;
 };
+
+/// Whether a block's search reads the next block's rows into the host pool
+/// (SIRIUS_VSS_PROBE_PREFETCH=1), and the share of the pool it leaves free
+/// (SIRIUS_VSS_PROBE_PREFETCH_KEEP, default 0.2: above the engine's spill trigger).
+bool probe_prefetch_on()
+{
+  auto const* v = std::getenv("SIRIUS_VSS_PROBE_PREFETCH");
+  return v != nullptr && std::string_view{v} == "1";
+}
+double probe_prefetch_keep()
+{
+  auto const* v = std::getenv("SIRIUS_VSS_PROBE_PREFETCH_KEEP");
+  return v != nullptr ? std::clamp(std::atof(v), 0.0, 1.0) : 0.2;
+}
+
+/// The next probe block's rows, read from the probe's table into the host pool in its pieces'
+/// order while the block before it searches, as far as the pool's free room goes. A piece is read
+/// only while the pool keeps its share free after it, so the read-ahead never makes the engine
+/// spill; the rows are engine batches like any block's, held from the spill sweep. The block's own
+/// task stops the reader and reads the pieces left. Its splits' decodes run on this object's
+/// stream, which no reservation tracks, one at a time.
+class sirius_physical_vector_join_stream::probe_prefetch {
+ public:
+  explicit probe_prefetch(std::size_t b) : block(b) {}
+  ~probe_prefetch()
+  {
+    stop.store(true);
+    if (thread.joinable()) { thread.join(); }
+  }
+  probe_prefetch(probe_prefetch const&)            = delete;
+  probe_prefetch& operator=(probe_prefetch const&) = delete;
+
+  std::size_t block;
+  /// The block as planned when the read began; a cut since then voids what was read.
+  std::vector<probe_piece> pieces;
+  std::int64_t block_rows{0};
+  rmm::cuda_stream stream;
+  std::unique_ptr<vss::block_host_rows> rows;
+  std::size_t pieces_done{0};
+  std::atomic<bool> stop{false};
+  double seconds{0.0};
+  std::thread thread;
+};
+
+void sirius_physical_vector_join_stream::start_probe_prefetch(
+  std::size_t b, ::cucascade::memory::memory_space& space)
+{
+  if (!probe_prefetch_on() || _probe_splits == nullptr || _host_rows_repo == nullptr ||
+      _sirius_ctx == nullptr || !block_rows_on_host() || b >= _blocks.size()) {
+    return;
+  }
+  auto const hosts =
+    _sirius_ctx->get_memory_manager().get_memory_spaces_for_tier(cucascade::memory::Tier::HOST);
+  if (hosts.empty()) { return; }
+  auto* host = const_cast<cucascade::memory::memory_space*>(hosts.front());
+  auto pf = std::make_shared<probe_prefetch>(b);
+  {
+    std::lock_guard<std::mutex> lg(_op_mutex);
+    if (b >= _blocks.size()) { return; }
+    pf->pieces     = _blocks[b].pieces;
+    pf->block_rows = _blocks[b].rows;
+  }
+  int device = 0;
+  CUDF_CUDA_TRY(cudaGetDevice(&device));
+  auto* raw = pf.get();
+  pf->thread = std::thread([this, raw, host, &space, device] {
+    cudaSetDevice(device);
+    auto const start  = std::chrono::steady_clock::now();
+    auto const dim    = _request.dim;
+    auto const keep   = static_cast<double>(host->get_max_memory()) * probe_prefetch_keep();
+    std::size_t done  = 0;
+    try {
+      auto rows = std::make_unique<vss::block_host_rows>(
+        *_host_rows_repo, *host, *_sirius_ctx, raw->block_rows, dim, raw->stream.view());
+      for (auto const& piece : raw->pieces) {
+        if (raw->stop.load()) { break; }
+        auto const n     = piece.end - piece.begin;
+        auto const bytes = static_cast<double>(n) * static_cast<double>(dim) * sizeof(float);
+        if (static_cast<double>(host->get_available_memory()) < bytes + keep) { break; }
+        auto const chunk = _probe->stage_for_task(piece.chunk, space, raw->stream.view());
+        raw->stream.synchronize();
+        auto const view = vss::list_column_as_dataset_view(chunk.view, dim);
+        if (!rows->append(view.data_handle() + piece.begin * dim, n)) {
+          done = 0;
+          rows.reset();
+          break;
+        }
+        ++done;
+      }
+      if (rows != nullptr && done > 0) {
+        raw->rows        = std::move(rows);
+        raw->pieces_done = done;
+      }
+    } catch (...) {
+      raw->rows.reset();
+      raw->pieces_done = 0;
+    }
+    raw->seconds =
+      std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+  });
+  std::lock_guard<std::mutex> lg(_probe_prefetch_mutex);
+  _probe_prefetch = std::move(pf);
+}
+
+std::shared_ptr<sirius_physical_vector_join_stream::probe_prefetch>
+sirius_physical_vector_join_stream::take_probe_prefetch(std::size_t b)
+{
+  std::shared_ptr<probe_prefetch> pf;
+  {
+    std::lock_guard<std::mutex> lg(_probe_prefetch_mutex);
+    if (_probe_prefetch == nullptr || _probe_prefetch->block != b) { return nullptr; }
+    pf = std::move(_probe_prefetch);
+  }
+  pf->stop.store(true);
+  if (pf->thread.joinable()) { pf->thread.join(); }
+  if (std::getenv("SIRIUS_VECTOR_JOIN_PHASE_DEBUG") != nullptr) {
+    std::fprintf(stderr,
+                 "[vecjoin-phase] block %zu read ahead: %zu of %zu pieces, %lld rows, %.3f s\n",
+                 b,
+                 pf->pieces_done,
+                 pf->pieces.size(),
+                 static_cast<long long>(pf->rows ? pf->rows->rows_held() : 0),
+                 pf->seconds);
+  }
+  if (pf->rows == nullptr || pf->pieces_done == 0) { return nullptr; }
+  std::lock_guard<std::mutex> lg(_op_mutex);
+  auto const& now = _blocks.at(b);
+  if (now.rows != pf->block_rows || now.pieces.size() != pf->pieces.size() ||
+      !std::equal(now.pieces.begin(), now.pieces.end(), pf->pieces.begin(), [](auto const& x, auto const& y) {
+        return x.chunk == y.chunk && x.begin == y.begin && x.end == y.end;
+      })) {
+    return nullptr;
+  }
+  return pf;
+}
 
 //===----------------------------------------------------------------------===//
 // One task's work on a block
@@ -4816,26 +4968,47 @@ class sirius_physical_vector_join_stream::block_task {
     if (block != nullptr && _op.block_rows_on_host() && _op._host_rows_repo != nullptr) {
       auto const hosts = _op._sirius_ctx->get_memory_manager().get_memory_spaces_for_tier(
         cucascade::memory::Tier::HOST);
-      st.host_rows.emplace(*_op._host_rows_repo,
-                           const_cast<cucascade::memory::memory_space&>(*hosts.front()),
-                           *_op._sirius_ctx,
-                           block->rows,
-                           dim,
-                           stream);
+      std::size_t first_piece      = 0;
+      std::int64_t prefetched_rows = 0;
+      if (auto pf = _op.take_probe_prefetch(*join_in->block()); pf != nullptr) {
+        first_piece  = pf->pieces_done;
+        st.host_rows = std::move(pf->rows);
+        st.host_rows->rebind_stream(stream);
+        prefetched_rows = st.host_rows->rows_held();
+      } else {
+        st.host_rows = std::make_unique<vss::block_host_rows>(
+          *_op._host_rows_repo,
+          const_cast<cucascade::memory::memory_space&>(*hosts.front()),
+          *_op._sirius_ctx,
+          block->rows,
+          dim,
+          stream);
+      }
       // SIRIUS_VSS_TEST_NO_HOST_ROOM=1 (tests only): the pool has no room for the block's rows.
       auto const* no_room   = std::getenv("SIRIUS_VSS_TEST_NO_HOST_ROOM");
       st.probe_rows_on_host = (no_room == nullptr || std::string_view{no_room} != "1") &&
-                              st.host_rows->make_room_for_block();
+                              st.host_rows->make_room_for_rest(prefetched_rows);
+      auto const room_end = std::chrono::steady_clock::now();
       std::size_t reading = 0;
+      double read_s = 0.0, append_s = 0.0;
+      auto const reads = _op._probe_splits != nullptr ? probe_load_reads() : std::size_t{1};
       try {
-        for (auto piece = block->pieces.begin();
-             st.probe_rows_on_host && piece != block->pieces.end();
-             ++piece) {
-          reading          = piece->chunk;
-          auto const chunk = _op._probe->stage_for_task(piece->chunk, *mem_space, stream);
-          auto const rows  = vss::list_column_as_dataset_view(chunk.view, dim);
-          st.probe_rows_on_host = st.host_rows->append(rows.data_handle() + piece->begin * dim,
-                                                       piece->end - piece->begin);
+        if (reads > 1 && st.probe_rows_on_host && block->pieces.size() > first_piece + 1) {
+          load_pieces_concurrently(first_piece, reads, reading, read_s, append_s);
+        } else {
+          for (auto piece = block->pieces.begin() + static_cast<std::ptrdiff_t>(first_piece);
+               st.probe_rows_on_host && piece != block->pieces.end();
+               ++piece) {
+            reading          = piece->chunk;
+            auto const t0    = std::chrono::steady_clock::now();
+            auto const chunk = _op._probe->stage_for_task(piece->chunk, *mem_space, stream);
+            auto const rows  = vss::list_column_as_dataset_view(chunk.view, dim);
+            auto const t1    = std::chrono::steady_clock::now();
+            st.probe_rows_on_host = st.host_rows->append(rows.data_handle() + piece->begin * dim,
+                                                         piece->end - piece->begin);
+            read_s += std::chrono::duration<double>(t1 - t0).count();
+            append_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count();
+          }
         }
       } catch (rmm::out_of_memory const&) {
         auto const* source         = dynamic_cast<source_chunk_source const*>(_op._probe.get());
@@ -4862,6 +5035,20 @@ class sirius_physical_vector_join_stream::block_task {
           std::chrono::duration<double>(std::chrono::steady_clock::now() - load_start).count(),
           read.second,
           read.first);
+        auto const now = std::chrono::steady_clock::now();
+        std::fprintf(stderr,
+                     "[vecjoin-phase] block load %lld: %lld rows, %.2f GB, room %.3f s, reads %.3f "
+                     "s, appends %.3f s, after room %.3f s (%zu reads at once, %lld rows read "
+                     "ahead)\n",
+                     join_in->block() ? static_cast<long long>(*join_in->block()) : -1LL,
+                     static_cast<long long>(block->rows),
+                     static_cast<double>(block->rows) * static_cast<double>(dim) * 4.0 / 1e9,
+                     std::chrono::duration<double>(room_end - load_start).count(),
+                     read_s,
+                     append_s,
+                     std::chrono::duration<double>(now - room_end).count(),
+                     reads,
+                     static_cast<long long>(prefetched_rows));
       }
     }
     if (block == nullptr) {
@@ -4890,6 +5077,109 @@ class sirius_physical_vector_join_stream::block_task {
                    : vss::list_column_as_dataset_view(st.staged_probe.view, dim);
     n_left     = static_cast<std::int64_t>(st.queries.extent(0));
     st.n_left  = n_left;
+  }
+
+  /// The block's pieces read by @p reads threads at once, each on a stream of its own, and appended
+  /// to the host rows in order on this thread as each comes in. A piece read ahead holds its split's
+  /// decode on the device until it is appended, so at most @p reads are held at once
+  /// (probe_load_bytes() counts that many). A read's error is rethrown here, @p reading naming its
+  /// chunk.
+  void load_pieces_concurrently(std::size_t first_piece,
+                                std::size_t reads,
+                                std::size_t& reading,
+                                double& read_s,
+                                double& append_s)
+  {
+    auto const& pieces = block->pieces;
+    int device         = 0;
+    CUDF_CUDA_TRY(cudaGetDevice(&device));
+    std::mutex m;
+    std::condition_variable cv;
+    std::size_t next_read = first_piece, next_append = first_piece;
+    bool stop = false;
+    // Declared before the reads they hold: a piece's device memory is freed on its read's stream.
+    auto const n_threads = std::min(reads, pieces.size() - first_piece);
+    std::vector<rmm::cuda_stream> streams(n_threads);
+    std::map<std::size_t, staged_vector_chunk> done;
+    std::exception_ptr error;
+    std::size_t error_piece = 0;
+    double busy             = 0.0;
+    auto work               = [&](rmm::cuda_stream_view own) {
+      cudaSetDevice(device);
+      for (;;) {
+        std::size_t i = 0;
+        {
+          std::unique_lock<std::mutex> lock(m);
+          cv.wait(lock, [&] {
+            return stop || next_read >= pieces.size() || next_read < next_append + reads;
+          });
+          if (stop || next_read >= pieces.size()) { return; }
+          i = next_read++;
+        }
+        auto const t0 = std::chrono::steady_clock::now();
+        try {
+          auto chunk = _op._probe->stage_for_task(pieces[i].chunk, *mem_space, own);
+          own.synchronize();
+          std::lock_guard<std::mutex> lock(m);
+          busy += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+          done.emplace(i, std::move(chunk));
+        } catch (...) {
+          std::lock_guard<std::mutex> lock(m);
+          if (!error) {
+            error       = std::current_exception();
+            error_piece = i;
+          }
+          stop = true;
+        }
+        cv.notify_all();
+      }
+    };
+    std::vector<std::thread> pool;
+    auto finish = [&] {
+      {
+        std::lock_guard<std::mutex> lock(m);
+        stop = true;
+      }
+      cv.notify_all();
+      for (auto& t : pool) {
+        if (t.joinable()) { t.join(); }
+      }
+      done.clear();
+    };
+    try {
+      for (std::size_t t = 0; t < n_threads; ++t) { pool.emplace_back(work, streams[t].view()); }
+      for (std::size_t i = first_piece; i < pieces.size() && st.probe_rows_on_host; ++i) {
+        staged_vector_chunk chunk;
+        {
+          std::unique_lock<std::mutex> lock(m);
+          cv.wait(lock, [&] { return error != nullptr || done.count(i) > 0; });
+          if (error) {
+            reading = pieces[error_piece].chunk;
+            break;
+          }
+          chunk = std::move(done.at(i));
+          done.erase(i);
+        }
+        reading         = pieces[i].chunk;
+        auto const t1   = std::chrono::steady_clock::now();
+        auto const rows = vss::list_column_as_dataset_view(chunk.view, dim);
+        st.probe_rows_on_host =
+          st.host_rows->append(rows.data_handle() + pieces[i].begin * dim, pieces[i].end - pieces[i].begin);
+        append_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count();
+        chunk = staged_vector_chunk{};
+        {
+          std::lock_guard<std::mutex> lock(m);
+          ++next_append;
+        }
+        cv.notify_all();
+      }
+    } catch (...) {
+      finish();
+      throw;
+    }
+    finish();
+    read_s += busy;
+    if (error) { std::rethrow_exception(error); }
   }
 
   /// A block planned with its rows on the host that keeps them on the device after all holds them
@@ -14227,6 +14517,7 @@ std::unique_ptr<operator_data> sirius_physical_vector_join_stream::execute_task(
   block_task task{*this, st, found, *join_in, *mem_space, stream};
   if (account) { task.account_with(&*account); }
   task.load_rows();
+  if (join_in->block()) { start_probe_prefetch(*join_in->block() + 1, *mem_space); }
   report.rows = st.n_left;
   // An empty probe batch joins to nothing; the search libraries refuse a zero-row query matrix.
   if (st.n_left == 0) { return task.empty_answer(); }
@@ -14595,9 +14886,10 @@ std::size_t sirius_physical_vector_join_stream::probe_load_bytes(std::int64_t ro
                                                                  bool on_device) const
 {
   if (_probe_splits == nullptr) { return 0; }
-  // One split's read at a time; rows kept on the device are copied out of each into the block's
-  // matrix, allocated first.
-  return _probe_read_bytes +
+  // probe_load_reads() splits' reads at once into host rows, one into rows kept on the device,
+  // which are copied out of each into the block's matrix, allocated first.
+  auto const reads = on_device ? std::size_t{1} : probe_load_reads();
+  return reads * _probe_read_bytes +
          (on_device ? static_cast<std::size_t>(rows) * static_cast<std::size_t>(_request.dim) *
                         sizeof(float)
                     : 0);
