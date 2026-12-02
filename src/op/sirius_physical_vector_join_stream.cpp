@@ -7986,6 +7986,110 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   /// probe row near it.
   void settle_crowded_rows(std::vector<std::uint32_t>& held, std::size_t most)
   {
+    if (!half_log_parallel()) {
+      settle_crowded_rows_serial(held, most);
+      return;
+    }
+    auto const k     = static_cast<std::size_t>(k_join);
+    auto const total = w.half_rows.size();
+    auto const lanes = log_lanes(total);
+    std::vector<std::vector<std::uint32_t>> crowded_of(lanes), unread_of(lanes);
+    over_log_ranges(total, lanes, [&](std::size_t first, std::size_t last, std::size_t t) {
+      for (auto i = first; i < last; ++i) {
+        if (held[static_cast<std::size_t>(w.half_rows[i])] <= most) { continue; }
+        crowded_of[t].push_back(static_cast<std::uint32_t>(i));
+        auto const v = logged_interval(i);
+        if (v.lower != v.upper) { unread_of[t].push_back(static_cast<std::uint32_t>(i)); }
+      }
+    });
+    std::vector<std::uint32_t> crowded, unread;
+    for (std::size_t t = 0; t < lanes; ++t) {
+      crowded.insert(crowded.end(), crowded_of[t].begin(), crowded_of[t].end());
+      unread.insert(unread.end(), unread_of[t].begin(), unread_of[t].end());
+    }
+    if (crowded.empty()) { return; }
+    read_exact(unread);
+    // The crowded pairs grouped by row, rows in order; each row's then sorted as below.
+    auto const n = static_cast<std::size_t>(n_left);
+    std::vector<std::uint32_t> start(n + 1, 0);
+    for (auto const i : crowded) {
+      ++start[static_cast<std::size_t>(w.half_rows[i]) + 1];
+    }
+    for (std::size_t r = 0; r < n; ++r) {
+      start[r + 1] += start[r];
+    }
+    std::vector<std::uint32_t> grouped(crowded.size());
+    {
+      auto at = start;
+      for (auto const i : crowded) {
+        grouped[at[static_cast<std::size_t>(w.half_rows[i])]++] = i;
+      }
+    }
+    std::vector<std::uint8_t> keep(total, 1);
+    std::vector<std::size_t> settled_of(lanes, 0);
+    over_log_ranges(n, std::min(lanes, std::max<std::size_t>(1, n / 1024)),
+                    [&](std::size_t first, std::size_t last, std::size_t t) {
+      for (auto r = first; r < last; ++r) {
+        if (start[r + 1] == start[r]) { continue; }
+        auto* const b = grouped.data() + start[r];
+        auto* const e = grouped.data() + start[r + 1];
+        std::sort(b, e, [&](std::uint32_t x, std::uint32_t y) {
+          if (w.half_distances[x] != w.half_distances[y]) {
+            return w.half_distances[x] < w.half_distances[y];
+          }
+          return w.half_ids[x] < w.half_ids[y];
+        });
+        for (auto* p = b; p != e; ++p) {
+          // Each distance is now the FP32 one, whether its row was read or equals its half copy.
+          w.half_exact[*p] = 1;
+          if (static_cast<std::size_t>(p - b) >= k) { keep[*p] = 0; }
+        }
+        held[r] = static_cast<std::uint32_t>(std::min<std::size_t>(e - b, k));
+        ++settled_of[t];
+      }
+    });
+    for (auto const s : settled_of) {
+      w.half_rows_settled_early += static_cast<std::int64_t>(s);
+    }
+    compact_half_log(keep);
+  }
+
+  static bool half_log_parallel()
+  {
+    static bool const on = [] {
+      auto const* v = std::getenv("SIRIUS_VSS_HALF_LOG_PARALLEL");
+      return v == nullptr || std::string_view{v} != "0";
+    }();
+    return on;
+  }
+
+  /// Threads for a pass over @p items log entries: one below a million, else up to 64.
+  [[nodiscard]] static std::size_t log_lanes(std::size_t items)
+  {
+    if (items < (std::size_t{1} << 20)) { return 1; }
+    return std::clamp<std::size_t>(std::thread::hardware_concurrency(), 1, 64);
+  }
+
+  /// Runs @p body(first, last, lane) over [0, @p items) cut into @p lanes ranges, in order.
+  template <typename Body>
+  static void over_log_ranges(std::size_t items, std::size_t lanes, Body const& body)
+  {
+    if (lanes <= 1) {
+      body(0, items, 0);
+      return;
+    }
+    std::vector<std::thread> pool;
+    for (std::size_t t = 1; t < lanes; ++t) {
+      pool.emplace_back([&, t] { body(items * t / lanes, items * (t + 1) / lanes, t); });
+    }
+    body(0, items / lanes, 0);
+    for (auto& thread : pool) {
+      thread.join();
+    }
+  }
+
+  void settle_crowded_rows_serial(std::vector<std::uint32_t>& held, std::size_t most)
+  {
     auto const k = static_cast<std::size_t>(k_join);
     std::vector<std::uint32_t> crowded, unread;
     for (std::size_t i = 0; i < w.half_rows.size(); ++i) {
@@ -8197,13 +8301,16 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     stream.sync();
     std::vector<std::uint32_t> per_row(n, 0);
     std::vector<std::uint8_t> keep(w.half_rows.size(), 0);
-    for (std::size_t i = 0; i < keep.size(); ++i) {
-      auto const row = static_cast<std::size_t>(w.half_rows[i]);
-      // Compared as distances: a root squared need not round back to what it was taken of.
-      if (logged_interval(i).lower <= std::sqrt(static_cast<double>(bound[row]))) {
-        keep[i] = 1;
-        ++per_row[row];
+    auto const lanes = half_log_parallel() ? log_lanes(keep.size()) : 1;
+    over_log_ranges(keep.size(), lanes, [&](std::size_t first, std::size_t last, std::size_t) {
+      for (auto i = first; i < last; ++i) {
+        auto const row = static_cast<std::size_t>(w.half_rows[i]);
+        // Compared as distances: a root squared need not round back to what it was taken of.
+        keep[i] = logged_interval(i).lower <= std::sqrt(static_cast<double>(bound[row])) ? 1 : 0;
       }
+    });
+    for (std::size_t i = 0; i < keep.size(); ++i) {
+      per_row[static_cast<std::size_t>(w.half_rows[i])] += keep[i];
     }
     compact_half_log(keep);
     ++w.half_prunes;
