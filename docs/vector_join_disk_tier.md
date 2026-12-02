@@ -34,13 +34,23 @@ statement, the switches, sizing, and what has and has not been tested.
    the device, in every block's model; a block that keeps its rows on the device holds them
    beside that. A block that runs out of device memory reading a split is retried as it is once
    and then fails the query: a cut block reads the same splits.
+5. **General mode (`SIRIUS_VSS_TIER_HALF=2`, the `general` preset).** For any FP32 data, top-k L2:
+   the corpus goes to the tier in half precision with each row's rounding error, so the tier holds
+   and reads about half the bytes. The search bounds each pair's FP32 distance from the half rows
+   and their errors; the few pairs whose order the bound cannot settle stay open, and at block end
+   the join reads those rows' FP32 vectors and decides them exactly. With
+   `SIRIUS_VSS_HALF_FROM_TABLE=1` the FP32 vectors are read back from the stored DuckDB table by
+   row position (no FP32 copy is parked); otherwise they are parked beside the corpus as side
+   batches. The neighbour ids are those of the FP32 tier, up to ties at the k-th distance; a reported
+   distance is to the half rows unless `SIRIUS_VSS_HALF_EXACT_DISTANCES=1`.
 
 ## Requirements
 
 - An NVIDIA GPU and a driver for CUDA 13 (580 or newer). With the 560 driver the engine fails with
   `cudaErrorCallRequiresNewerDriver` (`cudaMemcpyBatchAsync`). The default pixi environment brings
   the CUDA 13.5 toolkit, libcudf 26.10 and libcuvs 26.10.
-- x86_64 or aarch64; both have been built (A100 sm_80 on x86, GH200 sm_90a on aarch64).
+- x86_64 or aarch64; both have been built (A100 sm_80 and RTX A5000 sm_86 on x86, GH200 sm_90a on
+  aarch64). Blackwell (sm_100, sm_103) has never been built or run.
 - One or more NVMe drives for the disk tier, formatted XFS (ext4 serialized DuckDB's parallel
   writes when loading the database). We used one drive for the database and another for the tier.
 - `pixi` (https://pixi.sh).
@@ -48,14 +58,15 @@ statement, the switches, sizing, and what has and has not been tested.
 ## Build
 
 ```bash
-git clone -b vecjoin-disk-stable-1118 https://github.com/ducndh/sirius.git sirius && cd sirius
-git submodule sync --recursive && git submodule update --init --recursive
+git clone -b vecjoin-disk-general-1202 https://github.com/ducndh/sirius.git sirius && cd sirius
+git submodule sync && git submodule update --init --depth 1 duckdb cucascade substrait sirius-duckdb/duckdb sirius-duckdb/extension-ci-tools
 ./third_party_patches/apply.sh           # cuCascade patch, see below; safe to run again
 pixi install
 
 # The GPU decides the architecture: a -real build for one arch does not run on another.
 nvidia-smi --query-gpu=name,compute_cap --format=csv,noheader
-#   7.5 -> 75-real, 8.0 -> 80-real, 8.6 -> 86-real, 9.0 -> 90a-real (10.0 -> 100f-real, never built)
+#   7.5 -> 75-real, 8.0 -> 80-real, 8.6 -> 86-real, 9.0 -> 90a-real
+#   10.0 -> 100-real, 10.3 -> 103-real, or 100f-real for both (Blackwell: never built)
 ARCH=80-real
 
 # sccache opens many files: raise the descriptor limit and restart its server under it.
@@ -90,8 +101,8 @@ ulimit -n $(ulimit -Hn)
 NVIDIA_TF32_OVERRIDE=0 pixi run build/release/test/cpp/sirius_unittest "[vss],[vector_join]"
 ```
 
-On a GH200: 351 test cases, 349 passed, 2 skipped. Compare case counts, not assertion totals: one
-case's assertion count varies from run to run. On an A100 40 GB, the same cases fail as on the base
+On an RTX A5000 at this branch's tip: 387 test cases, 385 passed, 2 skipped (36 minutes). Compare
+case counts, not assertion totals: one case's assertion count varies from run to run. On an A100 40 GB, the same cases fail as on the base
 branch (see Known issues): 4 planner-path cases always, and a near-tie case in some runs.
 
 ## Config
@@ -155,7 +166,9 @@ pixi run env SIRIUS_CONFIG_FILE=$PWD/run.yaml SIRIUS_LOG_BACKEND=spdlog SIRIUS_L
 ```
 
 `SIRIUS_VECTOR_JOIN_PHASE_DEBUG=1` prints the block plan and per-phase times; it costs nothing
-measurable and is the main progress signal. On a GH200 we ran under `numactl --membind=0` so host
+measurable and is the main progress signal. `<switches>` is normally one preset,
+`SIRIUS_VSS_PRESET=general` (see Presets); each statement's plan then prints one
+`[vecjoin-preset]` line with the switches the preset set and every `SIRIUS_VSS_` variable in effect. On a GH200 we ran under `numactl --membind=0` so host
 memory comes from the CPU's NUMA node.
 
 ## Loading a corpus and a clustering
@@ -172,6 +185,25 @@ SELECT count(*), count(DISTINCT id) FROM base;
 
 Do not load while a build runs on the same machine: our first load beside a build was OOM-killed.
 113.5M rows x 1,024-d (465 GB) loaded in 563 s with `memory_limit` 120 GB.
+
+What the join expects of the table:
+
+- An id column and a `FLOAT[d]` vector column, d a multiple of 16, ids unique. The answer's
+  `left_id` and `right_id` are the ids.
+- A stored table in a DuckDB file, checkpointed, with no deletes or updates since: the GPU scan
+  returns deleted rows as well (see Known issues). `stored` below must equal `count(*)`; if it does
+  not, write the rows into a new table.
+- For `SIRIUS_VSS_HALF_FROM_TABLE=1` the vector column must be stored `Uncompressed` or `ALPRD`;
+  with any other compression the corpus keeps FP32 side batches on the tier (more tier bytes).
+- Values within half precision's range (|x| <= 65504) for the general mode; a probe block holding
+  a row outside it searches in FP32, which is slower, not wrong.
+
+```sql
+SELECT count(*) FROM base;
+SELECT sum(count) AS stored FROM pragma_storage_info('base') WHERE column_name = 'id' AND segment_type <> 'VALIDITY';
+SELECT compression, count(*) FROM pragma_storage_info('base') WHERE column_name = 'vec' AND segment_type = 'FLOAT' GROUP BY ALL;
+SELECT max(list_aggregate(vec::FLOAT[], 'max')), min(list_aggregate(vec::FLOAT[], 'min')) FROM base TABLESAMPLE 1% (system);
+```
 
 Fit a clustering on a ~1% sample and keep the centroids as a table:
 
@@ -210,6 +242,41 @@ selects the one-pass build; a table already written in cluster order can pass
 `cluster_column => 'cluster'` instead.
 
 To keep the pairs, write them out (`COPY (SELECT ...) TO 'pairs.parquet'`) instead of aggregating.
+A `WHERE` on the join's output does not run; to look at part of the answer, write it out and
+filter the file.
+
+## Presets
+
+`SIRIUS_VSS_PRESET=<name>` sets a named group of the switches below, each only if the environment
+does not set it already (a switch set on its own wins). It is read once, when the extension loads;
+an unknown name fails the load. Each join statement prints one `[vecjoin-preset]` line on stderr
+(and in the engine log) with what the preset set and every `SIRIUS_VSS_` variable in effect.
+
+| Preset | Switches it sets | What it is |
+|---|---|---|
+| `default` | none | The code's defaults: FP32 corpus on the tier. The reference for answers. |
+| `general` | `TIER_HALF=2 HALF_FROM_TABLE=1 PROBE_LOAD_READS=1 PROBE_ROOM_AHEAD=0` | The measured configuration: half-precision tier with rounding errors, FP32 rows read back from the table for the open pairs, probe splits read one at a time. |
+| `general+routes` | `general` + `SELF_JOIN_SHARE=1 HALF_ROUTES=1 PAIR_ONCE=0` | Self-join only: one shared scan; each row carries its routing (ranked from its FP32 row) and probe blocks hold half rows. |
+| `general+routes+paironce` | `general` + `PAIR_ONCE=1` | Self-join only: pair-once (each pair compared once) over the general mode, with carried routing. |
+| `general+prefix` | `general` + `HALF_PREFIX=384` | The FP16 filter screens pairs on 384 principal-component coordinates first. 384 suits 1,024-d; for other widths set `SIRIUS_VSS_HALF_PREFIX` yourself. |
+| `general+reader` | `general` with `PROBE_LOAD_READS=3 PROBE_ROOM_AHEAD=1` | A probe block's table splits read three at once, its host room made while reading. |
+
+All names are `SIRIUS_VSS_<name>`. The storage default is unchanged: without a preset or
+`SIRIUS_VSS_TIER_HALF`, the corpus is stored in FP32. In a two-table join (different tables, or
+`SIRIUS_VSS_SELF_JOIN_SHARE=0`) the routes and pair-once presets run as `general`.
+
+Why the optional pieces are off in `general` (measured at quarter scale, 28.4M rows, one run
+each, same build, unless noted):
+
+- Carried routing and half-row probe blocks: 444.5 s against 431.4 s alone; with pair-once,
+  437.3 s at quarter, and 1,929 s against 1,811 s at full size (build +96 s, join span +13 s:
+  the reverse pass cost about what the halved corpus reads saved).
+- Prefix filter: 500 s against 472 s. The filter kernels ran 1.6-2.4x faster in isolation; the
+  rotation it needs runs FP64 GEMMs in cuBLAS (see Known issues).
+- Probe-load reader: self-join 516 s against 436 s; two-table 422 s against 426 s.
+- A larger contender log (`SIRIUS_VSS_HALF_LOG_PAIRS=457700000`, 4k pairs a row at full size):
+  join span 1,290 s against 1,310 s, one run each, but the distance sum moved by 0.06 against the
+  other general runs; not reviewed.
 
 ## Switches
 
@@ -218,7 +285,19 @@ Environment variables, read at plan or run time. Defaults are what you get with 
 | Variable | Default | What it does, when to use it |
 |---|---|---|
 | `SIRIUS_VSS_TIER_HALF` | unset (FP32 tier) | `1`: store the corpus in half precision, halving tier bytes and reads. Only for data FP16 holds exactly: the build fails with "a row is ... from its half-precision rounding" otherwise. `2`: any FP32 data, top-k L2 only (any other join keeps FP32). Each row is stored rounded with its rounding error; the FP32 rows go to side batches and the few pairs still open at block end are settled by reading their FP32 rows. Same neighbours as the FP32 tier; a reported distance is to the half rows, within the rows' rounding error. Both need the one-pass build (no `cluster_column`). |
+| `SIRIUS_VSS_PRESET` | unset | A named group of the switches below (see Presets); switches set on their own win. |
 | `SIRIUS_VSS_HALF_EXACT_DISTANCES` | `0` | With `TIER_HALF=2`: report FP32 distances. |
+| `SIRIUS_VSS_HALF_FROM_TABLE` | `0` | With `TIER_HALF=2`: `1` reads the FP32 rows the settle needs from the stored table by row position instead of parking FP32 side batches (no FP32 copy on the tier: 245 GB peak at full size). Needs a checkpointed table without deletes and the vector column stored `Uncompressed` or `ALPRD`; other rows keep their copies. |
+| `SIRIUS_VSS_HALF_PREFIX` | unset | With `TIER_HALF=2`: `<d'>` (a multiple of 16 below d) screens pairs on their first d' coordinates rotated onto the corpus's principal directions before the full width. |
+| `SIRIUS_VSS_HALF_LOG_PAIRS` | max(4 Mi, 3 x k x block rows) | Pairs the host contender log holds before it prunes (17 bytes a pair, outside the host pool). |
+| `SIRIUS_VSS_HALF_SETTLE_ROUNDS` | `0` | `R > 0`: read open pairs in up to R + 1 rounds, dropping those k read pairs already beat. Changes the exactness argument; not reviewed, keep off. |
+| `SIRIUS_VSS_TABLE_READ_THREADS` | `128` | Threads reading FP32 rows from the table at settle. |
+| `SIRIUS_VSS_TABLE_LAYOUT_CACHE_MB` | sized to the table | Cap of the cache of ALPRD segment layouts used by table row reads (min 256 MiB, max 16 GiB; plain heap, logged). A miss costs two more file reads. |
+| `SIRIUS_VSS_ROW_READ_THREADS` / `_GAP` / `_SPAN` | `64` / `4` / `64` | Settle reads from parked side batches: threads, rows this close read as one span, longest span. |
+| `SIRIUS_VSS_HALF_PIECE_BY_ROWS`, `_HALF_LOG_REUSE`, `_HALF_LOG_PARALLEL`, `_HALF_PINNED_STAGING` | `1` | Settle and contender-log speedups (pieces cut by distinct rows, log storage reused across blocks, log passes on up to 64 threads, pinned staging); `0` turns each off. Same answer. |
+| `SIRIUS_VSS_PROBE_LOAD_READS` | `1` | Probe splits a block reads from its table at once (up to 8). |
+| `SIRIUS_VSS_PROBE_ROOM_AHEAD` | `0` | `1`: make a probe block's host-pool room on a thread while its splits are read. |
+| `SIRIUS_VSS_PROBE_PREFETCH` | `0` | `1`: read the next block's probe rows into free host-pool room during a search. Read nothing at quarter scale (no room under its gates); not run at full size. |
 | `SIRIUS_VSS_HALF_SIDE` | `1` | With `TIER_HALF=2`: `0` keeps the FP32 rows inside the corpus batches instead of side batches (a shared self-join always does). Use if a probe row outside FP16's range is refused. |
 | `SIRIUS_VSS_PAIR_ONCE` | `0` | `1`: self-join only. Each pair of rows is compared once instead of twice; the corpus is read about (B+1)/2 times for B blocks. Needs host memory outside the pools for every row's running top-k and bound: rows x (8k + 4) bytes + rows x n_probes x 2 bytes (148 B/row at k 10, 32 probes). With `TIER_HALF=2` each row keeps instead its pairs met in reverse that are still open, 2k slots, for its own block's settle: rows x (16k + 4) + rows x n_probes x 2 bytes (228 B/row at k 10, 32 probes); the self-join keeps the shared scan, the FP32 rows stay beside the corpus (side batches, or the table with `SIRIUS_VSS_HALF_FROM_TABLE=1`), each row carries its routing ranked from its FP32 row (132 B/row more on the tier at 32 probes) and the probe blocks hold half rows. Refused (logged, normal schedule) when that passes `SIRIUS_VSS_PAIR_ONCE_HOST_SHARE` of the process's memory limit or the pool plus it passes the limit, for threshold, cosine or inner product, or when the bounded FP16 search is off. |
 | `SIRIUS_VSS_PAIR_ONCE_GENERAL` | `1` | `0`: pair-once is refused with `TIER_HALF=2`, and the self-join gets its own probe scan as without pair-once. |
@@ -242,45 +321,77 @@ Environment variables, read at plan or run time. Defaults are what you get with 
 | `SIRIUS_VSS_FULL_MERGE` | `0` | `1`: merge each flush's candidates into the block's top-k by sorting every accumulator entry with them (cost and scratch follow the block's rows x k). Default sorts only the candidates and rewrites the rows they name, 16.8M candidates at a time; same bytes out. For comparison runs. |
 | `SIRIUS_VSS_DEVICE_RATES` | measured | The planner's cost model uses the GPU's measured FP32/FP16/PCIe/HBM rates, measured once per GPU and cached in `~/.cache/sirius/device_rates` (`SIRIUS_VSS_DEVICE_RATES_FILE` to move it). `remeasure` measures again, `reference` uses the RTX A5000 constants the model was fitted on (needed for 4 unit tests on an A100). |
 | `SIRIUS_VSS_JOIN_ACCOUNT` | `0` | `1`: one `[vecjoin-account]` line per block task and one per join, splitting each task's wall time into stages (probe load, routing, first bound, FP16 filter, corpus chunk wait and staging, re-score, merge, pair-once's reverse stages, results). Stages that issue device work synchronize the stream at their end, and the filter kernels are also timed with CUDA events. |
+| `SIRIUS_VSS_BUILD_ACCOUNT` | `0` | `1`: `[build-account]` lines in the engine log, the build's pipeline times. |
+| `SIRIUS_VSS_HALF_TIMES` | `0` | `1`: a `half times:` line per block (contender log and settle times). |
 | `SIRIUS_VSS_BUILD_IN_QUERY` | unset | Only affects the SQL rewrite of plain distance queries, not `sirius_knn_join`; our runs set `0`. |
 
-## Sizing (measured unless marked)
+## Measured results (one machine, one dataset)
 
-MS MARCO v2.1 passages, 113.5M x 1,024-d FP32 (465 GB as rows), 8,192 clusters, k 10, 32 probes,
-GH200 (96 GB HBM, 480 GB host), GPU limit 0.563, host pool 80 GB, process inside a 150 GB cgroup:
+Machine: GH200 (96 GB HBM, 480 GB host, aarch64, sm_90a); GPU limit 0.563 (54 GB), host pool
+80 GB, DuckDB `memory_limit` 30 GB, the process in a 166 GB cgroup; source table on one drive,
+disk tier on a separate NVMe (XFS, `direct_io: true`). Config as above with
+`max_sort_partition_bytes: 4000000000` and `concat_batch_bytes: 250000000`.
 
-| Run | Wall | Build | Join | Blocks | Tier peak | Tier read |
+Data: the MS MARCO v2.1 passage embeddings, 113,520,750 x 1,024 FP32 (465 GB as rows), each row
+multiplied by one random orthogonal matrix so its values are generic FP32 (the original values
+are exact in FP16, which would favour a half tier); vector column stored ALPRD. 8,192 centroids
+(k-means on a 1% sample, ~13.9k rows a cluster), k 10, 32 probes, self-join unless noted.
+
+Each row is one run of commit `f4f461c8` (on this branch: before the layout-cache sizing; the
+probe-load reader switched off by environment), unless noted. Seconds are the join statement's;
+build is the time before the join's first block task, join span the block tasks.
+
+| Configuration | Whole run | Build | Join span | Tier peak | Tier written / read | Pairs |
 |---|---|---|---|---|---|---|
-| self-join, `TIER_HALF=1` | 1,478 s | 489 s | 970 s | 11 | 238 GB | 3,045 GB |
-| self-join, `TIER_HALF=1`, `PAIR_ONCE=1` | 1,342 s | | | 12 | | 1,804 GB |
-| two-table, `TIER_HALF=1` | 1,757 s | 455 s | 974 s (+281 s probe scan) | 11 | 706 GB | 3,039 GB |
-| two-table, `TIER_HALF=1`, probe parked (`PROBE_DIRECT=0`), later build | 1,567 s | 359 s | 901 s (+307 s probe scan and wait) | 10 | 709 GB | 2,831 GB |
-| two-table, `TIER_HALF=1`, probe read from the table, same build | 1,333 s | 351 s | 982 s | 10 | 243 GB | 2,361 GB |
+| `default` (FP32 tier) | 2,683 s | 1,040 s | ~1,640 s | 476 GB | ~835 GB / ~5.7 TB (inferred) | 1,135,207,500 |
+| `general` | 1,811 s (repeat 1,812 s) | 365 s | 1,446 s | 245 GB | 396 GB / 2,345 GB | 1,135,207,500 |
+| `general`, with the layout cache sized to the table (`6b090baa`) | 1,781 s | 471 s (inferred) | 1,310 s | | | 1,135,207,500 |
+| `general`, two-table (same table, `SELF_JOIN_SHARE=0`) | 2,015 s | 525 s | 1,489 s | 244 GB | 395 GB / 2,353 GB | 1,135,207,500 |
+| `general+routes+paironce` | 1,929 s | 461 s | 1,459 s | 260 GB | | 1,135,207,500 |
 
-The last two rows are one table on both sides with `SIRIUS_VSS_SELF_JOIN_SHARE=0`, one run each,
-pool 80 GB in a 166 GB process limit. Reading the probe from the table took 250 s over the 10
-blocks against 151 s for loading parked blocks back from the tier; it wrote 396 GB to the tier
-instead of 843 GB. At quarter scale the same pair of runs took 404 s and 358 s.
+- Neighbours, 1% probe-id sample (1,137,419 probe rows) against `default`: `general` 1,785 rows
+  differ, `general+routes+paironce` 1,780; every one a tie at the k-th distance.
+- In the `general` join span (1,446 s): FP16 filter 432 s, probe block load 231 s, first bound
+  152 s, settle 388 s (241 s with the layout cache), merge into top-k 106 s. 16.1M rows were left
+  open over the 10 blocks and 33.3M FP32 rows read from the table (~110k rows/s before the layout
+  cache, ~268k rows/s after it, at about one 8 KiB read a row).
+- The build's merge step varied 203-326 s between identical full-size runs; compare builds over
+  repeats.
+- OOM retries: 2 (`general`) to 8 (two-table) throws at `MERGE_SORT` in the build, all retried;
+  no probe block was cut. Each block's modeled device peak was 0.81-1.02x the peak it reached.
+- Quarter scale (28.4M rows, same machine): `default` 612.8 s, `general` 431-436 s.
 
-- Tier: a self-join parks the corpus once, in its stored precision (~0.5x the FP32 bytes with a half
-  tier, ~1.0x without). A two-table join reads its probe from the table block by block and parks none of it
-  (`SIRIUS_VSS_PROBE_DIRECT=0` parks it in FP32 as well). With `TIER_HALF=2`
-  the corpus side also keeps its FP32 rows (~1.5x FP32 corpus bytes, inferred from the layout, not
-  measured at full size). Leave headroom: the two-table run had 113 GB free at its peak on a 700 GB
-  cap. Without a half tier the self-join peak was 472 GB.
-- Host: pool + DuckDB `memory_limit` + pair-once state (if on) + `TIER_HALF=2`'s contender log
-  (not budgeted by the engine) must fit under the process limit.
-- Blocks: about one pass over the corpus per block; the block count follows from the GPU limit.
-- Quarter scale (28.4M rows) on an A100 40 GB, GPU limit 14.47 GB, host pool 20 GB, 60 GB cgroup:
-  self-join `TIER_HALF=1` 577-617 s, 13 blocks; with `PAIR_ONCE=1` 495-528 s.
+Sizing rules from these runs (scale by your corpus's FP32 bytes; the 465 GB corpus is the only
+size measured):
+
+- Tier: peak about 0.53x the FP32 corpus bytes in `general` (self-join or two-table, the probe read
+  from its table), about 1.02x in `default`. Give `capacity_bytes` 15-20% above that and keep the
+  drive's free space above `capacity_bytes`.
+- Device: probe blocks follow the GPU limit (10 blocks of up to 11.44M rows at 54 GB, modeled
+  37.3 GiB a block); each block reads the corpus about once, so a larger limit means fewer passes.
+  Larger limits than 54 GB have not run.
+- Host outside the pool: DuckDB's `memory_limit`; the contender log (17 bytes a pair, up to
+  `HALF_LOG_PAIRS`, ~3 x k x block rows before it prunes: ~6 GB a block here, inferred from the
+  code); the layout cache (708 MiB at 113.5M rows); pair-once state, if on, 228 B a row. The pool
+  plus these must fit under the process limit.
+
+Earlier runs on the original FP16-exact values with `SIRIUS_VSS_TIER_HALF=1` (lossless there,
+not for general data) took 1,333-1,757 s at full size; they do not carry over to FP32 data.
 
 ## Checking the answer
 
 - Pairs = probe rows x k for a top-k join. `self_hits` is below the row count when the table has
   duplicate vectors.
 - `round(sum(distance), 3)` is a fingerprint: the same data, clustering and switches give the same
-  value. `TIER_HALF=1` and the FP32 tier give the same sum on FP16-exact data. `TIER_HALF=2` moves it
-  in the third decimal (distances to half rows).
+  value with the FP32 tier. `TIER_HALF=1` and the FP32 tier give the same sum on FP16-exact data.
+  `TIER_HALF=2` moves it by about 1e-6 relative against the FP32 tier (distances to half rows; 5 in
+  6.6M on a 2M-row sample), and between its own runs by up to ~0.1 at 1.1G pairs;
+  `SIRIUS_VSS_HALF_EXACT_DISTANCES=1` reports FP32 distances.
+- A probe row can also differ when two of its centroids are equally near at the `n_probes`
+  boundary: the presets that carry routing rank a row's centroids when it is labelled, the others
+  when its block is routed, and a tie can fall either way, so the row searches a different
+  cluster. Seen once in 2M rows (`general+routes`, 32nd and 33rd centroid distances equal to 7e-8
+  relative). Check a row the k+1 rule does not explain by ranking its centroids.
 - Row by row, on a sample (we used 5M rows): run the reference (FP32 tier, switches off) with k and
   k + 1, the candidate with k, write all three to parquet, then count probe rows whose neighbour id
   set differs, leaving out rows whose k-th and (k+1)-th reference distances are equal (ties):
@@ -294,22 +405,17 @@ CREATE TABLE d AS (SELECT left_id, right_id FROM 'ref.parquet' EXCEPT SELECT lef
 SELECT count(DISTINCT left_id) FROM d WHERE left_id NOT IN (SELECT left_id FROM tied);  -- expect 0
 ```
 
-## Smoke test on a new machine
+- At full size: write each run's whole answer to a file, keep its 1% probe-id sample
+  (`WHERE hash(left_id) % 100 = 0`, the same rows for every run), and compare the samples with
+  the reference's. `.agents/skills/vecjoin-disk-run/scripts/check_neighbours.sh` does both
+  comparisons and, given the table, recomputes the FP32 distances of the differing rows.
 
-Before a large run: the unit gate, then a quarter of the MS MARCO corpus, then a slice of the real
-corpus to calibrate tier peak and time.
+## Running it on a new machine
 
-```sql
-CREATE TABLE base_q AS SELECT id, vec FROM base WHERE hash(id) % 4 = 0;  -- 28,378,095 rows
-CHECKPOINT;
-```
-
-Self-join with `SIRIUS_VSS_TIER_HALF=1`, k 10, 32 probes: 283,780,950 pairs. With our quarter
-centroids (`cents_q`, ask for the parquet file) loaded as the clustering, the distance sum is
-175,910,598.078 in every `TIER_HALF=1` run we made (GH200 and A100; with and without pair-once;
-self-join or two-table over `base_q`). With a clustering of your own only the pair count
-is comparable. Our quarter caps: GPU `usage_limit_bytes: 14470348800`, host pool 20 GB, tier 200 GB
-(330 GB for two tables), the process in a 60 GB cgroup.
+`.agents/skills/vecjoin-disk-run/SKILL.md` is the step-by-step procedure (preflight, data checks,
+config sizing, a run ladder from a 5M-row sample to full size, what to record), with scripts
+beside it: `make_config.sh` (YAML), `run_join.sh` (one run under a preset, with drive, tier and
+memory records and a watchdog), `summarize.py` (the results table), `check_neighbours.sh`.
 
 ## What to watch during a run
 
@@ -349,41 +455,49 @@ is comparable. Our quarter caps: GPU `usage_limit_bytes: 14470348800`, host pool
   rows x (16k + 4) + rows x n_probes x 2 bytes (228 B/row, ~26 GB at 113.5M rows, ~83 GB at 366M).
   With `TIER_HALF=2` a pair the settle leaves open reads the FP32 rows of both its rows by position
   (the probe block holds half rows only).
-- **Deleted rows in a scanned probe.** A probe table with committed deletes answered for its
-  deleted rows too (20,480 rows, 2,926 deleted: 204,800 pairs at k 10), parked or read from the
-  table alike; seen in a unit test, the corpus side not checked. Join tables without deletes, or
-  rewrite them first.
+- **Deleted rows.** The GPU scan returns a table's deleted rows (upstream sirius-db issue #1143):
+  a probe table with committed deletes answered for its deleted rows too (20,480 rows, 2,926
+  deleted: 204,800 pairs at k 10), parked or read from the table alike. Join tables without
+  deletes, or rewrite them into a new table first.
+- **A `WHERE` on the join's output** does not run. Write the answer out and filter the file.
+- **Parquet probe tables** fail; load the probe into a DuckDB table.
+- **Storage format and `HALF_FROM_TABLE`.** Only a vector column stored `Uncompressed` or `ALPRD`
+  is read back from the table; otherwise the FP32 rows are parked as side batches (more tier
+  bytes and writes). The settle's random row reads ran at ~110k rows/s before the layout cache
+  was sized to the table and ~268k rows/s after it (one SAS SSD, 361k 8 KiB IOPS by fio).
+- **Prefix filter and FP64.** `SIRIUS_VSS_HALF_PREFIX` fits its rotation with FP64 GEMMs in
+  cuBLAS and its bound relies on IEEE FP64 results. GPUs with reduced FP64 (some Blackwell parts)
+  may run these slowly or through cuBLAS emulation; check before trusting it there.
+- **Build time varies.** The build's `MERGE_SORT` took 203-326 s between identical full-size runs
+  on one machine; `OOM at operator MERGE_SORT` retries in the build are normal.
 
 ## Tested and not tested
 
 Tested:
-- 113.5M x 1,024-d (465 GB FP32), self-join and two-table, top-k L2, `TIER_HALF=1`, pair-once on the
-  self-join, on a GH200 96 GB / 480 GB host (aarch64, sm_90a, one NVMe tier drive). The probe read
-  from the table: full and quarter scale, one table with `SIRIUS_VSS_SELF_JOIN_SHARE=0` only.
-- Quarter scale (28.4M rows) on an A100 40 GB x86 host: self-join and two-table, `TIER_HALF=1` and
-  `=2`, pair-once.
-- 5M-row samples, row by row against the FP32 tier: `TIER_HALF=1`, `=2` (on data made truly FP32),
-  pair-once with forced OOM retries and its fallback, first-met on and off.
+- 113.5M x 1,024-d FP32 (465 GB), generic FP32 values: `default` and `general` self-joins,
+  `general` two-table (one table read as two sides), `general+routes+paironce`, on one GH200
+  96 GB / 480 GB host (aarch64, sm_90a, one NVMe tier drive), all with the same answer up to ties
+  on a 1% probe sample.
+- Quarter scale (28.4M rows) on the same machine: every preset of this page, one run each (not
+  all on one build).
+- 1-5M-row samples, row by row against the FP32 tier, on the GH200 and on x86 (A100, RTX A5000).
+  At this branch's tip on an RTX A5000 (2M synthetic 1,024-d FP32 rows, 1,024 clusters, 5 blocks,
+  tier in memory so no timings): every preset gives 20,000,000 pairs; against `default`, 6 rows
+  differ in `general`, `general+prefix`, `general+reader` and `general` two-table, all ties; 7 in
+  `general+routes` and `general+routes+paironce`, one of them the centroid tie above. A true
+  two-table join (200k probe rows against the 2M) under `general`: 0 rows differ. A threshold
+  join under `general` (it runs on the FP32 tier) gives `default`'s pairs and sum.
+- Earlier: `TIER_HALF=1` and pair-once on FP16-exact data at full size; quarter scale on an A100.
 
-Not tested:
-- The probe read from the table with two different tables at scale (unit tests only), with the
-  probe on another drive than the corpus, or with `TIER_HALF=2` at scale. A parquet probe is
-  parked, as is any probe that is not a plain stored table.
-- **Any corpus larger than 465 GB.** A 1.5 TB corpus is unverified. Check first:
-  - tier capacity: about the corpus's stored size for a self-join, plus the probe side in FP32 for
-    two tables, plus the FP32 side batches with `TIER_HALF=2`, plus headroom;
-  - cuDF list columns hold 2^31 child values, ~2.09M rows per batch at 1,024-d. The build's cluster
-    ranges are sized under `max_sort_partition_bytes` but only roughly even in rows, and there can
-    be no more ranges than clusters, so corpus rows / clusters must stay well under that
-    (inferred from the code);
-  - cluster count and rows per cluster: only 8,192 clusters over 113.5M rows (~13.9k rows each on
-    average) have run at size;
-  - host memory for per-row state: pair-once at 148 B/row is ~54 GB for 366M rows, which under the
-    default share needs a ~216 GB process limit (arithmetic, not run);
-  - the build's parked ranges: they take tier space before the join starts, and their count grows
-    with the corpus.
-- Blackwell (sm_100) has never been built or run.
-- `TIER_HALF` (both forms), `PAIR_ONCE` and `FIRST_MET` are top-k L2 only. Threshold joins, cosine
-  and inner product run with the FP32 tier and the usual schedule; they are covered by unit tests,
-  not at disk-tier scale.
+Never run:
+- Blackwell (sm_100, sm_103): never built.
+- More than 113.5M rows or 465 GB, or another dimension than 1,024 at scale. Before a larger run
+  check: tier capacity (above); cuDF list columns hold 2^31 child values (~2.09M rows a batch at
+  1,024-d), so build ranges must stay under that and corpus rows / clusters well under it; only
+  ~13.9k rows a cluster have run; per-row host state and the contender log grow with rows.
+- Threshold joins, cosine and inner product at disk-tier scale (unit tests only; they use the
+  FP32 tier and the usual schedule).
+- Two different tables at scale (unit tests and one table read as two sides only), or a probe on
+  another drive than the corpus.
+- `general+routes`, `general+prefix`, `general+reader` at full size (quarter only).
 - More than one GPU, more than one tier drive.
