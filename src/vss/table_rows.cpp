@@ -38,7 +38,17 @@ constexpr std::uint64_t kAlprdVector = 1024;
 constexpr std::uint16_t kAlprdUncompressed = 0xffff;
 /// The cached ALPRD layouts are dropped when they pass this many bytes.
 constexpr std::size_t kLayoutCacheBytes = std::size_t{256} << 20;
-constexpr std::size_t kReadThreads      = 64;
+// Synchronous readers: 8 KiB random reads of an NVMe reached ~320k a second on 64 threads and
+// ~370k on 128, none more on 256. SIRIUS_VSS_TABLE_READ_THREADS overrides.
+std::size_t read_threads()
+{
+  static std::size_t const n = [] {
+    auto const* v = std::getenv("SIRIUS_VSS_TABLE_READ_THREADS");
+    auto const t  = v != nullptr ? std::strtoll(v, nullptr, 10) : 128;
+    return static_cast<std::size_t>(std::max<long long>(1, t));
+  }();
+  return n;
+}
 
 /// Bits [@p bit, @p bit + @p width) of the little-endian bit stream at @p src (@p width at most
 /// 32), which has eight readable bytes from the value's first byte on.
@@ -321,7 +331,7 @@ double table_rows::read(std::vector<std::int64_t> const& rowids, float* out) con
     }
   };
   std::vector<std::thread> threads;
-  auto const n_threads = std::min(kReadThreads, (rowids.size() + 63) / 64);
+  auto const n_threads = std::min(read_threads(), (rowids.size() + 63) / 64);
   for (std::size_t t = 1; t < n_threads; ++t) {
     threads.emplace_back(work);
   }
