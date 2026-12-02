@@ -1507,6 +1507,7 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
   // rows would ride through the corpus's sort, partition and spill with it, three times the half
   // rows' bytes. Unless set, a self-join in that mode gets its own probe scan when the join reads
   // that probe's blocks from the table: then neither side moves the FP32 rows through the build.
+  // SIRIUS_VSS_PAIR_ONCE=1 keeps the shared scan: its blocks are row ranges of the corpus batches.
   auto const general_half_beside = [&](bool probe_shares_build) {
     auto const* half = std::getenv("SIRIUS_VSS_TIER_HALF");
     if (half == nullptr || std::string_view{half} != "2" || req.metric != "l2" ||
@@ -1538,6 +1539,7 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
     if (auto const* v = std::getenv("SIRIUS_VSS_SELF_JOIN_SHARE"); v != nullptr) {
       share_scan = std::string_view{v} != "0";
     } else if (sirius::op::sirius_physical_vector_join_stream::probe_direct_enabled() &&
+               !sirius::op::sirius_physical_vector_join_stream::pair_once_general_enabled() &&
                general_half_beside(false)) {
       // The join reads a probe from the table only through the duckdb-native scan; any other scan
       // of it would park the probe's rows, a pass over them that the shared scan saves.

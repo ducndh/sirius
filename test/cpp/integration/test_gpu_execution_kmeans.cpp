@@ -6893,6 +6893,165 @@ TEST_CASE("a general half-tier corpus read back from its table answers as one ke
     }
   }
 }
+TEST_CASE("pair-once over a general half-tier corpus answers as the join without it and the FP32 tier",
+          "[vss][kmeans][approx][scan_bounded][isolated_context]")
+{
+  // SIRIUS_VSS_TIER_HALF=2 over rows half precision cannot hold, with SIRIUS_VSS_PAIR_ONCE=1: the
+  // reverse direction keeps each later row's open pairs for its own block to settle. Every
+  // reported pair's FP32 row is read (SIRIUS_VSS_HALF_EXACT_DISTANCES=1), so each run prints FP32
+  // distances: the (row, distance) multiset is the FP32 tier's, and so is each row's set of
+  // neighbours nearer than its k-th distance. Also over rows whose rounding error is of the order
+  // of their neighbours' distance gaps, over a corpus with exact duplicates (groups of
+  // 31 copies, and pairs), with fewer slots than the planned 2 k (rows overflow them and are
+  // settled early), with block retries and deliveries cut short by running out of memory, and
+  // with blocks cut at admission. SIRIUS_VSS_PAIR_ONCE_GENERAL=0 refuses the corpus as before.
+  scoped_env vars;
+  vars.set("SIRIUS_VSS_PROBE_BLOCK_ROWS", "30000");
+  vars.set("SIRIUS_VSS_HALF_EXACT_DISTANCES", "1");
+  vars.set("SIRIUS_VECTOR_JOIN_PHASE_DEBUG", "1");
+  sirius::test::scratch_dir scratch{"pair_once_general"};
+  sirius::test::shared_test_env env(write_block_rows_yaml(scratch, 4000000000, 4000000000, ""));
+  auto con = env.make_connection();
+  ok_rows(con, "ATTACH " + scratch.file_literal("pair_once_general.db") + " AS pog;");
+  ok_rows(con, "USE pog;");
+  create_scanned_join_tables(con, "pog", 120000, 64, false);
+  // pog_corpus's rows, with rows 0-1,199 copies of rows 50,000-50,039 and each odd row below
+  // 20,000 a copy of the row before it.
+  ok_rows(con,
+          "CREATE TABLE pod_corpus AS SELECT i::BIGINT AS id, list_transform(range(128), lambda d: "
+          "((hash((j % 2048) * 1000 + d) % 750) + (hash(j * 131 + d + 0) % 250))::FLOAT / "
+          "1000.0)::FLOAT[128] AS vec FROM (SELECT i, CASE WHEN i < 1200 THEN 50000 + i % 40 WHEN "
+          "i < 20000 AND i % 2 = 1 THEN i - 1 ELSE i END AS j FROM range(120000) t(i));");
+  // pog_corpus's rows moved to [8, 9), where half precision's spacing is 2^-7: each row's rounding
+  // error (about 0.025) is of the order of the gaps between its neighbours' distances, so most
+  // pairs near a row's k-th distance overlap and are settled from FP32.
+  ok_rows(con,
+          "CREATE TABLE poh_corpus AS SELECT id, list_transform(vec, lambda v: (v + 8.0)::FLOAT)::"
+          "FLOAT[128] AS vec FROM pog_corpus;");
+  ok_rows(con, "CHECKPOINT;");
+  ok_rows(con, "CREATE TABLE poh_sample AS SELECT id, vec FROM poh_corpus WHERE id % 20 = 0;");
+  ok_rows(con, "CHECKPOINT;");
+  ok_rows(con, "SELECT * FROM pin_table(name => 'poh_sample', tier => 'gpu', format => 'duckdb');");
+  ok_rows(con, "SELECT * FROM sirius_kmeans_fit('poh_sample','vec', name => 'poh_c', n_clusters => 64);");
+  ok_rows(con, "SELECT * FROM unpin_table('poh_sample');");
+  struct answer {
+    std::vector<std::pair<std::string, std::string>> distances;
+    std::vector<std::pair<long long, long long>> inside;
+    std::string log;
+  };
+  auto const run = [&](std::string const& corpus) {
+    auto const clustering = corpus == "poh_corpus" ? "poh_c" : "pog_c";
+    answer out;
+    std::vector<std::vector<std::string>> rows;
+    {
+      stderr_to_string capture(out.log);
+      rows = ok_rows(con,
+                     "SELECT left_id, distance, right_id FROM sirius_knn_join('" + corpus +
+                       "','vec','" + corpus +
+                       "','vec', search_mode => 'approx', metric => 'l2', k => 10, clustering => '" +
+                       clustering +
+                       "', n_probes => 16, left_output_columns => ['id'], "
+                       "right_output_columns => ['id'], probe_source => 'scan', build_source => "
+                       "'scan');");
+    }
+    std::vector<std::tuple<long long, double, long long>> parsed;
+    for (auto const& r : rows) {
+      out.distances.emplace_back(r.at(0), r.at(1));
+      parsed.emplace_back(std::stoll(r.at(0)), std::stod(r.at(1)), std::stoll(r.at(2)));
+    }
+    std::sort(out.distances.begin(), out.distances.end());
+    std::sort(parsed.begin(), parsed.end());
+    for (std::size_t i = 0; i < parsed.size();) {
+      auto e = i;
+      while (e < parsed.size() && std::get<0>(parsed[e]) == std::get<0>(parsed[i])) {
+        ++e;
+      }
+      auto const kth = std::get<1>(parsed[e - 1]);
+      for (auto r = i; r < e; ++r) {
+        if (std::get<1>(parsed[r]) < kth) {
+          out.inside.emplace_back(std::get<0>(parsed[r]), std::get<2>(parsed[r]));
+        }
+      }
+      i = e;
+    }
+    std::sort(out.inside.begin(), out.inside.end());
+    return out;
+  };
+  auto const count_of = [](std::string const& log, std::string const& before) {
+    long long total = 0;
+    for (auto at = log.find(before); at != std::string::npos; at = log.find(before, at + 1)) {
+      auto const open = log.rfind(' ', at - 1);
+      total += std::stoll(log.substr(open + 1, at - open - 1));
+    }
+    return total;
+  };
+  for (auto const* corpus : {"pog_corpus", "pod_corpus", "poh_corpus"}) {
+    DYNAMIC_SECTION(corpus)
+    {
+      vars.set("SIRIUS_VSS_TIER_HALF", "0");
+      vars.set("SIRIUS_VSS_PAIR_ONCE", "0");
+      auto const fp32 = run(corpus);
+      REQUIRE(fp32.distances.size() == 120000u * 10u);
+      vars.set("SIRIUS_VSS_TIER_HALF", "2");
+      vars.set("SIRIUS_VSS_SELF_JOIN_SHARE", "1");
+      auto const general = run(corpus);
+      CHECK(general.distances == fp32.distances);
+      CHECK(general.inside == fp32.inside);
+      ::unsetenv("SIRIUS_VSS_SELF_JOIN_SHARE");
+      vars.set("SIRIUS_VSS_PAIR_ONCE", "1");
+      {
+        auto const po = run(corpus);
+        CHECK(po.log.find("pair-once block 3 half intervals") != std::string::npos);
+        CHECK(count_of(po.log, " slots loaded") > 0);
+        CHECK(count_of(po.log, " reverse pairs kept") > 0);
+        CHECK(po.distances == fp32.distances);
+        CHECK(po.inside == fp32.inside);
+      }
+      {
+        scoped_env few;
+        few.set("SIRIUS_VSS_PAIR_ONCE_TEST_SLOTS", "10");
+        auto const po = run(corpus);
+        CHECK(count_of(po.log, " crowded rows settled early") > 0);
+        CHECK(po.distances == fp32.distances);
+        CHECK(po.inside == fp32.inside);
+      }
+      {
+        // Block 1 runs out of memory after its second delivery to later rows, the first block with
+        // a routing piece half gathered, and each block's first attempt after its search.
+        scoped_env retry;
+        retry.set("SIRIUS_VSS_PAIR_ONCE_TEST_OOM", "1");
+        retry.set("SIRIUS_VSS_PAIR_ONCE_TEST_OOM_MID_PIECE", "1");
+        retry.set("SIRIUS_VSS_TEST_BLOCK_OOM_PARTIAL", "1");
+        auto const a  = sirius::test::get_vector_join_block_stats(con);
+        auto const po = run(corpus);
+        auto const b  = sirius::test::get_vector_join_block_stats(con);
+        CHECK(b.attempts - a.attempts > 4);
+        CHECK(po.distances == fp32.distances);
+        CHECK(po.inside == fp32.inside);
+      }
+      {
+        // Blocks of more than 10,000 rows are taken not to fit: each is cut before it runs.
+        scoped_env cut;
+        cut.set("SIRIUS_VSS_TEST_ADMIT_ROWS", "10000");
+        auto const a  = sirius::test::get_vector_join_block_stats(con);
+        auto const po = run(corpus);
+        auto const b  = sirius::test::get_vector_join_block_stats(con);
+        CHECK(b.admission_cuts - a.admission_cuts > 0);
+        CHECK(po.distances == fp32.distances);
+        CHECK(po.inside == fp32.inside);
+      }
+      {
+        scoped_env off;
+        off.set("SIRIUS_VSS_PAIR_ONCE_GENERAL", "0");
+        auto const refused = run(corpus);
+        CHECK(refused.log.find("half intervals: ") != std::string::npos);
+        CHECK(refused.log.find("pair-once block") == std::string::npos);
+        CHECK(refused.distances == fp32.distances);
+      }
+    }
+  }
+}
+
 TEST_CASE("a two-table join whose probe filter leaves few or no rows answers",
           "[vss][kmeans][approx][scan_bounded][probe_direct][isolated_context]")
 {

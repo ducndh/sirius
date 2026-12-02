@@ -646,6 +646,9 @@ class sirius_physical_vector_join_stream : public sirius_physical_partition_cons
   /// Whether a probe scanned from a stored DuckDB table may be read by the join a block at a time
   /// from the table (read_probe_from_source()); SIRIUS_VSS_PROBE_DIRECT=0 parks it instead.
   [[nodiscard]] static bool probe_direct_enabled();
+  /// SIRIUS_VSS_PAIR_ONCE=1 is set and may run over a corpus stored in half precision beside its
+  /// FP32 rows (SIRIUS_VSS_TIER_HALF=2); SIRIUS_VSS_PAIR_ONCE_GENERAL=0 refuses that corpus.
+  [[nodiscard]] static bool pair_once_general_enabled();
 
   /// As half_corpus_columns(), with the FP32 rows outside the corpus batches, in @p side: each
   /// batch carries each row's rounding error in @p error_column and where its FP32 row is there
