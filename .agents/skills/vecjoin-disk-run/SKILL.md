@@ -1,0 +1,193 @@
+---
+name: vecjoin-disk-run
+description: "Run Sirius's GPU vector join (sirius_knn_join, approximate top-k L2 self-join or two-table) on a corpus larger than GPU and host memory, with the engine's disk tier: preflight the machine, build for its GPU, check the table, make centroids, size the config, run a ladder from a 5M-row sample to full size under named presets, check answers row by row, and send back a fixed results table. Use when asked to run, reproduce, size, or debug the disk-tier vector join on a new machine."
+---
+
+# Disk-tier vector join: run and measure
+
+## 1. What this is and what success looks like
+
+`sirius_knn_join(... probe_source => 'scan', build_source => 'scan', search_mode => 'approx', clustering => 'cs')`
+joins every row of a table to its k nearest rows (L2) within the `n_probes` clusters nearest it. The corpus streams
+through the engine's tiers (GPU, host pool, NVMe disk tier), so it can be far larger than memory. The `general`
+preset stores the corpus on the tier in half precision with each row's rounding error and settles the few pairs
+half precision cannot order by reading their FP32 rows back from the table: same neighbours, about half the tier.
+Everything you need is in this branch: `docs/vector_join_disk_tier.md` (switches, measured numbers, known issues)
+and `scripts/` beside this file. Read the doc's Presets and Measured results sections once before you start.
+
+A run succeeds when (a) pairs = rows x k exactly, and (b) on a sample, every probe row whose neighbour ids differ
+from the `default` preset's is a tie at the k-th distance (0 rows "not tied"), or a centroid tie (section 7). Wall time is what you measure, not
+what decides success. We have run this only on one GH200 (aarch64, sm_90a) with 113.5M x 1,024-d rows (465 GB).
+
+## 2. Preflight
+
+```bash
+cd <repo> && S=$PWD/.agents/skills/vecjoin-disk-run/scripts
+DB=/path/to/your.duckdb TIER_DIR=/path/on/tier/drive/vj_tier $S/preflight.sh | tee preflight.txt
+```
+Why: the GPU decides the build, RAM and the cgroup decide the host pool, and the drives decide whether timings mean
+anything. Record from it: GPU model and compute capability, driver (CUDA 13 needs 580+), RAM and memory limit, NUMA
+nodes, the source drive and the tier drive (model, free space, filesystem), whether they are the same disk (if so,
+say so in every result: reads of both mix), and whether O_DIRECT works on the tier (else `DIRECT_IO=0`). Use XFS
+for the tier if you can choose (ext4 serialized DuckDB's parallel writes for us).
+
+Build for the current GPU only (a `-real` build for one architecture does not run on another):
+```bash
+git submodule sync && git submodule update --init --depth 1 duckdb cucascade substrait sirius-duckdb/duckdb sirius-duckdb/extension-ci-tools
+./third_party_patches/apply.sh          # cuCascade patch (direct I/O, waiter wake-up); git status then shows cucascade modified
+pixi install                            # pixi >= 0.78; on aarch64 pixi picks the linux-aarch64 environment itself
+ulimit -n $(ulimit -Hn); pixi run sccache --stop-server 2>/dev/null
+ARCH=100-real    # compute capability 10.0 (B200/GB200); 10.3 (B300/GB300): 103-real; 100f-real covers both
+CMAKE_BUILD_PARALLEL_LEVEL=64 pixi run bash -c "export CUDAARCHS=$ARCH; make release && make sirius-duckdb" > build.log 2>&1
+grep -E "CMake Error|error:" build.log | head; grep CMAKE_CUDA_ARCHITECTURES: build/release/CMakeCache.txt
+```
+Set `CUDAARCHS` inside `pixi run` (its activation sets all architectures otherwise). Trust the log, not the exit
+status. If sccache fails with `os error 24`, lower the job count. Blackwell has never been built here: expect to
+fix compile errors and report each fix as a patch. Most likely places: `src/cuda/vss/bound_gemm.cu` and
+`bound_gemm_cutlass.cu` (CUTLASS 4.2.1 Sm80 tensor-op kernels, `__CUDA_ARCH__` guards), `gemm_topk.cu`,
+`brute_force_search.cu`, `pca_rotation.cu` (FP64 cuBLAS), `device_rates.cu`; then the RAPIDS libraries in the
+pixi environment (a missing kernel image shows as `cudaErrorNoKernelImageForDevice` at the first query).
+Keep fixes minimal; do not change kernels' arithmetic.
+
+Unit gate (needs the GPU to itself):
+```bash
+ulimit -n $(ulimit -Hn); NVIDIA_TF32_OVERRIDE=0 pixi run build/release/test/cpp/sirius_unittest "[vss],[vector_join]" > gate.log 2>&1; tail -3 gate.log
+```
+Acceptable: 387 cases, 385 passed, 2 skipped, as on our RTX A5000 at this commit (36 minutes there). Four planner-path cases can
+fail on a GPU whose measured rates differ from the reference (see the doc's Known issues); rerun those with
+`SIRIUS_VSS_DEVICE_RATES=reference`. Any other failure: stop and report it with the case name and assertion.
+
+## 3. Data
+
+Check the table first: `$S/prepare_data.sh check $DB <table>` (CPU only, queries only). Why each item matters:
+- `id` (unique) and `vec FLOAT[d]`, d a multiple of 16. `left_id`/`right_id` in the answer are these ids.
+- `stored_rows` = `visible_rows`: the GPU scan returns deleted rows (a probe with 2,926 deleted rows answered for
+  them too). If they differ, or the table was updated since its last checkpoint, write a NEW table
+  (`CREATE TABLE t2 AS SELECT id, vec FROM t; CHECKPOINT;`) and use that. Never alter the user's table.
+- Vector compression `Uncompressed` or `ALPRD`: needed for `HALF_FROM_TABLE` (the `general` preset); with another
+  compression the FP32 rows are parked on the tier instead (bigger tier peak). Rewrite with
+  `SET force_compression='uncompressed'` into a new table if needed (that doubles the table's disk use).
+- `rows_beyond_half` (|x| > 65504) should be 0; otherwise those blocks search in FP32 (slower, still right).
+- Probe tables must be DuckDB tables (a Parquet probe fails), and no `WHERE` on the join's output (it does not run).
+
+Centroids: `CONFIG=<yaml from section 4> $S/prepare_data.sh centroids $DB <table>` fits k-means on the GPU over a
+1% sample (`hash(id) % 100 = 0`) and writes `<table>_cents`. Cluster count defaults to rows / 13,900 rounded to
+1,024: we ran ~13.9k rows a cluster (8,192 clusters over 113.5M rows); other counts have not run at scale. Use the
+same centroids at every scale so runs are comparable. The SQL it runs is in the script (the doc's "Loading a
+corpus and a clustering" section has the same).
+
+Samples for checks: `MOD=1000 KEEP=<n> $S/prepare_data.sh sample $DB <table>` makes `<table>_s1000_<n>` with
+`hash(id) % 1000 < n` (CPU only). Pick n for ~5M rows (smoke and row-by-row checks) and `MOD=4 KEEP=1` for the
+quarter. No real data at hand: `pixi run python $S/gen_synthetic.py <dir> 2000000` makes generic FP32 rows.
+
+## 4. Size the config
+
+```bash
+TIER_DIR=/tier/vj_tier TIER_GB=<cap> GPU_FRACTION=<f> HOST_POOL_GB=<pool> $S/make_config.sh run.yaml
+```
+Rules from our runs (465 GB FP32 corpus; scale by your FP32 corpus bytes = rows x d x 4):
+- Tier peak: `general` ~0.53x the FP32 corpus bytes; `default` ~1.02x. Set `TIER_GB` 15-20% above the peak of
+  the preset you run, below the drive's free space. `make_config.sh` marks the directory; `run_join.sh` empties
+  only a marked directory, before and after each run.
+- GPU: we used 0.563 of 96 GB (54 GB): 10 probe blocks of up to 11.44M rows (1,024-d), each modeled at 37.3 GiB.
+  Each block reads the corpus once, so a larger limit means fewer passes; leave room for the CUDA context and
+  libraries outside the engine (we left 42 GB; limits above 54 GB never ran).
+- Host: pool 80 GB inside a 166 GB process limit worked at 113.5M rows. Outside the pool: DuckDB's
+  `DUCK_MEM` (30 GB), the contender log (17 B a pair, ~3 x k x block rows before it prunes, ~6 GB a block for
+  us), the table layout cache (~6 B a row), pair-once state if on (228 B a row, must stay under 0.25 x the process
+  limit or pair-once is refused). Run under a cgroup limit (`MEM_MAX=` in run_join.sh) so an overrun is an OOM
+  kill of the run, not of the machine. On Grace machines bind host memory to the CPU's node (`NUMA_NODE=0`).
+- `DOWNGRADE_THREADS=1` and `DIRECT_IO=1` are what ran; `SORT_PART_BYTES=4e9`, `CONCAT_BYTES=2.5e8` likewise.
+
+Read the plan before trusting a long run: the `probe blocks: N of up to R rows ...; modeled peak X GiB a block`
+line comes a few minutes into the join (after the build). N is the number of corpus passes; X must sit under the
+GPU limit. With `SIRIUS_VSS_MEM_AUDIT=1` each block ends with `[vecjoin-mem] block B of R rows: modeled peak A MiB,
+observed O MiB (r x)`: r near 1 is healthy; r below ~0.9 on several blocks means the model is short on this GPU,
+so expect retries and lower the block size (`SIRIUS_VSS_PROBE_BLOCK_ROWS`). Watch the process RSS against the
+cgroup limit in `<tag>.rss.log` and the tier in `<tag>.tier.log`.
+
+## 5. The run ladder
+
+Common settings (one shell): `export SIRIUS_DIR=$PWD DB=... CONFIG=$PWD/run.yaml TIER_DIR=... CENTS=<table>_cents
+OUT_DIR=$PWD/vj_runs MEM_MAX=<process limit>`. Each run: `TABLE=<t> PRESET=<p> TAG=<tag> [ANSWER=...] $S/run_join.sh`.
+It waits for a lock so only one GPU job runs, records everything in `$OUT_DIR/<tag>.*`, and prints the summary.
+
+| Step | Command (beyond the common settings) | Healthy signs | Record |
+|---|---|---|---|
+| i. Smoke, ~5M rows | `TABLE=<t>_s1000_<n> PRESET=general TAG=smoke` | answer line, pairs = rows x k, `[vecjoin-preset] preset general` line, no `Error:` | summary, wall |
+| ii. Row by row, same sample | `PRESET=default ANSWER=all TAG=s_def`; `PRESET=default K=11 ANSWER=all TAG=s_def11`; then each preset with `ANSWER=all TAG=s_<p>` | check_neighbours: `differing_not_tied_by_k_plus_1 = 0`, `test_kth_farther_than_ref = 0` | the check output per preset |
+| iii. Quarter | `TABLE=<t>_s4_1`: `default` and `general`, `ANSWER=sample` | same pairs; tier peaks ~1.02x / ~0.53x of the quarter's FP32 bytes | full table row each; check general vs default |
+| iv. Full, `general` | `TABLE=<t> PRESET=general TAG=f_gen` (then again with `ANSWER=sample` if the answer file fits) | `probe blocks` line within the build's expected time; blocks finishing at a steady pace | everything; repeat once |
+| v. Full, `default` | only if the tier holds ~1.02x the FP32 corpus bytes + 15%; else skip and say so | | as iv |
+| vi. Matrix | at quarter, then full where it helps: each of `general+routes`, `general+routes+paironce`, `general+prefix`, `general+reader` against `general`, same build, back to back | | table rows + stage table |
+
+Row-by-row check: `K=10 REF_NEXT=$OUT_DIR/s_def11_all.parquet DB=$DB TABLE=<sample table> $S/check_neighbours.sh
+$OUT_DIR/s_def_all.parquet $OUT_DIR/s_<p>_all.parquet`. It prints rows differing, rows not explained by a tie
+(k+1 rule: the reference's k-th and (k+1)-th distances are equal), and with `DB`/`TABLE` the FP32 distances
+recomputed for the differing rows (`test_kth_farther_than_ref` must be 0). At quarter and full size compare the
+1% samples (`<tag>_sample.parquet`) the same way, without `REF_NEXT` (`TIE_REL` rule: approximate, as `general`
+reports distances to half rows) and with `DB`/`TABLE` (exact, but it reads the table's vectors once).
+
+What each matrix pair answers, and what would surprise us:
+- `general+routes`: does carrying each row's routing (half-row probe blocks, no FP32 probe pass) beat its extra
+  build work and settle reads? Ours: +3% at quarter. Surprise: >5% faster, or a tier peak >10% above `general`.
+- `general+routes+paironce`: does reading the corpus about half as often beat the reverse filter pass? Ours:
+  +118 s at full size (1,929 vs 1,811 s). Surprise: faster, which would mean corpus reads dominate on your tier.
+  Check the log for `SIRIUS_VSS_PAIR_ONCE=1 not taken` (host share too small: 228 B a row).
+- `general+prefix`: does screening on 384 principal coordinates pay on your GPU? Ours: +6% at quarter. Surprise:
+  faster; and on any GPU with reduced FP64, any neighbour difference that is not a tie (the bound relies on FP64).
+- `general+reader`: does reading three probe splits at once help on your drives? Ours: self-join +18% at quarter,
+  two-table -1%. Surprise: self-join faster.
+Optional, if time remains: `general` with `SHAPE=two` (one table as two sides; ours 2,015 s), and a true two-table
+join (`PROBE_TABLE=<a 10% sample table>`): two different tables have never run at scale.
+
+## 6. What to send back
+
+`python3 $S/summarize.py $OUT_DIR/*.out > results.md` gives one block per run and the fixed table: machine (GPU),
+rows, preset, shape, whole run s, build s (statement minus join span), join span s, tier written/read/peak GB,
+data drive read GB, rows left open, FP32 rows read and rows/s, OOM throws, block cuts, block memory
+modeled/observed, RSS peak, pairs, distance sum, blocks; then a per-stage table (probe load, routing, first bound,
+FP16 filter, chunk wait, re-score, merge, reverse stages, settle). Add the neighbour-check result per preset by hand.
+Attach: `preflight.txt`, `gate.log` tail, `results.md`, every `<tag>.meta` and `<tag>.summary.txt`, the `.out`
+files compressed (they hold the `probe blocks`, `half intervals`, `table rows so far`, `[vecjoin-account]` and
+`[vecjoin-mem]` lines), the check outputs, and compile fixes as `git diff > blackwell_fixes.patch`. State the
+commit (`git rev-parse --short HEAD`) once, and anything that did not run and why.
+
+## 7. Troubleshooting (what went wrong for us)
+
+- **A block runs out of device memory.** `[vecjoin-phase] probe block B of R rows cut ...` means the engine halved
+  it and continues (fine, report the count). `... fails the query ... asks for a smaller SIRIUS_VSS_PROBE_BLOCK_ROWS`
+  means rerun with `EXTRA_ENV="SIRIUS_VSS_PROBE_BLOCK_ROWS=<about 0.7 x R>"`.
+- **`OOM at operator MERGE_SORT` in the engine log during the build**: normal, retried (2-8 per run for us). Only a
+  retry count near its limit (`reschedule (retry n/m)`) or a build that stops advancing is a problem.
+- **The same block fails again and again**: `run_join.sh` stops the run after 3 consecutive failures of one block
+  (`watchdog=` in the meta). Do not rerun unchanged: lower the block rows or the GPU fraction first.
+- **Slow settle** (`finish` stage, `half intervals ... FP32 corpus rows read in X s`): expect ~250k rows/s from one
+  SSD. Much lower: check `table rows so far: ... (N a row)`; N well above 1.2 or many `clears` means the layout
+  cache is too small (`SIRIUS_VSS_TABLE_LAYOUT_CACHE_MB`); a vector column not Uncompressed/ALPRD means FP32 rows
+  went to the tier instead.
+- **Tier full**: repeated failed conversions naming the disk tier, then the query fails. Raise `TIER_GB` (with
+  free space behind it) or use `general`.
+- **Deleted rows, `WHERE` on the output, Parquet probe**: known engine limits (section 3); not your bug.
+- **Distance sums differ in the third decimal between runs**: expected in `general` (half-row distances, up to
+  ~0.1 at 1.1G pairs). For a comparable sum set `EXTRA_ENV=SIRIUS_VSS_HALF_EXACT_DISTANCES=1`. Pairs must match.
+- **Build time varies**: our merge step took 203-326 s between identical runs. Repeat a run before concluding a
+  difference under ~10% of the build.
+- **Source and tier on one drive**: timings mix both drives' reads; report it, compare only runs with the same layout.
+- **A differing row that is not a tie** (`test_kth_farther_than_ref > 0`): rank that probe row's centroids
+  (`array_distance` to every centroid). If its n_probes-th and next centroids are equally near, the presets
+  routed it differently (routes presets rank at labelling); that is approximate search, not a wrong answer.
+  Otherwise stop and report the row ids, both answers' pairs and the exact distances.
+- **Engine startup errors**: `cudaErrorCallRequiresNewerDriver` = driver too old for CUDA 13; `os error 24` = raise
+  `ulimit -n`; run the CLI through `duck.sh`, which picks the built CLI and extension.
+
+## 8. Rules
+
+- One GPU job at a time (builds may overlap; runs, gates and k-means may not). `run_join.sh` takes `LOCK_FILE`;
+  use the same lock for anything else on the GPU (`flock /tmp/vecjoin_gpu.lock <command>`).
+- Never kill by pattern (`pkill -f`, `killall`): find the PID (`pgrep -x duckdb`, check its command line) and kill
+  that PID.
+- Do not drop, alter or rewrite the user's tables; create new tables and say which.
+- Record the commit and preset of every run (the meta file does); never mix builds in one comparison.
+- Report honestly: a run that failed, was stopped, or was skipped goes in the table with the reason. Mark
+  inferred numbers as inferred.
