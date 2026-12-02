@@ -7795,7 +7795,8 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     }();
     auto const piece_rows =
       std::max<std::size_t>(1, (std::size_t{128} << 20) / (row_floats * sizeof(float)));
-    auto const piece_pairs = by_rows ? std::max(piece_rows, std::size_t{1} << 23) : piece_rows;
+    // The pairs' own device arrays (16 bytes a pair) stay at 16 MiB.
+    auto const piece_pairs = by_rows ? std::max(piece_rows, std::size_t{1} << 20) : piece_rows;
     std::vector<std::uint32_t> probe_stamp(
       by_rows && st.probe_rows_on_host ? static_cast<std::size_t>(n_left) : 0, 0);
     std::vector<std::int32_t> piece_probe, slot_of(probe_stamp.size());
