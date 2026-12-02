@@ -30,7 +30,6 @@
 #include <cudf/unary.hpp>
 #include <cudf/binaryop.hpp>
 #include <cudf/copying.hpp>
-#include <cudf/reduction.hpp>
 #include <cudf/cudf_utils.hpp>
 #include <cudf/filling.hpp>
 #include <cudf/scalar/scalar.hpp>
@@ -256,11 +255,26 @@ std::unique_ptr<operator_data> sirius_physical_vector_cluster_label::execute(
               "[sirius_physical_vector_cluster_label] the table positions are not a BIGINT "
               "column without nulls.");
           }
-          auto const [lo, hi] = cudf::minmax(rowids, task_stream, mr);
-          auto const low = static_cast<cudf::numeric_scalar<std::int64_t>&>(*lo).value(task_stream);
-          auto const high = static_cast<cudf::numeric_scalar<std::int64_t>&>(*hi).value(task_stream);
-          in_table = low >= 0 && _table_rows->covers(static_cast<std::uint64_t>(low),
-                                                     static_cast<std::uint64_t>(high));
+          // A batch's row groups need not be one run of the table: each run of consecutive
+          // positions has to lie in recorded row groups.
+          std::vector<std::int64_t> host(rows);
+          CUDF_CUDA_TRY(cudaMemcpyAsync(host.data(),
+                                        rowids.data<std::int64_t>(),
+                                        rows * sizeof(std::int64_t),
+                                        cudaMemcpyDeviceToHost,
+                                        task_stream.get()));
+          task_stream.synchronize();
+          in_table = true;
+          for (std::size_t first = 0; in_table && first < rows;) {
+            auto last = first;
+            while (last + 1 < rows && host[last + 1] == host[last] + 1) {
+              ++last;
+            }
+            in_table = host[first] >= 0 &&
+                       _table_rows->covers(static_cast<std::uint64_t>(host[first]),
+                                           static_cast<std::uint64_t>(host[last]));
+            first = last + 1;
+          }
           if (in_table) {
             cudf::numeric_scalar<std::int64_t> const flag{
               vss::table_rows::locator(0), true, task_stream, mr};
