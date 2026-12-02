@@ -8027,6 +8027,42 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   /// Keeps the logged pairs @p keep marks, in their order.
   void compact_half_log(std::vector<std::uint8_t> const& keep)
   {
+    auto const total = keep.size();
+    auto const lanes = half_log_parallel() ? log_lanes(total) : 1;
+    if (lanes > 1) {
+      // Each range compacts in place to its own start, then the ranges move down in order: a
+      // range's destination ends at or before its start and after the ranges already moved.
+      std::vector<std::size_t> kept_of(lanes, 0);
+      over_log_ranges(total, lanes, [&](std::size_t first, std::size_t last, std::size_t t) {
+        auto to = first;
+        for (auto i = first; i < last; ++i) {
+          if (keep[i] == 0) { continue; }
+          w.half_rows[to]      = w.half_rows[i];
+          w.half_ids[to]       = w.half_ids[i];
+          w.half_distances[to] = w.half_distances[i];
+          w.half_exact[to]     = w.half_exact[i];
+          ++to;
+        }
+        kept_of[t] = to - first;
+      });
+      std::size_t to = 0;
+      for (std::size_t t = 0; t < lanes; ++t) {
+        auto const first = total * t / lanes;
+        auto const n     = kept_of[t];
+        if (to != first && n > 0) {
+          std::memmove(w.half_rows.data() + to, w.half_rows.data() + first, n * sizeof(std::int32_t));
+          std::memmove(w.half_ids.data() + to, w.half_ids.data() + first, n * sizeof(std::int64_t));
+          std::memmove(w.half_distances.data() + to, w.half_distances.data() + first, n * sizeof(float));
+          std::memmove(w.half_exact.data() + to, w.half_exact.data() + first, n * sizeof(std::uint8_t));
+        }
+        to += n;
+      }
+      w.half_rows.resize(to);
+      w.half_ids.resize(to);
+      w.half_distances.resize(to);
+      w.half_exact.resize(to);
+      return;
+    }
     std::size_t to = 0;
     for (std::size_t i = 0; i < keep.size(); ++i) {
       if (keep[i] == 0) { continue; }
