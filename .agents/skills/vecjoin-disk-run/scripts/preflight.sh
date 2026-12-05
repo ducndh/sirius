@@ -19,10 +19,14 @@ if command -v nvidia-smi > /dev/null; then
   esac
   say "build with" "CUDAARCHS=$a"
   say "GPU processes" "$(nvidia-smi --query-compute-apps=pid,used_memory --format=csv,noheader | wc -l) running"
+  drv=$(nvidia-smi --query-gpu=driver_version --format=csv,noheader | head -1 | cut -d. -f1)
+  [ "${drv:-0}" -lt 580 ] && say "WARNING" "driver $drv is older than 580: the CUDA 13 build will not run (cudaErrorCallRequiresNewerDriver); install 580+ and reboot (Ubuntu with NVIDIA's CUDA apt repo: sudo apt-get install cuda-drivers-580)"
 else say "GPU" "nvidia-smi not found"; fi
-command -v pixi > /dev/null && say "pixi" "$(pixi --version) (need >= 0.78)" || say "pixi" "not found: https://pixi.sh"
+command -v pixi > /dev/null && say "pixi" "$(pixi --version) (need >= 0.78)" || say "pixi" "not found: curl -fsSL https://pixi.sh/install.sh | bash, then open a new shell"
 [ -x "$SIRIUS_DIR/.pixi/envs/default/bin/nvcc" ] && say "nvcc (pixi env)" "$("$SIRIUS_DIR/.pixi/envs/default/bin/nvcc" --version | tail -2 | head -1)"
 say "ulimit -n" "soft $(ulimit -Sn), hard $(ulimit -Hn) (runs raise soft to hard)"
+lsblk -dno NAME,SIZE,ROTA,TRAN,MODEL -e 1,7,11 2>/dev/null | while read -r n sz rota rest; do
+  say "disk $n" "$sz, $([ "$rota" = 1 ] && echo rotational || echo solid-state), ${rest:-?}"; done
 existing() { local d=$1; while [ ! -e "$d" ] && [ "$d" != / ]; do d=$(dirname "$d"); done; echo "$d"; }
 dev_of() { local s; s=$(findmnt -no SOURCE -T "$(existing "$1")" 2>/dev/null | head -1); echo "${s:-?}"; }
 disk_of() { local s; s=$(dev_of "$1"); lsblk -no PKNAME "$s" 2>/dev/null | head -1 | grep . || basename "$s"; }
