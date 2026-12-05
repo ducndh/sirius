@@ -110,7 +110,7 @@ def main(argv):
         if table_only:
             continue
         print(f"== {vals[0]}  commit {vals[1]}  preset {vals[2]}  shape {vals[3]}  rc {meta.get('rc', '-')}")
-        for k in ["watchdog", "stopped", "same_device", "oom_by_operator"] + sorted(k for k in meta if k.startswith("drive_")):
+        for k in ["watchdog", "liveness", "stopped", "same_device", "oom_by_operator"] + sorted(k for k in meta if k.startswith("drive_")):
             if meta.get(k):
                 print(f"   {k}: {meta[k]}")
         print("  ", r.get("preset_line", "[vecjoin-preset] (no preset line: SIRIUS_VSS_PRESET unset?)")[:400])

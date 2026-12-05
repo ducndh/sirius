@@ -160,6 +160,20 @@ commit (`git rev-parse --short HEAD`) once, and anything that did not run and wh
   means rerun with `EXTRA_ENV="SIRIUS_VSS_PROBE_BLOCK_ROWS=<about 0.7 x R>"`.
 - **`OOM at operator MERGE_SORT` in the engine log during the build**: normal, retried (2-8 per run for us). Only a
   retry count near its limit (`reschedule (retry n/m)`) or a build that stops advancing is a problem.
+- **The build never finishes: every MERGE_SORT task fails again and again.** Engine log, repeated for hours:
+  `Pipeline 1: OOM at operator MERGE_SORT (id=3, index 0/1), requested 3841273856 bytes (3663.32 MB), global usage
+  15265730396 bytes (14558.53 MB), peak allocated 11556475828 bytes (11021.11 MB), bytes to materialize input 3857485132
+  bytes (3678.78 MB), reservation 15246832476 bytes (14540.51 MB), rescheduling task 1668` and `GPU Pipeline Executor:
+  reschedule (retry 54/100) for task 1671 (original task 282), resuming from operator index 0: OOM at operator
+  MERGE_SORT (index 0)`; the `.out` shows nothing after the `[vecjoin-preset]` line. Cause: a build range's merge holds
+  about 4x the range's bytes on the device (above: 3 ranges' worth allocated, a 4th asked), and a range of
+  `SORT_PART_BYTES` FP32 rows did not fit the GPU limit (`default`, 32.2M rows, GPU limit 14.2 GiB, 4e9 ranges of
+  3.6 GiB; the engine retries each task up to 100 times and re-reads the tier each time, 5 TB in 7 h).
+  `make_config.sh` now lowers `SORT_PART_BYTES` to (GPU limit - 0.5 GiB) / 4.4; `run_join.sh` stops a run whose task is
+  rescheduled `RETRY_STOP` (5) times (`watchdog=` in the meta). Rerun with the lowered config.
+- **No progress**: `liveness=no progress for 20 min` in the meta (no output line, no task completing, only retries and
+  the downgrade monitor in the engine log); after `STALL_STOP_MIN` (40) the run is stopped. Read the engine log's last
+  non-`[downgrade]` lines before rerunning.
 - **The same block fails again and again**: `run_join.sh` stops the run after 3 consecutive failures of one block
   (`watchdog=` in the meta). Do not rerun unchanged: lower the block rows or the GPU fraction first.
 - **Slow settle** (`finish` stage, `half intervals ... FP32 corpus rows read in X s`): expect ~250k rows/s from one

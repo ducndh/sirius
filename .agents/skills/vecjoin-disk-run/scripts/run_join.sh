@@ -21,6 +21,10 @@
 #   OUT_DIR, TAG         where results go, run name                                                       [./vj_runs, <preset>_<table>_<time>]
 #   MEM_MAX              run inside a cgroup with this memory limit (e.g. 166G) via systemd-run           [unset]
 #   MAX_SECONDS          stop the run after this many seconds                                             [43200]
+#   RETRY_STOP           stop the run when one engine task (a build MERGE_SORT, say) has been rescheduled
+#                        this many times after running out of device memory                              [5]
+#   STALL_REPORT_MIN, STALL_STOP_MIN  no progress (watch_engine.py) for this long: note it in the meta;
+#                        stop the run                                                                    [20, 40]
 #   LOCK_FILE            one GPU job at a time: the run waits for this lock                               [/tmp/vecjoin_gpu.lock]
 #   DROP_CACHES          1: drop the page cache before the run (sudo), so table reads come from the drive
 #                        when RAM is larger than the table                                                [0]
@@ -105,11 +109,22 @@ RUN=$!
 engine_pid() { local p; for p in $(pgrep -x duckdb); do grep -qF -- "$SIRIUS_DIR" "/proc/$p/cmdline" 2>/dev/null && { echo "$p"; return; }; done; }
 ( while sleep 5; do p=$(engine_pid); [ -n "$p" ] && echo "$(date +%s) $(awk '/VmRSS/ {print $2}' /proc/$p/status 2>/dev/null)"; done ) > "$OUT_DIR/$TAG.rss.log" 9>&- &
 S2=$!
-# Watchdog: the same probe block failed 3 times in a row -> stop the engine (by PID) and record it.
+# Watchdogs, each stops the engine (by PID) and records why in the meta: the same probe block failed 3 times in a row;
+# one engine task rescheduled RETRY_STOP times after running out of device memory (the engine itself retries up to
+# 100 times, the build's MERGE_SORT included); no progress for STALL_STOP_MIN minutes (watch_engine.py).
+WS=$OUT_DIR/$TAG.watch.json; rm -f "$WS"; reported=0; i=0
 while kill -0 $RUN 2>/dev/null; do
-  sleep 10
+  sleep 10; i=$((i + 1))
   b=$(grep -E "^\[vecjoin-account\] block [0-9]+ " "$P" 2>/dev/null | awk '{b=$3; t=(index($0," threw")>0); if (t && b==pb && pt) r++; else if (t) r=1; else r=0; pb=b; pt=t; if (r>=3) {print b; exit}}')
   if [ -n "$b" ]; then echo "watchdog=block $b failed 3 times in a row; run stopped" >> "$M"; p=$(engine_pid); [ -n "$p" ] && kill "$p"; break; fi
+  [ $((i % 3)) = 0 ] || continue
+  w=$(RETRY_STOP=${RETRY_STOP:-5} STALL_REPORT_MIN=${STALL_REPORT_MIN:-20} STALL_STOP_MIN=${STALL_STOP_MIN:-40} python3 "$here/watch_engine.py" "$WS" "$EL" "$P" 2>/dev/null)
+  case $w in
+    report*) [ $reported = 0 ] && { echo "liveness=${w#report } at $(( $(date +%s) - S0 )) s" >> "$M"; echo "run_join $TAG: ${w#report }"; reported=1; };;
+    stop*) echo "watchdog=${w#stop }; run stopped at $(( $(date +%s) - S0 )) s" >> "$M"; echo "run_join $TAG: stopped: ${w#stop }"
+           p=$(engine_pid); [ -n "$p" ] && kill "$p"; break;;
+    *) reported=0;;
+  esac
 done
 wait $RUN; rc=$?
 W=$(( $(date +%s) - S0 )); kill $S1 $S2 $S3 2>/dev/null
