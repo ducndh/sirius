@@ -132,7 +132,8 @@ T1=($(io_of "$TDEV")); D1=($(io_of "$DDEV"))
 {
   echo "rc=$rc"; echo "wall_s=$W"; [ $W -ge "$MAX_SECONDS" ] && echo "stopped=MAX_SECONDS $MAX_SECONDS reached"
   [ ${#T0[@]} -eq 2 ] && [ ${#T1[@]} -eq 2 ] && echo "tier_read_gb=$(( (T1[0]-T0[0]) * 512 / 1000000000 ))" && echo "tier_written_gb=$(( (T1[1]-T0[1]) * 512 / 1000000000 ))"
-  [ ${#D0[@]} -eq 2 ] && [ ${#D1[@]} -eq 2 ] && echo "data_read_gb=$(( (D1[0]-D0[0]) * 512 / 1000000000 ))"
+  if [ "$TDEV" = "$DDEV" ]; then echo "data_read_gb=same drive (tier_read_gb counts both)"
+  else [ ${#D0[@]} -eq 2 ] && [ ${#D1[@]} -eq 2 ] && echo "data_read_gb=$(( (D1[0]-D0[0]) * 512 / 1000000000 ))"; fi
   awk 'NF==2 && $2>m {m=$2} END {printf "tier_peak_gb=%.1f\n", m/1e9}' "$OUT_DIR/$TAG.tier.log"
   awk 'NF==2 && $2>m {m=$2} END {printf "rss_peak_gb=%.1f\n", m*1024/1e9}' "$OUT_DIR/$TAG.rss.log"
   [ -s "$OUT_DIR/$TAG.iostat.log" ] && awk '$1 == "Device" {for (i = 1; i <= NF; i++) h[$i] = i; next}
