@@ -22,6 +22,8 @@
 #   MEM_MAX              run inside a cgroup with this memory limit (e.g. 166G) via systemd-run           [unset]
 #   MAX_SECONDS          stop the run after this many seconds                                             [43200]
 #   LOCK_FILE            one GPU job at a time: the run waits for this lock                               [/tmp/vecjoin_gpu.lock]
+#   DROP_CACHES          1: drop the page cache before the run (sudo), so table reads come from the drive
+#                        when RAM is larger than the table                                                [0]
 #   DUCK_MEM, NUMA_NODE, SIRIUS_DIR, LOG_LEVEL as in duck.sh.
 set -uo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -60,11 +62,14 @@ for e in ${EXTRA_ENV:-}; do envs+=("$e"); done
 dev_of() { local s; s=$(findmnt -no SOURCE -T "$1" 2>/dev/null | head -1); s=$(basename "$s"); echo "${s:-unknown}"; }
 io_of() { awk -v d="$1" '$3==d {print $6, $10}' /proc/diskstats; }
 TDEV=$(dev_of "$TIER_DIR"); DDEV=$(dev_of "$DB")
+disk_of() { lsblk -no PKNAME "/dev/$1" 2>/dev/null | head -1 | grep . || echo "$1"; }
+DISKS=$( (disk_of "$TDEV"; disk_of "$DDEV") | sort -u | tr '\n' ' ')
 
 exec 9> "${LOCK_FILE:-/tmp/vecjoin_gpu.lock}"
 echo "run_join $TAG: waiting for the GPU lock ${LOCK_FILE:-/tmp/vecjoin_gpu.lock}"; flock 9
 find "$TIER_DIR" -mindepth 1 ! -name .vecjoin_tier -delete
 rm -rf "$EL"; mkdir -p "$EL"; rm -f "$P" "$SAMPLE"
+dropped=no; [ "${DROP_CACHES:-0}" = 1 ] && sync && echo 3 | sudo -n tee /proc/sys/vm/drop_caches > /dev/null && dropped=yes
 {
   echo "tag=$TAG"; echo "commit=$(git -C "$SIRIUS_DIR" rev-parse --short=8 HEAD)$(git -C "$SIRIUS_DIR" diff --quiet HEAD -- src || echo -dirty)"
   shape=$SHAPE; [ "$PROBE_TABLE" != "$TABLE" ] && shape=two-table
@@ -73,7 +78,7 @@ rm -rf "$EL"; mkdir -p "$EL"; rm -f "$P" "$SAMPLE"
   echo "gpu=$(nvidia-smi --query-gpu=name,compute_cap,memory.total --format=csv,noheader 2>/dev/null | head -1)"
   echo "host=$(uname -m), $(awk '/MemTotal/ {printf "%.0f GiB", $2/1048576}' /proc/meminfo), $(nproc) cpus"
   echo "config=$CONFIG"; grep -E "usage_limit|capacity_bytes|direct_io|downgrade_root_dirs" "$CONFIG" | tr -s ' ' | sed 's/^ /config_line=/'
-  echo "mem_max=${MEM_MAX:-}"; echo "tier_dev=$TDEV"; echo "data_dev=$DDEV"
+  echo "mem_max=${MEM_MAX:-}"; echo "tier_dev=$TDEV"; echo "data_dev=$DDEV"; echo "page_cache_dropped=$dropped"
   [ "$TDEV" = "$DDEV" ] && echo "same_device=1 (source and tier on one drive: timings mix both)"
 } > "$M"
 T0=($(io_of "$TDEV")); D0=($(io_of "$DDEV"))
@@ -81,6 +86,8 @@ T0=($(io_of "$TDEV")); D0=($(io_of "$DDEV"))
 # Samplers: tier bytes every 15 s, the engine's resident memory every 5 s.
 ( while sleep 15; do echo "$(date +%s) $(du -sb "$TIER_DIR" 2>/dev/null | cut -f1)"; done ) > "$OUT_DIR/$TAG.tier.log" 9>&- &
 S1=$!
+# Drive throughput and utilisation every 10 s (sysstat's iostat), for the disks behind the tier and the table.
+S3=; command -v iostat > /dev/null && { iostat -dxm -y 10 $DISKS > "$OUT_DIR/$TAG.iostat.log" 9>&- & S3=$!; }
 inner=(env HOME="$HOME" PATH="$PATH" SIRIUS_DIR="$SIRIUS_DIR" CONFIG="$CONFIG" LOG_DIR="$EL" LOG_LEVEL="${LOG_LEVEL:-info}"
        DUCK_MEM="${DUCK_MEM:-30GB}" ${NUMA_NODE:+NUMA_NODE=$NUMA_NODE} "${envs[@]}" "$here/duck.sh" "$DB")
 run_cmd=("${inner[@]}")
@@ -105,7 +112,7 @@ while kill -0 $RUN 2>/dev/null; do
   if [ -n "$b" ]; then echo "watchdog=block $b failed 3 times in a row; run stopped" >> "$M"; p=$(engine_pid); [ -n "$p" ] && kill "$p"; break; fi
 done
 wait $RUN; rc=$?
-W=$(( $(date +%s) - S0 )); kill $S1 $S2 2>/dev/null
+W=$(( $(date +%s) - S0 )); kill $S1 $S2 $S3 2>/dev/null
 T1=($(io_of "$TDEV")); D1=($(io_of "$DDEV"))
 {
   echo "rc=$rc"; echo "wall_s=$W"; [ $W -ge "$MAX_SECONDS" ] && echo "stopped=MAX_SECONDS $MAX_SECONDS reached"
@@ -113,6 +120,10 @@ T1=($(io_of "$TDEV")); D1=($(io_of "$DDEV"))
   [ ${#D0[@]} -eq 2 ] && [ ${#D1[@]} -eq 2 ] && echo "data_read_gb=$(( (D1[0]-D0[0]) * 512 / 1000000000 ))"
   awk 'NF==2 && $2>m {m=$2} END {printf "tier_peak_gb=%.1f\n", m/1e9}' "$OUT_DIR/$TAG.tier.log"
   awk 'NF==2 && $2>m {m=$2} END {printf "rss_peak_gb=%.1f\n", m*1024/1e9}' "$OUT_DIR/$TAG.rss.log"
+  [ -s "$OUT_DIR/$TAG.iostat.log" ] && awk '$1 == "Device" {for (i = 1; i <= NF; i++) h[$i] = i; next}
+    h["%util"] && NF > 3 && $1 != "" {n[$1]++; r[$1] += $h["rMB/s"]; w[$1] += $h["wMB/s"]; u[$1] += $h["%util"]; if ($h["%util"] >= 90) b[$1]++}
+    END {for (d in n) printf "drive_%s=read %.0f MB/s, write %.0f MB/s, util %.0f%% (mean over %d samples of 10 s); %.0f%% of samples at >= 90%% util\n",
+         d, r[d] / n[d], w[d] / n[d], u[d] / n[d], n[d], 100 * b[d] / n[d]}' "$OUT_DIR/$TAG.iostat.log"
   echo "oom_throws=$(cat "$EL"/*.log 2>/dev/null | grep -c "OOM at operator")"
   echo "oom_by_operator=$(cat "$EL"/*.log 2>/dev/null | grep -oE "OOM at operator [A-Z_]+" | sort | uniq -c | awk '{printf "%s:%s ", $5, $1}')"
 } >> "$M"
