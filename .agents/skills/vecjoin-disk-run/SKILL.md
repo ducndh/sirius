@@ -29,7 +29,11 @@ Why: the GPU decides the build, RAM and the cgroup decide the host pool, and the
 anything. Record from it: GPU model and compute capability, driver (CUDA 13 needs 580+), RAM and memory limit, NUMA
 nodes, the source drive and the tier drive (model, free space, filesystem), whether they are the same disk (if so,
 say so in every result: reads of both mix), and whether O_DIRECT works on the tier (else `DIRECT_IO=0`). Use XFS
-for the tier if you can choose (ext4 serialized DuckDB's parallel writes for us).
+for the tier if you can choose (ext4 serialized DuckDB's parallel writes for us). On a machine with one drive (one
+SATA SSD with an ext4 root, say) put both on it and say so in every result. Preflight warns if the driver is older than
+580 (the CUDA 13 environment needs it; on Ubuntu with NVIDIA's CUDA repo: `sudo apt-get install cuda-drivers-580`,
+remove any leftover packages of the old driver it conflicts with, reboot) and prints pixi's install command if pixi is
+missing.
 
 Build for the current GPU only (a `-real` build for one architecture does not run on another):
 ```bash
@@ -55,7 +59,8 @@ ulimit -n $(ulimit -Hn); NVIDIA_TF32_OVERRIDE=0 pixi run build/release/test/cpp/
 ```
 Acceptable: 387 cases, 385 passed, 2 skipped, as on our RTX A5000 at this commit (36 minutes there). Four planner-path cases can
 fail on a GPU whose measured rates differ from the reference (see the doc's Known issues); rerun those with
-`SIRIUS_VSS_DEVICE_RATES=reference`. Any other failure: stop and report it with the case name and assertion.
+`SIRIUS_VSS_DEVICE_RATES=reference`. On an A100 40 GB: 383 passed, 2 failed (`exact_per_row.cpp:781`, which passes with
+the reference rates, and the near-tie case at `kmeans.cpp:3347`, which fails in some runs and passes in others). Any other failure: stop and report it with the case name and assertion.
 
 ## 3. Data
 
@@ -72,7 +77,8 @@ Check the table first: `$S/prepare_data.sh check $DB <table>` (CPU only, queries
 
 Centroids: `CONFIG=<yaml from section 4> $S/prepare_data.sh centroids $DB <table>` fits k-means on the GPU over a
 1% sample (`hash(id) % 100 = 0`) and writes `<table>_cents`. Cluster count defaults to rows / 13,900 rounded to
-1,024: we ran ~13.9k rows a cluster (8,192 clusters over 113.5M rows); other counts have not run at scale. Use the
+1,024 (at 32M rows that is 2,048, 15.7k rows a cluster: set `CLUSTERS=` to rows / 13,900 rounded to 256 to match ours,
+2,304 there): we ran ~13.9k rows a cluster (8,192 clusters over 113.5M rows); other counts have not run at scale. Use the
 same centroids at every scale so runs are comparable. The SQL it runs is in the script (the doc's "Loading a
 corpus and a clustering" section has the same).
 
@@ -97,7 +103,12 @@ Rules from our runs (465 GB FP32 corpus; scale by your FP32 corpus bytes = rows 
   us), the table layout cache (~6 B a row), pair-once state if on (228 B a row, must stay under 0.25 x the process
   limit or pair-once is refused). Run under a cgroup limit (`MEM_MAX=` in run_join.sh) so an overrun is an OOM
   kill of the run, not of the machine. On Grace machines bind host memory to the CPU's node (`NUMA_NODE=0`).
-- `DOWNGRADE_THREADS=1` and `DIRECT_IO=1` are what ran; `SORT_PART_BYTES=4e9`, `CONCAT_BYTES=2.5e8` likewise.
+  If RAM is larger than the table, set `DROP_CACHES=1` (run_join drops the page cache before the run): the tier
+  reads with O_DIRECT but the table does not, so a cached table hides the source drive.
+- `DOWNGRADE_THREADS=1` and `DIRECT_IO=1` are what ran; `SORT_PART_BYTES=4e9`, `CONCAT_BYTES=2.5e8` likewise at a 54 GB
+  GPU limit. The build merges each cluster range on the device at about 4x the range's bytes, so `make_config.sh`
+  lowers `SORT_PART_BYTES` to (GPU limit - 0.5 GiB) / 4.4 (3.3e9 at 14.2 GiB); a range that does not fit fails every
+  engine retry (section 7).
 
 Read the plan before trusting a long run: the `probe blocks: N of up to R rows ...; modeled peak X GiB a block`
 line comes a few minutes into the join (after the build). N is the number of corpus passes; X must sit under the
