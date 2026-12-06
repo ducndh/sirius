@@ -41,8 +41,8 @@ statement, the switches, sizing, and what has and has not been tested.
    rows' FP32 vectors and decides them exactly. The FP32 vectors are read back from the stored
    DuckDB table by row position (no FP32 copy is parked); rows it cannot read that way are parked
    beside the corpus as side batches. The neighbour ids are those of the FP32 tier, up to ties at
-   the k-th distance; a reported distance is to the half rows unless
-   `SIRIUS_VSS_HALF_EXACT_DISTANCES=1`. Whether the data is exact in half precision is detected,
+   the k-th distance; a reported distance is to the half rows, within the two rows' rounding errors
+   of the FP32 one, unless `SIRIUS_VSS_HALF_EXACT_DISTANCES=1` (see [vector_join.md](vector_join.md)). Whether the data is exact in half precision is detected,
    not chosen: when every corpus row equals its half copy, the blocks search the half rows without
    rounding intervals, contender log or settle. Joins the general mode does not cover keep the
    corpus in FP32 by themselves (see Defaults and fallbacks).
@@ -279,7 +279,7 @@ statement prints one `[vecjoin-preset]` line on stderr
 | `general` | `TIER_HALF=2 HALF_FROM_TABLE=1 PROBE_LOAD_READS=1 PROBE_ROOM_AHEAD=0` | What no preset runs, with the general mode forced (`TIER_HALF=2`): the same for every join the default takes it for; a join the beside form does not take keeps its FP32 rows inside the half-precision corpus batches instead of staying FP32. The configuration of the measured runs below. |
 | `general+routes` | `general` + `SELF_JOIN_SHARE=1 HALF_ROUTES=1 PAIR_ONCE=0` | Self-join only: one shared scan; each row carries its routing (ranked from its FP32 row) and probe blocks hold half rows. |
 | `general+routes+paironce` | `general` + `PAIR_ONCE=1` | Self-join only: pair-once (each pair compared once) over the general mode, with carried routing. |
-| `general+prefix` | `general` + `HALF_PREFIX=384` | The FP16 filter screens pairs on 384 principal-component coordinates first. 384 suits 1,024-d; for other widths set `SIRIUS_VSS_HALF_PREFIX` yourself. |
+| `general+prefix` | `general` + `HALF_PREFIX=auto` | The FP16 filter screens pairs on 3/8 of the width in principal-component coordinates first (384 at 1,024-d, rounded down to a multiple of 16; none under 16). |
 | `general+reader` | `general` with `PROBE_LOAD_READS=3 PROBE_ROOM_AHEAD=1` | A probe block's table splits read three at once, its host room made while reading. |
 
 All names are `SIRIUS_VSS_<name>`. In a two-table join (different tables, or
@@ -331,8 +331,9 @@ CPUs the process may use (its affinity mask and cgroup CPU quota), not the machi
 | `SIRIUS_VSS_PRESET` | unset | A named group of the switches below (see Presets); switches set on their own win. |
 | `SIRIUS_VSS_HALF_EXACT_DISTANCES` | `0` | In the general mode: report FP32 distances. |
 | `SIRIUS_VSS_HALF_FROM_TABLE` | `1` | In the general mode, the FP32 rows the settle needs are read from the stored table by row position instead of parked as FP32 side batches (no FP32 copy on the tier: 245 GB peak at full size). Needs a checkpointed table without deletes and the vector column stored `Uncompressed` or `ALPRD`; other rows keep their copies. `0`: park side batches for every row. |
-| `SIRIUS_VSS_HALF_PREFIX` | unset | In the general mode: `<d'>` (a multiple of 16 below d) screens pairs on their first d' coordinates rotated onto the corpus's principal directions before the full width. |
+| `SIRIUS_VSS_HALF_PREFIX` | unset | In the general mode: `<d'>` (a multiple of 16 below d; `auto`: 3/8 of d rounded down to a multiple of 16, none under 16) screens pairs on their first d' coordinates rotated onto the corpus's principal directions before the full width. |
 | `SIRIUS_VSS_HALF_LOG_PAIRS` | max(4 Mi, 3 x k x block rows) | Pairs the host contender log holds before it prunes (17 bytes a pair, outside the host pool). Read per block. |
+| `SIRIUS_VSS_HALF_ROW_CAP` | `16` | In the general mode: the merged pairs go to the contender log 4 Mi at a time, and a probe row then holding more than this many times k logged pairs is settled at once: the FP32 rows of the 2 k of its new pairs with the lowest interval lower ends are read, then those of every new pair whose lower end is under the k-th FP32 distance read (at most 4 k a row at append); the pairs that can only tie are dropped, and that distance caps the row, so the GPU keeps no later pair past it. The log's crowded-row settles read the same way instead of every pair. Bounds the log and the settle over rows with many exact duplicates (without it a group of g identical rows logs g^2 pairs). `0`: as before. Not with pair-once. |
 | `SIRIUS_VSS_HALF_LOG_SPARES` | probe blocks at once (1), at most 4 | Finished blocks' contender logs kept, emptied, for later blocks (each keeps its capacity: up to the largest log). `0` frees each block's log at its end. |
 | `SIRIUS_VSS_CHECK_HALF_LOG` | `0` (`1` in debug builds) | `1`: at each prune and settle, check the log holds each (probe row, corpus row) pair at most once, which the settles rely on; a failure fails the query. Costs a sort of the log. |
 | `SIRIUS_VSS_HALF_SETTLE_ROUNDS` | `0` | `R > 0`: read open pairs in up to R + 1 rounds, dropping those k read pairs already beat. Changes the exactness argument; not reviewed, keep off. |

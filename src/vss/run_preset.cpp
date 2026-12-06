@@ -65,7 +65,7 @@ std::vector<preset> const& presets()
              {"SIRIUS_VSS_HALF_ROUTES", "1"},
              {"SIRIUS_VSS_PAIR_ONCE", "0"}})},
       {"general+routes+paironce", with({{"SIRIUS_VSS_PAIR_ONCE", "1"}})},
-      {"general+prefix", with({{"SIRIUS_VSS_HALF_PREFIX", "384"}})},
+      {"general+prefix", with({{"SIRIUS_VSS_HALF_PREFIX", "auto"}})},
       {"general+reader",
        with({{"SIRIUS_VSS_PROBE_LOAD_READS", "3"}, {"SIRIUS_VSS_PROBE_ROOM_AHEAD", "1"}})}};
   }();

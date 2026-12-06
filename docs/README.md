@@ -98,6 +98,8 @@ SET GLOBAL gpu_execution = false;
 
 Execution is out-of-core with tiered memory management (GPU/host/disk), automatic data partitioning, and spilling, and works with both **Parquet** and **DuckDB-native** storage. See [`gpu_execution`](gpu_execution.md) for build, configuration, and testing details.
 
+Vector joins (`sirius_knn_join`) and the distances they report: [vector_join.md](vector_join.md).
+
 ## Python API
 
 Use Sirius through DuckDB's Python API: load the extension, execute SQL, and fetch results.

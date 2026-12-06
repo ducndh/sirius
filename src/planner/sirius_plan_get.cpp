@@ -1541,7 +1541,6 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
     if (!req.build_from_scan || !req.cluster_on_ingest || req.clustering.empty()) {
       return "the corpus is not clustered as it is scanned";
     }
-    if (probe_shares_build) { return "the probe reads the corpus scan's batches"; }
     auto ctx = context.registered_state->Get<duckdb::SiriusContext>("sirius_state");
     auto const* cents =
       ctx ? sirius::vss::find_clustering_centroids(*ctx, req.clustering) : nullptr;
@@ -1558,6 +1557,7 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
         sort != nullptr && std::string_view{sort} == "1") {
       return "SIRIUS_VSS_INGEST_SORT=1";
     }
+    if (probe_shares_build) { return "the probe reads the corpus scan's batches"; }
     return {};
   };
   auto const general_half_beside = [&](bool probe_shares_build) {
@@ -1893,8 +1893,12 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
           // SIRIUS_VSS_HALF_PREFIX=<d'>: the bounded filter screens pairs on their first d'
           // components rotated onto the corpus's principal directions before the full width
           // (vss::pca_rotation, vss::f16_prefix_filter); the label operator fits the basis.
-          if (auto const* prefix = std::getenv("SIRIUS_VSS_HALF_PREFIX"); prefix != nullptr) {
-            auto const width = std::strtoll(prefix, nullptr, 10);
+          // "auto" (the general+prefix preset): 3/8 of the width in multiples of 16, which is 384
+          // at 1,024-d, and no prefix where that is under 16.
+          if (auto const* prefix = sirius::vss::switch_value("SIRIUS_VSS_HALF_PREFIX"); prefix != nullptr) {
+            auto const width = std::string_view{prefix} == "auto"
+                                 ? static_cast<long long>(req.dim) * 3 / 8 / 16 * 16
+                                 : std::strtoll(prefix, nullptr, 10);
             if (width > 0) {
               if (width % 16 != 0 || width >= static_cast<long long>(req.dim)) {
                 throw duckdb::InvalidInputException(
