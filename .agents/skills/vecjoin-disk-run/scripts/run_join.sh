@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
-# One disk-tier vector join run: clears the tier, runs the join under a preset, records the drives, the tier and memory,
+# One disk-tier vector join run: clears the tier, runs the join (no switches, or a preset), records the drives, the tier and memory,
 # stops a block that keeps failing, and writes <OUT_DIR>/<TAG>.{out,meta,summary.txt} (+ answer files when asked).
 # usage: run_join.sh
 # Environment (defaults in brackets):
 #   DB, TABLE, CENTS     database file, corpus table, centroid table (prepare_data.sh centroids)       [required]
 #   CONFIG, TIER_DIR     engine YAML and its tier directory (make_config.sh; must hold .vecjoin_tier)    [required]
-#   PRESET               SIRIUS_VSS_PRESET: default | general | general+routes | general+routes+paironce
-#                        | general+prefix | general+reader                                              [general]
+#   PRESET               SIRIUS_VSS_PRESET: empty for none (the code's defaults, the general mode) | fp32-tier
+#                        (the reference) | general | general+routes | general+routes+paironce | general+prefix
+#                        | general+reader                                                                [empty]
 #   PROBE_TABLE          probe table; a different table makes a two-table join                           [TABLE]
 #   SHAPE                self | two (two: the same table read as two sides, SIRIUS_VSS_SELF_JOIN_SHARE=0)  [self]
 #   K, NPROBES           neighbours per row, clusters probed                                              [10, 32]
@@ -33,10 +34,10 @@ set -uo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 SIRIUS_DIR=${SIRIUS_DIR:-$(git -C "$here" rev-parse --show-toplevel)}; export SIRIUS_DIR
 : "${DB:?set DB}" "${TABLE:?set TABLE}" "${CENTS:?set CENTS}" "${CONFIG:?set CONFIG}" "${TIER_DIR:?set TIER_DIR}"
-PRESET=${PRESET:-general}; PROBE_TABLE=${PROBE_TABLE:-$TABLE}; SHAPE=${SHAPE:-self}; K=${K:-10}; NPROBES=${NPROBES:-32}
+PRESET=${PRESET:-}; PROBE_TABLE=${PROBE_TABLE:-$TABLE}; SHAPE=${SHAPE:-self}; K=${K:-10}; NPROBES=${NPROBES:-32}
 ANSWER=${ANSWER:-count}; ACCOUNTS=${ACCOUNTS:-1}; MAX_SECONDS=${MAX_SECONDS:-43200}; VEC_COL=${VEC_COL:-vec}
 OUT_DIR=${OUT_DIR:-$PWD/vj_runs}; mkdir -p "$OUT_DIR"; OUT_DIR=$(cd "$OUT_DIR" && pwd); ANSWER_DIR=${ANSWER_DIR:-$OUT_DIR}
-TAG=${TAG:-${PRESET//+/_}_${TABLE}_$(date +%m%d_%H%M%S)}
+p_tag=${PRESET:-nopreset}; TAG=${TAG:-${p_tag//+/_}_${TABLE}_$(date +%m%d_%H%M%S)}
 case $DB in /*) ;; *) DB=$PWD/$DB;; esac
 P=$OUT_DIR/$TAG.out; M=$OUT_DIR/$TAG.meta; EL=$OUT_DIR/${TAG}_engine; SQLF=$OUT_DIR/$TAG.sql
 [ -f "$TIER_DIR/.vecjoin_tier" ] || { echo "run_join: $TIER_DIR has no .vecjoin_tier marker (make_config.sh writes it); refusing to clear it" >&2; exit 2; }
@@ -56,8 +57,9 @@ ALL=$ANSWER_DIR/${TAG}_all.parquet; SAMPLE=$OUT_DIR/${TAG}_sample.parquet
   fi
 } > "$SQLF"
 
-# Switches: the preset, then accounts and progress lines, then this run's own (individual switches win over the preset).
-envs=(SIRIUS_VSS_PRESET="$PRESET" SIRIUS_VECTOR_JOIN_PHASE_DEBUG=1)
+# Switches: the preset if any, then accounts and progress lines, then this run's own (individual switches win over the preset).
+envs=(SIRIUS_VECTOR_JOIN_PHASE_DEBUG=1)
+[ -n "$PRESET" ] && envs+=(SIRIUS_VSS_PRESET="$PRESET")
 [ "$ACCOUNTS" = 1 ] && envs+=(SIRIUS_VSS_JOIN_ACCOUNT=1 SIRIUS_VSS_BUILD_ACCOUNT=1 SIRIUS_VSS_MEM_AUDIT=1 SIRIUS_VSS_HALF_TIMES=1)
 [ "$SHAPE" = two ] && [ "$PROBE_TABLE" = "$TABLE" ] && envs+=(SIRIUS_VSS_SELF_JOIN_SHARE=0)
 for e in ${EXTRA_ENV:-}; do envs+=("$e"); done
@@ -77,7 +79,7 @@ dropped=no; [ "${DROP_CACHES:-0}" = 1 ] && sync && echo 3 | sudo -n tee /proc/sy
 {
   echo "tag=$TAG"; echo "commit=$(git -C "$SIRIUS_DIR" rev-parse --short=8 HEAD)$(git -C "$SIRIUS_DIR" diff --quiet HEAD -- src || echo -dirty)"
   shape=$SHAPE; [ "$PROBE_TABLE" != "$TABLE" ] && shape=two-table
-  echo "preset=$PRESET"; echo "env=${envs[*]}"; echo "shape=$shape"; echo "table=$TABLE"; echo "probe_table=$PROBE_TABLE"
+  echo "preset=${PRESET:-none}"; echo "env=${envs[*]}"; echo "shape=$shape"; echo "table=$TABLE"; echo "probe_table=$PROBE_TABLE"
   echo "k=$K"; echo "nprobes=$NPROBES"; echo "eps=${EPS:-}"; echo "answer=$ANSWER"
   echo "gpu=$(nvidia-smi --query-gpu=name,compute_cap,memory.total --format=csv,noheader 2>/dev/null | head -1)"
   echo "host=$(uname -m), $(awk '/MemTotal/ {printf "%.0f GiB", $2/1048576}' /proc/meminfo), $(nproc) cpus"

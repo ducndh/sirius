@@ -9,17 +9,19 @@ description: "Run Sirius's GPU vector join (sirius_knn_join, approximate top-k L
 
 `sirius_knn_join(... probe_source => 'scan', build_source => 'scan', search_mode => 'approx', clustering => 'cs')`
 joins every row of a table to its k nearest rows (L2) within the `n_probes` clusters nearest it. The corpus streams
-through the engine's tiers (GPU, host pool, NVMe disk tier), so it can be far larger than memory. The `general`
-preset stores the corpus on the tier in half precision with each row's rounding error and settles the few pairs
-half precision cannot order by reading their FP32 rows back from the table: same neighbours, about half the tier.
-`general` is the supported configuration. `default` is the reference for answers; the other presets
-(`general+routes`, `general+routes+paironce`, `general+prefix`, `general+reader`) are measurements of optional pieces,
-kept so their trade-off can be checked on a new machine, not configurations to run in production.
+through the engine's tiers (GPU, host pool, NVMe disk tier), so it can be far larger than memory. With no switch
+set, the join runs the general mode: it stores the corpus on the tier in half precision with each row's rounding
+error and settles the few pairs half precision cannot order by reading their FP32 rows back from the table: same
+neighbours, about half the tier. That is the supported configuration; joins it does not cover (threshold, cosine,
+inner product, one probe) keep the FP32 tier on their own. The `fp32-tier` preset is the reference for answers
+(`default` is its old name); the other presets (`general+routes`, `general+routes+paironce`, `general+prefix`,
+`general+reader`) are measurements of optional pieces, kept so their trade-off can be checked on a new machine, not
+configurations to run in production.
 Everything you need is in this branch: `docs/vector_join_disk_tier.md` (switches, measured numbers, known issues)
 and `scripts/` beside this file. Read the doc's Presets and Measured results sections once before you start.
 
 A run succeeds when (a) pairs = rows x k exactly, and (b) on a sample, every probe row whose neighbour ids differ
-from the `default` preset's is a tie at the k-th distance (0 rows "not tied"), or a centroid tie (section 7). Wall time is what you measure, not
+from the `fp32-tier` preset's is a tie at the k-th distance (0 rows "not tied"), or a centroid tie (section 7). Wall time is what you measure, not
 what decides success. Measured on two machines: a GH200 (aarch64, sm_90a, NVMe tier) with 113.5M x 1,024-d rows
 (465 GB), and an A100 40 GB (x86, sm_80) with one SATA SSD for both table and tier, 32.2M rows (132 GB). Never on
 Blackwell.
@@ -62,9 +64,9 @@ Unit gate (needs the GPU to itself):
 ```bash
 ulimit -n $(ulimit -Hn); NVIDIA_TF32_OVERRIDE=0 pixi run build/release/test/cpp/sirius_unittest "[vss],[vector_join]" > gate.log 2>&1; tail -3 gate.log
 ```
-Acceptable: 387 cases, 385 passed, 2 skipped, as on our RTX A5000 at this commit (36 minutes there). Four planner-path cases can
+Acceptable: 394 cases, 392 passed, 2 skipped, as on our RTX A5000 at this commit (38 minutes there). Four planner-path cases can
 fail on a GPU whose measured rates differ from the reference (see the doc's Known issues); rerun those with
-`SIRIUS_VSS_DEVICE_RATES=reference`. On an A100 40 GB: 383 passed, 2 failed (`exact_per_row.cpp:781`, which passes with
+`SIRIUS_VSS_DEVICE_RATES=reference`. On an A100 40 GB (387 cases, the commit before the general default): 383 passed, 2 failed (`exact_per_row.cpp:781`, which passes with
 the reference rates, and the near-tie case at `kmeans.cpp:3347`, which fails in some runs and passes in others). Any other failure: stop and report it with the case name and assertion.
 
 ## 3. Data
@@ -74,7 +76,7 @@ Check the table first: `$S/prepare_data.sh check $DB <table>` (CPU only, queries
 - `stored_rows` = `visible_rows`: the GPU scan returns deleted rows (a probe with 2,926 deleted rows answered for
   them too). If they differ, or the table was updated since its last checkpoint, write a NEW table
   (`CREATE TABLE t2 AS SELECT id, vec FROM t; CHECKPOINT;`) and use that. Never alter the user's table.
-- Vector compression `Uncompressed` or `ALPRD`: needed for `HALF_FROM_TABLE` (the `general` preset); with another
+- Vector compression `Uncompressed` or `ALPRD`: needed for reading FP32 rows back from the table (the default); with another
   compression the FP32 rows are parked on the tier instead (bigger tier peak). Rewrite with
   `SET force_compression='uncompressed'` into a new table if needed (that doubles the table's disk use).
 - `rows_beyond_half` (|x| > 65504) should be 0; otherwise those blocks search in FP32 (slower, still right).
@@ -96,16 +98,19 @@ quarter. No real data at hand: `pixi run python $S/gen_synthetic.py <dir> 200000
 TIER_DIR=/tier/vj_tier TIER_GB=<cap> GPU_FRACTION=<f> HOST_POOL_GB=<pool> $S/make_config.sh run.yaml
 ```
 Rules from our runs (465 GB FP32 corpus; scale by your FP32 corpus bytes = rows x d x 4):
-- Tier peak: `general` ~0.53x the FP32 corpus bytes; `default` ~1.02x. Set `TIER_GB` 15-20% above the peak of
+- Tier peak: no switch (general mode) ~0.53x the FP32 corpus bytes; `fp32-tier` ~1.02x. Set `TIER_GB` 15-20% above the peak of
   the preset you run, below the drive's free space. `make_config.sh` marks the directory; `run_join.sh` empties
   only a marked directory, before and after each run.
 - GPU: we used 0.563 of 96 GB (54 GB): 10 probe blocks of up to 11.44M rows (1,024-d), each modeled at 37.3 GiB.
   Each block reads the corpus once, so a larger limit means fewer passes; leave room for the CUDA context and
   libraries outside the engine (we left 42 GB; limits above 54 GB never ran).
 - Host: pool 80 GB inside a 166 GB process limit worked at 113.5M rows. Outside the pool: DuckDB's
-  `DUCK_MEM` (30 GB), the contender log (17 B a pair, ~3 x k x block rows before it prunes, ~6 GB a block for
-  us), the table layout cache (~6 B a row), pair-once state if on (228 B a row, must stay under 0.25 x the process
-  limit or pair-once is refused). Run under a cgroup limit (`MEM_MAX=` in run_join.sh) so an overrun is an OOM
+  `DUCK_MEM` (30 GB); the contender log (17 B a pair, ~3 x k x block rows before it prunes, ~6 GB a block for
+  us) once per block running and once more for a kept spare (`SIRIUS_VSS_HALF_LOG_SPARES`, default 1); the crowded
+  settle's index vectors (up to about the log's size again, while it runs); pinned settle staging (256 MiB per
+  block running at 1,024-d); the table layout cache (~6 B a row, at most 16 GiB); pair-once state if on (228 B a
+  row, must stay under 0.25 x the process limit or pair-once is refused). Each join ends with a
+  `[vecjoin-host]` line giving each of these as it reached. Run under a cgroup limit (`MEM_MAX=` in run_join.sh) so an overrun is an OOM
   kill of the run, not of the machine. On Grace machines bind host memory to the CPU's node (`NUMA_NODE=0`).
   If RAM is larger than the table, set `DROP_CACHES=1` (run_join drops the page cache before the run): the tier
   reads with O_DIRECT but the table does not, so a cached table hides the source drive.
@@ -129,12 +134,12 @@ It waits for a lock so only one GPU job runs, records everything in `$OUT_DIR/<t
 
 | Step | Command (beyond the common settings) | Healthy signs | Record |
 |---|---|---|---|
-| i. Smoke, ~5M rows | `TABLE=<t>_s1000_<n> PRESET=general TAG=smoke` | answer line, pairs = rows x k, `[vecjoin-preset] preset general` line, no `Error:` | summary, wall |
-| ii. Row by row, same sample | `PRESET=default ANSWER=all TAG=s_def`; `PRESET=default K=11 ANSWER=all TAG=s_def11`; then each preset with `ANSWER=all TAG=s_<p>` | check_neighbours: `differing_not_tied_by_k_plus_1 = 0`, `test_kth_farther_than_ref = 0` | the check output per preset |
-| iii. Quarter | `TABLE=<t>_s4_1`: `default` and `general`, `ANSWER=sample` | same pairs; tier peaks ~1.02x / ~0.53x of the quarter's FP32 bytes | full table row each; check general vs default |
-| iv. Full, `general` | `TABLE=<t> PRESET=general TAG=f_gen` (then again with `ANSWER=sample` if the answer file fits) | `probe blocks` line within the build's expected time; blocks finishing at a steady pace | everything; repeat once |
-| v. Full, `default` | only if the tier holds ~1.02x the FP32 corpus bytes + 15%; else skip and say so | | as iv |
-| vi. Matrix | at quarter, then full where it helps: each of `general+routes`, `general+routes+paironce`, `general+prefix`, `general+reader` against `general`, same build, back to back | | table rows + stage table |
+| i. Smoke, ~5M rows | `TABLE=<t>_s1000_<n> TAG=smoke` (no preset) | answer line, pairs = rows x k, `[vecjoin-tier] half precision with rounding errors, FP32 rows read from the table` line, no `Error:` | summary, wall |
+| ii. Row by row, same sample | `PRESET=fp32-tier ANSWER=all TAG=s_def`; `PRESET=fp32-tier K=11 ANSWER=all TAG=s_def11`; no preset with `ANSWER=all TAG=s_gen`; then each other preset with `ANSWER=all TAG=s_<p>` | check_neighbours: `differing_not_tied_by_k_plus_1 = 0`, `test_kth_farther_than_ref = 0` | the check output per run |
+| iii. Quarter | `TABLE=<t>_s4_1`: `fp32-tier` and no preset, `ANSWER=sample` | same pairs; tier peaks ~1.02x / ~0.53x of the quarter's FP32 bytes | full table row each; check no preset vs fp32-tier |
+| iv. Full, no preset | `TABLE=<t> TAG=f_gen` (then again with `ANSWER=sample` if the answer file fits) | `probe blocks` line within the build's expected time; blocks finishing at a steady pace | everything; repeat once |
+| v. Full, `fp32-tier` | only if the tier holds ~1.02x the FP32 corpus bytes + 15%; else skip and say so | | as iv |
+| vi. Matrix | at quarter, then full where it helps: each of `general+routes`, `general+routes+paironce`, `general+prefix`, `general+reader` against no preset, same build, back to back | | table rows + stage table |
 
 Row-by-row check: `K=10 REF_NEXT=$OUT_DIR/s_def11_all.parquet DB=$DB TABLE=<sample table> $S/check_neighbours.sh
 $OUT_DIR/s_def_all.parquet $OUT_DIR/s_<p>_all.parquet`. It prints rows differing, rows not explained by a tie
@@ -143,7 +148,8 @@ recomputed for the differing rows (`test_kth_farther_than_ref` must be 0). At qu
 1% samples (`<tag>_sample.parquet`) the same way, without `REF_NEXT` (`TIE_REL` rule: approximate, as `general`
 reports distances to half rows) and with `DB`/`TABLE` (exact, but it reads the table's vectors once).
 
-What each matrix pair answers. "GH200" = 113.5M rows on NVMe (`general` 1,811 s, stage "wait for corpus chunk" 15 s);
+What each matrix pair answers (`general` below = no preset; the runs quoted set `PRESET=general`, which is the
+same for these joins). "GH200" = 113.5M rows on NVMe (`general` 1,811 s, stage "wait for corpus chunk" 15 s);
 "A100/SATA" = 32.2M rows, table and tier on one SATA SSD (~500 MB/s, 40k 8 KiB IOPS), GPU limit 14.2 GiB, 12 blocks
 (`general` 2,948-3,016 s over 5 runs, mean 2,971 s, of which 1,265-1,291 s waiting for corpus chunks):
 - `general+routes`: does carrying each row's routing (half-row probe blocks, no FP32 probe pass) beat its extra
@@ -189,9 +195,9 @@ commit (`git rev-parse --short HEAD`) once, and anything that did not run and wh
   15265730396 bytes (14558.53 MB), peak allocated 11556475828 bytes (11021.11 MB), bytes to materialize input 3857485132
   bytes (3678.78 MB), reservation 15246832476 bytes (14540.51 MB), rescheduling task 1668` and `GPU Pipeline Executor:
   reschedule (retry 54/100) for task 1671 (original task 282), resuming from operator index 0: OOM at operator
-  MERGE_SORT (index 0)`; the `.out` shows nothing after the `[vecjoin-preset]` line. Cause: a build range's merge holds
+  MERGE_SORT (index 0)`; the `.out` shows nothing after the `[vecjoin-tier]` line. Cause: a build range's merge holds
   about 4x the range's bytes on the device (above: 3 ranges' worth allocated, a 4th asked), and a range of
-  `SORT_PART_BYTES` FP32 rows did not fit the GPU limit (`default`, 32.2M rows, GPU limit 14.2 GiB, 4e9 ranges of
+  `SORT_PART_BYTES` FP32 rows did not fit the GPU limit (`fp32-tier`, 32.2M rows, GPU limit 14.2 GiB, 4e9 ranges of
   3.6 GiB; the engine retries each task up to 100 times and re-reads the tier each time, 5 TB in 7 h).
   `make_config.sh` now lowers `SORT_PART_BYTES` to (GPU limit - 0.5 GiB) / 4.4; `run_join.sh` stops a run whose task is
   rescheduled `RETRY_STOP` (5) times (`watchdog=` in the meta). Rerun with the lowered config.
@@ -205,9 +211,9 @@ commit (`git rev-parse --short HEAD`) once, and anything that did not run and wh
   cache is too small (`SIRIUS_VSS_TABLE_LAYOUT_CACHE_MB`); a vector column not Uncompressed/ALPRD means FP32 rows
   went to the tier instead.
 - **Tier full**: repeated failed conversions naming the disk tier, then the query fails. Raise `TIER_GB` (with
-  free space behind it) or use `general`.
+  free space behind it) or drop `PRESET=fp32-tier`.
 - **Deleted rows, `WHERE` on the output, Parquet probe**: known engine limits (section 3); not your bug.
-- **Distance sums differ in the third decimal between runs**: expected in `general` (half-row distances, up to
+- **Distance sums differ in the third decimal between runs**: expected in the general mode (half-row distances, up to
   ~0.1 at 1.1G pairs). For a comparable sum set `EXTRA_ENV=SIRIUS_VSS_HALF_EXACT_DISTANCES=1`. Pairs must match.
 - **Build time varies**: our merge step took 203-326 s between identical runs. Repeat a run before concluding a
   difference under ~10% of the build.

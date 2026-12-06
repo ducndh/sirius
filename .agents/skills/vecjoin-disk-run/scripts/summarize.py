@@ -4,7 +4,8 @@
 usage: summarize.py <tag>.out [<tag>.out ...]        one block per run, then one table row per run
        summarize.py --table <tag>.out [...]          the table rows only (Markdown)
 Values come from the run's own lines: the answer row, "Run Time", "[vecjoin-account] join:", "half intervals:",
-"[vecjoin-mem] block N of R rows: modeled ..., observed ...", "probe blocks:", "[vecjoin-preset]"; drive bytes, tier peak,
+"[vecjoin-mem] block N of R rows: modeled ..., observed ...", "probe blocks:", "[vecjoin-preset]", "[vecjoin-tier]",
+"[vecjoin-host]"; drive bytes, tier peak,
 memory and OOM counts from the .meta file. "block mem model/obs" is each block's modeled device peak over the
 peak it reached (below 1: the block used more than modeled). "build s" is the statement's time less the join span (inferred).
 """
@@ -68,6 +69,10 @@ def parse(path):
             r["cuts"] += 1
         elif line.startswith("[vecjoin-preset]"):
             r["preset_line"] = line.strip()
+        elif line.startswith("[vecjoin-tier]"):
+            r["tier_line"] = line.strip()
+        elif line.startswith("[vecjoin-host]"):
+            r["host_line"] = line.strip()
         m = re.match(r"\[vecjoin-mem\] block \d+ of \d+ rows: modeled peak ([\d.]+) MiB, observed ([\d.]+) MiB", line)
         if m and float(m.group(2)) > 0:
             r["ratios"].append(float(m.group(1)) / float(m.group(2)))
@@ -113,7 +118,9 @@ def main(argv):
         for k in ["watchdog", "liveness", "stopped", "same_device", "oom_by_operator"] + sorted(k for k in meta if k.startswith("drive_")):
             if meta.get(k):
                 print(f"   {k}: {meta[k]}")
-        print("  ", r.get("preset_line", "[vecjoin-preset] (no preset line: SIRIUS_VSS_PRESET unset?)")[:400])
+        print("  ", r.get("preset_line", "[vecjoin-preset] (none: SIRIUS_VSS_PRESET unset)")[:400])
+        print("  ", r.get("tier_line", "(no [vecjoin-tier] line)")[:300])
+        print("  ", r.get("host_line", "(no [vecjoin-host] line)")[:400])
         print("  ", r.get("blocks_line", "(no probe blocks line)")[:300])
         j = r.get("join")
         if j:
