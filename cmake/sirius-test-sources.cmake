@@ -406,6 +406,7 @@ set(TEST_SOURCES
     test/cpp/vss/test_device_rates.cpp
     test/cpp/vss/test_distance_metric.cpp
     test/cpp/vss/test_enn_top_k.cpp
+    test/cpp/vss/test_host_lanes.cpp
     test/cpp/vss/test_ivf_flat_index.cpp
     test/cpp/vss/test_pair_schedule.cpp
     test/cpp/vss/test_run_preset.cpp

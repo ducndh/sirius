@@ -7127,6 +7127,7 @@ TEST_CASE("with no switch, a join the general mode does not take runs as with th
     exact.set("SIRIUS_VSS_HALF_EXACT_DISTANCES", "1");
     auto const answer = top_k("gfb_corpus", "metric => 'l2', k => 10, n_probes => 8");
     CHECK(answer.tier() == "half precision with rounding errors, FP32 rows read from the table");
+    CHECK(answer.log.find("[vecjoin-host] host memory outside the pools") != std::string::npos);
   }
   SECTION("deleted rows keep the FP32 rows beside the corpus")
   {
@@ -7160,6 +7161,286 @@ TEST_CASE("with no switch, a join the general mode does not take runs as with th
     }
     CHECK(answer.log.find("FP32 corpus rows read in") != std::string::npos);
     CHECK(from_table == 0);
+  }
+}
+
+namespace {
+
+/// Rounds to half precision, nearest even, for values within its range.
+float to_half(float x)
+{
+  if (x == 0.f || !std::isfinite(x)) { return x; }
+  int e     = 0;
+  double m  = std::frexp(static_cast<double>(x), &e);
+  if (e - 1 < -14) { return static_cast<float>(std::nearbyint(static_cast<double>(x) * 0x1p24) * 0x1p-24); }
+  return static_cast<float>(std::ldexp(std::nearbyint(std::ldexp(m, 11)), e - 11));
+}
+
+/// A self-join corpus for the half tier's contender log, @p n rows of width @p dim: about 45% of
+/// the rows in groups of 150-400 whose members lie 0.05-3 times the group's first row's half
+/// rounding error from it, one member in ten an exact copy of it; the rest standard normal rows.
+/// Ids are shuffled over the groups. Written as <p>_corpus, with 16 of the spread rows as the
+/// centroids of clustering <p>_c; returns the rows by id.
+std::vector<float> create_near_duplicate_corpus(duckdb::Connection& con,
+                                                sirius::test::scratch_dir const& scratch,
+                                                std::string const& p,
+                                                int n,
+                                                int dim)
+{
+  std::mt19937 gen(918273);
+  std::normal_distribution<float> normal(0.f, 1.f);
+  std::uniform_real_distribution<double> unit(0.0, 1.0);
+  std::uniform_int_distribution<int> group_size(150, 400);
+  auto const d = static_cast<std::size_t>(dim);
+  std::vector<float> made(static_cast<std::size_t>(n) * d);
+  std::vector<double> step(d);
+  int at = 0;
+  while (at < n * 45 / 100) {
+    auto const size = std::min(group_size(gen), n * 45 / 100 - at);
+    float* const base = made.data() + static_cast<std::size_t>(at) * d;
+    double error = 0.0;
+    for (std::size_t c = 0; c < d; ++c) {
+      base[c] = normal(gen);
+      auto const r = static_cast<double>(base[c]) - static_cast<double>(to_half(base[c]));
+      error += r * r;
+    }
+    error = std::sqrt(error);
+    for (int m = 1; m < size; ++m) {
+      float* const row = base + static_cast<std::size_t>(m) * d;
+      if (unit(gen) < 0.1) {
+        std::copy_n(base, d, row);
+        continue;
+      }
+      double len = 0.0;
+      for (auto& s : step) {
+        s = normal(gen);
+        len += s * s;
+      }
+      auto const scale = (0.05 + 2.95 * unit(gen)) * error / std::sqrt(len);
+      for (std::size_t c = 0; c < d; ++c) {
+        row[c] = static_cast<float>(static_cast<double>(base[c]) + scale * step[c]);
+      }
+    }
+    at += size;
+  }
+  auto const spread_from = at;
+  for (; at < n; ++at) {
+    for (std::size_t c = 0; c < d; ++c) {
+      made[static_cast<std::size_t>(at) * d + c] = normal(gen);
+    }
+  }
+  std::vector<int> id_of(static_cast<std::size_t>(n));
+  std::iota(id_of.begin(), id_of.end(), 0);
+  std::shuffle(id_of.begin(), id_of.end(), gen);
+  std::vector<float> rows(made.size());
+  for (int i = 0; i < n; ++i) {
+    std::copy_n(made.data() + static_cast<std::size_t>(i) * d, d,
+                rows.data() + static_cast<std::size_t>(id_of[static_cast<std::size_t>(i)]) * d);
+  }
+  auto const write = [&](std::string const& file, std::vector<int> const& which) {
+    std::ofstream f(scratch.path() / file);
+    f << "id,vec\n";
+    char value[32];
+    for (std::size_t w = 0; w < which.size(); ++w) {
+      f << w << ",\"[";
+      for (std::size_t c = 0; c < d; ++c) {
+        std::snprintf(value, sizeof(value), "%.9g", rows[static_cast<std::size_t>(which[w]) * d + c]);
+        f << (c == 0 ? "" : ",") << value;
+      }
+      f << "]\"\n";
+    }
+  };
+  std::vector<int> all(static_cast<std::size_t>(n));
+  std::iota(all.begin(), all.end(), 0);
+  write("corpus.csv", all);
+  std::vector<int> cents;
+  for (int c = 0; c < 16; ++c) {
+    cents.push_back(id_of[static_cast<std::size_t>(spread_from + c * (n - spread_from) / 16)]);
+  }
+  write("cents.csv", cents);
+  auto const load = [&](std::string const& table, std::string const& file) {
+    ok_rows(con,
+            "CREATE TABLE " + table + " AS SELECT id::BIGINT AS id, vec::FLOAT[" +
+              std::to_string(dim) + "] AS vec FROM read_csv('" + (scratch.path() / file).string() +
+              "', header = true, columns = {'id': 'BIGINT', 'vec': 'VARCHAR'}) ORDER BY id;");
+  };
+  load(p + "_corpus", "corpus.csv");
+  load(p + "_cents", "cents.csv");
+  ok_rows(con, "CHECKPOINT;");
+  ok_rows(con, "SELECT * FROM pin_table(name => '" + p + "_cents', tier => 'gpu', format => 'duckdb');");
+  ok_rows(con,
+          "SELECT * FROM sirius_kmeans_fit('" + p + "_cents','vec', name => '" + p +
+            "_c', rows_are_centroids => true);");
+  return rows;
+}
+
+/// Each row's k-th and (k+1)-th nearest distances over all rows, in FP64 from direct differences.
+std::vector<std::pair<double, double>> reference_kth(std::vector<float> const& rows, int n, int dim, int k)
+{
+  std::vector<std::pair<double, double>> out(static_cast<std::size_t>(n));
+  auto const lanes = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
+  std::vector<std::thread> pool;
+  for (unsigned t = 0; t < lanes; ++t) {
+    pool.emplace_back([&, t] {
+      std::vector<double> dist(static_cast<std::size_t>(n));
+      for (int i = static_cast<int>(t); i < n; i += static_cast<int>(lanes)) {
+        float const* a = rows.data() + static_cast<std::size_t>(i) * dim;
+        for (int j = 0; j < n; ++j) {
+          float const* b = rows.data() + static_cast<std::size_t>(j) * dim;
+          double s = 0.0;
+          for (int c = 0; c < dim; ++c) {
+            auto const x = static_cast<double>(a[c]) - static_cast<double>(b[c]);
+            s += x * x;
+          }
+          dist[static_cast<std::size_t>(j)] = std::sqrt(s);
+        }
+        std::nth_element(dist.begin(), dist.begin() + k, dist.end());
+        auto const next = dist[static_cast<std::size_t>(k)];
+        auto const kth  = *std::max_element(dist.begin(), dist.begin() + k);
+        out[static_cast<std::size_t>(i)] = {kth, next};
+      }
+    });
+  }
+  for (auto& thread : pool) {
+    thread.join();
+  }
+  return out;
+}
+
+double fp64_distance(std::vector<float> const& rows, int dim, long a, long b)
+{
+  double s = 0.0;
+  for (int c = 0; c < dim; ++c) {
+    auto const x = static_cast<double>(rows[static_cast<std::size_t>(a) * dim + c]) -
+                   static_cast<double>(rows[static_cast<std::size_t>(b) * dim + c]);
+    s += x * x;
+  }
+  return std::sqrt(s);
+}
+
+/// Probe rows of @p answer (left_id, right_id, ...) that do not hold k distinct neighbours each
+/// within the FP64 k-th distance, up to FP32 rounding.
+std::size_t rows_not_nearest(std::vector<std::vector<std::string>> const& answer,
+                             std::vector<float> const& rows,
+                             std::vector<std::pair<double, double>> const& kth,
+                             int dim,
+                             int k)
+{
+  std::map<long, std::vector<long>> by_row;
+  for (auto const& r : answer) {
+    by_row[std::stol(r.at(0))].push_back(std::stol(r.at(1)));
+  }
+  std::size_t bad = by_row.size() == kth.size() ? 0 : 1;
+  for (auto& [row, ids] : by_row) {
+    std::sort(ids.begin(), ids.end());
+    bool ok = ids.size() == static_cast<std::size_t>(k) &&
+              std::adjacent_find(ids.begin(), ids.end()) == ids.end();
+    auto const limit = kth[static_cast<std::size_t>(row)].first;
+    for (auto const id : ids) {
+      ok = ok && fp64_distance(rows, dim, row, id) <= limit * (1 + 1e-6) + 1e-7;
+    }
+    bad += ok ? 0 : 1;
+  }
+  return bad;
+}
+
+/// Probe rows whose neighbour sets differ between @p a and @p b, leaving out rows whose FP64 k-th
+/// and (k+1)-th distances are within FP32 rounding of each other.
+std::size_t untied_rows_differing(std::vector<std::vector<std::string>> const& a,
+                                  std::vector<std::vector<std::string>> const& b,
+                                  std::vector<std::pair<double, double>> const& kth)
+{
+  auto const pa = id_pairs(a), pb = id_pairs(b);
+  std::vector<std::pair<std::string, std::string>> only;
+  std::set_symmetric_difference(pa.begin(), pa.end(), pb.begin(), pb.end(), std::back_inserter(only));
+  std::set<long> differing;
+  for (auto const& [left, right] : only) {
+    auto const row = std::stol(left);
+    auto const [k_d, next] = kth[static_cast<std::size_t>(row)];
+    if (next - k_d > k_d * 2e-6 + 2e-7) { differing.insert(row); }
+  }
+  return differing.size();
+}
+
+}  // namespace
+
+TEST_CASE("the half tier's log, prunes and crowded settles answer as global k-NN over near duplicates",
+          "[vss][kmeans][approx][scan_bounded][isolated_context]")
+{
+  // 24,000 rows, 45% of them in near-duplicate groups (create_near_duplicate_corpus()), every
+  // cluster probed, so each answer is the global k nearest. With SIRIUS_VSS_HALF_LOG_PAIRS just
+  // past 2^20 the log prunes and settles its crowded rows on several threads, and with
+  // SIRIUS_VSS_HALF_LOG_PARALLEL=0 on one; each run is checked against FP64 distances from direct
+  // differences, and the runs against each other row by row up to ties. SIRIUS_VSS_CHECK_HALF_LOG=1
+  // checks each block's log holds a pair once.
+  constexpr int n = 24000, dim = 32, k = 10;
+  scoped_env vars;
+  vars.set("SIRIUS_VECTOR_JOIN_PHASE_DEBUG", "1");
+  vars.set("SIRIUS_VSS_CHECK_HALF_LOG", "1");
+  sirius::test::scratch_dir scratch{"half_near_dup"};
+  sirius::test::shared_test_env env(write_block_rows_yaml(scratch, 4000000000, 4000000000, ""));
+  auto con = env.make_connection();
+  ok_rows(con, "ATTACH " + scratch.file_literal("half_near_dup.db") + " AS hnd;");
+  ok_rows(con, "USE hnd;");
+  auto const rows = create_near_duplicate_corpus(con, scratch, "hnd", n, dim);
+  auto const kth  = reference_kth(rows, n, dim, k);
+  auto const sql  = scanned_join_sql("hnd", "hnd_corpus", "left_id, right_id, distance");
+  auto const prunes = [](std::string const& log) {
+    long total = 0;
+    for (auto at = log.find(" prunes)"); at != std::string::npos; at = log.find(" prunes)", at + 1)) {
+      total += std::stol(log.substr(log.rfind(' ', at - 1) + 1));
+    }
+    return total;
+  };
+
+  tier_answer fp32;
+  {
+    scoped_env off;
+    off.set("SIRIUS_VSS_TIER_HALF", "0");
+    fp32 = run_with_log(con, sql);
+  }
+  REQUIRE(fp32.rows.size() == static_cast<std::size_t>(n) * k);
+  CHECK(fp32.tier() == "FP32: SIRIUS_VSS_TIER_HALF=0");
+  CHECK(rows_not_nearest(fp32.rows, rows, kth, dim, k) == 0);
+
+  auto const by_default = run_with_log(con, sql);
+  INFO(by_default.tier());
+  CHECK(by_default.tier().rfind("half precision with rounding errors, FP32 rows read from the table", 0) == 0);
+  CHECK(rows_not_nearest(by_default.rows, rows, kth, dim, k) == 0);
+  CHECK(untied_rows_differing(by_default.rows, fp32.rows, kth) == 0);
+
+  std::vector<std::vector<std::string>> parallel;
+  for (char const* lanes : {"1", "0"}) {
+    DYNAMIC_SECTION("SIRIUS_VSS_HALF_LOG_PARALLEL=" << lanes)
+    {
+      scoped_env log;
+      log.set("SIRIUS_VSS_HALF_LOG_PAIRS", "1100000");
+      log.set("SIRIUS_VSS_HALF_LOG_PARALLEL", lanes);
+      auto const run = run_with_log(con, sql);
+      CHECK(prunes(run.log) > 0);
+      CHECK(rows_not_nearest(run.rows, rows, kth, dim, k) == 0);
+      CHECK(untied_rows_differing(run.rows, fp32.rows, kth) == 0);
+      {
+        scoped_env rounds;
+        rounds.set("SIRIUS_VSS_HALF_SETTLE_ROUNDS", "2");
+        auto const settled = run_with_log(con, sql);
+        CHECK(rows_not_nearest(settled.rows, rows, kth, dim, k) == 0);
+        CHECK(untied_rows_differing(settled.rows, run.rows, kth) == 0);
+      }
+      {
+        // FP32 distances, each within FP32 rounding of the FP64 one.
+        scoped_env exact;
+        exact.set("SIRIUS_VSS_HALF_EXACT_DISTANCES", "1");
+        auto const printed = run_with_log(con, sql);
+        CHECK(untied_rows_differing(printed.rows, run.rows, kth) == 0);
+        std::size_t off = 0;
+        for (auto const& r : printed.rows) {
+          auto const want = fp64_distance(rows, dim, std::stol(r.at(0)), std::stol(r.at(1)));
+          off += std::abs(std::stod(r.at(2)) - want) > want * 1e-5 + 1e-6 ? 1 : 0;
+        }
+        CHECK(off == 0);
+      }
+    }
   }
 }
 

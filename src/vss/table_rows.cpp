@@ -372,6 +372,14 @@ double table_rows::read(std::vector<std::int64_t> const& rowids, float* out) con
   return std::chrono::duration<double>(std::chrono::steady_clock::now() - from).count();
 }
 
+std::size_t table_rows::layout_bytes() const
+{
+  std::lock_guard<std::mutex> lg(_layout_mutex);
+  return _layout_bytes;
+}
+
+std::size_t table_rows::layout_cap() const { return layout_cache_cap(_layout_need); }
+
 std::string table_rows::stats() const
 {
   std::size_t held = 0;

@@ -40,9 +40,11 @@
 #include "vss/device_accounting.hpp"
 #include "vss/device_rates.hpp"
 #include "vss/distance_metric.hpp"
+#include "vss/host_lanes.hpp"
 #include "vss/join_result_shaping.hpp"
 #include "vss/pinned_column.hpp"
 #include "vss/routed_edges.hpp"
+#include "vss/run_preset.hpp"
 #include "vss/size_limits.hpp"
 #include "vss/spilled_read.hpp"
 #include "vss/staging_shortfall.hpp"
@@ -2514,7 +2516,13 @@ bool no_rescore()
   return on;
 }
 
-/// SIRIUS_VSS_TEST_NO_SETTLE=1 (measurement only), with SIRIUS_VSS_TIER_HALF=2: no FP32 corpus row
+void raise_to(std::atomic<std::size_t>& most, std::size_t value)
+{
+  auto seen = most.load();
+  while (seen < value && !most.compare_exchange_weak(seen, value)) {}
+}
+
+/// SIRIUS_VSS_TEST_NO_SETTLE=1 (measurement only), with the general mode: no FP32 corpus row
 /// is read to settle a pair; each row keeps the k pairs nearest by their distance to the
 /// half-rounded rows, and reports those distances. The answer is no longer exact.
 bool no_settle()
@@ -3847,6 +3855,52 @@ void host_pair_block_pool::release()
   _free.clear();
 }
 
+void sirius_physical_vector_join_stream::report_half_host_bytes()
+{
+  std::size_t spares_held = 0;
+  {
+    std::lock_guard<std::mutex> const lock(_half_log_mutex);
+    spares_held = _half_log_spare.size();
+    _half_log_spare.clear();
+    _settle_pinned_spare.clear();
+    _half_host.spares_bytes = 0;
+  }
+  auto& h = _half_host;
+  if (h.log_largest == 0 && h.pinned_peak == 0) { return; }
+  constexpr double mib = 1048576.0;
+  std::size_t layout_held = 0, layout_cap = 0;
+  if (_half_table != nullptr) {
+    layout_held = _half_table->layout_bytes();
+    layout_cap  = _half_table->layout_cap();
+  }
+  auto const line = std::format(
+    "host memory outside the pools: contender log up to {:.1f} MiB a block; spare logs up to {} "
+    "({} at the end), {:.1f} MiB at most (SIRIUS_VSS_HALF_LOG_SPARES={}); crowded settle up to "
+    "{:.1f} MiB; pinned settle staging {} x {:.1f} MiB at most; table layout cache {:.1f} MiB of "
+    "a {:.1f} MiB cap",
+    static_cast<double>(h.log_largest.load()) / mib,
+    h.spares_peak_count.load(),
+    spares_held,
+    static_cast<double>(h.spares_peak.load()) / mib,
+    vss::switch_value("SIRIUS_VSS_HALF_LOG_SPARES") != nullptr
+      ? vss::switch_value("SIRIUS_VSS_HALF_LOG_SPARES")
+      : "unset",
+    static_cast<double>(h.crowded_peak.load()) / mib,
+    h.pinned_peak.load(),
+    static_cast<double>(h.pinned_each.load()) / mib,
+    static_cast<double>(layout_held) / mib,
+    static_cast<double>(layout_cap) / mib);
+  SIRIUS_LOG_INFO("[vector_join] {}", line);
+  if (std::getenv("SIRIUS_VECTOR_JOIN_PHASE_DEBUG") != nullptr) {
+    std::fprintf(stderr, "[vecjoin-host] %s\n", line.c_str());
+  }
+  h.log_largest       = 0;
+  h.spares_peak       = 0;
+  h.spares_peak_count = 0;
+  h.crowded_peak      = 0;
+  h.pinned_peak       = 0;
+}
+
 void sirius_physical_vector_join_stream::on_finalize_operator()
 {
   {
@@ -3892,6 +3946,7 @@ void sirius_physical_vector_join_stream::on_finalize_operator()
   _host_rows_repo = nullptr;
   _pair_states.clear();
   _pair_once.reset();
+  report_half_host_bytes();
   std::lock_guard<std::mutex> const account_lock(_account.mutex);
   if (_account.any) {
     auto const span =
@@ -8394,7 +8449,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     // A piece holds up to piece_rows distinct corpus rows and as many distinct probe rows (128 MiB
     // of each), and up to piece_pairs pairs: rows near duplicates of each other give many pairs
     // over few rows, which would otherwise take a piece each few rows.
-    static bool const by_rows = [] {
+    bool const by_rows = [] {
       auto const* v = std::getenv("SIRIUS_VSS_HALF_PIECE_BY_ROWS");
       return v == nullptr || std::string_view{v} != "0";
     }();
@@ -8431,7 +8486,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     std::vector<std::int64_t> table_rowids;
     // Pinned buffers of piece_rows rows each for the corpus and the probe rows, from the
     // operator's spares (SIRIUS_VSS_HALF_PINNED_STAGING=0: pageable vectors).
-    static bool const pinned_on = [] {
+    bool const pinned_on = [] {
       auto const* v = std::getenv("SIRIUS_VSS_HALF_PINNED_STAGING");
       return v == nullptr || std::string_view{v} != "0";
     }();
@@ -8448,7 +8503,13 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       if (!pinned) {
         void* raw = nullptr;
         if (cudaMallocHost(&raw, 2 * pinned_floats * sizeof(float)) == cudaSuccess) {
-          pinned = std::shared_ptr<void>(raw, [](void* p) { cudaFreeHost(p); });
+          auto& host = _op._half_host;
+          pinned     = std::shared_ptr<void>(raw, [live = &host.pinned_live](void* p) {
+            cudaFreeHost(p);
+            --*live;
+          });
+          host.pinned_each = 2 * pinned_floats * sizeof(float);
+          raise_to(host.pinned_peak, ++host.pinned_live);
         } else {
           cudaGetLastError();
         }
@@ -8462,7 +8523,10 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       {
         if (!buffer) { return; }
         std::lock_guard<std::mutex> const lock(op._half_log_mutex);
-        if (op._settle_pinned_spare.size() < 4) { op._settle_pinned_spare.push_back(std::move(buffer)); }
+        // As many as probe blocks run at once, at most 4.
+        if (op._settle_pinned_spare.size() < std::min<std::size_t>(4, scanned_block_tasks())) {
+          op._settle_pinned_spare.push_back(std::move(buffer));
+        }
       }
     } returned{_op, pinned};
     auto* const pinned_rows = static_cast<float*>(pinned.get());
@@ -8758,12 +8822,18 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       }
     });
     std::vector<std::uint32_t> crowded, unread;
+    std::size_t lane_bytes = 0;
     for (std::size_t t = 0; t < lanes; ++t) {
+      lane_bytes += (crowded_of[t].capacity() + unread_of[t].capacity()) * sizeof(std::uint32_t);
       crowded.insert(crowded.end(), crowded_of[t].begin(), crowded_of[t].end());
       unread.insert(unread.end(), unread_of[t].begin(), unread_of[t].end());
+      crowded_of[t] = {};
+      unread_of[t]  = {};
     }
+    note_crowded_bytes(lane_bytes + (crowded.capacity() + unread.capacity()) * sizeof(std::uint32_t));
     if (crowded.empty()) { return; }
-    read_exact(unread);
+    if (!no_settle()) { read_exact(unread); }
+    unread = {};
     // The crowded pairs grouped by row, rows in order; each row's then sorted as below.
     auto const n = static_cast<std::size_t>(n_left);
     std::vector<std::uint32_t> start(n + 1, 0);
@@ -8781,6 +8851,10 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       }
     }
     std::vector<std::uint8_t> keep(total, 1);
+    note_crowded_bytes((start.capacity() + grouped.capacity() + crowded.capacity()) *
+                         sizeof(std::uint32_t) +
+                       keep.capacity());
+    crowded = {};
     std::vector<std::size_t> settled_of(lanes, 0);
     over_log_ranges(n, std::min(lanes, std::max<std::size_t>(1, n / 1024)),
                     [&](std::size_t first, std::size_t last, std::size_t t) {
@@ -8811,18 +8885,15 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
 
   static bool half_log_parallel()
   {
-    static bool const on = [] {
-      auto const* v = std::getenv("SIRIUS_VSS_HALF_LOG_PARALLEL");
-      return v == nullptr || std::string_view{v} != "0";
-    }();
-    return on;
+    auto const* v = std::getenv("SIRIUS_VSS_HALF_LOG_PARALLEL");
+    return v == nullptr || std::string_view{v} != "0";
   }
 
   /// Threads for a pass over @p items log entries: one below a million, else up to 64.
   [[nodiscard]] static std::size_t log_lanes(std::size_t items)
   {
     if (items < (std::size_t{1} << 20)) { return 1; }
-    return std::clamp<std::size_t>(std::thread::hardware_concurrency(), 1, 64);
+    return std::clamp<std::size_t>(vss::usable_cpus(), 1, 64);
   }
 
   /// Runs @p body(first, last, lane) over [0, @p items) cut into @p lanes ranges, in order.
@@ -8833,13 +8904,37 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       body(0, items, 0);
       return;
     }
-    std::vector<std::thread> pool;
-    for (std::size_t t = 1; t < lanes; ++t) {
-      pool.emplace_back([&, t] { body(items * t / lanes, items * (t + 1) / lanes, t); });
-    }
-    body(0, items / lanes, 0);
-    for (auto& thread : pool) {
-      thread.join();
+    vss::run_lanes(lanes, [&](std::size_t t) { body(items * t / lanes, items * (t + 1) / lanes, t); });
+  }
+
+  /// SIRIUS_VSS_CHECK_HALF_LOG=1, or a debug build: checks that the log holds each (probe row,
+  /// corpus row) pair at most once, which the crowded and final settles' counts rely on.
+  static bool check_half_log()
+  {
+#ifndef NDEBUG
+    return true;
+#else
+    auto const* v = std::getenv("SIRIUS_VSS_CHECK_HALF_LOG");
+    return v != nullptr && std::string_view{v} == "1";
+#endif
+  }
+
+  void check_half_log_pairs_once() const
+  {
+    auto const total = w.half_rows.size();
+    std::vector<std::uint32_t> order(total);
+    std::iota(order.begin(), order.end(), std::uint32_t{0});
+    std::sort(order.begin(), order.end(), [&](std::uint32_t a, std::uint32_t b) {
+      return w.half_rows[a] != w.half_rows[b] ? w.half_rows[a] < w.half_rows[b]
+                                              : w.half_ids[a] < w.half_ids[b];
+    });
+    for (std::size_t x = 1; x < total; ++x) {
+      auto const a = order[x - 1], b = order[x];
+      if (w.half_rows[a] == w.half_rows[b] && w.half_ids[a] == w.half_ids[b]) {
+        throw std::logic_error("[sirius_physical_vector_join_stream] the contender log holds probe row " +
+                               std::to_string(w.half_rows[a]) + " with corpus row " +
+                               std::to_string(w.half_ids[a]) + " twice in one block");
+      }
     }
   }
 
@@ -8855,6 +8950,8 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       }
     }
     if (crowded.empty()) { return; }
+    note_crowded_bytes((crowded.capacity() + unread.capacity()) * sizeof(std::uint32_t) +
+                       w.half_rows.size());
     if (!no_settle()) { read_exact(unread); }
     std::sort(crowded.begin(), crowded.end(), [&](std::uint32_t a, std::uint32_t b) {
       if (w.half_rows[a] != w.half_rows[b]) { return w.half_rows[a] < w.half_rows[b]; }
@@ -8881,12 +8978,28 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
 
   static bool half_log_reuse()
   {
-    static bool const on = [] {
-      auto const* v = std::getenv("SIRIUS_VSS_HALF_LOG_REUSE");
-      return v == nullptr || std::string_view{v} != "0";
-    }();
-    return on;
+    auto const* v = std::getenv("SIRIUS_VSS_HALF_LOG_REUSE");
+    return v == nullptr || std::string_view{v} != "0";
   }
+
+  /// Finished blocks' logs kept for later blocks: SIRIUS_VSS_HALF_LOG_SPARES, by default as many
+  /// as probe blocks run at once, at most 4.
+  static std::size_t half_log_spares()
+  {
+    if (auto const* v = vss::switch_value("SIRIUS_VSS_HALF_LOG_SPARES"); v != nullptr) {
+      return static_cast<std::size_t>(std::strtoull(v, nullptr, 10));
+    }
+    return std::min<std::size_t>(4, scanned_block_tasks());
+  }
+
+  [[nodiscard]] std::size_t half_log_bytes() const
+  {
+    return w.half_rows.capacity() * sizeof(std::int32_t) +
+           w.half_ids.capacity() * sizeof(std::int64_t) +
+           w.half_distances.capacity() * sizeof(float) + w.half_exact.capacity();
+  }
+
+  void note_crowded_bytes(std::size_t bytes) { raise_to(_op._half_host.crowded_peak, bytes); }
 
   /// Makes room in the log for @p need pairs before it grows: a finished block's log when there
   /// is one, and room for at least @p limit_pairs (what the log is held to) or twice what it has,
@@ -8904,6 +9017,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
         w.half_distances.swap(spare.distances);
         w.half_exact.swap(spare.exact);
         _op._half_log_spare.pop_back();
+        _op._half_host.spares_bytes -= half_log_bytes();
       }
     }
     if (need <= w.half_rows.capacity()) { return; }
@@ -8917,6 +9031,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   /// Empties the log, and keeps its storage for a later block (grow_half_log()).
   void release_half_log()
   {
+    raise_to(_op._half_host.log_largest, half_log_bytes());
     if (!half_log_reuse() || w.half_rows.capacity() == 0) {
       w.half_rows      = {};
       w.half_ids       = {};
@@ -8928,13 +9043,22 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     w.half_ids.clear();
     w.half_distances.clear();
     w.half_exact.clear();
+    raise_to(_op._half_host.log_largest, half_log_bytes());
     std::lock_guard<std::mutex> const lock(_op._half_log_mutex);
-    // As many as blocks run at once, at most.
-    if (_op._half_log_spare.size() >= 4) { return; }
+    if (_op._half_log_spare.size() >= half_log_spares()) {
+      w.half_rows      = {};
+      w.half_ids       = {};
+      w.half_distances = {};
+      w.half_exact     = {};
+      return;
+    }
+    _op._half_host.spares_bytes += half_log_bytes();
     _op._half_log_spare.push_back({std::move(w.half_rows),
                                    std::move(w.half_ids),
                                    std::move(w.half_distances),
                                    std::move(w.half_exact)});
+    raise_to(_op._half_host.spares_peak, _op._half_host.spares_bytes.load());
+    raise_to(_op._half_host.spares_peak_count, _op._half_log_spare.size());
     w.half_rows      = {};
     w.half_ids       = {};
     w.half_distances = {};
@@ -9047,6 +9171,8 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     // (settle_crowded_rows()), and if that leaves more than half the limit, every row holding
     // more than k is, which leaves at most k a row.
     if (w.half_rows.size() < limit_pairs) { return; }
+    raise_to(_op._half_host.log_largest, half_log_bytes());
+    if (check_half_log()) { check_half_log_pairs_once(); }
     std::vector<float> bound(n);
     CUDF_CUDA_TRY(cudaMemcpyAsync(bound.data(),
                                   s.bound->data(),
@@ -11213,24 +11339,18 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       if (po->routes_carried()) {
         // Every row's routing is at hand: each chunk's clusters probed past the first block, a
         // thread over a share of the chunks.
-        auto const n_threads = std::clamp<std::size_t>(std::thread::hardware_concurrency(), 1, 16);
-        std::vector<std::thread> pool;
-        for (std::size_t t = 0; t < n_threads; ++t) {
-          pool.emplace_back([&, t] {
-            for (std::size_t j = t; j < n_chunks; j += n_threads) {
-              auto& bits = po->chunk_probes[j];
-              for (auto g = std::max(_op._chunk_row_base[j], po->block_start[1]); g < chunk_end_row(j); ++g) {
-                for (std::int64_t p = 0; p < po->probes; ++p) {
-                  auto const c = static_cast<std::size_t>(po->cluster(g, p));
-                  bits[c / 64] |= std::uint64_t{1} << (c % 64);
-                }
+        auto const n_threads = std::clamp<std::size_t>(vss::usable_cpus(), 1, 16);
+        vss::run_lanes(n_threads, [&](std::size_t t) {
+          for (std::size_t j = t; j < n_chunks; j += n_threads) {
+            auto& bits = po->chunk_probes[j];
+            for (auto g = std::max(_op._chunk_row_base[j], po->block_start[1]); g < chunk_end_row(j); ++g) {
+              for (std::int64_t p = 0; p < po->probes; ++p) {
+                auto const c = static_cast<std::size_t>(po->cluster(g, p));
+                bits[c / 64] |= std::uint64_t{1} << (c % 64);
               }
             }
-          });
-        }
-        for (auto& thread : pool) {
-          thread.join();
-        }
+          }
+        });
         // A vector<bool> packs its elements: set after the threads, not by them.
         po->chunk_routed.assign(n_chunks, true);
       }
@@ -13418,6 +13538,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
                                   cudaMemcpyDeviceToHost,
                                   stream.get()));
     stream.sync();
+    if (check_half_log()) { check_half_log_pairs_once(); }
     auto& rows       = w.half_rows;
     auto& ids        = w.half_ids;
     auto& dist       = w.half_distances;
@@ -13484,16 +13605,11 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     std::vector<std::uint8_t> state(total, kOut);
 
     // Host work only: no thread here touches the device.
-    auto const n_threads = std::clamp<std::size_t>(std::thread::hardware_concurrency(), 1, 64);
+    auto const n_threads = std::clamp<std::size_t>(vss::usable_cpus(), 1, 64);
     auto const over_rows = [&](auto const& body) {
-      std::vector<std::thread> pool;
-      for (std::size_t t = 1; t < n_threads; ++t) {
-        pool.emplace_back([&, t] { body(n * t / n_threads, n * (t + 1) / n_threads, t); });
-      }
-      body(0, n / n_threads, 0);
-      for (auto& thread : pool) {
-        thread.join();
-      }
+      vss::run_lanes(n_threads, [&](std::size_t t) {
+        body(n * t / n_threads, n * (t + 1) / n_threads, t);
+      });
     };
 
     std::vector<std::vector<std::uint32_t>> open_of(n_threads);

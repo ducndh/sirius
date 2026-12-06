@@ -99,6 +99,9 @@ class table_rows {
   [[nodiscard]] std::uint64_t file_reads() const { return _file_reads; }
   /// The read and ALPRD layout cache counters so far, as one log line.
   [[nodiscard]] std::string stats() const;
+  /// Bytes the ALPRD layout cache holds now, and its cap.
+  [[nodiscard]] std::size_t layout_bytes() const;
+  [[nodiscard]] std::size_t layout_cap() const;
 
  private:
   struct row_group {

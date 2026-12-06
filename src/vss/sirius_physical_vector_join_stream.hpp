@@ -952,6 +952,21 @@ class sirius_physical_vector_join_stream : public sirius_physical_partition_cons
   std::vector<half_log_storage> _half_log_spare;
   /// Pinned host buffers a half-tier settle stages its pieces' rows in, kept for later ones.
   std::vector<std::shared_ptr<void>> _settle_pinned_spare;
+  /// Host memory outside any pool the half tier's logs and settles held in this join, for the
+  /// line report_half_host_bytes() prints at its end.
+  struct half_host_bytes {
+    std::atomic<std::size_t> log_largest{0};
+    std::atomic<std::size_t> spares_bytes{0};
+    std::atomic<std::size_t> spares_peak{0};
+    std::atomic<std::size_t> spares_peak_count{0};
+    std::atomic<std::size_t> crowded_peak{0};
+    std::atomic<std::size_t> pinned_live{0};
+    std::atomic<std::size_t> pinned_peak{0};
+    std::atomic<std::size_t> pinned_each{0};
+  };
+  half_host_bytes _half_host;
+  /// Prints the join's half_host_bytes, then frees the spare logs and staging buffers.
+  void report_half_host_bytes();
   /// Set by carried_routes(); with them, each corpus row's routing, read with the cluster index:
   /// [rows x probes], 16 bits a cluster when there are at most 65,536, else 32.
   std::optional<std::size_t> _route_column;
