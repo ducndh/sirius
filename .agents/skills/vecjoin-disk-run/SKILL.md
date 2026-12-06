@@ -12,12 +12,17 @@ joins every row of a table to its k nearest rows (L2) within the `n_probes` clus
 through the engine's tiers (GPU, host pool, NVMe disk tier), so it can be far larger than memory. The `general`
 preset stores the corpus on the tier in half precision with each row's rounding error and settles the few pairs
 half precision cannot order by reading their FP32 rows back from the table: same neighbours, about half the tier.
+`general` is the supported configuration. `default` is the reference for answers; the other presets
+(`general+routes`, `general+routes+paironce`, `general+prefix`, `general+reader`) are measurements of optional pieces,
+kept so their trade-off can be checked on a new machine, not configurations to run in production.
 Everything you need is in this branch: `docs/vector_join_disk_tier.md` (switches, measured numbers, known issues)
 and `scripts/` beside this file. Read the doc's Presets and Measured results sections once before you start.
 
 A run succeeds when (a) pairs = rows x k exactly, and (b) on a sample, every probe row whose neighbour ids differ
 from the `default` preset's is a tie at the k-th distance (0 rows "not tied"), or a centroid tie (section 7). Wall time is what you measure, not
-what decides success. We have run this only on one GH200 (aarch64, sm_90a) with 113.5M x 1,024-d rows (465 GB).
+what decides success. Measured on two machines: a GH200 (aarch64, sm_90a, NVMe tier) with 113.5M x 1,024-d rows
+(465 GB), and an A100 40 GB (x86, sm_80) with one SATA SSD for both table and tier, 32.2M rows (132 GB). Never on
+Blackwell.
 
 ## 2. Preflight
 
@@ -77,8 +82,7 @@ Check the table first: `$S/prepare_data.sh check $DB <table>` (CPU only, queries
 
 Centroids: `CONFIG=<yaml from section 4> $S/prepare_data.sh centroids $DB <table>` fits k-means on the GPU over a
 1% sample (`hash(id) % 100 = 0`) and writes `<table>_cents`. Cluster count defaults to rows / 13,900 rounded to
-1,024 (at 32M rows that is 2,048, 15.7k rows a cluster: set `CLUSTERS=` to rows / 13,900 rounded to 256 to match ours,
-2,304 there): we ran ~13.9k rows a cluster (8,192 clusters over 113.5M rows); other counts have not run at scale. Use the
+a multiple of 256 (8,192 at 113.5M rows, 2,304 at 32.2M): we ran ~13.9k rows a cluster (8,192 clusters over 113.5M rows, 2,304 over 32.2M); other ratios have not run at scale. Use the
 same centroids at every scale so runs are comparable. The SQL it runs is in the script (the doc's "Loading a
 corpus and a clustering" section has the same).
 
@@ -139,18 +143,27 @@ recomputed for the differing rows (`test_kth_farther_than_ref` must be 0). At qu
 1% samples (`<tag>_sample.parquet`) the same way, without `REF_NEXT` (`TIE_REL` rule: approximate, as `general`
 reports distances to half rows) and with `DB`/`TABLE` (exact, but it reads the table's vectors once).
 
-What each matrix pair answers, and what would surprise us:
+What each matrix pair answers. "GH200" = 113.5M rows on NVMe (`general` 1,811 s, stage "wait for corpus chunk" 15 s);
+"A100/SATA" = 32.2M rows, table and tier on one SATA SSD (~500 MB/s, 40k 8 KiB IOPS), GPU limit 14.2 GiB, 12 blocks
+(`general` 2,948-3,016 s over 5 runs, mean 2,971 s, of which 1,265-1,291 s waiting for corpus chunks):
 - `general+routes`: does carrying each row's routing (half-row probe blocks, no FP32 probe pass) beat its extra
-  build work and settle reads? Ours: +3% at quarter. Surprise: >5% faster, or a tier peak >10% above `general`.
-- `general+routes+paironce`: does reading the corpus about half as often beat the reverse filter pass? Ours:
-  +118 s at full size (1,929 vs 1,811 s). Surprise: faster, which would mean corpus reads dominate on your tier.
-  Check the log for `SIRIUS_VSS_PAIR_ONCE=1 not taken` (host share too small: 228 B a row).
-- `general+prefix`: does screening on 384 principal coordinates pay on your GPU? Ours: +6% at quarter. Surprise:
-  faster; and on any GPU with reduced FP64, any neighbour difference that is not a tie (the bound relies on FP64).
-- `general+reader`: does reading three probe splits at once help on your drives? Ours: self-join +18% at quarter,
-  two-table -1%. Surprise: self-join faster.
-Optional, if time remains: `general` with `SHAPE=two` (one table as two sides; ours 2,015 s), and a true two-table
-join (`PROBE_TABLE=<a 10% sample table>`): two different tables have never run at scale.
+  build work and settle reads? GH200: +3% at quarter. A100/SATA: +4.8% (3,133 and 3,096 s): against the mean of
+  the `general` runs, probe load -144 s, first bound -39 s, re-score+merge -50 s, but chunk wait +233 s (the routing
+  rides on the tier: tier read +59 GB, peak 74 vs 70.5 GB) and settle +88 s (25.7k FP32 rows/s instead of ~38k).
+- `general+routes+paironce`: does reading the corpus about half as often beat the reverse filter pass? GH200:
+  +118 s at full size (1,929 vs 1,811 s; chunk wait was 15 s, nothing to save). A100/SATA: -11.8% (2,622 s): chunk
+  wait -502 s, probe load -171 s, first bound -79 s, filter -77 s, re-score+merge -54 s against reverse stages
+  +366 s and settle +91 s (18 probe blocks instead of 12: its device model adds pair-once state and a larger step).
+  It pays only where corpus reads dominate the join span. Check the log for `SIRIUS_VSS_PAIR_ONCE=1 not taken`
+  (host share too small: 228 B a row).
+- `general+prefix`: does screening on 384 principal coordinates pay on your GPU? GH200: +6% at quarter. A100/SATA:
+  +13.2% (3,363 s): its device memory made 15 probe blocks instead of 12, so 3 more corpus passes (chunk wait +298 s),
+  and the filter took +52 s. On any GPU with reduced FP64, any neighbour difference that is not a tie is a surprise
+  (the bound relies on FP64).
+- `general+reader`: does reading three probe splits at once help on your drives? GH200: self-join +18% at quarter,
+  two-table -1%. A100/SATA: +0.6% (3,014 and 2,966 s), within the spread of `general`.
+- `general` with `SHAPE=two` (one table as two sides): GH200 2,015 s (+11%); A100/SATA 2,932 s (-1.3%).
+A true two-table join (`PROBE_TABLE=<a 10% sample table>`) has never run at scale.
 
 ## 6. What to send back
 

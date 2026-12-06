@@ -47,12 +47,15 @@ statement, the switches, sizing, and what has and has not been tested.
 ## Requirements
 
 - An NVIDIA GPU and a driver for CUDA 13 (580 or newer). With the 560 driver the engine fails with
-  `cudaErrorCallRequiresNewerDriver` (`cudaMemcpyBatchAsync`). The default pixi environment brings
+  `cudaErrorCallRequiresNewerDriver` (`cudaMemcpyBatchAsync`). Some machine images still ship 560; on Ubuntu
+  with NVIDIA's CUDA apt repository `sudo apt-get install cuda-drivers-580` (remove leftover packages of the old
+  driver if dpkg reports a file conflict) and reboot. The default pixi environment brings
   the CUDA 13.5 toolkit, libcudf 26.10 and libcuvs 26.10.
 - x86_64 or aarch64; both have been built (A100 sm_80 and RTX A5000 sm_86 on x86, GH200 sm_90a on
   aarch64). Blackwell (sm_100, sm_103) has never been built or run.
 - One or more NVMe drives for the disk tier, formatted XFS (ext4 serialized DuckDB's parallel
   writes when loading the database). We used one drive for the database and another for the tier.
+  One SATA SSD with an ext4 root holding both also ran (see Measured results); the join then waits on reads.
 - `pixi` (https://pixi.sh).
 
 ## Build
@@ -142,11 +145,18 @@ sirius:
       monitor_period: 10ms
   operator_params:
     scan_task_batch_size: 100000000
-    max_sort_partition_bytes: 4000000000  # build's cluster-range size; 0 = 2 GiB, at most 4 GiB
+    max_sort_partition_bytes: 4000000000  # build's cluster-range size; 0 = 2 GiB, at most 4 GiB; see below
     concat_batch_bytes: 250000000         # 250 MB with a half-precision tier, 500 MB without
     hash_partition_bytes: 100000000
     max_build_hash_table_bytes: 90000000
 ```
+
+The build merges each cluster range on the device, holding the range's input while it writes the
+merged table and then copying that out in `concat_batch_bytes` pieces: about 4x the range's bytes.
+Ranges are `max_sort_partition_bytes` of FP32 rows (rows x (4d + 16) bytes), even in cluster ids, so
+up to ~10% larger in rows. Keep 4.4 x `max_sort_partition_bytes` + 0.5 GiB under the GPU limit
+(4e9 needs ~17.7 GiB; at a 14.2 GiB limit use 3.3e9); a half-precision tier stores half the bytes
+a range. A range that cannot fit fails every one of the engine's retries (Known issues).
 
 Run DuckDB with its own memory limit as well (`SET memory_limit='30GB'`); the host pool is separate
 from DuckDB's buffer manager. Empty `downgrade_root_dirs` before each run: a killed run leaves its
@@ -246,6 +256,9 @@ A `WHERE` on the join's output does not run; to look at part of the answer, writ
 filter the file.
 
 ## Presets
+
+`general` is the supported configuration. `default` is the reference for answers. The other presets
+are measurements of optional pieces, kept so their trade-off can be checked on a new machine.
 
 `SIRIUS_VSS_PRESET=<name>` sets a named group of the switches below, each only if the environment
 does not set it already (a switch set on its own wins). It is read once, when the extension loads;
@@ -375,6 +388,30 @@ size measured):
   code); the layout cache (708 MiB at 113.5M rows); pair-once state, if on, 228 B a row. The pool
   plus these must fit under the process limit.
 
+Second machine: A100 40 GB (x86, sm_80, 251 GiB host), table and tier on one SATA SSD (ext4,
+~500 MB/s sequential read, ~40k 8 KiB random reads/s), GPU limit 0.36 (14.2 GiB), host pool 20 GB,
+process limit 56 GB, DuckDB 8 GB, page cache dropped before each run, `max_sort_partition_bytes`
+3.3e9. Data: the first 32,234,108 rows of the same rotated table (132 GB as rows), 2,304 centroids
+(~13.99k rows a cluster), k 10, 32 probes, 12 probe blocks. Statement seconds, one build:
+
+| Configuration | Whole run | Build | Join span | Wait for corpus chunk | Settle | Tier peak |
+|---|---|---|---|---|---|---|
+| `default` | 5,138 s | 1,309 s | 3,829 s | 3,131 s | - | 135 GB |
+| `general` (5 runs) | 2,948-3,016 s | 702-755 s | 2,235-2,260 s | 1,265-1,291 s | 231-241 s | 70.5 GB |
+| `general`, two-table shape | 2,932 s | 698 s | 2,235 s | 1,266 s | 242 s | 70.0 GB |
+| `general+routes` (2 runs) | 3,096-3,133 s | 770-795 s | 2,326-2,338 s | 1,506-1,515 s | 326 s | 74 GB |
+| `general+routes+paironce` | 2,622 s | 794 s | 1,828 s | 775 s | 328 s | 70.2 GB |
+| `general+prefix` (15 blocks) | 3,363 s | 753 s | 2,611 s | 1,576 s | 238 s | 67.8 GB |
+| `general+reader` (2 runs) | 2,966-3,014 s | 722-762 s | 2,244-2,252 s | 1,276-1,285 s | 229-237 s | 70-72 GB |
+
+- Here the join waits on reads (the drive ~86-92% busy): the corpus chunk wait is 57% of the
+  `general` join span (15 s of 1,446 s on the GH200). Pair-once, which reads the corpus about half
+  as often, is 12% faster here and 7% slower on the GH200; it stays off. The settle reads ~37-39k
+  FP32 rows/s, the drive's random-read rate (268k on the GH200's NVMe).
+- Neighbours against `default`, 1% probe sample (322,965 rows): `general` 479 rows differ, each a
+  tie. Every preset gives 322,341,080 pairs and a distance sum within 0.06 of `general`'s; on a
+  5.38M-row sample every preset differs from `default` in the same 4,753 rows, all ties.
+
 Earlier runs on the original FP16-exact values with `SIRIUS_VSS_TIER_HALF=1` (lossless there,
 not for general data) took 1,333-1,757 s at full size; they do not carry over to FP32 data.
 
@@ -438,7 +475,8 @@ memory records and a watchdog), `summarize.py` (the results table), `check_neigh
   that the GPU's measured rates may not pick (`test_gpu_execution_kmeans.cpp` lines 5073, 5178,
   5319; `..._exact_per_row.cpp` line 781). A fifth (`test_gpu_execution_kmeans.cpp` line 3346) has
   one probe row whose two nearest centroids differ by 2.5e-6 relative; it fails in some runs and
-  passes in others. On an A100 every case passes with the reference rates (349 passed, 2 skipped):
+  passes in others. On an A100 40 GB at this branch: 383 passed, 2 failed (line 781, which passes
+  with the reference rates, and the near-tie case, at line 3347 now), 2 skipped; rerun with:
   `SIRIUS_VSS_DEVICE_RATES=reference NVIDIA_TF32_OVERRIDE=0 pixi run build/release/test/cpp/sirius_unittest "[vss],[vector_join]"`.
 - **Scan batch size and the build.** With `scan_task_batch_size` large enough for a scan batch to
   hold 3 DuckDB row groups (122,880 rows each, ~0.5 GB at 1,024-d FP32), the full-size build took
@@ -470,6 +508,12 @@ memory records and a watchdog), `summarize.py` (the results table), `check_neigh
   may run these slowly or through cuBLAS emulation; check before trusting it there.
 - **Build time varies.** The build's `MERGE_SORT` took 203-326 s between identical full-size runs
   on one machine; `OOM at operator MERGE_SORT` retries in the build are normal.
+- **A merge range larger than the GPU limit holds never finishes.** The engine retries a task that
+  runs out of device memory up to 100 times, with the same input and the same limit; the join's
+  block admission does not apply to the build. With `max_sort_partition_bytes` 4e9 and a 14.2 GiB
+  limit, FP32 rows (`default`), every MERGE_SORT range (3.9e9 B, needing ~4x on the device) failed
+  53-54 times over 7 h, re-reading its inputs from the tier each time, until stopped. Size ranges
+  as in Config; the skill's `run_join.sh` stops a run whose task is rescheduled 5 times.
 
 ## Tested and not tested
 
@@ -487,6 +531,9 @@ Tested:
   `general+routes` and `general+routes+paironce`, one of them the centroid tie above. A true
   two-table join (200k probe rows against the 2M) under `general`: 0 rows differ. A threshold
   join under `general` (it runs on the FP32 tier) gives `default`'s pairs and sum.
+- 32.2M x 1,024-d FP32 (132 GB) on an A100 40 GB with table and tier on one SATA SSD: every preset
+  at full size, `general` five times, same pairs; `general` against `default` row by row on a 1%
+  probe sample, every preset on a 5.38M-row sample (Measured results).
 - Earlier: `TIER_HALF=1` and pair-once on FP16-exact data at full size; quarter scale on an A100.
 
 Never run:
@@ -499,5 +546,6 @@ Never run:
   FP32 tier and the usual schedule).
 - Two different tables at scale (unit tests and one table read as two sides only), or a probe on
   another drive than the corpus.
-- `general+routes`, `general+prefix`, `general+reader` at full size (quarter only).
+- `general+routes`, `general+prefix`, `general+reader` at the 113.5M-row size (quarter there; full
+  size only on the A100 with 32.2M rows).
 - More than one GPU, more than one tier drive.

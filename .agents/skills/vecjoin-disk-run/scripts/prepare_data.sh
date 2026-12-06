@@ -6,7 +6,7 @@
 # Environment (defaults in brackets):
 #   ID_COL, VEC_COL      id and vector columns                                  [id, vec]
 #   MOD, KEEP            sample: keep hash(id) % MOD < KEEP                       [1000, 13 (~1.3%)]
-#   CLUSTERS             centroids: cluster count [rows / 13,900 rounded to 1,024; we ran ~13.9k rows a cluster]
+#   CLUSTERS             centroids: cluster count [rows / 13,900 rounded to 256, at least 1,024; we ran ~13.9k rows a cluster]
 #   KMOD                 centroids: fit on rows with hash(id) % KMOD = 0          [100]
 #   CENTS                centroids table name                                    [<table>_cents]
 #   CONFIG               engine YAML for the k-means fit (make_config.sh)         [required for centroids]
@@ -50,7 +50,7 @@ centroids)
   KMOD=${KMOD:-100}; c=${CENTS:-${t}_cents}; k=${t}_ksample
   rows=$(printf '.mode list\n.headers off\nSELECT count(*) FROM %s;\n' "$t" | cpu | tail -1 | tr -dc 0-9)
   dim=$(printf '.mode list\n.headers off\nSELECT array_length(%s) FROM %s LIMIT 1;\n' "$V" "$t" | cpu | tail -1 | tr -dc 0-9)
-  CLUSTERS=${CLUSTERS:-$(( (rows / 13900 + 512) / 1024 * 1024 ))}; [ "$CLUSTERS" -ge 1024 ] || CLUSTERS=${CLUSTERS_MIN:-1024}
+  CLUSTERS=${CLUSTERS:-$(( (rows / 13900 + 128) / 256 * 256 ))}; [ "$CLUSTERS" -ge 1024 ] || CLUSTERS=${CLUSTERS_MIN:-1024}
   echo "centroids: $rows rows x $dim, $CLUSTERS clusters (~$(( rows / CLUSTERS )) rows each), fit on hash($ID) % $KMOD = 0"
   cpu <<SQL
 .timer on
