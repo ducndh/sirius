@@ -27,7 +27,7 @@ namespace sirius::vss {
 using switch_setting = std::pair<std::string_view, std::string_view>;
 
 /// The switches a named run configuration of the vector join sets (SIRIUS_VSS_PRESET=<name>), in
-/// order; std::nullopt for a name that is not a preset. "default" sets none.
+/// order; std::nullopt for a name that is not a preset. "default" is an old name of "fp32-tier".
 std::optional<std::vector<switch_setting>> preset_switches(std::string_view name);
 
 /// The names preset_switches() knows, comma-separated.
@@ -42,5 +42,23 @@ void apply_preset_from_env();
 /// One line for the log: the preset, the switches it set, those the environment set first, and
 /// every SIRIUS_VSS_ variable in effect. Empty when SIRIUS_VSS_PRESET is unset.
 std::string preset_summary();
+
+/// A switch's value, or nullptr when it is unset or set to the empty string.
+char const* switch_value(char const* name);
+
+/// How a scanned corpus goes to the tiers (SIRIUS_VSS_TIER_HALF).
+enum class tier_half_setting {
+  automatic,   ///< unset: the general mode wherever it keeps the FP32 rows beside the corpus, else FP32
+  fp32,        ///< 0, or any value not below
+  exact_only,  ///< 1 (deprecated): half precision alone, for values half precision holds exactly
+  general,     ///< 2: the general mode, its FP32 rows inside the corpus batches where not beside
+};
+tier_half_setting tier_half();
+
+/// SIRIUS_VSS_HALF_FROM_TABLE: on unless set to 0.
+bool half_from_table();
+
+/// What the environment asks for that is deprecated, as one line; empty when nothing is.
+std::string deprecation_notice();
 
 }  // namespace sirius::vss

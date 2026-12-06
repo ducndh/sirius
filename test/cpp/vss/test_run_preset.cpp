@@ -23,8 +23,12 @@
 #include <string>
 
 using sirius::vss::apply_preset_from_env;
+using sirius::vss::deprecation_notice;
+using sirius::vss::half_from_table;
 using sirius::vss::preset_summary;
 using sirius::vss::preset_switches;
+using sirius::vss::tier_half;
+using sirius::vss::tier_half_setting;
 
 namespace {
 
@@ -55,8 +59,13 @@ std::string env_or_empty(char const* name)
 TEST_CASE("run presets name their switches, and an unknown name is refused",
           "[vss][vector_join][preset]")
 {
+  auto const fp32 = preset_switches("fp32-tier");
+  REQUIRE(fp32.has_value());
+  REQUIRE(fp32->size() == 1);
+  CHECK(fp32->front().first == "SIRIUS_VSS_TIER_HALF");
+  CHECK(fp32->front().second == "0");
   REQUIRE(preset_switches("default").has_value());
-  CHECK(preset_switches("default")->empty());
+  CHECK(*preset_switches("default") == *fp32);
   auto const general = preset_switches("general");
   REQUIRE(general.has_value());
   CHECK(general->size() == 4);
@@ -92,4 +101,55 @@ TEST_CASE("a run preset sets only the switches the environment leaves unset",
   CHECK(line.find("set before it SIRIUS_VSS_SELF_JOIN_SHARE=0") != std::string::npos);
   clear_switches();
   CHECK(preset_summary().empty());
+}
+
+TEST_CASE("a switch set to the empty string counts as unset", "[vss][vector_join][preset]")
+{
+  clear_switches();
+  ::setenv("SIRIUS_VSS_PRESET", "general", 1);
+  ::setenv("SIRIUS_VSS_TIER_HALF", "", 1);
+  ::setenv("SIRIUS_VSS_HALF_FROM_TABLE", "", 1);
+  apply_preset_from_env();
+  CHECK(env_or_empty("SIRIUS_VSS_TIER_HALF") == "2");
+  CHECK(env_or_empty("SIRIUS_VSS_HALF_FROM_TABLE") == "1");
+  CHECK(preset_summary().find("set before it none") != std::string::npos);
+  clear_switches();
+  ::setenv("SIRIUS_VSS_PRESET", "", 1);
+  CHECK_NOTHROW(apply_preset_from_env());
+  CHECK(preset_summary().empty());
+  clear_switches();
+}
+
+TEST_CASE("the corpus's tier form defaults to the general mode; 0 is the FP32 tier",
+          "[vss][vector_join][preset]")
+{
+  clear_switches();
+  CHECK(tier_half() == tier_half_setting::automatic);
+  CHECK(half_from_table());
+  CHECK(deprecation_notice().empty());
+  ::setenv("SIRIUS_VSS_TIER_HALF", "", 1);
+  CHECK(tier_half() == tier_half_setting::automatic);
+  ::setenv("SIRIUS_VSS_TIER_HALF", "0", 1);
+  CHECK(tier_half() == tier_half_setting::fp32);
+  ::setenv("SIRIUS_VSS_TIER_HALF", "2", 1);
+  CHECK(tier_half() == tier_half_setting::general);
+  ::setenv("SIRIUS_VSS_TIER_HALF", "1", 1);
+  CHECK(tier_half() == tier_half_setting::exact_only);
+  CHECK(deprecation_notice().find("SIRIUS_VSS_TIER_HALF=1 is deprecated") != std::string::npos);
+  ::setenv("SIRIUS_VSS_HALF_FROM_TABLE", "0", 1);
+  CHECK_FALSE(half_from_table());
+
+  clear_switches();
+  ::setenv("SIRIUS_VSS_PRESET", "default", 1);
+  apply_preset_from_env();
+  CHECK(tier_half() == tier_half_setting::fp32);
+  CHECK(deprecation_notice().find("old name of SIRIUS_VSS_PRESET=fp32-tier") != std::string::npos);
+  CHECK(preset_summary().find("preset default (old name of fp32-tier): set SIRIUS_VSS_TIER_HALF=0") ==
+        0);
+  clear_switches();
+  ::setenv("SIRIUS_VSS_PRESET", "fp32-tier", 1);
+  ::setenv("SIRIUS_VSS_TIER_HALF", "2", 1);
+  apply_preset_from_env();
+  CHECK(tier_half() == tier_half_setting::general);
+  clear_switches();
 }

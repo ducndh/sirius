@@ -30,9 +30,13 @@ struct preset {
   std::vector<switch_setting> switches;
 };
 
+constexpr std::string_view kOldDefaultName = "default";
+constexpr std::string_view kFp32Name       = "fp32-tier";
+
 // "general": the corpus on the tier in half precision with its rounding error, the FP32 rows read
 // back from the stored table for the pairs half precision leaves open, probe splits read one by
-// one. The others change one thing against it.
+// one. The others change one thing against it. "fp32-tier": the corpus in FP32, the reference
+// for answers.
 std::vector<preset> const& presets()
 {
   static std::vector<preset> const all = [] {
@@ -54,7 +58,7 @@ std::vector<preset> const& presets()
       return out;
     };
     return std::vector<preset>{
-      {"default", {}},
+      {kFp32Name, {{"SIRIUS_VSS_TIER_HALF", "0"}}},
       {"general", general},
       {"general+routes",
        with({{"SIRIUS_VSS_SELF_JOIN_SHARE", "1"},
@@ -84,6 +88,7 @@ applied_state& applied()
 
 std::optional<std::vector<switch_setting>> preset_switches(std::string_view name)
 {
+  if (name == kOldDefaultName) { name = kFp32Name; }
   for (auto const& p : presets()) {
     if (p.name == name) { return p.switches; }
   }
@@ -100,10 +105,47 @@ std::string preset_names()
   return out;
 }
 
+char const* switch_value(char const* name)
+{
+  auto const* v = std::getenv(name);
+  return v != nullptr && *v != '\0' ? v : nullptr;
+}
+
+tier_half_setting tier_half()
+{
+  auto const* v = switch_value("SIRIUS_VSS_TIER_HALF");
+  if (v == nullptr) { return tier_half_setting::automatic; }
+  std::string_view const value{v};
+  if (value == "1") { return tier_half_setting::exact_only; }
+  if (value == "2") { return tier_half_setting::general; }
+  return tier_half_setting::fp32;
+}
+
+bool half_from_table()
+{
+  auto const* v = switch_value("SIRIUS_VSS_HALF_FROM_TABLE");
+  return v == nullptr || std::string_view{v} != "0";
+}
+
+std::string deprecation_notice()
+{
+  std::string out;
+  if (auto const* name = switch_value("SIRIUS_VSS_PRESET"); name != nullptr && name == kOldDefaultName) {
+    out += "SIRIUS_VSS_PRESET=default is an old name of SIRIUS_VSS_PRESET=fp32-tier";
+  }
+  if (tier_half() == tier_half_setting::exact_only) {
+    out += out.empty() ? "" : "; ";
+    out +=
+      "SIRIUS_VSS_TIER_HALF=1 is deprecated: with the switch unset the general mode detects a "
+      "corpus half precision holds exactly and searches it without rounding intervals";
+  }
+  return out;
+}
+
 void apply_preset_from_env()
 {
-  auto const* name = std::getenv("SIRIUS_VSS_PRESET");
-  if (name == nullptr || *name == '\0') { return; }
+  auto const* name = switch_value("SIRIUS_VSS_PRESET");
+  if (name == nullptr) { return; }
   auto const switches = preset_switches(name);
   if (!switches) {
     throw std::invalid_argument(std::string{"SIRIUS_VSS_PRESET="} + name +
@@ -113,10 +155,10 @@ void apply_preset_from_env()
   state       = applied_state{name, {}, {}};
   for (auto const& [key, value] : *switches) {
     std::string const k{key};
-    if (auto const* own = std::getenv(k.c_str()); own != nullptr) {
+    if (auto const* own = switch_value(k.c_str()); own != nullptr) {
       state.kept.push_back(k + "=" + own);
     } else {
-      ::setenv(k.c_str(), std::string{value}.c_str(), 0);
+      ::setenv(k.c_str(), std::string{value}.c_str(), 1);
       state.set.push_back(k + "=" + std::string{value});
     }
   }
@@ -124,8 +166,8 @@ void apply_preset_from_env()
 
 std::string preset_summary()
 {
-  auto const* name = std::getenv("SIRIUS_VSS_PRESET");
-  if (name == nullptr || *name == '\0') { return {}; }
+  auto const* name = switch_value("SIRIUS_VSS_PRESET");
+  if (name == nullptr) { return {}; }
   auto const& state = applied();
   auto join         = [](std::vector<std::string> const& v) {
     std::string out;
@@ -141,7 +183,10 @@ std::string preset_summary()
     if (entry.rfind("SIRIUS_VSS_", 0) == 0) { in_effect.emplace_back(entry); }
   }
   std::sort(in_effect.begin(), in_effect.end());
-  return "preset " + std::string{name} + (state.name == name ? "" : " (not applied)") +
+  auto const alias = std::string_view{name} == kOldDefaultName
+                      ? std::string{" (old name of "} + std::string{kFp32Name} + ")"
+                      : std::string{};
+  return "preset " + std::string{name} + alias + (state.name == name ? "" : " (not applied)") +
          ": set " + join(state.set) + "; set before it " + join(state.kept) + "; in effect " +
          join(in_effect);
 }

@@ -3283,8 +3283,8 @@ char const* sirius_physical_vector_join_stream::pair_once_shape_refusal() const
   // each later row's open pairs for its own block to settle (pair_once_state::slot_ids). Its first
   // block routes the later rows from their FP32 rows, which only the corpus batches hold.
   if (_half_error_column && !pair_once_general_enabled()) {
-    return "the corpus is stored in half precision beside its FP32 rows (SIRIUS_VSS_TIER_HALF=2) "
-           "and SIRIUS_VSS_PAIR_ONCE_GENERAL=0";
+    return "the corpus is stored in half precision beside its FP32 rows (the general mode) and "
+           "SIRIUS_VSS_PAIR_ONCE_GENERAL=0";
   }
   if (_half_error_column && !_half_exact_column && !_route_column) {
     return "the corpus is stored in half precision with its FP32 rows outside its batches and its "
@@ -7162,13 +7162,13 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       if (pair_step != nullptr || building_for_pairs) {
         throw std::runtime_error(
           "[sirius_physical_vector_join_stream] the corpus was stored in half precision beside its "
-          "FP32 rows (SIRIUS_VSS_TIER_HALF=2), which a join run as pair tasks does not read; unset "
-          "SIRIUS_VSS_TIER_HALF for this join");
+          "FP32 rows (the general mode), which a join run as pair tasks does not read; set "
+          "SIRIUS_VSS_TIER_HALF=0 for this join");
       }
       if (!s.scan_f16 && !_op._corpus_exact) {
         throw std::runtime_error(
           "[sirius_physical_vector_join_stream] the corpus was stored in half precision with its "
-          "FP32 rows in arrival order beside it (SIRIUS_VSS_TIER_HALF=2), which the bounded "
+          "FP32 rows in arrival order beside it (the general mode), which the bounded "
           "half-precision search reads, and this block cannot take that search: a probe row lies "
           "outside half precision's range. SIRIUS_VSS_HALF_SIDE=0 keeps the FP32 rows in the "
           "corpus batches, which any search can read");
@@ -9002,13 +9002,13 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       throw std::runtime_error(
         "[sirius_physical_vector_join_stream] one corpus chunk left " + std::to_string(kept) +
         " pairs open for a block of " + std::to_string(n_left) +
-        " probe rows over half-precision rows; use smaller probe blocks or unset "
-        "SIRIUS_VSS_TIER_HALF");
+        " probe rows over half-precision rows; use smaller probe blocks or set "
+        "SIRIUS_VSS_TIER_HALF=0");
     }
     auto const k     = static_cast<std::size_t>(k_join);
     auto const n     = static_cast<std::size_t>(n_left);
     // SIRIUS_VSS_HALF_LOG_PAIRS sets the limit itself (tests: a small one settles rows early).
-    static std::size_t const forced_limit = [] {
+    auto const forced_limit = [] {
       auto const* v = std::getenv("SIRIUS_VSS_HALF_LOG_PAIRS");
       return v != nullptr ? static_cast<std::size_t>(std::strtoull(v, nullptr, 10)) : std::size_t{0};
     }();

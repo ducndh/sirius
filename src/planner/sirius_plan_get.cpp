@@ -87,6 +87,7 @@
 #include <iterator>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <numeric>
 #include <optional>
 #include <string>
@@ -1302,6 +1303,13 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
     SIRIUS_LOG_INFO("[sirius_knn_join] {}", preset);
     std::fprintf(stderr, "[vecjoin-preset] %s\n", preset.c_str());
   }
+  if (auto const notice = sirius::vss::deprecation_notice(); !notice.empty()) {
+    static std::once_flag deprecation_printed;
+    std::call_once(deprecation_printed, [&] {
+      SIRIUS_LOG_WARN("[sirius_knn_join] {}", notice);
+      std::fprintf(stderr, "[vecjoin-deprecated] %s\n", notice.c_str());
+    });
+  }
   auto const& bind_data_probe = op.bind_data->Cast<sirius::vss::SiriusVectorJoinBindData>();
   if (!op.children.empty() && !bind_data_probe.probe_is_relation) {
     throw duckdb::NotImplementedException("sirius_knn_join does not take table inputs");
@@ -1514,29 +1522,46 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
   // carries the probe's output columns as well, after its own and the cluster column.
   // SIRIUS_VSS_SELF_JOIN_SHARE=0 gives each side its own scan, =1 shares it.
   //
-  // SIRIUS_VSS_TIER_HALF=2 keeps the corpus's FP32 rows beside its half-rounded batches only when
-  // the probe does not read those batches (general_half_beside()). A shared probe does, so the FP32
-  // rows would ride through the corpus's sort, partition and spill with it, three times the half
-  // rows' bytes. Unless set, a self-join in that mode gets its own probe scan when the join reads
-  // that probe's blocks from the table: then neither side moves the FP32 rows through the build.
-  // SIRIUS_VSS_PAIR_ONCE=1 keeps the shared scan: its blocks are row ranges of the corpus batches.
-  auto const general_half_beside = [&](bool probe_shares_build) {
-    auto const* half = std::getenv("SIRIUS_VSS_TIER_HALF");
-    if (half == nullptr || std::string_view{half} != "2" || req.metric != "l2" ||
-        req.mode != sirius::vss::vector_join_mode::per_row_top_k || !req.build_from_scan ||
-        !req.cluster_on_ingest || probe_shares_build || req.clustering.empty()) {
-      return false;
+  // The general mode (SIRIUS_VSS_TIER_HALF=2, and the default) keeps the corpus's FP32 rows beside
+  // its half-rounded batches only when the probe does not read those batches
+  // (general_half_beside()). A shared probe does, so the FP32 rows would ride through the corpus's
+  // sort, partition and spill with it, three times the half rows' bytes. Unless set, a self-join in
+  // that mode gets its own probe scan when the join reads that probe's blocks from the table: then
+  // neither side moves the FP32 rows through the build. SIRIUS_VSS_PAIR_ONCE=1 keeps the shared
+  // scan: its blocks are row ranges of the corpus batches. With SIRIUS_VSS_TIER_HALF unset, a
+  // corpus the beside form does not take stays in FP32.
+  auto const tier_half = sirius::vss::tier_half();
+  bool const tier_general = tier_half == sirius::vss::tier_half_setting::general ||
+                            tier_half == sirius::vss::tier_half_setting::automatic;
+  // Why the general mode cannot keep this corpus's FP32 rows beside it; empty when it can.
+  auto const general_half_refusal = [&](bool probe_shares_build) -> std::string {
+    if (req.metric != "l2" || req.mode != sirius::vss::vector_join_mode::per_row_top_k) {
+      return "not a top-k L2 join";
     }
+    if (!req.build_from_scan || !req.cluster_on_ingest || req.clustering.empty()) {
+      return "the corpus is not clustered as it is scanned";
+    }
+    if (probe_shares_build) { return "the probe reads the corpus scan's batches"; }
     auto ctx = context.registered_state->Get<duckdb::SiriusContext>("sirius_state");
-    if (!ctx) { return false; }
-    auto const* cents   = sirius::vss::find_clustering_centroids(*ctx, req.clustering);
-    auto const* beside  = std::getenv("SIRIUS_VSS_HALF_SIDE");
-    auto const* general = std::getenv("SIRIUS_VSS_INGEST_SORT");
-    return cents != nullptr &&
-           sirius::op::sirius_physical_vector_join_stream::scanned_search_reads_half(
-             req, static_cast<std::int64_t>(cents->size())) &&
-           !(beside != nullptr && std::string_view{beside} == "0") &&
-           !(general != nullptr && std::string_view{general} == "1");
+    auto const* cents =
+      ctx ? sirius::vss::find_clustering_centroids(*ctx, req.clustering) : nullptr;
+    if (cents == nullptr) { return "no clustering"; }
+    if (!sirius::op::sirius_physical_vector_join_stream::scanned_search_reads_half(
+          req, static_cast<std::int64_t>(cents->size()))) {
+      return "the join does not run the bounded half-precision search";
+    }
+    if (auto const* beside = std::getenv("SIRIUS_VSS_HALF_SIDE");
+        beside != nullptr && std::string_view{beside} == "0") {
+      return "SIRIUS_VSS_HALF_SIDE=0";
+    }
+    if (auto const* sort = std::getenv("SIRIUS_VSS_INGEST_SORT");
+        sort != nullptr && std::string_view{sort} == "1") {
+      return "SIRIUS_VSS_INGEST_SORT=1";
+    }
+    return {};
+  };
+  auto const general_half_beside = [&](bool probe_shares_build) {
+    return tier_general && general_half_refusal(probe_shares_build).empty();
   };
   std::vector<std::string> probe_only_columns;
   duckdb::unique_ptr<sirius::op::sirius_physical_operator> separate_probe_scan;
@@ -1743,8 +1768,8 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
       // table whose stored image differs from what this transaction sees (deletes, updates,
       // appends not checkpointed): those rows keep their copies.
       std::shared_ptr<sirius::vss::table_rows> half_table;
-      if (auto const* from_table = std::getenv("SIRIUS_VSS_HALF_FROM_TABLE");
-          from_table != nullptr && std::string_view{from_table} == "1" && prune_stats != nullptr &&
+      std::string fp32_rows_where = "beside the corpus: SIRIUS_VSS_HALF_FROM_TABLE=0";
+      if (sirius::vss::half_from_table() && prune_stats != nullptr &&
           (general_half_beside(req.probe_shares_build) || carry_routes)) {
         auto& table =
           duckdb::Catalog::GetEntry(context,
@@ -1758,8 +1783,12 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
           dynamic_cast<duckdb::SingleFileBlockManager const*>(&manager.GetBlockManager());
         auto const names  = table.GetColumns().GetColumnNames();
         auto const vec_it = std::find(names.begin(), names.end(), req.right.column);
-        if (blocks != nullptr && !manager.IsEncrypted() && vec_it != names.end() &&
-            !diverges_from_checkpointed_image(context, table)) {
+        if (blocks == nullptr || manager.IsEncrypted() || vec_it == names.end()) {
+          fp32_rows_where = "beside the corpus: the table is not in a plain database file";
+        } else if (diverges_from_checkpointed_image(context, table)) {
+          fp32_rows_where =
+            "beside the corpus: the table has deletes, updates or appends since its checkpoint";
+        } else {
           half_table = std::make_shared<sirius::vss::table_rows>(
             static_cast<std::uint64_t>(std::distance(names.begin(), vec_it)),
             static_cast<std::int64_t>(req.dim),
@@ -1767,6 +1796,7 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
             static_cast<std::size_t>(blocks->GetBlockSize() + blocks->GetBlockHeaderSize()),
             static_cast<std::size_t>(blocks->GetBlockHeaderSize()),
             sirius::op::scan::DUCKDB_BLOCK_START);
+          fp32_rows_where = "read from the table";
         }
       }
       auto scan = wired_side_scan(
@@ -1800,12 +1830,27 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
       // distances it reports are within each row's rounding error of the FP32 ones (see
       // sirius_physical_vector_join_stream::half_corpus_columns()). Neither form when the join's
       // output reads the vectors back from these batches.
-      if (auto const* half = std::getenv("SIRIUS_VSS_TIER_HALF"); half != nullptr) {
-        if (std::string_view{half} == "1") {
+      // SIRIUS_VSS_TIER_HALF unset takes the general mode only where it keeps the FP32 rows beside
+      // the corpus; everywhere else the corpus stays in FP32, as with SIRIUS_VSS_TIER_HALF=0.
+      std::string tier_line;
+      if (tier_half == sirius::vss::tier_half_setting::fp32) {
+        tier_line = "FP32: SIRIUS_VSS_TIER_HALF=0";
+      } else if (tier_half == sirius::vss::tier_half_setting::automatic &&
+                 !(prune_stats != nullptr &&
+                   (general_half_beside(req.probe_shares_build) || carry_routes))) {
+        tier_line = "FP32: " + (prune_stats == nullptr
+                                  ? std::string{"no Sirius context"}
+                                  : general_half_refusal(req.probe_shares_build));
+      }
+      if (tier_line.empty()) {
+        if (tier_half == sirius::vss::tier_half_setting::exact_only) {
+          tier_line = "half precision only (SIRIUS_VSS_TIER_HALF=1)";
           label_ptr->store_half(true);
           stored_value_bytes = 2;
-        } else if (std::string_view{half} == "2" && req.metric == "l2" &&
-                   req.mode == sirius::vss::vector_join_mode::per_row_top_k) {
+        } else if (req.metric != "l2" ||
+                   req.mode != sirius::vss::vector_join_mode::per_row_top_k) {
+          tier_line = "FP32: not a top-k L2 join";
+        } else {
           // The FP32 rows are read a row at a time and only for a few pairs, so they need not be
           // sorted with the corpus: they stay in arrival order beside it and each row carries
           // where its own is (store_half_beside()), unless the probe reads the corpus scan's own
@@ -1815,6 +1860,8 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
           // the FP32 rows as the corpus, from its batches. SIRIUS_VSS_HALF_SIDE=0 keeps them in
           // the corpus batches.
           if (prune_stats != nullptr && (general_half_beside(req.probe_shares_build) || carry_routes)) {
+            tier_line = "half precision with rounding errors, FP32 rows " + fp32_rows_where +
+                        (carry_routes ? "; rows carry their routing" : "");
             auto side = std::make_shared<sirius::vss::exact_rows_side>();
             label_ptr->store_half_beside(side, prune_stats, stream_op.get());
             stored_value_bytes = 2;
@@ -1834,6 +1881,9 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
                 sirius::from_duckdb(duckdb::LogicalType::LIST(duckdb::LogicalType::FLOAT)));
             }
           } else {
+            tier_line = "half precision with rounding errors, FP32 rows in the corpus batches: " +
+                        (prune_stats == nullptr ? std::string{"no Sirius context"}
+                                                : general_half_refusal(req.probe_shares_build));
             label_ptr->store_half_with_exact(true);
             stored_value_bytes = 2 + sizeof(float);
             stream_op->half_corpus_columns(types.size(), types.size() + 1);
@@ -1860,6 +1910,15 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
             }
           }
           label_ptr->types = types;
+        }
+      }
+      static std::atomic<duckdb::idx_t> tier_printed_for{duckdb::DConstants::INVALID_INDEX};
+      if (tier_printed_for.exchange(context.transaction.GetActiveQuery()) !=
+          context.transaction.GetActiveQuery()) {
+        SIRIUS_LOG_INFO("[sirius_knn_join] corpus on the tiers: {}", tier_line);
+        if (std::getenv("SIRIUS_VECTOR_JOIN_PHASE_DEBUG") != nullptr ||
+            sirius::vss::switch_value("SIRIUS_VSS_PRESET") != nullptr) {
+          std::fprintf(stderr, "[vecjoin-tier] %s\n", tier_line.c_str());
         }
       }
       label->children.push_back(std::move(scan));

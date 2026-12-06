@@ -6985,6 +6985,184 @@ TEST_CASE("a general half-tier corpus read back from its table answers as one ke
     }
   }
 }
+namespace {
+
+/// The rows of @p sql (left_id, right_id, distance as printed) and the [vecjoin-tier] and
+/// [vecjoin-phase] lines it printed.
+struct tier_answer {
+  std::vector<std::vector<std::string>> rows;
+  std::string log;
+  [[nodiscard]] std::string tier() const
+  {
+    auto const at = log.find("[vecjoin-tier] ");
+    if (at == std::string::npos) { return {}; }
+    return log.substr(at + 15, log.find('\n', at) - at - 15);
+  }
+};
+
+tier_answer run_with_log(duckdb::Connection& con, std::string const& sql)
+{
+  tier_answer out;
+  {
+    stderr_to_string capture(out.log);
+    out.rows = ok_rows(con, sql);
+  }
+  return out;
+}
+
+/// @p rows's (left, right) pairs, sorted.
+std::vector<std::pair<std::string, std::string>> id_pairs(std::vector<std::vector<std::string>> const& rows)
+{
+  std::vector<std::pair<std::string, std::string>> out;
+  out.reserve(rows.size());
+  for (auto const& r : rows) {
+    out.emplace_back(r.at(0), r.at(1));
+  }
+  std::sort(out.begin(), out.end());
+  return out;
+}
+
+}  // namespace
+
+TEST_CASE("with no switch, a join the general mode does not take runs as with the FP32 tier",
+          "[vss][kmeans][approx][scan_bounded][isolated_context]")
+{
+  // SIRIUS_VSS_TIER_HALF unset takes the general mode for a scanned top-k L2 join with the bounded
+  // half-precision search; any other scanned join keeps the corpus in FP32 and answers as with
+  // SIRIUS_VSS_TIER_HALF=0. Within the general mode, rows the join cannot read back from the table
+  // (deleted rows in it, a vector column stored in another compression) keep their FP32 rows
+  // beside the corpus. Compared as (probe id, distance to 3 decimals) multisets, which ties at the
+  // k-th distance leave alone; a threshold join's pairs within its documented 1e-3 of the threshold
+  // may come and go between runs.
+  scoped_env vars;
+  vars.set("SIRIUS_VECTOR_JOIN_PHASE_DEBUG", "1");
+  vars.set("SIRIUS_VSS_PROBE_BLOCK_ROWS", "40000");
+  sirius::test::scratch_dir scratch{"general_fallback"};
+  sirius::test::shared_test_env env(write_block_rows_yaml(scratch, 4000000000, 4000000000, ""));
+  auto con = env.make_connection();
+  ok_rows(con, "ATTACH " + scratch.file_literal("general_fallback.db") + " AS gfb;");
+  ok_rows(con, "USE gfb;");
+  create_scanned_join_tables(con, "gfb", 120000, 64, false);
+  auto const knn = [](std::string const& corpus, std::string const& options,
+                      std::string const& score = "distance") {
+    return "SELECT left_id, " + score + ", right_id FROM sirius_knn_join('gfb_probe','vec','" + corpus +
+           "','vec', search_mode => 'approx', clustering => 'gfb_c', left_output_columns => "
+           "['id'], right_output_columns => ['id'], probe_source => 'scan', build_source => "
+           "'scan', " +
+           options + ");";
+  };
+  auto const multiset = [](std::vector<std::vector<std::string>> const& rows) {
+    std::vector<std::pair<std::string, long long>> out;
+    out.reserve(rows.size());
+    for (auto const& r : rows) {
+      out.emplace_back(r.at(0), std::llround(std::stod(r.at(1)) * 1000.0));
+    }
+    std::sort(out.begin(), out.end());
+    return out;
+  };
+  auto const fp32_answer = [&](std::string const& sql) {
+    scoped_env off;
+    off.set("SIRIUS_VSS_TIER_HALF", "0");
+    return run_with_log(con, sql);
+  };
+  auto const top_k = [&](std::string const& corpus, std::string const& options,
+                         std::string const& score = "distance") {
+    auto const sql       = knn(corpus, options, score);
+    auto const reference = fp32_answer(sql);
+    REQUIRE(reference.rows.size() == 60000u * 10u);
+    auto const answer = run_with_log(con, sql);
+    CHECK(distance_mismatches(multiset(answer.rows), multiset(reference.rows)) == 0);
+    return answer;
+  };
+  SECTION("threshold")
+  {
+    auto const sql = "SELECT left_id, distance, right_id FROM " +
+                     threshold_scan_join("gfb_probe",
+                                         "gfb_corpus",
+                                         1.2,
+                                         ", metric => 'l2', search_mode => 'approx', clustering => "
+                                         "'gfb_c', n_probes => 8") +
+                     ";";
+    auto const reference = fp32_answer(sql);
+    auto const answer    = run_with_log(con, sql);
+    CHECK(answer.tier() == "FP32: not a top-k L2 join");
+    std::map<std::pair<std::string, std::string>, double> a, b;
+    for (auto const& r : answer.rows) { a[{r.at(0), r.at(2)}] = std::stod(r.at(1)); }
+    for (auto const& r : reference.rows) { b[{r.at(0), r.at(2)}] = std::stod(r.at(1)); }
+    REQUIRE(b.size() > 1000u);
+    std::size_t far_from_threshold = 0;
+    for (auto const& [pair, d] : a) {
+      far_from_threshold += b.count(pair) == 0 && std::abs(d - 1.2) > 1e-3 ? 1 : 0;
+    }
+    for (auto const& [pair, d] : b) {
+      far_from_threshold += a.count(pair) == 0 && std::abs(d - 1.2) > 1e-3 ? 1 : 0;
+    }
+    CHECK(far_from_threshold == 0);
+  }
+  SECTION("inner product")
+  {
+    CHECK(top_k("gfb_corpus", "metric => 'ip', k => 10, n_probes => 8", "similarity").tier() ==
+          "FP32: not a top-k L2 join");
+  }
+  SECTION("cosine")
+  {
+    CHECK(top_k("gfb_corpus", "metric => 'cosine', output_type => 'distance', k => 10, n_probes => 8")
+            .tier() == "FP32: not a top-k L2 join");
+  }
+  SECTION("one cluster probed")
+  {
+    CHECK(top_k("gfb_corpus", "metric => 'l2', k => 10, n_probes => 1").tier() ==
+          "FP32: the join does not run the bounded half-precision search");
+  }
+  SECTION("bounded search switched off")
+  {
+    scoped_env off;
+    off.set("SIRIUS_VSS_BOUND_GEMM", "0");
+    CHECK(top_k("gfb_corpus", "metric => 'l2', k => 10, n_probes => 8").tier() ==
+          "FP32: the join does not run the bounded half-precision search");
+  }
+  SECTION("a top-k L2 join takes the general mode")
+  {
+    scoped_env exact;
+    exact.set("SIRIUS_VSS_HALF_EXACT_DISTANCES", "1");
+    auto const answer = top_k("gfb_corpus", "metric => 'l2', k => 10, n_probes => 8");
+    CHECK(answer.tier() == "half precision with rounding errors, FP32 rows read from the table");
+  }
+  SECTION("deleted rows keep the FP32 rows beside the corpus")
+  {
+    ok_rows(con, "DELETE FROM gfb_corpus WHERE id % 97 = 5;");
+    scoped_env exact;
+    exact.set("SIRIUS_VSS_HALF_EXACT_DISTANCES", "1");
+    CHECK(top_k("gfb_corpus", "metric => 'l2', k => 10, n_probes => 8").tier() ==
+          "half precision with rounding errors, FP32 rows beside the corpus: the table has "
+          "deletes, updates or appends since its checkpoint");
+  }
+  SECTION("a vector column in another compression keeps its FP32 rows beside the corpus")
+  {
+    ok_rows(con, "SET force_compression = 'alp';");
+    ok_rows(con, "CREATE TABLE gfb_alp AS SELECT * FROM gfb_corpus;");
+    ok_rows(con, "CHECKPOINT;");
+    ok_rows(con, "SET force_compression = 'auto';");
+    auto const codecs = ok_rows(con,
+                                "SELECT DISTINCT lower(compression) FROM pragma_storage_info('gfb_alp') "
+                                "WHERE column_name = 'vec' AND segment_type = 'FLOAT';");
+    REQUIRE(codecs.size() == 1);
+    REQUIRE(codecs[0][0] == "alp");
+    scoped_env exact;
+    exact.set("SIRIUS_VSS_HALF_EXACT_DISTANCES", "1");
+    auto const answer = top_k("gfb_alp", "metric => 'l2', k => 10, n_probes => 8");
+    CHECK(answer.tier() == "half precision with rounding errors, FP32 rows read from the table");
+    long from_table = 0;
+    for (auto at = answer.log.find(" from the table in "); at != std::string::npos;
+         at      = answer.log.find(" from the table in ", at + 1)) {
+      auto const open = answer.log.rfind('(', at);
+      from_table += std::stol(answer.log.substr(open + 1, at - open - 1));
+    }
+    CHECK(answer.log.find("FP32 corpus rows read in") != std::string::npos);
+    CHECK(from_table == 0);
+  }
+}
+
 TEST_CASE("pair-once over a general half-tier corpus answers as the join without it and the FP32 tier",
           "[vss][kmeans][approx][scan_bounded][isolated_context]")
 {
