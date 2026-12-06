@@ -693,6 +693,36 @@ __global__ void half_interval_upper_kernel(float* d,
   }
 }
 
+__global__ void half_cap_limit_kernel(
+  float* limit, float const* cap, float error, float widening, int64_t n, float const* probe_error)
+{
+  for (int64_t r = blockIdx.x * static_cast<int64_t>(blockDim.x) + threadIdx.x; r < n;
+       r += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+    float const c = cap[r];
+    if (!(c < INFINITY)) { continue; }
+    if (c <= 0.f) {
+      limit[r] = -1.f;
+      continue;
+    }
+    float e = error;
+    if (probe_error != nullptr) { e += probe_error[r]; }
+    float keep = nextafterf(c, 0.f);
+    if (e != 0.f) {
+      float const reach = (sqrtf(c) + e) * (1.f + widening);
+      keep              = reach * reach;
+    }
+    limit[r] = fminf(limit[r], keep);
+  }
+}
+
+__global__ void scatter_floats_kernel(float* dst, int32_t const* at, float const* values, int64_t m)
+{
+  for (int64_t i = blockIdx.x * static_cast<int64_t>(blockDim.x) + threadIdx.x; i < m;
+       i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+    dst[at[i]] = values[i];
+  }
+}
+
 __global__ void int8_seed_upper_bound_kernel(
   float* bound, float const* probe_error, float code_error, float scale, int64_t n)
 {
@@ -2415,6 +2445,30 @@ void half_interval_upper(float* d,
   auto const grid = std::min(grid_for(n), 65535);
   half_interval_upper_kernel<<<grid, kBlock, 0, stream.get()>>>(
     d, ids, id_base, row_error, error, widening, n, rows, probe_error);
+  CUDF_CHECK_CUDA(stream.get());
+}
+
+void half_cap_limit(float* limit,
+                    float const* cap,
+                    float error,
+                    float widening,
+                    int64_t n,
+                    rmm::cuda_stream_view stream,
+                    float const* probe_error)
+{
+  if (n == 0) { return; }
+  auto const grid = std::min(grid_for(n), 65535);
+  half_cap_limit_kernel<<<grid, kBlock, 0, stream.get()>>>(
+    limit, cap, error, widening, n, probe_error);
+  CUDF_CHECK_CUDA(stream.get());
+}
+
+void scatter_floats(
+  float* dst, int32_t const* at, float const* values, int64_t m, rmm::cuda_stream_view stream)
+{
+  if (m == 0) { return; }
+  auto const grid = std::min(grid_for(m), 65535);
+  scatter_floats_kernel<<<grid, kBlock, 0, stream.get()>>>(dst, at, values, m);
   CUDF_CHECK_CUDA(stream.get());
 }
 

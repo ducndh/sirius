@@ -613,6 +613,28 @@ void half_interval_upper(float* d,
                          std::int32_t const* rows   = nullptr,
                          float const* probe_error   = nullptr);
 
+/// limit[r], the largest FP32 squared distance to a half-rounded corpus row a pair of probe row r
+/// may have to be kept (as half_interval_upper() makes it), lowered so that no pair whose
+/// interval's lower end is at or past sqrt(cap[r]) is kept: cap[r] is the squared FP32 k-th
+/// distance of k distinct pairs of row r already read, so such a pair can only tie them.
+/// @p error bounds every corpus row's rounding error (plus probe_error[r] when given) and
+/// @p widening must be at least 3 x half_interval_widening(d), which covers the lower end's own
+/// widening. cap[r] = +inf leaves the row's limit alone; cap[r] = 0 keeps none of its pairs.
+void half_cap_limit(float* limit,
+                    float const* cap,
+                    float error,
+                    float widening,
+                    std::int64_t n,
+                    rmm::cuda_stream_view stream,
+                    float const* probe_error = nullptr);
+
+/// dst[at[i]] = values[i] for i < @p m.
+void scatter_floats(float* dst,
+                    std::int32_t const* at,
+                    float const* values,
+                    std::int64_t m,
+                    rmm::cuda_stream_view stream);
+
 /// A FLOAT16 seed (seed_bound_f16's k-th FP16-computed distance) as an FP32 bound, in place: the
 /// rounded pair's distance is within the FP32 sums' error of the computed one (as in
 /// float16_bound_limit), and the true pair within probe_error[r] + row_error of the rounded one.
