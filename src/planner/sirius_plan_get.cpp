@@ -39,6 +39,7 @@
 #include "duckdb/storage/storage_manager.hpp"
 #include "duckdb/transaction/duck_transaction.hpp"
 #include "duckdb/transaction/local_storage.hpp"
+#include "duckdb/transaction/meta_transaction.hpp"
 #include "exec/stream_bind_catalog.hpp"
 #include "exec/stream_plan_bindings.hpp"
 #include "expression/ast/from_duckdb.hpp"
@@ -1921,9 +1922,20 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
           label_ptr->types = types;
         }
       }
-      static std::atomic<duckdb::idx_t> tier_printed_for{duckdb::DConstants::INVALID_INDEX};
-      if (tier_printed_for.exchange(context.transaction.GetActiveQuery()) !=
-          context.transaction.GetActiveQuery()) {
+      // Planned more than once a query, printed once. Query numbers restart with each database,
+      // so the transaction's start time tells two databases' queries apart.
+      static std::mutex tier_printed_lock;
+      static std::pair<std::int64_t, duckdb::idx_t> tier_printed_for{0, duckdb::DConstants::INVALID_INDEX};
+      std::pair<std::int64_t, duckdb::idx_t> const this_query{
+        duckdb::MetaTransaction::Get(context).start_timestamp.value,
+        context.transaction.GetActiveQuery()};
+      bool first_plan = false;
+      {
+        std::lock_guard<std::mutex> lock(tier_printed_lock);
+        first_plan       = tier_printed_for != this_query;
+        tier_printed_for = this_query;
+      }
+      if (first_plan) {
         SIRIUS_LOG_INFO("[sirius_knn_join] corpus on the tiers: {}", tier_line);
         if (std::getenv("SIRIUS_VECTOR_JOIN_PHASE_DEBUG") != nullptr ||
             sirius::vss::switch_value("SIRIUS_VSS_PRESET") != nullptr) {
