@@ -1730,8 +1730,13 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
                                             req.clustering + "'; run sirius_kmeans_fit first");
       }
     }
+    // A pushed-down count(*) emits one BIGINT a piece, the pairs it counted.
+    auto stream_types = req.count_only
+                          ? duckdb::vector<sirius::logical_type>{sirius::logical_type::make(
+                              sirius::type_id::BIGINT)}
+                          : joined_types();
     auto stream_op =
-      duckdb::make_uniq<sirius::op::sirius_physical_vector_join_stream>(joined_types(),
+      duckdb::make_uniq<sirius::op::sirius_physical_vector_join_stream>(std::move(stream_types),
                                                                         op.estimated_cardinality,
                                                                         req,
                                                                         &scan_manager,

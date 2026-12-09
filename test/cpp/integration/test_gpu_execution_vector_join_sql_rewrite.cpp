@@ -181,6 +181,25 @@ TEST_CASE_METHOD(SqlRewriteFixture,
   run_ok("SET gpu_execution = true;");
   auto const got = sorted_rows(*con, called);
   REQUIRE(got == expected);
+  // Over scanned sides, through the streaming operator: its pieces are the one BIGINT column it
+  // declares, so the pipeline's output check finds nothing to warn about.
+  {
+    sirius::test::scoped_recording_log_sink sink{"warn"};
+    auto const scanned = sorted_rows(
+      *con,
+      "SELECT count(*) FROM sirius_knn_join('sr_probe','vec','sr_corpus','vec', metric => 'l2', "
+      "join_mode => 'threshold', eps => 0.9, probe_source => 'scan', build_source => 'scan');");
+    run_ok("SET gpu_execution = false;");
+    auto const want = sorted_rows(
+      *con,
+      "SELECT count(*) FROM sr_probe p, sr_corpus c WHERE array_distance(p.vec, c.vec) <= 0.9;");
+    run_ok("SET gpu_execution = true;");
+    CHECK(scanned == want);
+    auto const records = sink.records();
+    CHECK(std::none_of(records.begin(), records.end(), [](auto const& r) {
+      return r.message.find("column count mismatch") != std::string::npos;
+    }));
+  }
   // Shapes the pushdown must leave alone still answer: a second aggregate, groups, a filter
   // above the join.
   require_gpu_matches_duckdb(*con,
