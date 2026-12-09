@@ -107,7 +107,8 @@ ulimit -n $(ulimit -Hn)
 NVIDIA_TF32_OVERRIDE=0 pixi run build/release/test/cpp/sirius_unittest "[vss],[vector_join]"
 ```
 
-On an RTX A5000 at this branch's tip: 394 test cases, 392 passed, 2 skipped (38 minutes). Compare
+On an RTX A5000 at this branch's tip: 397 test cases: 394 passed, 2 skipped, 1 failed as expected
+(a known issue tagged `[!shouldfail]`, see Known issues) (48 minutes). Compare
 case counts, not assertion totals: one case's assertion count varies from run to run. On an A100 40 GB, the same cases fail as on the base
 branch (see Known issues): 4 planner-path cases always, and a near-tie case in some runs.
 
@@ -540,8 +541,11 @@ memory records and a watchdog), `summarize.py` (the results table), `check_neigh
   (the probe block holds half rows only).
 - **Deleted rows.** The GPU scan returns a table's deleted rows (upstream sirius-db issue #1143):
   a probe table with committed deletes answered for its deleted rows too (20,480 rows, 2,926
-  deleted: 204,800 pairs at k 10), parked or read from the table alike. Join tables without
-  deletes, or rewrite them into a new table first.
+  deleted: 204,800 pairs at k 10), parked or read from the table alike, and a corpus with deletes
+  names its deleted rows as neighbours in both tier forms. Join tables without deletes, or rewrite
+  them into a new table first. The unit test "a scanned vector join leaves out the rows deleted
+  from its table" is tagged `[!shouldfail]` for it: the gate counts it as failed as expected, and
+  reports it the day it passes.
 - **A `WHERE` on the join's output** does not run. Write the answer out and filter the file.
 - **Parquet probe tables** fail; load the probe into a DuckDB table.
 - **Storage format and `HALF_FROM_TABLE`.** Only a vector column stored `Uncompressed` or `ALPRD`
