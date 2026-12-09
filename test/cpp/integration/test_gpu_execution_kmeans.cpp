@@ -149,24 +149,35 @@ class stderr_to_string {
 
 /// For the rest of a test case run once per tier form of a scanned corpus: SIRIUS_VSS_TIER_HALF
 /// unset (the general mode, for the joins it takes) and =0 (the FP32 tier), so a test of the scan
-/// and block machinery covers both. Restores the variable when the run ends.
+/// and block machinery covers both. In the general run the tables the test makes hold rows half
+/// precision rounds (general_tier_run()), so the intervals, the log and its caps run, and the join
+/// reports FP32 distances (SIRIUS_VSS_HALF_EXACT_DISTANCES=1), so answers of two plans compare as
+/// in the FP32 tier whichever pairs each settle read. Restores both variables when the run ends.
 class in_each_tier {
  public:
   explicit in_each_tier(int which) : _fp32(which == 1)
   {
-    if (auto const* v = std::getenv("SIRIUS_VSS_TIER_HALF"); v != nullptr) { _saved = v; }
+    for (auto const* name : {"SIRIUS_VSS_TIER_HALF", "SIRIUS_VSS_HALF_EXACT_DISTANCES"}) {
+      auto const* v = std::getenv(name);
+      _saved.emplace_back(name, v != nullptr ? std::optional<std::string>{v} : std::nullopt);
+    }
     if (_fp32) {
       ::setenv("SIRIUS_VSS_TIER_HALF", "0", 1);
     } else {
       ::unsetenv("SIRIUS_VSS_TIER_HALF");
+      ::setenv("SIRIUS_VSS_HALF_EXACT_DISTANCES", "1", 1);
     }
+    general_run() = !_fp32;
   }
   ~in_each_tier()
   {
-    if (_saved) {
-      ::setenv("SIRIUS_VSS_TIER_HALF", _saved->c_str(), 1);
-    } else {
-      ::unsetenv("SIRIUS_VSS_TIER_HALF");
+    general_run() = false;
+    for (auto const& [name, value] : _saved) {
+      if (value) {
+        ::setenv(name, value->c_str(), 1);
+      } else {
+        ::unsetenv(name);
+      }
     }
   }
   in_each_tier(in_each_tier const&)            = delete;
@@ -175,11 +186,20 @@ class in_each_tier {
   {
     return _fp32 ? "SIRIUS_VSS_TIER_HALF=0" : "SIRIUS_VSS_TIER_HALF unset";
   }
+  [[nodiscard]] static bool& general_run()
+  {
+    static bool on = false;
+    return on;
+  }
 
  private:
   bool _fp32;
-  std::optional<std::string> _saved;
+  std::vector<std::pair<char const*, std::optional<std::string>>> _saved;
 };
+
+/// Whether the test case is in the general run of RUN_IN_EACH_TIER().
+bool general_tier_run() { return in_each_tier::general_run(); }
+
 #define RUN_IN_EACH_TIER()                    \
   in_each_tier const tier_run_{GENERATE(0, 1)}; \
   INFO(tier_run_.label())
@@ -3599,16 +3619,18 @@ std::size_t distance_mismatches(std::vector<std::pair<std::string, long long>> c
 }
 
 // A corpus of @p n 128-wide rows whose values are multiples of 1/256, which half precision holds
-// exactly, clustered by the join's own scan (512 centroids fit on a 5% sample), and a probe table
+// exactly (by default; see half_exact), clustered by the join's own scan (512 centroids fit on a 5% sample), and a probe table
 // of n / 2 such rows: the shape of a disk-tier join.
 void create_scanned_join_tables(duckdb::Connection& con,
                                 std::string const& prefix,
                                 int n,
-                                int n_clusters  = 512,
-                                bool half_exact = true,
-                                bool decaying   = false,
-                                bool flat_noise = false)
+                                int n_clusters                 = 512,
+                                std::optional<bool> half_exact = std::nullopt,
+                                bool decaying                  = false,
+                                bool flat_noise                = false)
 {
+  // By default exact in half precision, except in RUN_IN_EACH_TIER()'s general run.
+  bool const exact_in_half = half_exact.value_or(!general_tier_run());
   // Not half-exact: thousandths, which half precision rounds. Decaying: component d scaled by
   // exp(-d / 16), so the first few carry most of the spread; with flat_noise only the row's group
   // (i % 2048) is, and its own part is not, so rows of a group differ mostly past the first few.
@@ -3623,7 +3645,7 @@ void create_scanned_join_tables(duckdb::Connection& con,
              "(hash(i * 131 + d + " +
              seed + ") % 250))::DOUBLE / 1000.0 * exp(-d / 16.0))::FLOAT)::FLOAT[128]";
     }
-    return half_exact
+    return exact_in_half
              ? "list_transform(range(128), lambda d: ((hash((i % 2048) * 1000 + d) % 192) + "
                "(hash(i * 131 + d + " +
                  seed + ") % 64))::FLOAT / 256.0)::FLOAT[128]"
@@ -6494,6 +6516,18 @@ std::vector<std::vector<std::string>> rows_probe_direct(duckdb::Connection& con,
   return rows;
 }
 
+/// Outside RUN_IN_EACH_TIER()'s general run, true; in it, whether @p phases show the join over a
+/// half-stored corpus some of whose rows half precision rounds.
+bool corpus_rounded_if_general(std::string const& phases)
+{
+  if (!general_tier_run()) { return true; }
+  auto const at = phases.find("half-stored corpus: ");
+  long rounded  = 0;
+  return at != std::string::npos &&
+         std::sscanf(phases.c_str() + at, "half-stored corpus: %ld of", &rounded) == 1 &&
+         rounded > 0;
+}
+
 /// The "N splits deferred, M parked" of a probe read from its source, or {-1, -1}.
 std::pair<long, long> deferred_and_parked(std::string const& phases)
 {
@@ -6566,16 +6600,17 @@ std::size_t probe_rows_differing(std::vector<std::vector<std::string>> const& a,
   return n;
 }
 
-/// A corpus of 40,960 and a probe of 20,480 128-wide rows of independent bytes over 256, in row
-/// groups of 2,048 that the scan reads one to a split, and a clustering of 64. Probing every
-/// cluster, the join is exact and its answer has no ties: it is the same row for row from run to
-/// run, whatever the blocks.
+/// A corpus of 40,960 and a probe of 20,480 128-wide rows of independent bytes over 256 (over 1000
+/// in RUN_IN_EACH_TIER()'s general run, which half precision rounds), in row groups of 2,048 that
+/// the scan reads one to a split, and a clustering of 64. Probing every cluster, the join is exact
+/// and its answer has no ties: it is the same row for row from run to run, whatever the blocks.
 void create_distinct_join_tables(duckdb::Connection& con, std::string const& prefix)
 {
   ok_rows(con, "SET scan_task_batch_size = 600000;");
-  auto const gen = [](std::string const& seed) {
-    return "list_transform(range(128), lambda d: (hash(i * 131 + d + " + seed +
-           ") % 256)::FLOAT / 256.0)::FLOAT[128]";
+  auto const levels = general_tier_run() ? std::string{"1000"} : std::string{"256"};
+  auto const gen    = [&](std::string const& seed) {
+    return "list_transform(range(128), lambda d: (hash(i * 131 + d + " + seed + ") % " + levels +
+           ")::FLOAT / " + levels + ".0)::FLOAT[128]";
   };
   ok_rows(con,
           "CREATE TABLE " + prefix + "_corpus AS SELECT i::BIGINT AS id, " + gen("0") +
@@ -6646,14 +6681,16 @@ TEST_CASE("a two-table join that reads its probe from the table answers as one t
       auto const probe_rows = s.probe == "pdr_probe" ? 20480u : 40960u;
       REQUIRE(parked.size() == probe_rows * 10u);
       CHECK(deferred_and_parked(parked_phases).first == -1);
+      INFO(direct_phases.substr(0, 2000));
       if (s.name == "shared self-join") {
         CHECK(deferred_and_parked(direct_phases).first == -1);
       } else {
-        INFO(direct_phases.substr(0, 2000));
         CHECK(deferred_and_parked(direct_phases) ==
               std::pair<long, long>{static_cast<long>(probe_rows / 2048), 0});
       }
       CHECK(probe_rows_differing(parked, direct) == 0);
+      // A probe that reads the corpus scan's batches runs in the FP32 tier.
+      if (s.name != "shared self-join") { CHECK(corpus_rounded_if_general(direct_phases)); }
       CHECK(b.observed_over_model_permille <= 1000);
     }
   }
@@ -6678,6 +6715,7 @@ TEST_CASE("a probe block read from the table and retried or cut reads its rows a
   vars.set("SIRIUS_VSS_PROBE_BLOCK_ROWS", "5120");
   auto const reference = rows_probe_direct(con, sql, false, phases);
   REQUIRE(reference.size() == 20480u * 10u);
+  CHECK(corpus_rounded_if_general(phases));
   vars.set("SIRIUS_VSS_PROBE_BLOCK_ROWS", "20480");
   auto const a = sirius::test::get_vector_join_block_stats(con);
   SECTION("cut after failures with the whole device")
@@ -7250,19 +7288,35 @@ void over_rows_in_threads(std::size_t n, Body const& body)
   for (auto& thread : pool) { thread.join(); }
 }
 
-/// For each probe row, the k-th and (k+1)-th nearest distances over all corpus rows, in FP64 from
-/// direct differences.
-std::vector<std::pair<double, double>> reference_kth(row_set const& corpus, row_set const& probe, int k)
+/// A probe row's FP64 k-th and (k+1)-th nearest distances over all corpus rows, and the ids of the
+/// corpus rows nearer than the k-th by more than FP32 rounding: every right answer holds them.
+struct fp64_kth {
+  double kth{0.0};
+  double next{0.0};
+  std::vector<long> nearer;
+};
+
+/// FP32 rounding of a distance near @p d, as the checks below allow it.
+double fp32_slack(double d) { return d * 2e-6 + 2e-7; }
+
+/// For each probe row, its fp64_kth over all corpus rows, from direct differences.
+std::vector<fp64_kth> reference_kth(row_set const& corpus, row_set const& probe, int k)
 {
-  std::vector<std::pair<double, double>> out(probe.size());
+  std::vector<fp64_kth> out(probe.size());
   over_rows_in_threads(probe.size(), [&](std::size_t first, std::size_t last) {
-    std::vector<double> dist(corpus.size());
+    std::vector<std::pair<double, std::size_t>> dist(corpus.size());
     for (auto i = first; i < last; ++i) {
       for (std::size_t j = 0; j < corpus.size(); ++j) {
-        dist[j] = fp64_distance(probe.row(i), corpus.row(j), corpus.dim);
+        dist[j] = {fp64_distance(probe.row(i), corpus.row(j), corpus.dim), j};
       }
       std::nth_element(dist.begin(), dist.begin() + k, dist.end());
-      out[i] = {*std::max_element(dist.begin(), dist.begin() + k), dist[static_cast<std::size_t>(k)]};
+      auto const kth = std::max_element(dist.begin(), dist.begin() + k)->first;
+      out[i].kth     = kth;
+      out[i].next    = dist[static_cast<std::size_t>(k)].first;
+      for (auto it = dist.begin(); it != dist.begin() + k; ++it) {
+        if (it->first < kth - fp32_slack(kth)) { out[i].nearer.push_back(corpus.ids[it->second]); }
+      }
+      std::sort(out[i].nearer.begin(), out[i].nearer.end());
     }
   });
   return out;
@@ -7277,11 +7331,12 @@ std::map<long, std::size_t> position_of(row_set const& rows)
 }
 
 /// Probe rows of @p answer (left_id, right_id, ...) that do not hold k distinct neighbours each
-/// within the FP64 k-th distance, up to FP32 rounding; also a probe row missing from it.
+/// within the FP64 k-th distance, up to FP32 rounding, among them every corpus row nearer than the
+/// k-th by more than that; also a probe row missing from it.
 std::size_t rows_not_nearest(std::vector<std::vector<std::string>> const& answer,
                              row_set const& corpus,
                              row_set const& probe,
-                             std::vector<std::pair<double, double>> const& kth,
+                             std::vector<fp64_kth> const& kth,
                              int k)
 {
   auto const at_corpus = position_of(corpus);
@@ -7297,13 +7352,14 @@ std::size_t rows_not_nearest(std::vector<std::vector<std::string>> const& answer
               std::adjacent_find(right.begin(), right.end()) == right.end() &&
               at_probe.count(left) > 0;
     if (ok) {
+      auto const& want = kth[at_probe.at(left)];
       auto const p     = at_probe.at(left);
-      auto const limit = kth[p].first;
       for (auto const id : right) {
         ok = ok && at_corpus.count(id) > 0 &&
              fp64_distance(probe.row(p), corpus.row(at_corpus.at(id)), corpus.dim) <=
-               limit * (1 + 1e-6) + 1e-7;
+               want.kth * (1 + 1e-6) + 1e-7;
       }
+      ok = ok && std::includes(right.begin(), right.end(), want.nearer.begin(), want.nearer.end());
     }
     bad += ok ? 0 : 1;
   }
@@ -7315,7 +7371,7 @@ std::size_t rows_not_nearest(std::vector<std::vector<std::string>> const& answer
 std::size_t untied_rows_differing(std::vector<std::vector<std::string>> const& a,
                                   std::vector<std::vector<std::string>> const& b,
                                   row_set const& probe,
-                                  std::vector<std::pair<double, double>> const& kth)
+                                  std::vector<fp64_kth> const& kth)
 {
   auto const at_probe = position_of(probe);
   auto const pa = id_pairs(a), pb = id_pairs(b);
@@ -7324,8 +7380,8 @@ std::size_t untied_rows_differing(std::vector<std::vector<std::string>> const& a
   std::set<long> differing;
   for (auto const& [left, right] : only) {
     auto const row          = std::stol(left);
-    auto const [k_d, next]  = kth[at_probe.at(row)];
-    if (next - k_d > k_d * 2e-6 + 2e-7) { differing.insert(row); }
+    auto const& want        = kth[at_probe.at(row)];
+    if (want.next - want.kth > fp32_slack(want.kth)) { differing.insert(row); }
   }
   return differing.size();
 }
@@ -7385,7 +7441,7 @@ std::pair<std::size_t, std::size_t> threshold_misses(std::vector<std::vector<std
 
 }  // namespace
 
-TEST_CASE("with no switch, a join the general mode does not take runs as with the FP32 tier",
+TEST_CASE("with no switch a join the general mode does not take runs as with the FP32 tier",
           "[vss][kmeans][approx][scan_bounded][isolated_context]")
 {
   // 30,000 rotated rows (no value exact in half precision) and 6,000 probe rows, a third of them
@@ -7459,7 +7515,7 @@ TEST_CASE("with no switch, a join the general mode does not take runs as with th
   SECTION("threshold")
   {
     std::vector<double> kths;
-    for (auto const& [d, next] : kth) { kths.push_back(d); }
+    for (auto const& row : kth) { kths.push_back(row.kth); }
     std::nth_element(kths.begin(), kths.begin() + kths.size() / 2, kths.end());
     auto const eps = kths[kths.size() / 2];
     auto const sql = "SELECT left_id, distance, right_id FROM " +
@@ -7611,7 +7667,7 @@ row_set create_near_duplicate_corpus(duckdb::Connection& con,
 
 }  // namespace
 
-TEST_CASE("the half tier's log, prunes and crowded settles answer as global k-NN over near duplicates",
+TEST_CASE("the half tier's log prunes and crowded settles answer as global k-NN over near duplicates",
           "[vss][kmeans][approx][scan_bounded][isolated_context]")
 {
   // 24,000 rows, 45% of them in near-duplicate groups (create_near_duplicate_corpus()), every
