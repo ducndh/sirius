@@ -4761,6 +4761,9 @@ struct sirius_physical_vector_join_stream::block_state {
     std::int64_t bounded_emitted{0};
     std::int64_t bounded_merges{0};
     std::int64_t bounded_launches{0};
+    /// Slices ranked by the plain FP32 search (search_state::ranked_metric), apart from a
+    /// threshold join's slices searched a part at a time (search_slice_of_pair()).
+    std::int64_t plain_slices{0};
     std::int64_t first_met_slices{0};
     std::int64_t bounded_padded{0};
     std::int64_t replay_launches{0};
@@ -6846,10 +6849,10 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
         : st.queries;
 
     // Rows that a plain FP32 search ranks (FP32 lists, or rows the coded searches below do not
-    // take) then rank as the exhaustive fold's do, L2 from the differences; the coded searches
-    // keep their own FP32 re-score.
+    // take) rank as the exhaustive fold's do, L2 from the differences, whatever the probe count:
+    // |q|^2 + |x|^2 - 2 q.x rounds by about 2^-24 (|q|^2 + |x|^2), which cancels a distance small
+    // against the norms. The coded searches keep their own FP32 re-score.
     s.ranked_metric = [&] {
-      if (s.n_probes < _op._n_clusters) { return s.search_metric; }
       if (s.direct_cosine) { return cuvs::distance::DistanceType::L2Unexpanded; }
       if (s.search_metric == cuvs::distance::DistanceType::L2Expanded) {
         return cuvs::distance::DistanceType::L2Unexpanded;
@@ -11409,6 +11412,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       }
 
       if (radius_join) {
+        ++w.plain_slices;
         // Same construction as the exhaustive radius path: a slice's in-range pairs are
         // final when produced, so they are appended, never folded, and there is no k. The
         // kernel numbers query rows within the gathered matrix; rows_c maps them back.
@@ -11463,7 +11467,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
         continue;
       }
 
-      // Plain FP32 slices of an every-cluster search rank from the differences.
+      if (!s.rescore && !s.int8_search && !s.f16_sweep0) { ++w.plain_slices; }
       if (!s.rescore && !s.int8_search && gemm_search_enabled() && w.slices_screen.open() &&
           vss::exact_screen_applies(s.ranked_metric, m, slice_rows)) {
         bool worthwhile = true;
@@ -14431,6 +14435,11 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       if (s.sqrt_at_end && !radius_join) {
         vss::sqrt_in_place(st.acc_distances->mutable_view().data<float>(), n_left * k_join, stream);
       }
+    }
+    if (dbg) {
+      std::fprintf(stderr,
+                   "[vecjoin-phase] plain FP32 search: %lld slices so far\n",
+                   static_cast<long long>(w.plain_slices));
     }
     if (best_only) {
       st.best_ids_are_layout = s.any_bounded && s.rescore;

@@ -8088,3 +8088,152 @@ TEST_CASE("a two-table join whose probe filter leaves few or no rows answers",
     }
   }
 }
+
+namespace {
+
+/// @p n rows of width @p dim in 16 groups, row i in group i % 16, spread 0.3 about centres drawn
+/// about 450 apart around (1000, ..., 1000), so each row's near neighbours are in its own group
+/// and every probed cluster set holds them; and the 16 centres. Norms near 8,000 against
+/// neighbour distances near 3, where |q|^2 + |x|^2 - 2 q.x in FP32 loses the distance.
+std::pair<row_set, row_set> separated_far_rows(int n, int dim, std::uint32_t seed)
+{
+  std::mt19937 gen(seed);
+  std::normal_distribution<double> normal(0.0, 1.0);
+  auto const d = static_cast<std::size_t>(dim);
+  row_set centres;
+  centres.dim = dim;
+  for (int c = 0; c < 16; ++c) {
+    centres.ids.push_back(c);
+    for (std::size_t j = 0; j < d; ++j) {
+      centres.values.push_back(static_cast<float>(1000.0 + 40.0 * normal(gen)));
+    }
+  }
+  row_set rows;
+  rows.dim = dim;
+  for (int i = 0; i < n; ++i) {
+    rows.ids.push_back(i);
+    auto const* c = centres.row(static_cast<std::size_t>(i % 16));
+    for (std::size_t j = 0; j < d; ++j) {
+      rows.values.push_back(static_cast<float>(c[j] + 0.3 * normal(gen)));
+    }
+  }
+  return {rows, centres};
+}
+
+}  // namespace
+
+TEST_CASE("an approximate join over rows far from the origin ranks by differences",
+          "[vss][kmeans][approx][scan_bounded][isolated_context]")
+{
+  // With fewer clusters probed than there are, a block on the plain FP32 search (one probe, a
+  // threshold join, FP32 lists) ranked by |q|^2 + |x|^2 - 2 q.x, whose FP32 rounding is about
+  // 2^-24 (|q|^2 + |x|^2): next to the squared distance it cancels when the norms are large
+  // against it. It ranks from the differences, as when every cluster is probed.
+  RUN_IN_EACH_TIER();
+  scoped_env vars;
+  sirius::test::scratch_dir scratch{"ranked_far"};
+  sirius::test::shared_test_env env(write_block_rows_yaml(scratch, 4000000000, 4000000000, ""));
+  auto con = env.make_connection();
+  ok_rows(con, "ATTACH " + scratch.file_literal("ranked_far.db") + " AS rkf;");
+  ok_rows(con, "USE rkf;");
+
+  SECTION("four rows, one probe row, one of two clusters probed")
+  {
+    // Corpus (1e4, ..., 1e4) plus 0, 1 and 3 in the first component, and its opposite; the probe
+    // is the first plus 0.9 there. FP32 holds 10000.9 as 10000.900390625.
+    constexpr int dim = 16;
+    row_set corpus, probe;
+    corpus.dim = probe.dim = dim;
+    for (int r = 0; r < 4; ++r) {
+      corpus.ids.push_back(r);
+      for (int c = 0; c < dim; ++c) {
+        float v = r == 3 ? -1e4f : 1e4f;
+        if (c == 0 && r < 3) { v += r == 0 ? 0.f : (r == 1 ? 1.f : 3.f); }
+        corpus.values.push_back(v);
+      }
+    }
+    probe.ids.push_back(0);
+    for (int c = 0; c < dim; ++c) { probe.values.push_back(c == 0 ? 10000.9f : 1e4f); }
+    write_rows_table(con, scratch, "rkf_corpus", corpus);
+    write_rows_table(con, scratch, "rkf_probe", probe);
+    row_set cents;
+    cents.dim = dim;
+    cents.ids = {0, 1};
+    cents.values.insert(cents.values.end(), corpus.row(0), corpus.row(0) + dim);
+    cents.values.insert(cents.values.end(), corpus.row(3), corpus.row(3) + dim);
+    fit_clustering(con, scratch, "rkf", cents);
+    auto rows = ok_rows(
+      con,
+      "SELECT right_id, distance FROM sirius_knn_join('rkf_probe','vec','rkf_corpus','vec', "
+      "search_mode => 'approx', metric => 'l2', k => 3, clustering => 'rkf_c', n_probes => 1, "
+      "left_output_columns => ['id'], right_output_columns => ['id'], probe_source => 'scan', "
+      "build_source => 'scan');");
+    REQUIRE(rows.size() == 3u);
+    std::sort(rows.begin(), rows.end(), [](auto const& a, auto const& b) {
+      return std::stod(a.at(1)) < std::stod(b.at(1));
+    });
+    std::vector<std::pair<std::string, double>> const want = {
+      {"1", 0.099609375}, {"0", 0.900390625}, {"2", 2.099609375}};
+    for (std::size_t i = 0; i < 3; ++i) {
+      INFO("row " << i << ": " << rows[i].at(0) << " " << rows[i].at(1));
+      CHECK(rows[i].at(0) == want[i].first);
+      CHECK(std::abs(std::stod(rows[i].at(1)) - want[i].second) < 1e-5);
+    }
+  }
+
+  SECTION("a threshold join at one probe of sixteen finds every pair within the radius")
+  {
+    constexpr int n = 8000, dim = 64;
+    auto const [rows, centres] = separated_far_rows(n, dim, 1618);
+    write_rows_table(con, scratch, "rkf_corpus", rows);
+    fit_clustering(con, scratch, "rkf", centres);
+    // The median tenth-nearest distance: about ten pairs a row.
+    auto const kth = reference_kth(rows, rows, 10);
+    std::vector<double> kths;
+    for (auto const& r : kth) { kths.push_back(r.kth); }
+    std::nth_element(kths.begin(), kths.begin() + kths.size() / 2, kths.end());
+    auto const eps    = kths[kths.size() / 2];
+    auto const answer = ok_rows(con,
+                                "SELECT left_id, distance, right_id FROM " +
+                                  threshold_scan_join("rkf_corpus",
+                                                      "rkf_corpus",
+                                                      eps,
+                                                      ", metric => 'l2', search_mode => 'approx', "
+                                                      "clustering => 'rkf_c', n_probes => 1") +
+                                  ";");
+    REQUIRE(answer.size() > static_cast<std::size_t>(n) * 4);
+    auto const [missed, past] = threshold_misses(answer, rows, rows, eps);
+    CHECK(missed == 0);
+    CHECK(past == 0);
+  }
+}
+
+TEST_CASE_METHOD(KMeansFixture,
+                 "a pinned join through FP32 lists at fewer probes than clusters ranks by differences",
+                 "[integration][gpu_execution][array][vss][kmeans][approx][lists]")
+{
+  constexpr int n = 8000, dim = 64, k = 10;
+  auto const [rows, centres] = separated_far_rows(n, dim, 2718);
+  sirius::test::scratch_dir scratch{"ranked_far_lists"};
+  write_rows_table(*con, scratch, "rfl_corpus", rows);
+  fit_clustering(*con, scratch, "rfl", centres);
+  run_ok("SELECT * FROM pin_table(name => 'rfl_corpus', tier => 'gpu', format => 'duckdb');");
+  struct unpin_on_exit {
+    duckdb::Connection& con;
+    ~unpin_on_exit()
+    {
+      con.Query("SELECT * FROM unpin_table('rfl_corpus');");
+      con.Query("SELECT * FROM unpin_table('rfl_cents');");
+    }
+  } unpin{*con};
+  auto const built = ok_rows(*con,
+                             "SELECT encoding FROM sirius_kmeans_build_lists('rfl_corpus','vec',"
+                             "'rfl_c', storage => 'float32');");
+  REQUIRE(built.at(0).at(0) == "float32");
+  auto const answer = ok_rows(*con,
+                              "SELECT left_id, right_id, distance FROM sirius_knn_join('rfl_corpus',"
+                              "'vec','rfl_corpus','vec', search_mode => 'approx', metric => 'l2', "
+                              "k => 10, clustering => 'rfl_c', n_probes => 4, left_output_columns "
+                              "=> ['id'], right_output_columns => ['id']);");
+  CHECK(rows_not_nearest(answer, rows, rows, reference_kth(rows, rows, k), k) == 0);
+}
