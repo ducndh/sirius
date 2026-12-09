@@ -717,9 +717,13 @@ class sirius_physical_vector_join_stream : public sirius_physical_partition_cons
   void initialize_locked();
   /// Lists of a corpus this join scanned, built once the scan is done (@c
   /// vector_join_request::statement_clusters), and searched in place of the scanned chunks. A
-  /// build that is refused leaves the scanned chunks to be searched as they are. Caller holds
-  /// _op_mutex.
+  /// build that is refused leaves the scanned chunks to be searched as they are, within a limit
+  /// (search_unclustered_or_fail). Caller holds _op_mutex.
   void build_statement_lists_locked();
+  /// After that build failed with @p why: searches the scanned rows without lists, with a warning
+  /// that gives the distance evaluations this costs, or fails the statement when they exceed
+  /// SIRIUS_VSS_UNCLUSTERED_LIMIT multiply-adds (SIRIUS_VSS_UNCLUSTERED_FALLBACK=1 lifts it).
+  void search_unclustered_or_fail(std::string const& why);
   /// HOST-tier lists' chunks into this query's repository manager. Caller holds _op_mutex.
   void register_host_lists_locked();
 

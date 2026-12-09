@@ -308,3 +308,74 @@ TEST_CASE_METHOD(UncachedFixture,
     }));
   }
 }
+
+TEST_CASE_METHOD(UncachedFixture,
+                 "a statement whose lists cannot be built searches without them only below a "
+                 "limit of work, and says so",
+                 "[integration][gpu_execution][array][vss][vector_join][uncached]")
+{
+  run_ok("CREATE TABLE ul_corpus AS SELECT i::INTEGER AS id, " + floats("31") +
+         " AS vec FROM range(2000) t(i);");
+  run_ok("CREATE TABLE ul_probe AS SELECT i::INTEGER AS id, " + floats("313") +
+         " AS vec FROM range(200) t(i);");
+  run_ok("CHECKPOINT;");
+  struct reset_on_exit {
+    duckdb::Connection& con;
+    ~reset_on_exit()
+    {
+      con.Query("RESET vector_join_probes;");
+      con.Query("RESET vector_join_clusters;");
+      for (auto const* name : {"SIRIUS_VSS_TEST_LISTS_DECLINE",
+                               "SIRIUS_VSS_UNCLUSTERED_LIMIT",
+                               "SIRIUS_VSS_UNCLUSTERED_FALLBACK"}) {
+        ::unsetenv(name);
+      }
+    }
+  } reset{*con};
+  auto const sql =
+    "SELECT left_id, right_id, distance FROM sirius_knn_join('ul_probe', 'vec', 'ul_corpus', "
+    "'vec', probe_source => 'scan', build_source => 'scan', k => 5);";
+  // Without vector_join_clusters a corpus this small is searched by brute force: the reference.
+  auto const reference = run_on_gpu(*con, sql);
+  REQUIRE(reference.rows.size() == 200 * 5);
+
+  run_ok("SET vector_join_clusters = 16;");
+  run_ok("SET vector_join_probes = 2;");
+  ::setenv("SIRIUS_VSS_TEST_LISTS_DECLINE", "1", 1);
+  // 200 probe rows by 2000 corpus rows: 4e5 distance evaluations of 32 dimensions.
+  auto const counted = "compare each of 200 probe rows with every corpus row: 4e+05 distance "
+                       "evaluations of 32 dimensions (1.28e+07 multiply-adds)";
+
+  SECTION("under the default limit it searches every row, with a warning")
+  {
+    sirius::test::scoped_recording_log_sink sink{"warn"};
+    CHECK(rows_match(sorted_rows(*con, sql), reference.rows));
+    auto const records = sink.records();
+    CHECK(std::any_of(records.begin(), records.end(), [&](auto const& r) {
+      return r.level == sirius::log::level::warn && r.message.find(counted) != std::string::npos &&
+             r.message.find("SIRIUS_VSS_TEST_LISTS_DECLINE=1") != std::string::npos;
+    }));
+  }
+
+  SECTION("over the limit the statement fails and names the ways out")
+  {
+    ::setenv("SIRIUS_VSS_UNCLUSTERED_LIMIT", "1e7", 1);
+    auto const r = con->Query(sql);
+    REQUIRE(r->HasError());
+    auto const error = r->GetError();
+    UNSCOPED_INFO("error: " << error);
+    CHECK(error.find(counted) != std::string::npos);
+    CHECK(error.find("clustering => '<name>'") != std::string::npos);
+    CHECK(error.find("sirius.memory.host.capacity_bytes") != std::string::npos);
+    // The next statement on the connection runs.
+    ::unsetenv("SIRIUS_VSS_UNCLUSTERED_LIMIT");
+    CHECK(rows_match(run_on_gpu(*con, sql).rows, reference.rows));
+  }
+
+  SECTION("SIRIUS_VSS_UNCLUSTERED_FALLBACK=1 searches without lists over the limit")
+  {
+    ::setenv("SIRIUS_VSS_UNCLUSTERED_LIMIT", "1e7", 1);
+    ::setenv("SIRIUS_VSS_UNCLUSTERED_FALLBACK", "1", 1);
+    CHECK(rows_match(run_on_gpu(*con, sql).rows, reference.rows));
+  }
+}

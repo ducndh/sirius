@@ -3090,19 +3090,87 @@ void sirius_physical_vector_join_stream::register_host_lists_locked()
   manager->add_new_repository(get_operator_id(), "lists", std::move(repo));
 }
 
+/// The most multiply-adds a statement whose lists could not be built searches without them:
+/// SIRIUS_VSS_UNCLUSTERED_LIMIT, default 1e16: about a quarter of an hour at 10 T multiply-adds a
+/// second. A self-join of 3.6M rows of 768 dimensions is at the limit; one of 249M rows (4.8e19)
+/// would run for weeks.
+static double unclustered_limit()
+{
+  if (auto const* v = std::getenv("SIRIUS_VSS_UNCLUSTERED_LIMIT"); v != nullptr && *v != '\0') {
+    char* end      = nullptr;
+    double const x = std::strtod(v, &end);
+    if (end != v && *end == '\0' && x >= 0.0) { return x; }
+    throw std::invalid_argument("SIRIUS_VSS_UNCLUSTERED_LIMIT must be a number of multiply-adds, "
+                                "got '" + std::string(v) + "'");
+  }
+  return 1e16;
+}
+
+void sirius_physical_vector_join_stream::search_unclustered_or_fail(std::string const& why)
+{
+  double corpus_rows = 0.0;
+  for (std::size_t i = 0; i < _corpus->num_chunks(); ++i) {
+    corpus_rows += static_cast<double>(_corpus->chunk_rows(i));
+  }
+  double probe_rows = 0.0;
+  if (_probe) {
+    for (std::size_t i = 0; i < _probe->num_chunks(); ++i) {
+      probe_rows += static_cast<double>(_probe->chunk_rows(i));
+    }
+  } else if (_left_pin) {
+    probe_rows = static_cast<double>(_left_pin->num_rows);
+  } else {
+    probe_rows = corpus_rows;
+  }
+  double const evaluations = probe_rows * corpus_rows;
+  double const work        = evaluations * static_cast<double>(_request.dim);
+  double const limit       = unclustered_limit();
+  auto const* forced       = std::getenv("SIRIUS_VSS_UNCLUSTERED_FALLBACK");
+  char what[512];
+  std::snprintf(what,
+                sizeof(what),
+                "building %lld lists over the %.0f scanned corpus rows failed, so the join would "
+                "compare each of %.0f probe rows with every corpus row: %.3g distance evaluations "
+                "of %lld dimensions (%.3g multiply-adds)",
+                static_cast<long long>(_request.statement_clusters),
+                corpus_rows,
+                probe_rows,
+                evaluations,
+                static_cast<long long>(_request.dim),
+                work);
+  if (work > limit && !(forced != nullptr && *forced == '1')) {
+    char limits[128];
+    std::snprintf(limits, sizeof(limits), "%.3g", limit);
+    throw std::runtime_error(
+      "[sirius_physical_vector_join_stream] " + std::string(what) + ", more than the " + limits +
+      " it runs without lists (SIRIUS_VSS_UNCLUSTERED_LIMIT). Either fit centroids first "
+      "(sirius_kmeans_fit) and pass them as clustering => '<name>', or give the host pool room "
+      "for the lists (sirius.memory.host.capacity_bytes); SIRIUS_VSS_UNCLUSTERED_FALLBACK=1 "
+      "searches without them anyway. The build failed with: " + why);
+  }
+  SIRIUS_LOG_WARN("[sirius_physical_vector_join_stream] {}; searching its rows as scanned. The "
+                  "build failed with: {}",
+                  what,
+                  why);
+  std::fprintf(stderr,
+               "[vecjoin-lists] %s; searching its rows as scanned. The build failed with: %s\n",
+               what,
+               why.c_str());
+}
+
 void sirius_physical_vector_join_stream::build_statement_lists_locked()
 {
   if (_sirius_ctx == nullptr || _corpus == nullptr || _corpus->num_chunks() == 0) { return; }
   vector_join_debug_wall_time const wall{"statement lists"};
   vss::statement_lists built;
   try {
+    if (auto const* v = std::getenv("SIRIUS_VSS_TEST_LISTS_DECLINE"); v != nullptr && *v == '1') {
+      throw std::runtime_error("SIRIUS_VSS_TEST_LISTS_DECLINE=1");
+    }
     built = vss::build_statement_lists(
       *_sirius_ctx, *_corpus, _request.dim, _request.metric, _request.statement_clusters);
   } catch (std::exception const& e) {
-    SIRIUS_LOG_INFO(
-      "[sirius_physical_vector_join_stream] building lists over the scanned corpus declined, "
-      "searching its rows as scanned: {}",
-      e.what());
+    search_unclustered_or_fail(e.what());
     return;
   }
   _statement_centroids = std::move(built.centroids);

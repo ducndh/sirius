@@ -22,3 +22,18 @@ cost of reading the FP32 rows of every reported pair at the end of each probe bl
 `SIRIUS_VSS_TIER_HALF=0` (or `SIRIUS_VSS_PRESET=fp32-tier`) keeps the corpus in FP32. Every other
 join (threshold, inner product, cosine, a pinned corpus) computes its distances from the FP32
 rows.
+
+## Clusters built by the statement
+
+Without `clustering =>`, an approximate join over a scanned corpus (`vector_join_clusters = n`, or
+a corpus the planner finds cheaper to search through lists) fits n centroids and builds its lists
+inside the statement. The lists are held on the device or in the engine's host pool; a corpus
+whose lists fit neither (FP16 lists take about 2 x rows x dimensions bytes) is searched without
+them, every probe row against every corpus row. That search logs a WARNING and a `[vecjoin-lists]`
+line on stderr with the reason and the number of distance evaluations it will do. Past
+`SIRIUS_VSS_UNCLUSTERED_LIMIT` multiply-adds (probe rows x corpus rows x dimensions, default
+1e16, about a quarter of an hour at 10 T multiply-adds a second) the statement fails instead, and
+the error names the two ways out: fit centroids first (`sirius_kmeans_fit`) and pass them as
+`clustering => '<name>'`, or give the host pool room for the lists
+(`sirius.memory.host.capacity_bytes`). `SIRIUS_VSS_UNCLUSTERED_FALLBACK=1` searches without the
+lists past the limit.
