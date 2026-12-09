@@ -33,6 +33,7 @@
 #include "op/scan/sirius_gpu_scan_operator.hpp"
 #include "scan_manager/sirius_scan_manager.hpp"
 #include "sirius_context.hpp"
+#include "vss/access_path_cost.hpp"
 #include "vss/block_host_rows.hpp"
 #include "vss/bound_gemm.hpp"
 #include "vss/cluster_fold.hpp"
@@ -3090,20 +3091,20 @@ void sirius_physical_vector_join_stream::register_host_lists_locked()
   manager->add_new_repository(get_operator_id(), "lists", std::move(repo));
 }
 
-/// The most multiply-adds a statement whose lists could not be built searches without them:
-/// SIRIUS_VSS_UNCLUSTERED_LIMIT, default 1e16: about a quarter of an hour at 10 T multiply-adds a
-/// second. A self-join of 3.6M rows of 768 dimensions is at the limit; one of 249M rows (4.8e19)
-/// would run for weeks.
-static double unclustered_limit()
+/// The longest a statement that asked for clusters, whose lists could not be built, searches
+/// without them: SIRIUS_VSS_UNCLUSTERED_SECONDS, default 900, by the planner's brute-force rate
+/// for this GPU (access_path_cost::fp32_gemm, scaled by the measured device rates). A quarter of
+/// an hour on any card: a self-join of 2.2M rows of 768 dimensions on an RTX A5000.
+static double unclustered_seconds_limit()
 {
-  if (auto const* v = std::getenv("SIRIUS_VSS_UNCLUSTERED_LIMIT"); v != nullptr && *v != '\0') {
+  if (auto const* v = std::getenv("SIRIUS_VSS_UNCLUSTERED_SECONDS"); v != nullptr && *v != '\0') {
     char* end      = nullptr;
     double const x = std::strtod(v, &end);
     if (end != v && *end == '\0' && x >= 0.0) { return x; }
-    throw std::invalid_argument("SIRIUS_VSS_UNCLUSTERED_LIMIT must be a number of multiply-adds, "
-                                "got '" + std::string(v) + "'");
+    throw std::invalid_argument("SIRIUS_VSS_UNCLUSTERED_SECONDS must be a number of seconds, got '" +
+                                std::string(v) + "'");
   }
-  return 1e16;
+  return 900.0;
 }
 
 void sirius_physical_vector_join_stream::search_unclustered_or_fail(std::string const& why)
@@ -3122,31 +3123,48 @@ void sirius_physical_vector_join_stream::search_unclustered_or_fail(std::string 
   } else {
     probe_rows = corpus_rows;
   }
-  double const evaluations = probe_rows * corpus_rows;
+  // Pair-once meets each pair of a self-join once; it needs a clustering, so it does not run here
+  // as things stand, but the count follows it if it does.
+  double const share       = pair_once_shape_refusal() == nullptr ? 0.5 : 1.0;
+  double const evaluations = probe_rows * corpus_rows * share;
   double const work        = evaluations * static_cast<double>(_request.dim);
-  double const limit       = unclustered_limit();
-  auto const* forced       = std::getenv("SIRIUS_VSS_UNCLUSTERED_FALLBACK");
-  char what[512];
+  double const rate        = vss::access_path_cost{vss::current_device_scale()}.fp32_gemm / 2.0;
+  double const seconds     = work / rate;
+  // A single list is the exact join's codes; without it the join runs its own brute-force plan.
+  bool const asked_clusters = _request.statement_clusters > 1;
+  char what[640];
   std::snprintf(what,
                 sizeof(what),
-                "building %lld lists over the %.0f scanned corpus rows failed, so the join would "
-                "compare each of %.0f probe rows with every corpus row: %.3g distance evaluations "
-                "of %lld dimensions (%.3g multiply-adds)",
+                "building %lld lists over the %.0f scanned corpus rows failed, so the join compares "
+                "each of %.0f probe rows with every corpus row: %.3g distance evaluations of %lld "
+                "dimensions, about %.0f s on this GPU (%.3g multiply-adds at %.3g a second)",
                 static_cast<long long>(_request.statement_clusters),
                 corpus_rows,
                 probe_rows,
                 evaluations,
                 static_cast<long long>(_request.dim),
-                work);
-  if (work > limit && !(forced != nullptr && *forced == '1')) {
-    char limits[128];
-    std::snprintf(limits, sizeof(limits), "%.3g", limit);
+                seconds,
+                work,
+                rate);
+  auto const* forced = std::getenv("SIRIUS_VSS_UNCLUSTERED_FALLBACK");
+  double const limit = unclustered_seconds_limit();
+  if (asked_clusters && seconds > limit && !(forced != nullptr && *forced == '1')) {
+    char limits[160];
+    std::snprintf(limits, sizeof(limits), "%.0f s", limit);
     throw std::runtime_error(
       "[sirius_physical_vector_join_stream] " + std::string(what) + ", more than the " + limits +
-      " it runs without lists (SIRIUS_VSS_UNCLUSTERED_LIMIT). Either fit centroids first "
-      "(sirius_kmeans_fit) and pass them as clustering => '<name>', or give the host pool room "
-      "for the lists (sirius.memory.host.capacity_bytes); SIRIUS_VSS_UNCLUSTERED_FALLBACK=1 "
-      "searches without them anyway. The build failed with: " + why);
+      " it runs without the clusters the statement asked for (SIRIUS_VSS_UNCLUSTERED_SECONDS). "
+      "Either fit centroids first (sirius_kmeans_fit) and pass them as clustering => '<name>', or "
+      "give the host pool room for the lists (sirius.memory.host.capacity_bytes); "
+      "SIRIUS_VSS_UNCLUSTERED_FALLBACK=1 searches without them anyway. The build failed with: " +
+      why);
+  }
+  if (!asked_clusters) {
+    SIRIUS_LOG_INFO("[sirius_physical_vector_join_stream] {}; searching its rows by brute force. The "
+                    "build failed with: {}",
+                    what,
+                    why);
+    return;
   }
   SIRIUS_LOG_WARN("[sirius_physical_vector_join_stream] {}; searching its rows as scanned. The "
                   "build failed with: {}",

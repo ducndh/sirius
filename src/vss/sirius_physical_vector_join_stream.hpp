@@ -721,8 +721,9 @@ class sirius_physical_vector_join_stream : public sirius_physical_partition_cons
   /// (search_unclustered_or_fail). Caller holds _op_mutex.
   void build_statement_lists_locked();
   /// After that build failed with @p why: searches the scanned rows without lists, with a warning
-  /// that gives the distance evaluations this costs, or fails the statement when they exceed
-  /// SIRIUS_VSS_UNCLUSTERED_LIMIT multiply-adds (SIRIUS_VSS_UNCLUSTERED_FALLBACK=1 lifts it).
+  /// that gives the distance evaluations and the time they take; a statement that asked for
+  /// clusters fails instead when that time passes SIRIUS_VSS_UNCLUSTERED_SECONDS
+  /// (SIRIUS_VSS_UNCLUSTERED_FALLBACK=1 lifts it).
   void search_unclustered_or_fail(std::string const& why);
   /// HOST-tier lists' chunks into this query's repository manager. Caller holds _op_mutex.
   void register_host_lists_locked();
