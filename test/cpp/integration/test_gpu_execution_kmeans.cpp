@@ -7799,6 +7799,48 @@ TEST_CASE("a row with many exact duplicates logs a bounded number of pairs",
   CHECK(logged_capped * 8 < logged_uncapped);
 }
 
+TEST_CASE("rows whose rounding errors are large against their neighbours' distances settle at "
+          "append to the global k nearest",
+          "[vss][kmeans][approx][scan_bounded][isolated_context]")
+{
+  // 8,000 rotated rows moved 1000 from the origin in every component: half precision rounds each
+  // component by up to 0.25, about 1.2 over a row against neighbours about 3 apart, so a row's
+  // intervals overlap those of a hundred or so others and the log holds many pairs a row. With
+  // SIRIUS_VSS_HALF_ROW_CAP=1 every row past k pairs is settled at append: the cap it gets and the
+  // pairs it drops then rest on the intervals' error terms, on the host and on the device, and the
+  // answer must still be the global k nearest by FP64 distances. Also checked with the default,
+  // which settles such rows only while that pays, and with the cap off.
+  constexpr int n = 8000, dim = 64, k = 10;
+  scoped_env vars;
+  vars.set("SIRIUS_VECTOR_JOIN_PHASE_DEBUG", "1");
+  sirius::test::scratch_dir scratch{"half_far_rows"};
+  sirius::test::shared_test_env env(write_block_rows_yaml(scratch, 4000000000, 4000000000, ""));
+  auto con = env.make_connection();
+  ok_rows(con, "ATTACH " + scratch.file_literal("half_far_rows.db") + " AS hfr;");
+  ok_rows(con, "USE hfr;");
+  auto rows = rotated_rows(n, dim, 27182);
+  for (auto& v : rows.values) { v += 1000.0f; }
+  write_rows_table(con, scratch, "hfr_corpus", rows);
+  fit_clustering(con, scratch, "hfr", spaced_rows(rows, 16));
+  auto const kth = reference_kth(rows, rows, k);
+  auto const sql = scanned_join_sql("hfr", "hfr_corpus", "left_id, right_id, distance");
+  for (char const* cap : {"1", "", "0"}) {
+    INFO("SIRIUS_VSS_HALF_ROW_CAP=" << cap);
+    scoped_env run;
+    if (*cap != '\0') { run.set("SIRIUS_VSS_HALF_ROW_CAP", cap); }
+    auto const answer = run_with_log(con, sql);
+    INFO(answer.log.substr(0, 3000));
+    CHECK(answer.tier().find("half precision with rounding errors") == 0);
+    CHECK(rows_not_nearest(answer.rows, rows, rows, kth, k) == 0);
+    CHECK(distances_past_rounding(answer.rows, rows, rows) == 0);
+    if (std::string_view{cap} == "1") {
+      CHECK(answer.phase_total(" pairs read,") > 0);
+      CHECK(answer.phase_total(" dropped,") > 0);
+      CHECK(answer.phase_total(" rows backed off") == 0);
+    }
+  }
+}
+
 // Known issue, not fixed here (upstream sirius-db issue #1143): the GPU scan returns a table's
 // deleted rows, so a scanned join answers for them and names them as neighbours, in both tier
 // forms. [!shouldfail] keeps the gate green and flags the day it passes.

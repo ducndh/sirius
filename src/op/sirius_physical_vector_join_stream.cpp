@@ -4708,10 +4708,16 @@ struct sirius_physical_vector_join_stream::block_state {
     /// distinct pairs of the row already read (+inf until then), on the host and the device.
     std::vector<std::uint32_t> half_held;
     std::vector<float> half_cap;
+    /// With row_cap_on(): the logged pairs past which a probe row's new pairs are settled at append
+    /// (settle_crowded_tail()), and whether the row's last such settle dropped at least as many
+    /// pairs as it read (1), not (2), or none ran yet (0).
+    std::vector<std::uint32_t> half_cap_trigger;
+    std::vector<std::uint8_t> half_cap_paid;
     std::optional<rmm::device_uvector<float>> half_cap_dev;
     std::int64_t half_cap_rows{0};
     std::int64_t half_cap_read{0};
     std::int64_t half_cap_dropped{0};
+    std::int64_t half_cap_backoffs{0};
     double half_cap_seconds{0};
     /// The pairs the log is held to (keep_half_contenders()).
     std::size_t half_limit_pairs{0};
@@ -8877,6 +8883,36 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     w.half_exact.resize(to);
   }
 
+  /// The reads of a crowded settle (settle_crowded_rows()) over the pairs @p crowded, of which
+  /// @p unread are not yet at their FP32 distances: every unread pair is read, except in the rows
+  /// whose settle at append paid (settle_crowded_tail()), or every row with SIRIUS_VSS_HALF_ROW_CAP
+  /// set, which settle lowest first (settle_lowest_first()): the pairs it drops go to @p dropped
+  /// and out of @p crowded. Either way every pair left in @p crowded is at its FP32 distance.
+  void read_crowded(std::vector<std::uint32_t>& crowded,
+                    std::vector<std::uint32_t>& unread,
+                    std::vector<std::uint32_t>& dropped)
+  {
+    if (!row_cap_on()) {
+      if (!no_settle()) { read_exact(unread); }
+      return;
+    }
+    if (!row_cap_adapts()) {
+      settle_lowest_first(crowded, dropped);
+      return;
+    }
+    ensure_half_caps();
+    auto const paid = [&](std::uint32_t i) {
+      return w.half_cap_paid[static_cast<std::size_t>(w.half_rows[i])] == 1;
+    };
+    std::vector<std::uint32_t> lowest, rest;
+    for (auto const i : crowded) { (paid(i) ? lowest : rest).push_back(i); }
+    unread.erase(std::remove_if(unread.begin(), unread.end(), paid), unread.end());
+    read_exact(unread);
+    if (!lowest.empty()) { settle_lowest_first(lowest, dropped); }
+    rest.insert(rest.end(), lowest.begin(), lowest.end());
+    crowded.swap(rest);
+  }
+
   /// Bounds the log: every row holding more than @p most pairs (@p held counts them) has the FP32
   /// rows of its pairs read and keeps its k nearest by (FP32 distance, corpus row). The pairs
   /// dropped each have k pairs before them in that order, so none is among the row's k nearest
@@ -8913,12 +8949,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     note_crowded_bytes(lane_bytes + (crowded.capacity() + unread.capacity()) * sizeof(std::uint32_t));
     if (crowded.empty()) { return; }
     std::vector<std::uint32_t> dropped;
-    if (row_cap_on()) {
-      unread = {};
-      settle_lowest_first(crowded, dropped);
-    } else if (!no_settle()) {
-      read_exact(unread);
-    }
+    read_crowded(crowded, unread, dropped);
     unread = {};
     // The crowded pairs grouped by row, rows in order; each row's then sorted as below.
     auto const n = static_cast<std::size_t>(n_left);
@@ -9048,11 +9079,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     note_crowded_bytes((crowded.capacity() + unread.capacity()) * sizeof(std::uint32_t) +
                        w.half_rows.size());
     std::vector<std::uint32_t> dropped;
-    if (row_cap_on()) {
-      settle_lowest_first(crowded, dropped);
-    } else if (!no_settle()) {
-      read_exact(unread);
-    }
+    read_crowded(crowded, unread, dropped);
     std::sort(crowded.begin(), crowded.end(), [&](std::uint32_t a, std::uint32_t b) {
       if (w.half_rows[a] != w.half_rows[b]) { return w.half_rows[a] < w.half_rows[b]; }
       if (w.half_distances[a] != w.half_distances[b]) {
@@ -9311,6 +9338,13 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     return v == nullptr ? 16 : static_cast<std::size_t>(std::strtoull(v, nullptr, 10));
   }
   [[nodiscard]] bool row_cap_on() const { return row_cap_multiple() > 0; }
+  /// Whether a row's settle at append that removes fewer pairs than it reads raises the row's
+  /// trigger (settle_crowded_tail()): unless SIRIUS_VSS_HALF_ROW_CAP is set, which settles every
+  /// row past c k pairs whatever it removes.
+  [[nodiscard]] static bool row_cap_adapts()
+  {
+    return vss::switch_value("SIRIUS_VSS_HALF_ROW_CAP") == nullptr;
+  }
 
   void ensure_half_caps()
   {
@@ -9318,6 +9352,10 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     if (w.half_held.size() != n) {
       w.half_held.assign(n, 0);
       w.half_cap.assign(n, std::numeric_limits<float>::infinity());
+      w.half_cap_trigger.assign(
+        n, static_cast<std::uint32_t>(std::min<std::size_t>(row_cap_multiple() * static_cast<std::size_t>(k_join),
+                                                            std::numeric_limits<std::uint32_t>::max())));
+      w.half_cap_paid.assign(n, 0);
       for (auto const r : w.half_rows) {
         ++w.half_held[static_cast<std::size_t>(r)];
       }
@@ -9335,11 +9373,16 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   /// pairs read within D stay in @p pairs with their FP32 distances, at least k a row when the row
   /// has k, so the pairs that make D stay in the log. D becomes the row's cap, on the host and the
   /// device (half_cap_limit()). With @p most_reads, a row stops after reading that many pairs: the
-  /// pairs past it whose lower ends are under sqrt(D) stay in @p pairs unread. Returns whether a
-  /// cap changed.
+  /// pairs past it whose lower ends are under sqrt(D) stay in @p pairs unread. With @p yields,
+  /// adds each settled row with the pairs it read and the pairs it dropped. Returns whether a cap
+  /// changed.
+  struct row_yield {
+    std::size_t row, read, dropped;
+  };
   bool settle_lowest_first(std::vector<std::uint32_t>& pairs,
                            std::vector<std::uint32_t>& dropped,
-                           std::size_t most_reads = std::numeric_limits<std::size_t>::max())
+                           std::size_t most_reads            = std::numeric_limits<std::size_t>::max(),
+                           std::vector<row_yield>* yields = nullptr)
   {
     ensure_half_caps();
     auto const k = static_cast<std::size_t>(k_join);
@@ -9368,12 +9411,13 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       std::size_t begin, next, end, round;
       float reach;
       bool done;
+      std::size_t read;
     };
     std::vector<row_run> runs;
     for (std::size_t g = 0; g < pairs.size();) {
       auto e = g;
       while (e < pairs.size() && w.half_rows[pairs[e]] == w.half_rows[pairs[g]]) { ++e; }
-      runs.push_back({g, g, e, 2 * k, w.half_cap[static_cast<std::size_t>(w.half_rows[pairs[g]])], false});
+      runs.push_back({g, g, e, 2 * k, w.half_cap[static_cast<std::size_t>(w.half_rows[pairs[g]])], false, 0});
       g = e;
     }
     std::vector<std::uint32_t> to_read;
@@ -9392,7 +9436,10 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
         }
         for (auto p = run.next; p < until; ++p) {
           auto const v = logged_interval(pairs[p]);
-          if (v.lower != v.upper) { to_read.push_back(pairs[p]); }
+          if (v.lower != v.upper) {
+            to_read.push_back(pairs[p]);
+            ++run.read;
+          }
         }
         run.next = until;
       }
@@ -9420,6 +9467,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     std::vector<std::int32_t> changed_rows;
     std::vector<float> changed_caps;
     for (auto const& run : runs) {
+      auto const dropped_before = dropped.size();
       for (auto p = run.begin; p < run.next; ++p) {
         auto const i = pairs[p];
         // Each distance is now the FP32 one, whether its row was read or equals its half copy.
@@ -9442,6 +9490,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
         }
       }
       auto const row = static_cast<std::size_t>(w.half_rows[pairs[run.begin]]);
+      if (yields != nullptr) { yields->push_back({row, run.read, dropped.size() - dropped_before}); }
       if (run.reach < w.half_cap[row]) {
         w.half_cap[row] = run.reach;
         changed_rows.push_back(static_cast<std::int32_t>(row));
@@ -9478,11 +9527,16 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   }
 
   /// After an append of the log's pairs from @p from on (row_cap_on()): the new pairs of each
-  /// probe row then holding more than row_cap_multiple() k pairs are settled
-  /// (settle_lowest_first()), so the row keeps about k of them and the device keeps no later pair
-  /// that can only tie its cap. A group of g exact duplicates then logs a bounded number of pairs a
-  /// row instead of g; rows whose FP32 distances lie within their rounding errors of each other
-  /// still log what their intervals cannot order. Returns whether a cap changed.
+  /// probe row then holding more than its trigger (row_cap_multiple() k pairs at first) are
+  /// settled (settle_lowest_first()), so the row keeps about k of them and the device keeps no
+  /// later pair that can only tie its cap. A group of g exact duplicates then logs a bounded number
+  /// of pairs a row instead of g. A row whose pairs lie within their rounding errors of each other
+  /// without being equal gains little: the settle reads most of what it settles and drops few. So
+  /// a settle that drops fewer pairs than it reads doubles the row's trigger over what the row then
+  /// holds (row_cap_adapts()), and such a row is settled again only as its log doubles: its reads
+  /// at append stay within a few rounds of 4 k, where the final settle reads its open pairs once.
+  /// The log's crowded settles read such a row's pairs whole as well (read_crowded()). Returns
+  /// whether a cap changed.
   bool settle_crowded_tail(std::size_t from)
   {
     auto const multiple = row_cap_multiple();
@@ -9496,13 +9550,13 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     }
     std::vector<std::uint32_t> tail;
     for (auto i = from; i < total; ++i) {
-      if (w.half_held[static_cast<std::size_t>(w.half_rows[i])] > multiple * k) {
-        tail.push_back(static_cast<std::uint32_t>(i));
-      }
+      auto const row = static_cast<std::size_t>(w.half_rows[i]);
+      if (w.half_held[row] > w.half_cap_trigger[row]) { tail.push_back(static_cast<std::uint32_t>(i)); }
     }
     if (tail.empty()) { return false; }
     std::vector<std::uint32_t> dropped;
-    bool const changed = settle_lowest_first(tail, dropped, 4 * k);
+    std::vector<row_yield> yields;
+    bool const changed = settle_lowest_first(tail, dropped, 4 * k, &yields);
     if (!dropped.empty()) {
       std::vector<std::uint8_t> keep(total - from, 1);
       for (auto const i : dropped) {
@@ -9523,6 +9577,16 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       w.half_distances.resize(to);
       w.half_exact.resize(to);
       w.half_cap_dropped += static_cast<std::int64_t>(dropped.size());
+    }
+    if (row_cap_adapts()) {
+      for (auto const& y : yields) {
+        w.half_cap_paid[y.row] = y.dropped >= y.read ? 1 : 2;
+        if (y.dropped >= y.read) { continue; }
+        auto const raised = std::max<std::size_t>(multiple * k, 2 * std::size_t{w.half_held[y.row]});
+        w.half_cap_trigger[y.row] =
+          static_cast<std::uint32_t>(std::min<std::size_t>(raised, std::numeric_limits<std::uint32_t>::max()));
+        ++w.half_cap_backoffs;
+      }
     }
     w.half_cap_seconds += since(t0);
     return changed;
@@ -14195,7 +14259,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
         "a row, %zu rows left open, %lld pairs read at the end and %lld before (%lld rows settled "
         "early in %lld prunes), %lld FP32 corpus rows read in %.3f s (%lld from the table in "
         "%.3f s), %lld FP32 probe rows read; settled in %.3f s; capped at append: %lld rows, "
-        "%lld pairs read, %lld dropped, %.3f s\n",
+        "%lld pairs read, %lld dropped, %.3f s, %lld rows backed off\n",
         static_cast<long long>(w.half_logged),
         total,
         n == 0 ? 0.0 : static_cast<double>(contenders) / static_cast<double>(n),
@@ -14213,7 +14277,8 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
         static_cast<long long>(w.half_cap_rows),
         static_cast<long long>(w.half_cap_read),
         static_cast<long long>(w.half_cap_dropped),
-        w.half_cap_seconds);
+        w.half_cap_seconds,
+        static_cast<long long>(w.half_cap_backoffs));
       if (_op._half_table != nullptr) {
         std::fprintf(stderr, "[vecjoin-phase] table rows so far: %s\n", _op._half_table->stats().c_str());
       }
