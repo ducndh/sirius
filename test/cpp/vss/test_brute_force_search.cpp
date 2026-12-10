@@ -346,8 +346,10 @@ TEST_CASE("brute_force_f16_topk seeds the same k-th distance as seed_bound_f16",
                               m,
                               d,
                               k,
+                              n,
                               expected.data(),
-                              cudf::get_default_stream());
+                              cudf::get_default_stream(),
+                              cudf::get_current_device_resource_ref());
   auto const knn = sirius::vss::brute_force_f16_topk(
     res, x_dev.data(), x_sq_dev.data(), n, q_dev.data(), m, d, k, /*take_sqrt=*/false);
   sirius::vss::kth_distance_bound(
