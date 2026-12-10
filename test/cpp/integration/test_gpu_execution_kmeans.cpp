@@ -8432,6 +8432,35 @@ TEST_CASE("a statement that asks for clusters runs whether its corpus fits in me
       CHECK(distance_mismatches(got, nearest.at("sf_probe")) == 0);
       CHECK(fits_in(log) == 1);
     }
+    // The fit reserves its room on the device. With all but 512 KiB of it held elsewhere it waits
+    // for the holder to let go, then runs, rather than failing.
+    {
+      auto ctx = sirius::test::get_registered_sirius_context(con);
+      auto const gpu_spaces =
+        ctx->get_memory_manager().get_memory_spaces_for_tier(cucascade::memory::Tier::GPU);
+      REQUIRE_FALSE(gpu_spaces.empty());
+      auto& space         = *const_cast<cucascade::memory::memory_space*>(gpu_spaces.front());
+      auto const free_now = space.get_available_memory();
+      REQUIRE(free_now > (std::size_t{1} << 20));
+      auto blocker = space.make_reservation_or_null(free_now - (std::size_t{512} << 10));
+      REQUIRE(blocker != nullptr);
+      std::thread release([&blocker] {
+        std::this_thread::sleep_for(std::chrono::seconds(2));
+        blocker.reset();
+      });
+      log.clear();
+      {
+        stderr_to_string capture{log};
+        got = distance_multiset(con, near_sql);
+      }
+      release.join();
+      INFO("held device stderr: " << log);
+      CHECK(distance_mismatches(got, nearest.at("sf_probe")) == 0);
+      REQUIRE(fits_in(log) == 1);
+      auto const at = log.find("device room after ");
+      REQUIRE(at != std::string::npos);
+      CHECK(std::stod(log.substr(at + std::string{"device room after "}.size())) >= 1.0);
+    }
     // Rows added between two statements: the next one fits on the table as it is now.
     ok_rows(con, "INSERT INTO sf_corpus SELECT id + 600000, vec FROM sf_corpus WHERE id < 2000;");
     ok_rows(con, "CHECKPOINT;");

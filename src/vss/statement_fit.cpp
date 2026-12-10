@@ -43,6 +43,7 @@
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/error.hpp>
 
+#include <rmm/cuda_stream.hpp>
 #include <rmm/device_buffer.hpp>
 
 #include <cuda_runtime_api.h>
@@ -55,6 +56,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <format>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -327,9 +329,11 @@ void run_statement_fits(duckdb::ClientContext& context,
     req.metric          = spec.metric;
     req.spec.n_clusters = spec.n_clusters;
     auto const t1       = std::chrono::steady_clock::now();
+    // Declared first, so the fitted column is freed while its stream lives.
+    rmm::cuda_stream fit_stream;
     std::unique_ptr<cudf::column> fitted;
-    auto const result =
-      fit_centroids_on_rows(ctx, req, sample.rows, sample.n_rows, table_rows, fitted);
+    auto const result = fit_centroids_on_rows(
+      ctx, req, sample.rows, sample.n_rows, table_rows, fit_stream.view(), fitted);
     if (fitted->size() != centroids->size() ||
         fitted->child(cudf::lists_column_view::child_column_index).size() !=
           centroids->child(cudf::lists_column_view::child_column_index).size()) {
@@ -345,30 +349,34 @@ void run_statement_fits(duckdb::ClientContext& context,
                              cudaMemcpyDeviceToDevice));
     double const train_seconds = seconds_since(t1);
     handle->fitted.store(true);
-    SIRIUS_LOG_INFO(
-      "[vector_join] fitted {} clusters of '{}' in the statement on {} of its {} rows, read in {} "
-      "windows of {} ({:.3f} s), k-means {:.3f} s",
+    auto const gib  = [](double b) { return b / static_cast<double>(std::size_t{1} << 30); };
+    auto const room = result.admission_seconds >= 0.001 || result.downgraded_bytes > 0 ||
+                          result.train_rows < result.rows_before_shrink
+                        ? std::format(
+                            "; device room after {:.3f} s, {:.2f} GiB spilled for it, "
+                            "{} of {} rows kept",
+                            result.admission_seconds,
+                            gib(static_cast<double>(result.downgraded_bytes)),
+                            result.train_rows,
+                            result.rows_before_shrink)
+                        : std::string{};
+    auto const what = std::format(
+      "{} clusters on {} of {} rows read in {} windows of {} ({:.3f} s), k-means {:.3f} s{}",
       result.n_clusters,
-      spec.table,
       result.train_rows,
       table_rows,
       sample.windows,
       sample.window_rows,
       sample.seconds,
-      train_seconds);
+      train_seconds,
+      room);
+    SIRIUS_LOG_INFO("[vector_join] fitted '{}' in the statement: {}", spec.table, what);
     if (std::getenv("SIRIUS_VECTOR_JOIN_PHASE_DEBUG") != nullptr) {
       std::fprintf(stderr,
-                   "[vecjoin-phase] %-22s %8.3f s: %lld clusters on %lld of %lld rows read in "
-                   "%lld windows of %lld (%.3f s), k-means %.3f s\n",
+                   "[vecjoin-phase] %-22s %8.3f s: %s\n",
                    "statement fit",
                    seconds_since(t0),
-                   static_cast<long long>(result.n_clusters),
-                   static_cast<long long>(result.train_rows),
-                   static_cast<long long>(table_rows),
-                   static_cast<long long>(sample.windows),
-                   static_cast<long long>(sample.window_rows),
-                   sample.seconds,
-                   train_seconds);
+                   what.c_str());
     }
   }
 }
