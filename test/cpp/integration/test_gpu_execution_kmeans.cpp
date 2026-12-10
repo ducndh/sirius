@@ -8811,3 +8811,38 @@ TEST_CASE("a statement's lists are built in memory only where the host pool hold
   }
 }
 
+TEST_CASE("a scan whose split the host pool can never stage fails and says what it needs",
+          "[vss][kmeans][approx][scan_bounded][isolated_context]")
+{
+  // A split is sized from the device (2.5 % of an 8 GB limit is three row groups), not from the
+  // host pool it is staged in. Random values barely compress: three row groups of 128 of them are
+  // over 120 MB of stored data. At 160 MB the pool cannot hold that beside what it keeps for the
+  // scan's I/O; at 200 MB it could only once reservations the query itself holds are released.
+  // Either way the scan gives up after its wait and the session stays usable.
+  auto const host_bytes = GENERATE(std::uint64_t{160000000}, std::uint64_t{200000000});
+  INFO("host pool " << host_bytes);
+  sirius::test::scratch_dir scratch{"scan_staging_out_of_reach_" + std::to_string(host_bytes)};
+  auto const disk = scratch.path() / "disk";
+  std::filesystem::create_directories(disk);
+  sirius::test::shared_test_env env{
+    write_block_rows_yaml(scratch, 8000000000, host_bytes, disk.string())};
+  auto con = env.make_connection();
+  ok_rows(con, "ATTACH " + scratch.file_literal("dense.db") + " AS ddb;");
+  ok_rows(con, "USE ddb;");
+  ok_rows(con, blob_rows_sql("bp", 128, "i % 64"));
+  ok_rows(con, "SELECT setseed(0.25);");
+  ok_rows(con,
+          "CREATE OR REPLACE TABLE dense AS SELECT i AS id, list_transform(range(128), lambda j: "
+          "random()::FLOAT)::FLOAT[128] AS vec FROM range(300000) t(i) ORDER BY i;");
+  ok_rows(con, "CHECKPOINT;");
+  auto const t0     = std::chrono::steady_clock::now();
+  auto const r      = con.Query(blob_join_sql("dense", 16, 4));
+  auto const waited = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  REQUIRE(r);
+  CHECK(r->HasError());
+  INFO("error: " << (r->HasError() ? r->GetError() : std::string{"none"}));
+  CHECK(r->GetError().find("stored column data in the host pool at once") != std::string::npos);
+  CHECK(r->GetError().find("Raise the host memory capacity") != std::string::npos);
+  CHECK(waited < 120.0);
+  CHECK(ok_rows(con, "SELECT count(*) FROM bp;").at(0).at(0) == "128");
+}
