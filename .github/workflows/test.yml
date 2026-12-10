@@ -60,9 +60,24 @@ jobs:
         with:
           cache: false
           locked: true
-          pixi-version: v0.81.0
+          pixi-version: v0.84.2
           environments: ${{ matrix.cuda.pixi-environment }}
           activate-environment: ${{ matrix.cuda.pixi-environment }}
+
+      - name: Test concurrent benchmark harness without a GPU
+        run: |
+          pixi run -e ${{ matrix.cuda.pixi-environment }} python -m unittest discover \
+            -s test/performance -p 'test_concurrent_benchmark.py'
+          pixi run -e ${{ matrix.cuda.pixi-environment }} python -m unittest discover \
+            -s test/performance -p 'test_throughput_validation.py'
+          pixi run -e ${{ matrix.cuda.pixi-environment }} python -m unittest discover \
+            -s test/performance -p 'test_performance_test_s3.py'
+          pixi run -e ${{ matrix.cuda.pixi-environment }} python -m unittest discover \
+            -s test/performance -p 'test_comparison_report.py'
+          pixi run -e ${{ matrix.cuda.pixi-environment }} python -m unittest discover \
+            -s test/performance -p 'test_validate_results.py'
+          pixi run -e ${{ matrix.cuda.pixi-environment }} python -m unittest discover \
+            -s test/performance -p 'test_tpcds_workload.py'
 
       - name: Test Simpatico cache identity without a GPU
         run: |
@@ -86,7 +101,7 @@ jobs:
 
       - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
         with:
-          version: v0.18.0
+          version: v0.21.0
 
       - name: Build
         env:
@@ -94,6 +109,14 @@ jobs:
         run: |
           set -o pipefail
           make -j$(nproc) 2>&1 | tee /tmp/build.log
+
+      - name: Test NVRTC device runtime compilation without a GPU
+        run: |
+          pixi run -e ${{ matrix.cuda.pixi-environment }} \
+            build/release/test/cpp/sirius_nvrtc_device_runtime_test
+
+      - name: Build the static C Substrait smoke test
+        run: cmake --build build/release --target c_substrait_consumer
 
       - name: Test CUDA extension loader without a GPU
         run: |
@@ -104,7 +127,7 @@ jobs:
             sirius-duckdb/build/release/src/main/extension/libduckdb_loadable_extensions.a \
             sirius-duckdb/build/release/src/main/http/libduckdb_httplib.a "$prebuilt/"
           cmake -S sirius-duckdb/duckdb -B build/loader -G Ninja \
-            -DDUCKDB_EXPLICIT_VERSION=v2.0.0 \
+            -DDUCKDB_EXPLICIT_VERSION=v2.0.1 \
             -DCMAKE_BUILD_TYPE=Release -DBUILD_UNITTESTS=ON -DBUILD_SHELL=OFF \
             -DEXTENSION_STATIC_BUILD=ON -DDUCKDB_LINKER=bfd \
             -DPREBUILT_BINARY="$prebuilt/libduckdb_static.a" \
@@ -114,13 +137,19 @@ jobs:
           python sirius-duckdb/loader/test/test_loader.py \
             --duckdb sirius-duckdb/build/release/duckdb --build-dir build/loader
           # The sqllogictests DuckDB's CI runs; hide any driver so they see a CPU-only machine.
-          repository="$PWD/build/loader/repository/v2.0.0/$(cat build/loader/duckdb_platform_out)"
+          repository="$PWD/build/loader/repository/v2.0.1/$(cat build/loader/duckdb_platform_out)"
           mkdir -p "$repository"
           cp build/loader/extension/sirius/sirius.duckdb_extension "$repository/"
           LOCAL_EXTENSION_REPO="$PWD/build/loader/repository" \
           LD_PRELOAD="$PWD/build/loader/extension/sirius/test/libsirius_test_hide_driver.so" \
             build/loader/test/unittest --autoloading available --require sirius \
             "$PWD/sirius-duckdb/loader/test/sql/*"
+
+      - name: Build no-export DuckDB hosts
+        # The official DuckDB CLI exports no DuckDB symbols (#2174); the wrapper CLI exports
+        # them all. Relink the wrapper CLI without -rdynamic to get a host of the official
+        # shape, plus a variant with the reference symbols demoted to LOCAL binding.
+        run: test/scripts/build_noexport_host.sh sirius-duckdb/build/release
 
       - name: Build shared DuckDB scan host tests
         run: |
@@ -149,10 +178,10 @@ jobs:
           grep -E '(FAILED:|: error:|: fatal error:)' /tmp/build.log | head -60 >> "$GITHUB_STEP_SUMMARY" || true
           echo '```' >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Build Simpatico cache GPU regression workers
+      - name: Build Simpatico cache GPU regression workers and codec tests
         run: |
           pixi run -e ${{ matrix.cuda.pixi-environment }} cmake --build build/release \
-            --target simpatico_cache_gpu_tests
+            --target simpatico_cache_gpu_tests test_compressed_table_io test_masked_decode_variants
 
       - name: Package build artifacts
         run: tar -cf build.tar build/release/ sirius-duckdb/build/release/
@@ -195,7 +224,7 @@ jobs:
         with:
           cache: false
           locked: true
-          pixi-version: v0.81.0
+          pixi-version: v0.84.2
           environments: ${{ matrix.cuda.pixi-environment }}
           activate-environment: ${{ matrix.cuda.pixi-environment }}
 
@@ -209,6 +238,11 @@ jobs:
       - name: Configure shared library lookup
         # Downloaded binaries may contain paths from a different build runner.
         run: echo "LD_LIBRARY_PATH=$PWD/build/release/install/lib:$CONDA_PREFIX/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
+
+      - name: Import a Substrait plan from C through the static library
+        run: |
+          export LD_LIBRARY_PATH="$CONDA_PREFIX/targets/x86_64-linux/lib:$LD_LIBRARY_PATH"
+          ./build/release/c_substrait_consumer
 
       - name: Check shared DuckDB scan host detection
         run: |
@@ -230,19 +264,21 @@ jobs:
         # Tests LOAD without INSTALL so they never reach the network; provision them here.
         run: |
           for attempt in 1 2 3; do
-            if ./sirius-duckdb/build/release/duckdb -c "INSTALL avro; INSTALL iceberg; INSTALL ducklake;"; then
+            if ./sirius-duckdb/build/release/duckdb -c "INSTALL avro; INSTALL iceberg; INSTALL ducklake; INSTALL httpfs;"; then
               exit 0
             fi
             echo "::warning::Extension install attempt ${attempt} failed; retrying in $((attempt * 10))s"
             sleep $((attempt * 10))
           done
-          echo "::error::Could not install the avro, iceberg and ducklake extensions after 3 attempts." >&2
+          echo "::error::Could not install the avro, iceberg, ducklake and httpfs extensions after 3 attempts." >&2
           exit 1
 
       - name: Test Simpatico cache across processes
         run: |
           pixi run -e ${{ matrix.cuda.pixi-environment }} \
             build/release/simpatico_codegen/tests/cache/test_cache_environment
+          pixi run -e ${{ matrix.cuda.pixi-environment }} \
+            build/release/simpatico_codegen/test_jit_kernel_cache_single_flight
           pixi run -e ${{ matrix.cuda.pixi-environment }} python \
             src/compression/simpatico_codegen/tests/cache/test_cache_process.py \
             --worker build/release/simpatico_codegen/tests/cache/test_cache_worker \
@@ -250,11 +286,21 @@ jobs:
             --cccl-worker build/release/simpatico_codegen/tests/cache/test_cache_worker_cccl \
             --version-worker build/release/simpatico_codegen/tests/cache/test_cache_worker_version
 
+      - name: Test Simpatico serialization and selected decode
+        run: |
+          pixi run -e ${{ matrix.cuda.pixi-environment }} \
+            build/release/simpatico_codegen/test_compressed_table_io
+          pixi run -e ${{ matrix.cuda.pixi-environment }} \
+            build/release/simpatico_codegen/test_masked_decode_variants
+
       - name: Run C++ unit tests
         env:
           SIRIUS_EXTENSION_PATH: ${{ github.workspace }}/sirius-duckdb/build/release/extension/sirius/sirius.duckdb_extension
           SIRIUS_TEST_GPU: "1"
           SIRIUS_TEST_REQUIRE_DUCKLAKE: "1"
+          # Emptied for every job, so the nvrtc_jit tests compile their kernels with NVRTC; the
+          # job's shards share it.
+          SIMPATICO_JIT_CACHE_DIR: ${{ runner.temp }}/simpatico-jit-cache
         run: |
           nvidia-smi
           python3 scripts/run_unit_tests.py --require-gpus 2 -- --abort
@@ -263,7 +309,29 @@ jobs:
         run: |
           export LD_LIBRARY_PATH="$PWD/build/release:$CONDA_PREFIX/lib:$CONDA_PREFIX/targets/x86_64-linux/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           pixi run --locked -e ${{ matrix.cuda.pixi-environment }} cargo test --locked \
-            --manifest-path rust/Cargo.toml --package sirius --package sirius-sys --package sirius-ffi
+            --manifest-path rust/Cargo.toml --package sirius --package sirius-sys --package sirius-ffi --package sirius-plan-builder --package sirius-substrait
+
+      - name: Scan smoke in no-export hosts (as linked)
+        id: smoke
+        # Loads the extension into the no-export CLI and runs a filtered Parquet scan and a
+        # filtered native-table scan with CPU fallback disabled, asserting a logged GPU
+        # execution for each: the scan verification must find the host's trusted reference
+        # definitions without dynamic exports (#2174).
+        timeout-minutes: 15
+        run: |
+          SMOKE_OUT_DIR=build/release/test/cpp/log/host_smoke test/scripts/host_cli_scan_smoke.sh \
+            ./sirius-duckdb/build/release/duckdb-noexport \
+            ./sirius-duckdb/build/release/extension/sirius/sirius.duckdb_extension
+
+      - name: Scan smoke in no-export hosts (LOCAL symbols)
+        # Same check against a host whose reference symbols have LOCAL binding, the shape of
+        # the official DuckDB v2.0 preview CLI (#2174).
+        if: ${{ !cancelled() && steps.smoke.conclusion != 'skipped' }}
+        timeout-minutes: 15
+        run: |
+          SMOKE_OUT_DIR=build/release/test/cpp/log/host_smoke_local test/scripts/host_cli_scan_smoke.sh \
+            ./sirius-duckdb/build/release/duckdb-noexport-local \
+            ./sirius-duckdb/build/release/extension/sirius/sirius.duckdb_extension
 
       - name: Iceberg conformance (correctness + connection liveness)
         timeout-minutes: 20
@@ -339,7 +407,7 @@ jobs:
         with:
           cache: false
           locked: true
-          pixi-version: v0.81.0
+          pixi-version: v0.84.2
           environments: ${{ matrix.cuda.pixi-environment }}
           activate-environment: ${{ matrix.cuda.pixi-environment }}
 
@@ -360,7 +428,7 @@ jobs:
           chmod -R a+r test_datasets/
           mkdir -p test_datasets/tpch_parquet_sf1
           ./sirius-duckdb/build/release/duckdb -f scripts/tpch_to_parquet.sql
-          ./test/tpcds_performance/generate_tpcds_data.sh 1 --format parquet
+          ./test/performance/generate_tpcds_data.sh 1 --format parquet
 
       - name: TPC-H performance snapshot
         id: tpch
@@ -368,7 +436,7 @@ jobs:
           SIRIUS_CONFIG_FILE: ${{ github.workspace }}/test/cpp/integration/integration.yaml
           PARQUET_DIR: ${{ github.workspace }}/test_datasets/tpch_parquet_sf1
         run: |
-          ./test/tpch_performance/benchmark_and_validate.sh 1
+          ./test/performance/benchmark_and_validate.sh 1
           RUN_DIR=$(ls -td runs/*/ | head -1)
           echo "run_dir=$RUN_DIR" >> "$GITHUB_OUTPUT"
           {
@@ -399,18 +467,27 @@ jobs:
           SIRIUS_CONFIG_FILE: ${{ github.workspace }}/test/cpp/integration/integration.yaml
           PARQUET_DIR: ${{ github.workspace }}/test_datasets/tpcds_parquet_sf1
         run: |
-          ./test/tpcds_performance/benchmark_and_validate.sh 1
-          RUN_DIR=$(ls -td runs/*/ | head -1)
+          python test/performance/performance_test.py --benchmark tpcds \
+            --input test_datasets/tpcds_parquet_sf1 --config "$SIRIUS_CONFIG_FILE" \
+            --engine both --validation --iterations 2 --keep-going --output runs/tpcds || true
+          RUN_DIR=$(ls -td runs/tpcds/tpcds_*/ 2>/dev/null | head -1)
+          if [ -z "$RUN_DIR" ] || [ ! -f "$RUN_DIR/validation.csv" ]; then
+            echo "::warning::TPC-DS snapshot: the run produced no results (non-blocking)"
+            [ -n "$RUN_DIR" ] && echo "run_dir=$RUN_DIR" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           echo "run_dir=$RUN_DIR" >> "$GITHUB_OUTPUT"
           {
             echo "## TPC-DS Performance (SF1)"
             echo '```'
-            cat "$RUN_DIR/comparison.txt"
+            cat "$RUN_DIR/comparison.txt" 2>/dev/null || echo "(no comparison.txt)"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
-          ERRORS=$(tail -n +2 "$RUN_DIR/validation.csv" | grep -cE ',error$' || true)
-          [ "$ERRORS" -gt 0 ] && echo "::warning::TPC-DS snapshot: $ERRORS queries errored (non-blocking)"
-          true
+          # csv.writer ends rows with CRLF.
+          FAILED=$(tail -n +2 "$RUN_DIR/validation.csv" | tr -d '\r' | grep -cE ',(error|validation)$' || true)
+          if [ "$FAILED" -gt 0 ]; then
+            echo "::warning::TPC-DS snapshot: $FAILED queries failed or mismatched (non-blocking)"
+          fi
 
       - name: Upload TPC-DS run artifacts
         if: always() && steps.tpcds.outputs.run_dir != ''

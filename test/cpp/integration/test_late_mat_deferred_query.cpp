@@ -14,9 +14,8 @@
  * limitations under the License.
  */
 
-// A deferral installed and executed by a real query, end to end. GPU required,
-// and SIRIUS_EXP_LATE_MAT must be set in the ENVIRONMENT — the gate is read
-// once per process, so this case skips rather than lying when it is off.
+// A deferral installed and executed by a real query, end to end. GPU required.
+// SQL enable_late_materialization selects the query-local policy; it defaults to true.
 //
 // Everything else in the suite tests a half: the walk decides on hand-built
 // plans, the port materializes against a hand-built pin. Only here does a plan
@@ -86,11 +85,25 @@ constexpr char const* kQuery =
   "GROUP BY c.c_custkey, c.c_name, c.c_address, c.c_comment "
   "ORDER BY c.c_custkey";
 
+/// The same ride beside a SUM over DECIMAL(7,2), TPC-DS q68's shape. DuckDB declares the SUM
+/// DECIMAL(38,2), so the port expects DECIMAL128 there, while the grouped aggregate emits
+/// DECIMAL64. A port matching its batch by exact schema declines it and returns the rowids as the
+/// names.
+constexpr char const* kDecimalSumQuery =
+  "SELECT c.c_custkey, c.c_name, c.c_address, c.c_comment, count(*) AS n, "
+  "       sum(l.l_amount) AS amount "
+  "FROM read_parquet('{C}') c "
+  "JOIN read_parquet('{O}') o ON c.c_custkey = o.o_custkey "
+  "JOIN read_parquet('{L}') l ON o.o_orderkey = l.l_orderkey "
+  "GROUP BY c.c_custkey, c.c_name, c.c_address, c.c_comment "
+  "ORDER BY c.c_custkey";
+
 std::string query_for(std::string const& customer_glob,
                       fs::path const& orders,
-                      fs::path const& lines)
+                      fs::path const& lines,
+                      char const* query = kQuery)
 {
-  std::string sql = kQuery;
+  std::string sql = query;
   sql.replace(sql.find("{C}"), 3, customer_glob);
   sql.replace(sql.find("{O}"), 3, orders.string());
   sql.replace(sql.find("{L}"), 3, lines.string());
@@ -134,7 +147,8 @@ void generate_parquet(fs::path const& customer_dir, fs::path const& orders, fs::
   REQUIRE_FALSE(r->HasError());
 
   r = gen.Query("COPY (SELECT range AS l_linekey, range % " + std::to_string(kOrders) +
-                " AS l_orderkey "
+                " AS l_orderkey, "
+                "             CAST(range % 100000 AS DECIMAL(7,2)) AS l_amount "
                 "      FROM range(" +
                 std::to_string(kLines) + ")) TO " + sirius::test::sql_literal(lines.string()) +
                 " (FORMAT PARQUET);");
@@ -159,12 +173,13 @@ std::vector<std::string> rows_of(duckdb::QueryResult& r)
 /// The ground truth: the same query on DuckDB with Sirius disabled.
 std::vector<std::string> cpu_answer(std::string const& customer_glob,
                                     fs::path const& orders,
-                                    fs::path const& lines)
+                                    fs::path const& lines,
+                                    char const* query)
 {
   sirius::test::scoped_sirius_disable disable_sirius;
   duckdb::DuckDB db(nullptr);
   duckdb::Connection con(db);
-  auto r = con.Query(query_for(customer_glob, orders, lines));
+  auto r = con.Query(query_for(customer_glob, orders, lines, query));
   REQUIRE(r);
   REQUIRE_FALSE(r->HasError());
   return rows_of(*r);
@@ -304,7 +319,9 @@ struct deferred_query_case {
   /// Pin the table compressed. Across GPUs the installer must then DECLINE the
   /// deferral, since a compressed chunk decodes only where it lives, and the
   /// query must still come back right as an ordinary scan.
-  bool compressed_pin = false;
+  bool compressed_pin              = false;
+  bool enable_late_materialization = true;
+  char const* query                = kQuery;
 };
 
 /// Pin, run, compare with the CPU, and prove the deferral did what the case
@@ -329,7 +346,7 @@ void run_deferred_query(deferred_query_case const& c)
   auto const orders        = tmp / "orders.parquet";
   auto const lines         = tmp / "lineitem.parquet";
   generate_parquet(customer_dir, orders, lines);
-  auto const expected = cpu_answer(customer_glob, orders, lines);
+  auto const expected = cpu_answer(customer_glob, orders, lines, c.query);
   REQUIRE_FALSE(expected.empty());
 
   auto yaml_path = tmp / "late_mat_query.yaml";
@@ -353,8 +370,11 @@ void run_deferred_query(deferred_query_case const& c)
 
   // GPU tier: a deferral addresses rows by their position in device-resident
   // pinned storage, so nothing installs against a host pin.
+  // Pin metadata must remain usable when a later query enables the optimization.
+  REQUIRE_FALSE(con.Query("SET enable_late_materialization = false")->HasError());
   auto pin = con.Query("CALL pin_table(" + sirius::test::sql_literal(customer_glob) +
-                       ", tier='gpu', name=" + sirius::test::sql_literal(pin_name) + ");");
+                       ", tier='gpu', name=" + sirius::test::sql_literal(pin_name) +
+                       ", compression => " + (c.compressed_pin ? "true" : "false") + ");");
   REQUIRE(pin);
   if (pin->HasError()) { UNSCOPED_INFO("pin_table error: " << pin->GetError()); }
   REQUIRE_FALSE(pin->HasError());
@@ -372,12 +392,16 @@ void run_deferred_query(deferred_query_case const& c)
     REQUIRE(compressed > 0);
   }
 
+  REQUIRE_FALSE(con
+                  .Query(c.enable_late_materialization ? "SET enable_late_materialization = true"
+                                                       : "SET enable_late_materialization = false")
+                  ->HasError());
   auto const before        = sirius::late_mat::deferrals_installed();
   auto const remote_before = sirius::late_mat::remote_batches_materialized();
   // The installer says why it declined at INFO, and nowhere else.
   std::optional<sirius::test::scoped_recording_log_sink> logs;
   if (c.compressed_pin) { logs.emplace("info"); }
-  auto res = con.Query(query_for(customer_glob, orders, lines));
+  auto res = con.Query(query_for(customer_glob, orders, lines, c.query));
   std::vector<sirius::test::recording_log_sink::record> records;
   if (logs) {
     records = logs->records();
@@ -388,7 +412,9 @@ void run_deferred_query(deferred_query_case const& c)
   REQUIRE_FALSE(res->HasError());
   REQUIRE(rows_of(*res) == expected);
 
-  if (c.compressed_pin) {
+  if (!c.enable_late_materialization) {
+    REQUIRE(sirius::late_mat::deferrals_installed() == before);
+  } else if (c.compressed_pin) {
     // The right answer alone proves nothing here: a deferral that installed
     // anyway could come back right by luck of placement. None may install, and
     // the installer must have given the multi-GPU reason.
@@ -424,20 +450,30 @@ void run_deferred_query(deferred_query_case const& c)
 
 TEST_CASE("a deferred payload rides a real plan and comes back right", "[late_mat][deferred_query]")
 {
-  if (!sirius::late_mat::late_mat_enabled()) {
-    WARN("SIRIUS_EXP_LATE_MAT unset; skipping the end-to-end deferral case");
-    return;
-  }
   run_deferred_query({.num_gpus = 1, .scan_task_batch_size = 100'000'000, .tag = "late_mat_query"});
+}
+
+TEST_CASE("a deferred payload beside a decimal SUM comes back as values and not rowids",
+          "[late_mat][deferred_query]")
+{
+  run_deferred_query({.num_gpus             = 1,
+                      .scan_task_batch_size = 100'000'000,
+                      .tag                  = "late_mat_query_decimal_sum",
+                      .query                = kDecimalSumQuery});
+}
+
+TEST_CASE("a query can disable late materialization after pinning",
+          "[late_mat][deferred_query][optimization_settings]")
+{
+  run_deferred_query({.num_gpus                    = 1,
+                      .scan_task_batch_size        = 100'000'000,
+                      .tag                         = "late_mat_query_disabled",
+                      .enable_late_materialization = false});
 }
 
 TEST_CASE("a deferred payload pinned across two GPUs is gathered from both",
           "[late_mat][deferred_query][multi_gpu]")
 {
-  if (!sirius::late_mat::late_mat_enabled()) {
-    WARN("SIRIUS_EXP_LATE_MAT unset; skipping the two-GPU deferral case");
-    return;
-  }
   if (!sirius::test::has_gpus(2)) { return; }
   // 1 MB batches: each ~1.4 MB customer file becomes its own chunk, and the
   // pin's per-batch round-robin lands them on both GPUs.
@@ -448,10 +484,6 @@ TEST_CASE("a deferred payload pinned across two GPUs is gathered from both",
 TEST_CASE("a compressed pin across two GPUs is declined and the query still comes back right",
           "[late_mat][deferred_query][multi_gpu]")
 {
-  if (!sirius::late_mat::late_mat_enabled()) {
-    WARN("SIRIUS_EXP_LATE_MAT unset; skipping the two-GPU compressed-pin case");
-    return;
-  }
   if (!sirius::test::has_gpus(2)) { return; }
   run_deferred_query({.num_gpus             = 2,
                       .scan_task_batch_size = 1'000'000,
@@ -525,10 +557,6 @@ void generate_rider_parquet(rider_files const& files)
 TEST_CASE("the bigger bundle owns the port and the smaller one rides along",
           "[late_mat][deferred_query]")
 {
-  if (!sirius::late_mat::late_mat_enabled()) {
-    WARN("SIRIUS_EXP_LATE_MAT unset; skipping the end-to-end rider case");
-    return;
-  }
   if (sirius::test::g_shared_env && sirius::test::g_shared_env->is_active()) {
     sirius::test::g_shared_env->pause();
   }
@@ -570,7 +598,7 @@ TEST_CASE("the bigger bundle owns the port and the smaller one rides along",
   for (auto const& [path, name] : {std::pair{files.customer, "late_mat_rider_customer"},
                                    std::pair{files.nation, "late_mat_rider_nation"}}) {
     auto pin = con.Query("CALL pin_table(" + sirius::test::sql_literal(path.string()) +
-                         ", tier='gpu', name='" + name + "');");
+                         ", tier='gpu', name='" + name + "', compression => false);");
     REQUIRE(pin);
     if (pin->HasError()) { UNSCOPED_INFO("pin_table error: " << pin->GetError()); }
     REQUIRE_FALSE(pin->HasError());
@@ -624,9 +652,6 @@ std::string compressed_query_for(fs::path const& customer,
 TEST_CASE("a compressed pin under filtered decode and late materialization answers correctly",
           "[late_mat][dynamic_filter][deferred_query][.late_mat_fused]")
 {
-  if (!sirius::late_mat::late_mat_enabled() || !sirius::decompression_pushdown_enabled()) {
-    SKIP("needs SIRIUS_EXP_LATE_MAT=1 and SIRIUS_EXP_FUSED_SCAN_FILTER=1 in the environment");
-  }
   if (sirius::test::g_shared_env && sirius::test::g_shared_env->is_active()) {
     sirius::test::g_shared_env->pause();
   }

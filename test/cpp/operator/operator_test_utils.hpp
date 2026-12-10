@@ -16,6 +16,8 @@
 
 #pragma once
 
+#include "cudf/column_data_buffer.hpp"
+#include "operator/operator_type_traits.hpp"
 #include "scan/test_utils.hpp"
 
 #include <cudf/column/column.hpp>
@@ -25,6 +27,7 @@
 #include <cudf/null_mask.hpp>
 #include <cudf/strings/strings_column_view.hpp>
 #include <cudf/table/table.hpp>
+#include <cudf/transform.hpp>
 #include <cudf/types.hpp>
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/memory_resource.hpp>
@@ -40,6 +43,7 @@
 #include <data/data_batch_utils.hpp>
 #include <data/sirius_converter_registry.hpp>
 #include <memory/sirius_memory_reservation_manager.hpp>
+#include <utils/data_utils.hpp>
 #include <utils/utils.hpp>
 
 #include <cstddef>
@@ -335,6 +339,20 @@ inline std::shared_ptr<cucascade::data_batch> make_numeric_batch_with_nulls(
     std::move(table), space, stream, ::sirius::telemetry::batch_telemetry_info{});
 }
 
+/// @brief Returns @p column with row i set to NULL wherever @p valid[i] is false.
+inline std::unique_ptr<cudf::column> with_nulls(
+  std::unique_ptr<cudf::column> column,
+  std::vector<bool> const& valid,
+  ::cuda::stream_ref stream         = cudf::get_default_stream(),
+  rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref())
+{
+  REQUIRE(static_cast<std::size_t>(column->size()) == valid.size());
+  auto valid_column = sirius::test::vector_to_cudf_column<gpu_type_traits<bool>>(valid, stream, mr);
+  auto [mask, null_count] = cudf::bools_to_mask(valid_column->view(), stream, mr);
+  column->set_null_mask(std::move(*mask), null_count);
+  return column;
+}
+
 inline std::unique_ptr<cudf::column> make_string_column(const std::vector<std::string>& values,
                                                         ::cuda::stream_ref stream,
                                                         rmm::device_async_resource_ref mr)
@@ -369,7 +387,7 @@ inline std::unique_ptr<cudf::column> make_string_column(const std::vector<std::s
                   stream.get());
 
   // Chars buffer
-  rmm::device_buffer chars_buf(total_chars, stream, mr);
+  auto chars_buf = sirius::make_column_data_buffer(total_chars, stream, mr);
   if (total_chars > 0) {
     cudaMemcpyAsync(chars_buf.data(),
                     chars.data(),
@@ -381,7 +399,7 @@ inline std::unique_ptr<cudf::column> make_string_column(const std::vector<std::s
   return cudf::make_strings_column(
     strings_count,
     std::move(offsets_col),
-    std::move(chars_buf),
+    sirius::strings_data_buffer(std::move(chars_buf)),
     0,
     cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr));
 }

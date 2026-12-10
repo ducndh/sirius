@@ -33,6 +33,7 @@ enum class OpId : std::uint8_t {
   Alp            = 13,
   AlpRd          = 14,
   Zigzag         = 15,
+  OnPair         = 18,  // OnPair string codec (leaf): GPU encode and FastPair decode
   // Structural / pre-processing ops — not serialised as leaf tags.
   Bitextract = 16,
   StrSplit   = 17,
@@ -66,6 +67,11 @@ std::vector<OperatorInfo> const& operator_registry();
 
 // Registry row for an OpId.
 OperatorInfo const& op_info(OpId id);
+
+// The DSL name of a Bitpack that also folds a per-chunk divisor 2^a * 5^b out of its
+// residuals. It parses to a "bitpack" node with op_attrs::bitpack_gcd set, so paths,
+// persisted trees and the decoder see a plain Bitpack.
+inline constexpr std::string_view kBitpackGcdName = "bitpack_gcd";
 
 // Resolve a DSL compressor name (including parameterised suffix forms) to its
 // OpId, or nullopt if unrecognised.

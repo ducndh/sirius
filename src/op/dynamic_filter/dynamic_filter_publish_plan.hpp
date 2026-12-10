@@ -17,6 +17,7 @@
 #pragma once
 
 #include "op/dynamic_filter/config.hpp"
+#include "op/dynamic_filter/cross_worker_filter_merge.hpp"
 #include "op/dynamic_filter/dynamic_filter_replica_space.hpp"
 #include "op/dynamic_filter/dynamic_filter_source_policy.hpp"
 
@@ -26,6 +27,10 @@
 #include <cstdint>
 #include <memory>
 #include <vector>
+
+namespace cucascade::memory {
+class memory_space;
+}
 
 namespace sirius::op {
 
@@ -55,11 +60,21 @@ enum class dynamic_filter_route_class : std::uint8_t { scan, direct };
 struct dynamic_filter_publication_policy {
   static constexpr double k_default_inlist_max_l2_fraction = 0.125;
 
-  bool emit_zone_map_filters            = false;
+  bool emit_zone_map_filters = false;
+  //! Give a whole-build membership filter its smallest and largest key, so a scan can skip the
+  //! row groups whose statistics rule every key out. Unlike a zone map it adds no row filter.
+  bool emit_key_ranges                  = false;
   double domain_coverage_threshold      = default_dynamic_filter_domain_coverage_threshold;
   double inlist_max_l2_fraction         = k_default_inlist_max_l2_fraction;
   bool enable_multi_partition           = false;
   std::uint64_t max_bloom_bytes_per_gpu = default_max_dynamic_filter_bloom_bytes_per_gpu;
+  //! Membership filters are Blooms only, never IN-lists.
+  bool bloom_only = false;
+  //! Non-zero: every Bloom, whole-build or accumulated, is sized for this many keys whatever the
+  //! build's rows, and max_bloom_bytes_per_gpu does not cut it. Zero: sized from the build.
+  std::size_t fixed_bloom_keys = 0;
+  //! Publish even an empty build, or with every target drained, rather than skip the publication.
+  bool publish_when_empty_or_drained = false;
 };
 
 /**
@@ -87,6 +102,11 @@ class dynamic_filter_publish_plan final {
     bool build_key_proven_unique = false;
     // NULL-safe equality: retain probe NULLs as conservative false positives.
     bool preserve_nulls = false;
+    /// Non-zero when the join's only evidence is a dynamic filter expected on the scan its build
+    /// consists of: that scan's row count (exact from a Parquet footer, an upper bound from the
+    /// catalog). The key is skipped when the build arrives about that large, since the expected
+    /// filter then removed nothing (`unreduced_build_gate_fires`).
+    std::size_t expected_reduced_scan_rows = 0;
 
     /// Whether the domain gate may judge this key: a uniqueness proof or a backed declaration
     [[nodiscard]] bool domain_gate_eligible() const noexcept
@@ -165,6 +185,7 @@ class dynamic_filter_publish_plan final {
   {
     return _policy.max_bloom_bytes_per_gpu;
   }
+  [[nodiscard]] dynamic_filter_publication_policy const& policy() const noexcept { return _policy; }
 
   /**
    * @brief Retains replicas on the listed GPUs
@@ -173,11 +194,31 @@ class dynamic_filter_publish_plan final {
    */
   void restrict_replicas_to(std::vector<int> const& admitted_gpu_ids);
 
+  /**
+   * @brief Merges this join's filters with the same join's in other processes, under @p policy,
+   * which must make every process build filters that @p merge can combine.
+   *
+   * Only before the plan runs: dynamic_filter_publication_session::set_cross_worker_merge() refuses
+   * a sealed plan. Tests that build a plan directly call this one.
+   */
+  void set_cross_worker_merge(std::shared_ptr<cross_worker_filter_merge> merge,
+                              dynamic_filter_publication_policy policy)
+  {
+    _cross_worker_merge = std::move(merge);
+    _policy             = policy;
+  }
+  //! The merge set by set_cross_worker_merge(), or null when this process's filters stand alone.
+  [[nodiscard]] cross_worker_filter_merge* cross_worker_merge() const noexcept
+  {
+    return _cross_worker_merge.get();
+  }
+
  private:
   std::vector<admitted_key> _admitted_keys;
   std::vector<probe_target> _probe_targets;
   dynamic_filter_publication_policy _policy{};
   std::vector<dynamic_filter_replica_space> _replica_spaces;
+  std::shared_ptr<cross_worker_filter_merge> _cross_worker_merge;
 };
 
 }  // namespace sirius::op

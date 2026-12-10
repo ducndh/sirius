@@ -35,6 +35,7 @@
 // GPU required (encode/decode kernels + NVRTC). Same standalone-main harness
 // as the other tests in this directory.
 
+#include "api/compressed_table_io.hpp"
 #include "api/simpatico_codegen.hpp"
 #include "codegen/codegen_bridge.hpp"
 #include "codegen/decode/jit/renderer.hpp"
@@ -44,6 +45,7 @@
 #include "codegen/selection/selection.hpp"
 #include "decode_session_test_access.hpp"
 #include "gpu_encode.hpp"
+#include "operators/onpair_representation.hpp"
 #include "test_utils.hpp"
 
 #include <rmm/cuda_stream.hpp>
@@ -135,7 +137,10 @@ std::uint64_t splitmix64(std::uint64_t& s)
 //   chunk 4 = confined to the top quarter of the domain (zero survivors
 //             under the mid-selectivity predicate -> mask-walk early return).
 template <typename Element>
-std::vector<Element> gen_data(std::int64_t n, std::int64_t base, std::int64_t range)
+std::vector<Element> gen_data(std::int64_t n,
+                              std::int64_t base,
+                              std::int64_t range,
+                              std::int64_t step = 1)
 {
   std::vector<Element> v(static_cast<std::size_t>(n));
   for (std::int64_t i = 0; i < n; ++i) {
@@ -151,7 +156,7 @@ std::vector<Element> gen_data(std::int64_t n, std::int64_t base, std::int64_t ra
     } else {
       val = base + r;
     }
-    v[static_cast<std::size_t>(i)] = static_cast<Element>(val);
+    v[static_cast<std::size_t>(i)] = static_cast<Element>(base + (val - base) * step);
   }
   return v;
 }
@@ -276,18 +281,31 @@ std::int64_t host_cnt(const std::vector<std::uint32_t>& mask,
 }
 
 template <typename Element>
-bool run_roundtrip(const std::string& dtype, std::int64_t base, std::int64_t range, int arch)
+bool run_roundtrip(
+  const std::string& dtype, std::int64_t base, std::int64_t range, int arch, std::int64_t step = 1)
 {
   const std::int64_t n  = 5 * kChunk + 700;  // partial tail chunk
   const std::int64_t nc = codegen::num_chunks_for(n);
   const ::cuda::stream_ref stream{cudaStream_t{}};
 
-  const std::vector<Element> data = gen_data<Element>(n, base, range);
+  const std::vector<Element> data = gen_data<Element>(n, base, range, step);
 
-  auto tree = jit::FusedTree::make(OpKind::Bitpack);
+  auto tree         = jit::FusedTree::make(OpKind::Bitpack);
+  tree->bitpack_gcd = true;
 
   GpuEncoded enc = codegen_test::gpu_encode_tree<Element>(*tree, dtype, data.data(), n, arch);
   if (!compact_packed_on_host(enc, nc)) return false;
+  if (step > 1) {
+    Element chunk0_divisor{};
+    cudaMemcpy(&chunk0_divisor,
+               device_ptr<Element>(enc, 0, "chunk_divisors"),
+               sizeof(Element),
+               cudaMemcpyDeviceToHost);
+    REQUIRE_MSG(static_cast<std::int64_t>(chunk0_divisor) % step == 0,
+                "[%s] bitpack did not fold the common divisor %lld",
+                dtype.c_str(),
+                static_cast<long long>(step));
+  }
 
   // --- Plain reference through the production launcher. -------------------
   CUdeviceptr d_plain = enc.alloc(static_cast<std::size_t>(n) * sizeof(Element));
@@ -303,10 +321,11 @@ bool run_roundtrip(const std::string& dtype, std::int64_t base, std::int64_t ran
   REQUIRE_MSG(plain == data, "[%s] plain decode != original input", dtype.c_str());
 
   // --- Range ballot -> host CNT-equivalent -> mask walk, for three selectivities. ---
+  const std::int64_t span       = range * step;
   const range_predicate preds[] = {
-    {base + range / 4, base + range / 2},  // mid (chunk 4 has zero survivors)
-    {base, base + range},                  // all pass
-    {base + 2 * range, base + 3 * range},  // none pass
+    {base + span / 4, base + span / 2},  // mid (chunk 4 has zero survivors)
+    {base, base + span},                 // all pass
+    {base + 2 * span, base + 3 * span},  // none pass
   };
   const char* pred_names[] = {"mid", "all", "none"};
 
@@ -670,6 +689,76 @@ bool run_ballot_edges(
               label,
               static_cast<long long>(n),
               survivors_report.c_str());
+  return true;
+}
+
+// The divisor-aware ballot where the chunk's domain spans almost all of int64. The values
+// INT64_MIN + k * 5 * 2^60 fold the divisor 5 * 2^60 into two-bit residuals, so a lower
+// bound's distance from the chunk minimum is close to 2^64 and rounding it up to a whole
+// number of divisors must not wrap.
+bool run_ballot_divisor_edges(int arch)
+{
+  const std::int64_t n = kChunk;
+  const ::cuda::stream_ref stream{cudaStream_t{}};
+  constexpr std::int64_t kMin64 = std::numeric_limits<std::int64_t>::min();
+  constexpr std::int64_t kMax64 = std::numeric_limits<std::int64_t>::max();
+  constexpr std::int64_t kStep  = std::int64_t{5} << 60;
+  const auto value              = [&](std::int64_t k) {
+    return static_cast<std::int64_t>(static_cast<std::uint64_t>(kMin64) +
+                                     static_cast<std::uint64_t>(k) *
+                                       static_cast<std::uint64_t>(kStep));
+  };
+
+  std::vector<std::int64_t> data(static_cast<std::size_t>(n));
+  for (std::int64_t i = 0; i < n; ++i) {
+    data[static_cast<std::size_t>(i)] = value(i % 4);
+  }
+  auto tree         = jit::FusedTree::make(OpKind::Bitpack);
+  tree->bitpack_gcd = true;
+  GpuEncoded enc =
+    codegen_test::gpu_encode_tree<std::int64_t>(*tree, "int64_t", data.data(), n, arch);
+  if (!compact_packed_on_host(enc, 1)) return false;
+  std::int64_t divisor = 0;
+  cudaMemcpy(&divisor,
+             device_ptr<std::int64_t>(enc, 0, "chunk_divisors"),
+             sizeof(divisor),
+             cudaMemcpyDeviceToHost);
+  REQUIRE_MSG(divisor == kStep, "[ballot-divisor] divisor %lld", static_cast<long long>(divisor));
+
+  struct Case {
+    const char* name;
+    range_predicate pred;
+  };
+  const Case cases[] = {
+    {"at_top_value", {value(3), kMax64}},
+    {"just_above_top", {value(3) + 1, kMax64}},
+    {"just_above_second", {value(2) + 1, kMax64}},
+    {"just_above_minimum", {kMin64 + 1, kMax64}},
+    {"below_top", {kMin64, value(3) - 1}},
+    {"all_INT64", {kMin64, kMax64}},
+    {"between_values", {value(1) + 1, value(2) - 1}},
+  };
+  const std::size_t nwords = kWordsPerChunk;
+  for (const Case& c : cases) {
+    CUdeviceptr d_mask = enc.alloc(nwords * 4);
+    cudaMemset(reinterpret_cast<void*>(d_mask), 0xFF, nwords * 4);
+    selection_mask sm;
+    sm.words    = reinterpret_cast<std::uint32_t*>(d_mask);
+    sm.num_rows = n;
+    REQUIRE_MSG(completed_decode<simpatico::launch_decode_fused_tree_mask_out>(
+                  stream, *tree, enc.buffers, "int64_t", n, c.pred, sm),
+                "[ballot-divisor/%s] mask_out launch failed",
+                c.name);
+    std::vector<std::uint32_t> got(nwords);
+    cudaMemcpy(
+      got.data(), reinterpret_cast<const void*>(d_mask), nwords * 4, cudaMemcpyDeviceToHost);
+    REQUIRE_MSG(got == host_mask(data, 1, c.pred),
+                "[ballot-divisor/%s] ballot mask != host reference for [%lld, %lld]",
+                c.name,
+                static_cast<long long>(c.pred.lo),
+                static_cast<long long>(c.pred.hi));
+  }
+  std::printf("PASS: ballot-divisor/int64 near-full-range divisor\n");
   return true;
 }
 
@@ -1510,6 +1599,151 @@ bool decimal128_range_ballot_refused()
   return true;
 }
 
+// The table read back from its serialized form, through the in-memory pin path.
+simpatico::compressed_table reload(simpatico::compressed_table const& ct, ::cuda::stream_ref stream)
+{
+  std::vector<std::uint8_t> header;
+  std::vector<simpatico::payload_buffer_ref> buffers;
+  std::uint64_t payload_bytes = 0;
+  auto const herr =
+    simpatico::build_compressed_table_header(ct, header, buffers, payload_bytes, stream);
+  if (!herr.empty()) throw std::runtime_error("reload: header error: " + herr);
+  std::vector<std::uint8_t> payload(payload_bytes);
+  stream.sync();
+  for (auto const& b : buffers) {
+    if (b.size_bytes == 0 || b.device_ptr == nullptr) continue;
+    if (cudaMemcpy(payload.data() + b.offset,
+                   b.device_ptr,
+                   static_cast<std::size_t>(b.size_bytes),
+                   cudaMemcpyDeviceToHost) != cudaSuccess)
+      throw std::runtime_error("reload: payload staging copy failed");
+  }
+  std::string error;
+  auto out = simpatico::read_compressed_table_from_memory(
+    header,
+    [&payload](std::uint64_t off, std::size_t sz, void* dst, ::cuda::stream_ref s) {
+      if (cudaMemcpyAsync(dst, payload.data() + off, sz, cudaMemcpyHostToDevice, s.get()) !=
+          cudaSuccess)
+        throw std::runtime_error("reload: fetch copy failed");
+    },
+    stream,
+    rmm::mr::get_current_device_resource_ref(),
+    &error);
+  if (!error.empty()) throw std::runtime_error("reload: read error: " + error);
+  return out;
+}
+
+// Selected decode of str_split with OnPair chars: the survivors' byte ranges decode only the
+// OnPair batches they reach into. Covers onpair and onpair_strings, in memory and reloaded,
+// empty strings, strings longer than a batch, masks from one row to every row, and survivors
+// at both ends of the column.
+bool run_str_split_onpair_selected()
+{
+  rmm::cuda_stream owner;
+  ::cuda::stream_ref stream{owner.value()};
+  auto mr = rmm::mr::get_current_device_resource_ref();
+
+  constexpr std::int64_t kRows = 40000;
+  static constexpr std::array<std::string_view, 8> kWords{
+    "furiously", "carefully", "regular", "deposits", "pending", "accounts", "ironic", "slyly"};
+  std::uint64_t rng = 0x9e3779b97f4a7c15ULL;
+  auto next         = [&] {
+    rng ^= rng << 13;
+    rng ^= rng >> 7;
+    rng ^= rng << 17;
+    return rng;
+  };
+  std::vector<std::string> values(static_cast<std::size_t>(kRows));
+  for (auto& value : values) {
+    auto const words = next() % 64 == 0 ? 400u : static_cast<unsigned>(next() % 6);
+    for (unsigned w = 0; w < words; ++w) {
+      if (w) value += ' ';
+      value += kWords[next() % kWords.size()];
+    }
+  }
+  auto strings = make_strings_table(values, {}, stream);
+  for (std::string const op : {"onpair", "onpair_strings"}) {
+    auto in_memory = simpatico::compress_with_plan(strings->view(),
+                                                   "input -> str_split -> offsets, chars\n"
+                                                   "str_split.offsets -> bitpack\n"
+                                                   "str_split.chars -> " +
+                                                     op + "\n",
+                                                   stream,
+                                                   mr);
+    auto reloaded  = reload(in_memory, stream);
+    for (auto const* split : {&in_memory, &reloaded}) {
+      char const* where = split == &in_memory ? "in memory" : "reloaded";
+      REQUIRE_MSG(simpatico::probe_column(*split->columns[0].plan_tree).compact_route ==
+                    sirius::codegen::decode_route::str_split,
+                  "%s chars (%s) did not take the str_split selected route",
+                  op.c_str(),
+                  where);
+
+      auto const nc = selection_mask::ChunksFor(kRows);
+      for (std::uint64_t const one_in :
+           std::initializer_list<std::uint64_t>{kRows, 1000, 20, 3, 1}) {
+        std::vector<std::uint32_t> words(static_cast<std::size_t>(selection_mask::WordsFor(kRows)),
+                                         0u);
+        std::vector<std::string> expected;
+        for (std::int64_t r = 0; r < kRows; ++r) {
+          bool const keep = r == 0 || r == kRows - 1 || next() % one_in == 0;
+          if (!keep) continue;
+          words[static_cast<std::size_t>(r / 32)] |= 1u << (r % 32);
+          expected.push_back(values[static_cast<std::size_t>(r)]);
+        }
+        std::vector<std::uint32_t> chunk_offsets;
+        auto const survivors = host_cnt(words, nc, chunk_offsets);
+        rmm::device_buffer device_words(words.data(), words.size() * sizeof(words[0]), stream, mr);
+        rmm::device_buffer device_offsets(
+          chunk_offsets.data(), chunk_offsets.size() * sizeof(chunk_offsets[0]), stream, mr);
+        selection_mask mask{static_cast<std::uint32_t*>(device_words.data()),
+                            kRows,
+                            survivors,
+                            static_cast<std::uint32_t*>(device_offsets.data())};
+        std::string error;
+        auto selected = simpatico::decompress_column_compacted(*split, 0, mask, stream, mr, &error);
+        auto expected_column = make_strings_column(expected, {}, stream);
+        bool const equal =
+          selected && strings_equal(selected->view(), expected_column->view(), stream);
+        stream.sync();
+        REQUIRE_MSG(equal,
+                    "%s (%s) selected decode mismatch at 1 in %llu (%lld survivors, error: %s)",
+                    op.c_str(),
+                    where,
+                    static_cast<unsigned long long>(one_in),
+                    static_cast<long long>(survivors),
+                    error.c_str());
+      }
+    }
+
+    // str_split widens chars past 2 GiB to UINT32 and the selected decode's destination
+    // offsets are INT32, so OnPair chars of a widened type must take the full route.
+    std::vector<std::uint8_t> chars;
+    for (auto const& value : values)
+      chars.insert(chars.end(), value.begin(), value.end());
+    chars.resize((chars.size() + 3) / 4 * 4, 0);
+    rmm::device_buffer device_chars(chars.data(), chars.size(), stream, mr);
+    auto widened = simpatico::onpair_compressed_representation::encode(
+      static_cast<std::uint8_t const*>(device_chars.data()),
+      chars.size(),
+      cudf::data_type{cudf::type_id::UINT32},
+      static_cast<cudf::size_type>(chars.size() / 4),
+      simpatico::onpair_encoder_config{},
+      stream,
+      mr);
+    auto& plan      = *in_memory.columns[0].plan_tree;
+    auto const leaf = std::find_if(
+      plan.nodes.begin(), plan.nodes.end(), [&](auto const& node) { return node.op == op; });
+    REQUIRE_MSG(leaf != plan.nodes.end() && leaf->rep, "%s chars leaf missing", op.c_str());
+    leaf->rep = std::move(widened);
+    REQUIRE_MSG(simpatico::probe_column(plan).compact_route == sirius::codegen::decode_route::full,
+                "widened %s chars took the str_split selected route",
+                op.c_str());
+  }
+  std::printf("PASS: str_split onpair selected decode\n");
+  return true;
+}
+
 }  // namespace
 
 // Widened output (out_dtype): a compacted decode of a narrow column writes its survivors straight
@@ -1646,6 +1880,14 @@ int main()
     // int64 compare path is exercised on genuinely 64-bit decoded values.
     run_roundtrip<std::int32_t>("int32_t", 8035, 2526, arch);
     run_roundtrip<std::int64_t>("int64_t", 3'000'000'000LL, 5052, arch);
+    // Every value a multiple of `step`, so bitpack folds a per-chunk divisor and each
+    // variant must apply it; the mid bounds are not multiples, so rounding is exercised.
+    run_roundtrip<std::int32_t>("int32_t", 803'500, 2526, arch, 100);
+    run_roundtrip<std::int64_t>("int64_t", -3'000'000'000LL, 5052, arch, 1000);
+    run_roundtrip<std::int64_t>("int64_t", -3'000'000'000LL, 5052, arch, 100'000);
+    // Offset bases: no value is a multiple of the step, only every difference is.
+    run_roundtrip<std::int32_t>("int32_t", 803'507, 2526, arch, 100);
+    run_roundtrip<std::int64_t>("int64_t", -3'000'000'007LL, 5052, arch, 1000);
     // The ballot at open-ended / lane-typed bounds: engine lanes (int16 dates,
     // int32 decimals), negative minima, the full 32-bit int32 width, a 40-bit
     // int64 chunk and an int64 minimum next to INT64_MIN.
@@ -1662,6 +1904,7 @@ int main()
                                    std::numeric_limits<std::int64_t>::min() + 5,
                                    1LL << 13,
                                    arch);
+    run_ballot_divisor_edges(arch);
     // The index walk from 0.1% to 50% selectivity on 38 chunks (not a multiple of the chunks a
     // block serves), then the full-width int32 unpack and the int64 wide select at one selectivity.
     const auto index_walk_selectivities = {10u, 180u, 1400u, 5000u};
@@ -1691,6 +1934,7 @@ int main()
     // The str_split gather (shallow and deep offsets chains).
     run_str_split_masked(/*deep=*/false, arch);
     run_str_split_masked(/*deep=*/true, arch);
+    run_str_split_onpair_selected();
     // Compacted decode straight into a wider element type (restoring a narrow carrier).
     run_widened_output(arch);
   } catch (const std::exception& e) {

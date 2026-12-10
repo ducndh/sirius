@@ -35,7 +35,7 @@ after both refresh functions): **Power@Size 7,165,616 · Throughput@Size 4,951,2
 QphH@Size 5,956,411**.
 
 ```bash
-pixi run bash test/tpch_performance/generate_tpch_refresh.sh 1000 9   # one-time refresh sets
+pixi run bash test/performance/generate_tpch_refresh.sh 1000 9   # one-time refresh sets
 DB=/path/to/tpch_sf1000.duckdb pixi run bash bench/sf1000-repro/run-power.sh
 ```
 
@@ -54,8 +54,8 @@ are forwarded to `tpch_power_throughput.py` verbatim (e.g. `--scratch-db`, `--up
 | `ROLLBACK` | `0` | `1`: append `--rollback-scratch` and delete `<scratch>.wal` after the run — refresh mutations stay in the WAL, so discarding it restores the scratch DB to content-pristine without a 440 GB re-copy. Requires passing `--scratch-db <path>` in the forwarded args. |
 | `PROBE_TRIES` | `20` | Attempts (60 s apart) of the GPU-pool probe before giving up. On a shared box the pool reservation fails for minutes after another workload exits (lazy driver reclaim) — the failing LOAD itself is the only reliable gate; nvidia-smi lies. |
 | `SF`, `DB`, `REFRESH` | SF1000 paths | Scale factor, native `.duckdb` input, refresh-set directory. |
-| `CUDF_SO`, `PLANS`, `LAYOUT`, `CFG` | repro-kit paths | Optional patched libcudf to `LD_PRELOAD` (unset = pixi-provided, like `run.sh`), compression-plan dir, pin-layout JSON, Sirius config YAML. |
-| `SIRIUS_PRE_SQL` | `ast_jit` SET | SQL run after `LOAD`, before any pin; override for diagnosis runs (e.g. append a log-level SET). |
+| `CUDF_SO`, `LAYOUT`, `CFG` | repro-kit paths | Optional patched libcudf to `LD_PRELOAD` (unset = pixi-provided, like `run.sh`), pin-layout JSON, Sirius config YAML. |
+| `SIRIUS_PRE_SQL` | pin compression, `nvrtc_jit`, dictionary carrier SETs (as `run.sh`) | SQL run after `LOAD`, before any pin; override for diagnosis runs (e.g. append a log-level SET). Pin compression is the engine default, so replacing it keeps compression on unless the replacement sets `pin_table_compression = false`. |
 
 ### Diagnostics: sanitizer sweeps and concurrency gates
 
@@ -129,7 +129,14 @@ scratch, so the lower nominal ratio cost nothing.
 The campaign's original plan-selection rule was *"max ratio with decompress >= 250 GB/s"*. For
 GPU-resident data that optimises the wrong variable: once the data fits in HBM, ratio buys nothing
 and decode throughput is everything. The same reasoning applies to `l_shipinstruct`, kept as a
-`dictionary` plan here specifically so the decode-time predicate pushdown can answer from its keys.
+`dictionary` plan specifically so the decode-time predicate pushdown can answer from its keys.
+
+The hand-tuned plan files this kit used to ship are gone: automatic plan selection now matches
+them (SF1000 suite 3.713 s automatic vs 3.683 s with the tuned files on GB300, inside the ±1.2%
+suite noise). It pins only `lineitem` and `orders` compressed, as the files did, because the
+other tables' pins are under `pin_table_compression_min_table_device_fraction` of GPU memory; it
+delta-bitpacks the sorted order keys and leaves rle, which decodes in full on every scan, for
+columns where it saves much more.
 
 `l_comment` and `o_clerk` still carry entropy tails, and that is fine — **no TPC-H query references
 either column**, so per-query pinning never decodes them.
@@ -145,12 +152,20 @@ The JIT kernel cache persists to disk (`$HOME/.cudf/$VERSION/$ARCH`, override wi
 `(expression, sm arch, nvrtc version)` and survives process restart — measured: suite-wide
 first-iteration cost fell 28.99 s → 10.50 s on a warm cache.
 
+`run.sh` and `run-power.sh` now set `nvrtc_jit` instead, which compiles each projection list or
+filter predicate into one fused kernel (see
+[expression-executor.md](../../docs/super-sirius/expression-executor.md)). On the GB300 nightly
+it takes another 6–10% off the hot suite at SF100–SF1000 and raises QphH@Size from 12,074,831 to
+12,923,357. Its kernels are cached on disk in `$SIMPATICO_JIT_CACHE_DIR` (default
+`${XDG_CACHE_HOME:-$HOME/.cache}/simpatico/jit`); a cold cache adds about 0.1–0.2 s per query on the
+first run.
+
 ---
 
 ## Prerequisites
 
 - **SF1000 TPC-H parquet**, one directory per table (`lineitem/*.parquet`, …). Generate with
-  `test/tpch_performance/generate_test_data.py`.
+  `test/performance/generate_test_data.py`.
 - **~256 GB GPU.** Peak usage is **251.7 GB of 256 GB**. There is under 2 GB of headroom; this
   will not run on a smaller card without lowering `scan_task_batch_size` and re-tuning.
 - **~470 GB host RAM** for the host memory pool (`capacity_bytes` in the YAML).
@@ -170,10 +185,10 @@ because it is still cached in `CMAKE_CXX_IMPLICIT_INCLUDE_DIRECTORIES`, and 17 C
 `rmm/cuda_stream_view.hpp: No such file`. Always append (`"$CXXFLAGS -isystem …"`).
 `build-libcudf.sh` does this correctly.
 
-**`l_shipinstruct` must stay `dictionary` in `plans/lineitem.txt`.** The decode-time predicate
-pushdown resolves q19's equality against the dictionary keys. If that column is switched to
-`identity`, the pushdown has nothing to answer from and silently no-ops — costing q19 ~21% and
-~78 GB of GPU peak.
+**`l_shipinstruct` must stay `dictionary`-encoded.** The decode-time predicate pushdown resolves
+q19's equality against the dictionary keys. If that column is pinned as is, the pushdown has
+nothing to answer from and silently no-ops — costing q19 ~21% and ~78 GB of GPU peak. Automatic
+plan selection dictionary-encodes it, as it does any string column with few distinct values.
 
 **A GPU-vs-CPU check on an *in-memory* DuckDB compares CPU to CPU.** Sirius rejects the scan
 ("requires a single-file block manager") and both arms fall back, so the outputs match trivially.
@@ -238,8 +253,9 @@ not that the behaviour is correct. The DuckDB-CPU comparison is the real oracle.
 Reproduction branch, not merge-ready. Specifically:
 
 - The three cuDF patches live on a fork and are not proposed upstream.
-- `ast_jit` is set per-run rather than as a default; two queries (q19, q22) regressed under it in
-  isolation, though both recovered in combination — that interaction is unresolved.
+- `nvrtc_jit` is set per-run rather than as a default. Under the earlier `ast_jit`, two queries
+  (q19, q22) regressed in isolation, though both recovered in combination; under `nvrtc_jit` both
+  are faster than under `ast_jit`.
 - The project's own unit and SQLLogic suites have **not** been run against this stack.
 - Nothing in the repo's tests crosses the 1M-row gate that the q16 change depends on, so that path
   is covered only by an ad-hoc GPU-vs-CPU harness.

@@ -15,10 +15,12 @@ target_sources(
           sirius_like_multiliteral.cu
           sirius_round_floating_point.cu
           scan/gpu_decode_alp.cu
+          scan/arrow_import.cu
           scan/gpu_decode_bitpacking.cu
           scan/gpu_decode_rle.cu
           scan/gpu_decode_strings.cu
           scan/gpu_native_decode.cu
+          scan/validity_overlay.cu
           scan/strings/dict_fsst.cu
           scan/strings/dictionary.cu
           scan/strings/fsst.cu

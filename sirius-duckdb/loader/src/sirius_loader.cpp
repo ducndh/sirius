@@ -31,8 +31,12 @@
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/main/extension_helper.hpp"
 #include "duckdb/main/extension_install_info.hpp"
+#include "duckdb/main/http/http_transport_manager.hpp"
+#include "duckdb/main/http/http_util.hpp"
 #include "duckdb/main/settings.hpp"
+#include "duckdb/parser/parsed_data/create_table_function_info.hpp"
 #include "duckdb/storage/object_cache.hpp"
+#include "sirius_licenses.hpp"
 
 #include <dlfcn.h>
 
@@ -40,6 +44,7 @@
 #include <exception>
 #include <memory>
 #include <string>
+#include <tuple>
 
 namespace {
 
@@ -47,6 +52,87 @@ constexpr char const* gpu_execution_setting = "gpu_execution";
 // Set by the backend entry point (sirius-duckdb/src/sirius/sirius_extension.cpp).
 constexpr char const* backend_init_started_key = "sirius_backend_init_started";
 constexpr char const* runtime_ready_key        = "sirius_runtime_ready";
+
+constexpr char const* extension_description =
+  "Runs supported SQL queries on NVIDIA GPUs with Sirius, leaving the rest to DuckDB's CPU engine. "
+  "LOAD sirius loads sirius_cuda12 or sirius_cuda13 to match the NVIDIA driver, which must "
+  "support CUDA 12.8 or newer. If the matching backend is missing, the loader installs it "
+  "automatically when autoinstall_known_extensions is enabled. Otherwise, install the missing "
+  "backend manually. If no usable driver is found or the backend cannot be loaded, queries run "
+  "on DuckDB's CPU engine. SELECT * FROM sirius_status() shows the outcome.";
+
+/// Whether the repository an installed backend came from now publishes a different build. Asks with
+/// the ETag recorded at install time and stops after the response headers, so nothing is
+/// downloaded. Best effort: any failure means no.
+struct backend_update_check {
+  static bool update_available(duckdb::DatabaseInstance& db, std::string const& extension_path)
+  {
+    try {
+      auto& fs        = duckdb::FileSystem::GetLocal(db);
+      auto const name = fs.ExtractBaseName(extension_path);
+      auto const info =
+        duckdb::ExtensionInstallInfo::TryReadInfoFile(fs, extension_path + ".info", name);
+      if (!info || info->mode != duckdb::ExtensionInstallMode::REPOSITORY || info->etag.empty() ||
+          !duckdb::StringUtil::StartsWith(info->repository_url, "http")) {
+        return false;
+      }
+      // Ask for the artifact UPDATE EXTENSIONS would install: the repository's current build, from
+      // the primary server, rather than the pinned version or backup recorded in full_path.
+      auto const repository = duckdb::ExtensionRepository::GetRepositoryByUrl(info->repository_url);
+      auto url              = duckdb::ExtensionHelper::ExtensionFinalizeUrlTemplate(
+        duckdb::ExtensionHelper::ExtensionUrlTemplate(&db, repository, ""), name);
+      // Like install: https only when httpfs provides it.
+      if (db.ExtensionIsLoaded("httpfs")) { duckdb::HTTPUtil::BumpToSecureProtocol(url); }
+      if (!may_download(db, url)) { return false; }
+      auto& manager = db.config.GetHTTPTransportManager();
+      auto session  = manager.CreateSession(db, url);
+      auto& params  = session.Parameters();
+      // A slow or unreachable repository must not hold up LOAD.
+      params.timeout                    = 2;
+      params.retries                    = 0;
+      params.follow_location            = false;
+      params.keep_alive                 = false;
+      params.skip_external_access_check = true;  // may_download applied install's rules
+      duckdb::HTTPHeaders headers(db);
+      headers.Insert("If-None-Match", info->etag);
+      bool newer = false;
+      duckdb::GetRequestInfo request(
+        url,
+        headers,
+        params,
+        [&](duckdb::HTTPResponse const& response) {
+          newer = response.status == duckdb::HTTPStatusCode::OK_200 && response.HasHeader("ETag") &&
+                  response.GetHeaderValue("ETag") != info->etag;
+          return false;  // The headers answer the question; skip the body.
+        },
+        [](duckdb::const_data_ptr_t, duckdb::idx_t) { return false; });
+      request.try_request = true;
+      std::ignore         = session.Request(request);
+      return newer;
+    } catch (...) {
+      return false;
+    }
+  }
+
+ private:
+  /// Mirrors the file access rules DuckDB applies to extension downloads.
+  static bool may_download(duckdb::DatabaseInstance& db, std::string const& url)
+  {
+    if (duckdb::Settings::Get<duckdb::EnableExternalAccessSetting>(db) ||
+        duckdb::ExtensionRepository::IsOfficialRepositoryUrl(url)) {
+      return true;
+    }
+    for (auto const& segment : duckdb::StringUtil::Split(duckdb::StringUtil::Lower(url), '/')) {
+      if (segment == "." || segment == ".." || duckdb::StringUtil::Contains(segment, "%2e")) {
+        return false;
+      }
+    }
+    auto const regular = duckdb::FileType::FILE_TYPE_REGULAR;
+    return db.config.CanAccessFile(url, regular) ||
+           (duckdb::StringUtil::StartsWith(url, "https://") &&
+            db.config.CanAccessFile("http://" + url.substr(8), regular));
+  }
+};
 
 /// Outcome of looking for a CUDA 12.8+ driver. Probed once per process.
 struct cuda_driver {
@@ -151,11 +237,26 @@ struct status_function {
     bool done = false;
   };
 
-  static duckdb::TableFunction create(loader_status_ptr status)
+  static duckdb::CreateTableFunctionInfo create(loader_status_ptr status)
   {
     duckdb::TableFunction function("sirius_status", {}, scan, bind, init);
     function.function_info = duckdb::make_shared_ptr<status_function_info>(std::move(status));
-    return function;
+    duckdb::CreateTableFunctionInfo info(std::move(function));
+    duckdb::FunctionDescription description;
+    description.description =
+      "Returns one row describing how LOAD sirius set up GPU execution: driver_found (whether "
+      "libcuda.so.1 could be opened), cuda_driver_version (the CUDA version the driver reports, "
+      "such as 13.0, or NULL if unknown), backend (the selected CUDA backend, sirius_cuda12 or "
+      "sirius_cuda13, or NULL without a usable driver), backend_loaded (whether that backend is "
+      "loaded), gpu_execution (whether supported queries in this session run on the GPU "
+      "transparently) and fallback_reason (why GPU execution is unavailable, or NULL once the "
+      "backend is loaded).";
+    description.examples   = {"SELECT * FROM sirius_status();",
+                              "SELECT fallback_reason FROM sirius_status();"};
+    description.categories = {"diagnostics"};
+    info.descriptions.push_back(std::move(description));
+    info.on_conflict = duckdb::OnCreateConflict::ALTER_ON_CONFLICT;
+    return info;
   }
 
  private:
@@ -231,12 +332,25 @@ struct status_function {
 
 /// gpu_execution(sql): the explicit GPU entry point. Without a backend it explains why.
 struct fallback_gpu_execution_function {
-  static duckdb::TableFunction create(loader_status_ptr status)
+  static duckdb::CreateTableFunctionInfo create(loader_status_ptr status)
   {
-    duckdb::TableFunction function("gpu_execution", {duckdb::LogicalType::VARCHAR}, nullptr, bind);
-    function.GetSignature().AddKwargs("options", duckdb::LogicalType::ANY);
+    duckdb::TableFunction function("gpu_execution",
+                                   duckdb::FunctionSignature()
+                                     .AddPositionalOnly("sql", duckdb::LogicalType::VARCHAR)
+                                     .AddKwargs("options", duckdb::LogicalType::ANY),
+                                   nullptr,
+                                   bind);
     function.function_info = duckdb::make_shared_ptr<status_function_info>(std::move(status));
-    return function;
+    duckdb::CreateTableFunctionInfo info(std::move(function));
+    duckdb::FunctionDescription description;
+    description.description =
+      "Runs a SQL query on the GPU when a Sirius CUDA backend is loaded. No backend is loaded in "
+      "this database, so every call fails with the reason GPU execution is unavailable; "
+      "sirius_status() shows it too.";
+    description.categories = {"execution"};
+    info.descriptions.push_back(std::move(description));
+    info.on_conflict = duckdb::OnCreateConflict::ALTER_ON_CONFLICT;
+    return info;
   }
 
  private:
@@ -263,6 +377,7 @@ class sirius_loader {
       throw duckdb::InvalidInputException(
         "Cannot load sirius under a CUDA backend name; use LOAD sirius instead");
     }
+    loader_.SetDescription(extension_description);
     auto status    = duckdb::make_shared_ptr<loader_status>();
     status->driver = cuda_driver::get();
     if (status->driver.usable()) {
@@ -273,6 +388,9 @@ class sirius_loader {
     loader_status_ptr result = std::move(status);
     if (!result->backend_loaded) { register_fallback(result); }
     loader_.RegisterFunction(status_function::create(result));
+    // A loaded backend embeds a superset of the loader's notices; a backend built before it
+    // listed them has no sirius_licenses(), which beats under-reporting it.
+    if (!result->backend_loaded) { sirius_duckdb::third_party_notices::register_function(loader_); }
     if (install_failed_) {
       // Only now is the fallback certain; a FATAL error or a rejected gpu_execution throws.
       print(
@@ -337,9 +455,21 @@ class sirius_loader {
       if (repository.type == duckdb::ExtensionRepositoryType::USER_PROVIDED) {
         directory = fs.JoinPath(fs.JoinPath(directory, "repositories"), repository.name);
       }
-      auto const installed = fs.FileExists(fs.JoinPath(directory, backend + ".duckdb_extension"));
+      auto const path      = fs.JoinPath(directory, backend + ".duckdb_extension");
+      auto const installed = fs.FileExists(path);
       if (installed) {
         duckdb::ExtensionHelper::InstallExtension(db, fs, backend, options);
+        if (backend_update_check::update_available(db, path)) {
+          try {
+            report(duckdb::StringUtil::Format(
+              "Sirius: an update for %s is available. Run UPDATE EXTENSIONS (%s); and restart "
+              "DuckDB to use it.",
+              backend,
+              backend));
+          } catch (...) {
+            // The notice is advisory; it must not keep the installed backend from loading.
+          }
+        }
       } else {
         install_with_status(backend, options);
       }
@@ -408,7 +538,8 @@ class sirius_loader {
       fallback_gpu_execution_option::reject_enable(*status, configured->second);
     }
     duckdb::ExtensionOption option(
-      "Whether to transparently intercept SQL queries and execute them on GPU",
+      "Whether to transparently run supported queries on the GPU. No Sirius CUDA backend is "
+      "loaded, so it defaults to false and setting it to true fails; sirius_status() shows why.",
       duckdb::LogicalType::BOOLEAN,
       nullptr,
       duckdb::Value::BOOLEAN(false),

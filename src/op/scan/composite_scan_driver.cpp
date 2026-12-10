@@ -82,6 +82,10 @@ struct unit_split final : scan::scan_info {
   }
   scan::scan_contract_id contract_id() const override { return owner->contract; }
   size_t estimated_bytes() const noexcept override { return input ? input->estimated_bytes() : 0; }
+  std::optional<int> required_device_id() const noexcept override
+  {
+    return input ? input->required_device_id() : std::nullopt;
+  }
   size_t estimated_working_set_bytes() const noexcept override
   {
     return input ? input->estimated_working_set_bytes() : 0;
@@ -430,7 +434,7 @@ std::optional<filtered_table> composite_scan_driver::materialize(
   cucascade::memory::memory_space const& space,
   ::cuda::stream_ref stream,
   bool like,
-  std::shared_ptr<sirius::like_multiliteral_cache const> cache,
+  std::shared_ptr<sirius::expression_query_caches const> cache,
   expression_query_policy policy)
 {
   if (!impl_->validator->accepts(input))

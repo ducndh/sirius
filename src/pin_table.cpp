@@ -18,6 +18,7 @@
 
 #include "compression/compressed_representation.hpp"
 #include "compression/device_compressed_blob.hpp"
+#include "compression/spill_compression.hpp"
 #include "cudf/cudf_utils.hpp"
 #include "data/sirius_converter_registry.hpp"
 #include "helper/numeric_narrowing.hpp"
@@ -37,6 +38,7 @@
 
 #include <rmm/cuda_device.hpp>
 #include <rmm/device_buffer.hpp>
+#include <rmm/error.hpp>
 #include <rmm/mr/per_device_resource.hpp>
 
 #include <cuda/stream>
@@ -71,6 +73,31 @@
 #include <vector>
 
 namespace sirius {
+
+#ifdef SIRIUS_TEST_PIN_STAGING_OVERRIDES
+namespace testing {
+namespace {
+thread_local scoped_pin_staging_failure* active_staging_failure = nullptr;
+}
+
+scoped_pin_staging_failure::scoped_pin_staging_failure(std::size_t fail_at)
+  : previous_(active_staging_failure), fail_at_(fail_at)
+{
+  active_staging_failure = this;
+}
+
+scoped_pin_staging_failure::~scoped_pin_staging_failure() { active_staging_failure = previous_; }
+
+void before_pin_staging_allocation()
+{
+  auto* fault = active_staging_failure;
+  if (fault && ++fault->attempts_ == fault->fail_at_) {
+    fault->failed_ = true;
+    throw rmm::out_of_memory("injected compressed pin staging allocation failure");
+  }
+}
+}  // namespace testing
+#endif
 
 // A coalescer change that splits a row group across batches or reorders batches
 // must fail the pin loudly here instead of silently misaligning the per-chunk
@@ -266,6 +293,14 @@ std::vector<late_mat::unique_verdict> materialize_pin_batches(
     }
     SIRIUS_LOG_DEBUG("[late-mat] pin-time exact uniqueness check abandoned: {}", why);
   };
+  // Takes one column out of the exact stage and gives back what it retained.
+  auto decline_exact = [&](std::size_t column_pos, std::string const& why) {
+    SIRIUS_LOG_DEBUG(
+      "[late-mat] pin-time exact uniqueness check skipped for column {}: {}", column_pos, why);
+    exact_declined[column_pos] = true;
+    release_exact_column(column_pos);
+    unique_probe.exact_unavailable(column_pos);
+  };
 
   // Materialize one coalesced batch into a GPU-resident cudf::table and hand it to on_batch
   // together with its GPU placement and decode stream. There is no downstream scan operator, so the
@@ -354,6 +389,31 @@ std::vector<late_mat::unique_verdict> materialize_pin_batches(
       chunk_stats = scan_manager::compute_pinned_chunk_stats(
         tbl->view(), pinned_column_types, stream, target->get_default_allocator());
     }
+    // The exact stage needs every chunk of a column on one device. Tell the probe before it looks
+    // at this chunk, so that it does not sort it for a column only the exact stage could settle.
+    if (exact_retaining && exact_gpu.has_value() && *exact_gpu != gpu_id) {
+      abandon_exact("the pin spans devices");
+    }
+    // Likewise for a column whose own values no longer fit under the cap: it is declined below
+    // whatever this chunk holds, so decline it before the probe sorts the chunk. Whether a
+    // column fits beside those of higher priority is known only once the probe has said which
+    // of them remain, so that is still decided below.
+    if (exact_retaining &&
+        static_cast<std::size_t>(tbl->num_columns()) == options.probe_unique_columns.size()) {
+      if (!exact_byte_cap.has_value()) {
+        exact_byte_cap = late_mat::exact_uniqueness_byte_cap(options.unique_exact_max_bytes,
+                                                             target->get_max_memory());
+      }
+      for (std::size_t i = 0; i < exact_bytes.size(); ++i) {
+        if (!unique_probe.candidate(i) || exact_declined[i]) { continue; }
+        auto const chunk_bytes = tbl->get_column(static_cast<cudf::size_type>(i)).alloc_size();
+        if (exact_bytes[i] + chunk_bytes > *exact_byte_cap) {
+          decline_exact(i,
+                        "its own values come to more than " + std::to_string(*exact_byte_cap) +
+                          " bytes (pin_table_unique_exact_max_bytes)");
+        }
+      }
+    }
     // Observe BEFORE narrowing: the proof is about values, and same-family
     // narrowing preserves them, so the native carriers are both cheaper to
     // reduce and equally conclusive.
@@ -363,15 +423,17 @@ std::vector<late_mat::unique_verdict> materialize_pin_batches(
       // let the probe drop the column when the memory space cannot grant one.
       decltype(target->make_reservation_or_null(std::size_t{})) sort_reservation;
       unique_probe.observe(tbl->view(), stream, [&](std::size_t bytes) {
+        // The sort before this one is over. Its pledge goes back first, so that a column's
+        // request never has to fit beside the one before it: a string chunk's is far larger than
+        // an integer key's.
+        sort_reservation.reset();
         sort_reservation = target->make_reservation_or_null(bytes);
         return sort_reservation != nullptr;
       });
     }
     if (exact_retaining) {
-      if (exact_gpu.has_value() && *exact_gpu != gpu_id) {
-        abandon_exact("the pin spans devices");
-      } else if (exact_rows + static_cast<std::size_t>(tbl->num_rows()) >
-                 static_cast<std::size_t>(std::numeric_limits<cudf::size_type>::max())) {
+      if (exact_rows + static_cast<std::size_t>(tbl->num_rows()) >
+          static_cast<std::size_t>(std::numeric_limits<cudf::size_type>::max())) {
         abandon_exact("the pin has more rows than a cuDF column holds");
       } else if (static_cast<std::size_t>(tbl->num_columns()) !=
                  options.probe_unique_columns.size()) {
@@ -379,10 +441,6 @@ std::vector<late_mat::unique_verdict> materialize_pin_batches(
       } else {
         exact_gpu = gpu_id;
         exact_rows += static_cast<std::size_t>(tbl->num_rows());
-        if (!exact_byte_cap.has_value()) {
-          exact_byte_cap = late_mat::exact_uniqueness_byte_cap(options.unique_exact_max_bytes,
-                                                               target->get_max_memory());
-        }
         // The optional copies must not crowd out the batches the pin still has to decode and
         // store, so each one is kept only if room for the next batch is left beside it.
         std::size_t batch_bytes = 0;
@@ -403,14 +461,6 @@ std::vector<late_mat::unique_verdict> materialize_pin_batches(
         for (std::size_t i = 0; i < exact_chunks.size(); ++i) {
           if (!unique_probe.candidate(i) || exact_declined[i]) { release_exact_column(i); }
         }
-        auto const decline = [&](std::size_t column_pos, std::string const& why) {
-          SIRIUS_LOG_DEBUG("[late-mat] pin-time exact uniqueness check skipped for column {}: {}",
-                           column_pos,
-                           why);
-          exact_declined[column_pos] = true;
-          release_exact_column(column_pos);
-          unique_probe.exact_unavailable(column_pos);
-        };
         for (auto const i : exact_priority) {
           if (!unique_probe.candidate(i) || exact_declined[i]) { continue; }
           auto const chunk_bytes = tbl->get_column(static_cast<cudf::size_type>(i)).alloc_size();
@@ -423,22 +473,23 @@ std::vector<late_mat::unique_verdict> materialize_pin_batches(
               fits,
               [&](std::size_t c) { return exact_bytes[c] > 0; },
               [&](std::size_t c) {
-                decline(c,
-                        "its retained values were released for column " + std::to_string(i) +
-                          ", of higher priority");
+                decline_exact(c,
+                              "its retained values were released for column " + std::to_string(i) +
+                                ", of higher priority");
               });
           };
           if (!make_room([&] { return exact_total_bytes + chunk_bytes <= *exact_byte_cap; })) {
-            decline(i,
-                    "more than " + std::to_string(*exact_byte_cap) +
-                      " bytes retained across columns (pin_table_unique_exact_max_bytes)");
+            decline_exact(i,
+                          "more than " + std::to_string(*exact_byte_cap) +
+                            " bytes retained across columns (pin_table_unique_exact_max_bytes)");
             continue;
           }
           if (!make_room([&] {
                 return late_mat::retention_has_headroom(
                   target->get_available_memory(), chunk_bytes, batch_bytes);
               })) {
-            decline(i, "not enough free GPU memory would be left for the next required batch");
+            decline_exact(i,
+                          "not enough free GPU memory would be left for the next required batch");
             continue;
           }
           decltype(target->make_reservation_or_null(chunk_bytes)) reservation;
@@ -446,7 +497,7 @@ std::vector<late_mat::unique_verdict> materialize_pin_batches(
                 reservation = target->make_reservation_or_null(chunk_bytes);
                 return reservation != nullptr;
               })) {
-            decline(
+            decline_exact(
               i, "no GPU memory could be reserved for " + std::to_string(chunk_bytes) + " bytes");
             continue;
           }
@@ -459,7 +510,7 @@ std::vector<late_mat::unique_verdict> materialize_pin_batches(
                                              reservation->get_memory_resource()));
           } catch (std::exception const& e) {
             // A failed copy must cost the optimization, never the pin.
-            decline(i, std::string{"copying the chunk failed: "} + e.what());
+            decline_exact(i, std::string{"copying the chunk failed: "} + e.what());
             continue;
           }
           exact_reservations[i].push_back(std::move(reservation));
@@ -656,7 +707,7 @@ std::string compression_failure_warning(std::string_view what,
     narrowed +=
       i < compression.column_names.size() ? compression.column_names[i] : std::to_string(i);
   }
-  if (!narrowed.empty()) {
+  if (!narrowed.empty() && !compression.plan_dsl.empty()) {
     message += ". This pin narrowed carriers before compression (" + narrowed +
                "); a plan block with a width-explicit op (bitextract/bitjoin) is authored against "
                "the native element width and cannot encode a narrowed column";
@@ -692,6 +743,45 @@ void log_pin_compression_coverage(std::string_view log_tag,
                   suffix);
 }
 
+/// Whether a pin with automatic plans is too small to compress, judged by extrapolating its
+/// first chunk @p tbl to compression.table_rows.
+bool pin_below_min_size(cudf::table const& tbl,
+                        compression_pin_config const& compression,
+                        std::string_view table_name)
+{
+  if (!compression.plan_dsl.empty() || compression.min_pin_bytes == 0 ||
+      compression.table_rows == 0 || tbl.num_rows() == 0) {
+    return false;
+  }
+  auto const pin_bytes = static_cast<double>(tbl.alloc_size()) / tbl.num_rows() *
+                         static_cast<double>(compression.table_rows);
+  bool const below = pin_bytes < static_cast<double>(compression.min_pin_bytes);
+  SIRIUS_LOG_INFO(
+    "[pin_table] '{}': about {:.0f} bytes uncompressed, {} the {} bytes automatic "
+    "compression needs{}",
+    table_name,
+    pin_bytes,
+    below ? "below" : "at least",
+    compression.min_pin_bytes,
+    below ? "; pinning uncompressed" : "");
+  return below;
+}
+
+/// Record the keys bytes of each column of the compressed chunk @p ct with a string `dictionary`
+/// value root.
+void record_string_dictionaries(simpatico::compressed_table const& ct,
+                                std::vector<pinned_column_storage_meta>& column_storage)
+{
+  auto const count = std::min(column_storage.size(), ct.columns.size());
+  for (std::size_t i = 0; i < count; ++i) {
+    auto const& tree = ct.columns[i].plan_tree;
+    if (tree) {
+      column_storage[i].dictionary_keys_bytes =
+        simpatico::probe_column(*tree).dictionary_keys_bytes;
+    }
+  }
+}
+
 /// Shared compress step for the host and device pin drivers: compress @p tbl per
 /// @p compression on @p stream, and when the batch qualifies (compression on and
 /// >= the size threshold) AND the compressed footprint saves enough (<=
@@ -719,13 +809,27 @@ bool compress_and_stage_batch(cudf::table const& tbl,
   const std::size_t uncompressed_bytes = tbl.alloc_size();
   if (uncompressed_bytes < compression.min_batch_size_bytes) { return false; }
 
+  // Plan the actual stored carriers, in pinned-column order, independently for
+  // each chunk. Reuse spill's type/sample policy; explicit table plans win.
+  auto plan = compression.plan_dsl;
+  if (plan.empty()) {
+    bool all_stored = true;
+    for (auto const& column : tbl.view()) {
+      auto column_plan = sirius::compression::default_pin_plan(column, stream);
+      all_stored       = all_stored && column_plan == "input -> identity\n";
+      if (!plan.empty()) { plan += "---\n"; }
+      plan += column_plan;
+    }
+    if (all_stored) { return false; }
+  }
+
   // `tbl` was decoded on `stream` (the caller's materialize stream). The pool
   // streams are NOT ordered after `stream`, so synchronize first to ensure the
   // table is fully resident before the pool streams read it — mirrors the
   // parallel decompress path in compression_converters.cpp.
   stream.sync();
   auto ct = simpatico::compress_with_plan(tbl.view(),
-                                          compression.plan_dsl,
+                                          plan,
                                           compress_pool(),
                                           rmm::mr::get_current_device_resource_ref(),
                                           compression.column_names);
@@ -824,6 +928,7 @@ host_pin_result materialize_pin_to_host(
   auto& registry = converter_registry::get();
   host_pin_result out;
   bool compression_failed = false;
+  std::optional<bool> too_small;
 
   // Group by the actual destination, including the caller's fallback mapping for
   // GPUs without a matching NUMA host space. No topology or GPU-id arithmetic here.
@@ -852,14 +957,17 @@ host_pin_result materialize_pin_to_host(
       out.column_storage.emplace_back(std::move(column_storage));
       if (!chunk_stats.empty()) { out.chunk_stats.emplace_back(std::move(chunk_stats)); }
 
-      if (compression.enabled && !compression_failed && tbl && !compression.plan_dsl.empty()) {
+      if (compression.enabled && tbl && !too_small) {
+        too_small = pin_below_min_size(*tbl, compression, ingestible.table_info().display_name());
+      }
+      if (compression.enabled && !compression_failed && !too_small.value_or(false) && tbl) {
         try {
           compressed_this_chunk = compress_and_stage_batch(
             *tbl,
             compression,
             stream,
             "materialize_pin_to_host",
-            [&](simpatico::compressed_table&& /*ct*/,
+            [&](simpatico::compressed_table&& ct,
                 std::vector<std::uint8_t>&& header,
                 std::vector<simpatico::payload_buffer_ref> const& buffers,
                 std::uint64_t payload_bytes,
@@ -900,6 +1008,7 @@ host_pin_result materialize_pin_to_host(
                 uncompressed_bytes,
                 static_cast<int64_t>(tbl->num_rows()),
                 std::move(column_sizes)));
+              record_string_dictionaries(ct, out.column_storage.back());
             });
         } catch (const std::exception& e) {
           compression_failed = true;
@@ -958,10 +1067,7 @@ device_pin_result materialize_all_batches_compressed(
 {
   device_pin_result out;
   bool compression_failed = false;
-
-  // The device insert path stores no statistics sidecar (device_pin_result carries none), so a
-  // capture would be computed and dropped — force it off.
-  options.capture_chunk_stats = false;
+  std::optional<bool> too_small;
 
   out.unique_verdicts = materialize_pin_batches(
     ingestible,
@@ -973,29 +1079,34 @@ device_pin_result materialize_all_batches_compressed(
         cucascade::memory::memory_space* src_space,
         ::cuda::stream_ref stream,
         std::vector<pinned_column_storage_meta> column_storage,
-        std::vector<duckdb::unique_ptr<duckdb::BaseStatistics>> /*chunk_stats*/) {
+        std::vector<duckdb::unique_ptr<duckdb::BaseStatistics>> chunk_stats) {
       std::shared_ptr<sirius::compressed_device_representation> compressed_chunk;
       const std::int64_t chunk_rows = tbl->num_rows();
       out.base_row_count_per_chunk.push_back(static_cast<std::size_t>(chunk_rows));
       out.column_storage.emplace_back(std::move(column_storage));
 
-      if (compression.enabled && !compression_failed && tbl && !compression.plan_dsl.empty()) {
+      if (!chunk_stats.empty()) { out.chunk_stats.emplace_back(std::move(chunk_stats)); }
+
+      if (compression.enabled && tbl && !too_small) {
+        too_small = pin_below_min_size(*tbl, compression, ingestible.table_info().display_name());
+      }
+      if (compression.enabled && !compression_failed && !too_small.value_or(false) && tbl) {
         try {
           compress_and_stage_batch(
             *tbl,
             compression,
             stream,
             "materialize_all_batches_compressed",
-            [&](simpatico::compressed_table&& /*ct*/,
+            [&](simpatico::compressed_table&& ct,
                 std::vector<std::uint8_t>&& header,
                 std::vector<simpatico::payload_buffer_ref> const& buffers,
                 std::uint64_t payload_bytes,
                 std::size_t uncompressed_bytes,
                 std::shared_ptr<const sirius::per_column_byte_sizes> column_sizes) {
-              // Free the uncompressed source now that the batch is compressed, BEFORE
-              // allocating the payload, so it reuses that space (avoids a pin-time peak
-              // spike at large scale factors).
-              tbl.reset();
+              // Automatic compression is best-effort: retain the source until staging
+              // succeeds so allocation failures can still pin it raw. Explicit plans
+              // retain their existing lower-peak staging path for large tuned pins.
+              if (!compression.plan_dsl.empty()) { tbl.reset(); }
               auto blob = std::make_shared<sirius::compressed_device_blob>();
 
               // Lay every compressed leaf out in one contiguous device buffer at an
@@ -1038,6 +1149,9 @@ device_pin_result materialize_all_batches_compressed(
               }
               std::size_t const payload_capacity =
                 align_up(cur, kLeafAlign) + kLeafAlign;  // tail slop for the last buffer
+#ifdef SIRIUS_TEST_PIN_STAGING_OVERRIDES
+              testing::before_pin_staging_allocation();
+#endif
               blob->payload =
                 rmm::device_buffer(payload_capacity, stream, src_space->get_default_allocator());
               // Zero first: inter-leaf alignment padding and the tail slop are never
@@ -1088,6 +1202,21 @@ device_pin_result materialize_all_batches_compressed(
               }
               stream.sync();
 
+              // Keep the header and the place of each payload buffer, so a query admitted
+              // without this GPU can copy the buffers it reads to its own GPU and decode
+              // there. The reader asks for a buffer by its header offset; empty buffers are
+              // never fetched.
+              blob->slices.reserve(blob->offsets.size());
+              for (std::size_t k = 0; k < blob->offsets.size(); ++k) {
+                auto const& b = buffers[slot_src[k]];
+                if (b.size_bytes == 0) { continue; }
+                blob->slices.push_back(sirius::compressed_payload_slice{
+                  b.offset,
+                  static_cast<std::byte const*>(blob->payload.data()) + blob->offsets[k],
+                  b.size_bytes});
+              }
+              blob->header = std::move(header);
+
               compressed_chunk = std::make_shared<sirius::compressed_device_representation>(
                 *src_space,
                 std::move(blob),
@@ -1096,6 +1225,7 @@ device_pin_result materialize_all_batches_compressed(
                 uncompressed_bytes,
                 chunk_rows,
                 std::move(column_sizes));
+              record_string_dictionaries(ct, out.column_storage.back());
             });
         } catch (const std::exception& e) {
           if (!tbl) { throw; }  // source released inside callback — no fallback possible

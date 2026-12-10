@@ -18,8 +18,6 @@
 
 #include "log/logging.hpp"
 
-#include <cucascade/data/io_backend_stats.hpp>
-
 #include <cstdlib>
 #include <format>
 #include <mutex>
@@ -34,9 +32,7 @@ bool enabled()
 {
   static bool const on = [] {
     auto const* v  = std::getenv("SIRIUS_VSS_BUILD_ACCOUNT");
-    bool const set = v != nullptr && std::string_view{v} == "1";
-    if (set) { cucascade::global_io_backend_stats().enabled.store(true); }
-    return set;
+    return v != nullptr && std::string_view{v} == "1";
   }();
   return on;
 }
@@ -58,16 +54,6 @@ std::string field(char const* name, counter const& c)
                      static_cast<double>(c.ns.load(std::memory_order_relaxed)) * 1e-9);
 }
 
-std::string field(char const* name, cucascade::io_path_stats const& s)
-{
-  return std::format(" {}={}/{}/{:.3f}/{:.3f}",
-                     name,
-                     s.calls.load(std::memory_order_relaxed),
-                     s.bytes.load(std::memory_order_relaxed),
-                     static_cast<double>(s.wait_ns.load(std::memory_order_relaxed)) * 1e-9,
-                     static_cast<double>(s.busy_ns.load(std::memory_order_relaxed)) * 1e-9);
-}
-
 }  // namespace
 
 void tick(std::size_t pipeline_id, char const* event)
@@ -83,10 +69,9 @@ void tick(std::size_t pipeline_id, char const* event)
     if (!first && now - last < std::chrono::seconds(10)) { return; }
     last = now;
   }
-  auto const& c  = get();
-  auto const& io = cucascade::global_io_backend_stats();
-  // Counters are calls/bytes/seconds; cuCascade paths are calls/bytes/lock-wait s/busy s.
-  SIRIUS_LOG_INFO("[build-account] event={} pipeline={}{}{}{}{}{}{}{}{}{}{}{}{}",
+  auto const& c = get();
+  // Counters are calls/bytes/seconds.
+  SIRIUS_LOG_INFO("[build-account] event={} pipeline={}{}{}{}{}{}{}{}",
                   event,
                   pipeline_id,
                   field("scan_host_reserve", c.scan_host_reserve),
@@ -95,12 +80,7 @@ void tick(std::size_t pipeline_id, char const* event)
                   field("scan_decode", c.scan_decode),
                   field("restore_lock", c.restore_lock),
                   field("restore_disk", c.restore_from_disk),
-                  field("restore_host", c.restore_from_host),
-                  field("io_dev_write", io.device_write),
-                  field("io_dev_write_batch", io.device_write_batch),
-                  field("io_dev_read", io.device_read),
-                  field("io_host_write", io.host_write),
-                  field("io_host_read", io.host_read));
+                  field("restore_host", c.restore_from_host));
 }
 
 }  // namespace sirius::vss::build_account

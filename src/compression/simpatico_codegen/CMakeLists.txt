@@ -69,6 +69,49 @@ add_custom_command(
   COMMENT "Embedding CCCL JIT header bundle into ${EMBED_CCCL_HEADERS_OUT}"
   VERBATIM)
 
+# onpair_train: the OnPair dictionary trainer from the reference C++ codec
+# (gargiulofrancesco/onpair_cpp, MIT), the only host step of the GPU OnPair
+# encoder. Pinned to the commit Vortex's onpair-sys uses. Only the trainer and
+# its longest-prefix matcher are compiled, with Boost's flat map patched out.
+# vcpkg builds pass the same commit as FETCHCONTENT_SOURCE_DIR_ONPAIR_CPP_SRC.
+include(FetchContent)
+set(onpair_cpp_ref ae590713515c7bb7893e14a757b484545e5339c3)
+FetchContent_Declare(
+  onpair_cpp_src
+  URL https://github.com/gargiulofrancesco/onpair_cpp/archive/${onpair_cpp_ref}.tar.gz
+  URL_HASH
+    SHA256=175ba51d5d10f77aa67aaa872a1408a7e470fa182d7c156dc5bc135d5ba947ff
+  SOURCE_SUBDIR do-not-build)
+FetchContent_MakeAvailable(onpair_cpp_src)
+set(onpair_cpp_patched_dir "${CMAKE_CURRENT_BINARY_DIR}/onpair_cpp_patched")
+set(SRC_DIR "${onpair_cpp_src_SOURCE_DIR}")
+set(DEST_DIR "${onpair_cpp_patched_dir}")
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/onpair_std_unordered.cmake)
+unset(SRC_DIR)
+unset(DEST_DIR)
+add_library(
+  onpair_train STATIC
+  ${onpair_cpp_patched_dir}/src/onpair/encoding/training/trainer.cpp
+  ${onpair_cpp_src_SOURCE_DIR}/src/onpair/core/dictionary_view.cpp)
+set_target_properties(
+  onpair_train
+  PROPERTIES POSITION_INDEPENDENT_CODE ON
+             CXX_SCAN_FOR_MODULES OFF
+             CXX_STANDARD 20
+             CXX_STANDARD_REQUIRED ON)
+# The patched copies come first so they shadow the originals.
+target_include_directories(
+  onpair_train PUBLIC $<BUILD_INTERFACE:${onpair_cpp_patched_dir}/include>
+                      $<BUILD_INTERFACE:${onpair_cpp_src_SOURCE_DIR}/include>)
+set_property(
+  DIRECTORY
+  APPEND
+  PROPERTY CMAKE_CONFIGURE_DEPENDS
+           "${CMAKE_CURRENT_SOURCE_DIR}/cmake/onpair_std_unordered.cmake")
+set_property(GLOBAL PROPERTY SIRIUS_ONPAIR_CPP_SOURCE_DIR
+                             "${onpair_cpp_src_SOURCE_DIR}")
+set_property(GLOBAL PROPERTY SIRIUS_ONPAIR_CPP_REF "${onpair_cpp_ref}")
+
 add_library(
   simpatico STATIC
   src/decode/decode_session.cpp
@@ -76,10 +119,13 @@ add_library(
   "${EMBED_CCCL_HEADERS_OUT}"
   # CUDA kernels: operators + offsets
   src/bridge/offsets_cumsum.cu
+  src/bridge/first_mismatch.cu
   src/selection/selection_wave.cu
   src/selection/chunk_row_set_build.cu
   src/selection/row_id_space.cu
   src/selection/chunk_row_set_convert.cu
+  src/operators/onpair_compressor.cu
+  src/operators/onpair_encoder.cu
   src/operators/alp_compressor.cu
   src/operators/alp_rd_compressor.cu
   src/operators/ans_compressor.cu
@@ -99,7 +145,6 @@ add_library(
   src/encode/jit/renderer.cpp
   src/decode/jit/renderer.cpp
   # Runtime: plan executor + bridge + API + rep glue
-  src/selection/decompression_pushdown_policy.cpp
   src/plan/bit_spec.cpp
   src/plan/plan_dsl.cpp
   src/plan/plan_tree.cpp
@@ -114,6 +159,7 @@ add_library(
   src/util/isoc23_compat.c
   src/bridge/fused_tree_build.cpp
   src/bridge/codegen_runtime.cpp
+  src/bridge/meld_backend.cpp
   src/simpatico_codegen.cpp
   src/api/compressed_table_io.cpp
   src/explore/compression_explorer.cpp)
@@ -180,7 +226,7 @@ target_link_libraries(
   simpatico
   PUBLIC cudf::cudf rmm::rmm nvcomp::nvcomp ${SIMPATICO_CUDART_LIB}
          ${SIMPATICO_NVRTC_LIB} CUDA::cuda_driver
-  PRIVATE simpatico_cache_identity)
+  PRIVATE simpatico_cache_identity onpair_train)
 
 # Sirius already provides cuCascade. Standalone Simpatico keeps its CUDA-only
 # backend and does not acquire a dependency on the rest of the engine.
@@ -188,6 +234,39 @@ if(TARGET cuCascade::cucascade_static)
   target_link_libraries(simpatico PRIVATE cuCascade::cucascade_static)
   target_compile_definitions(simpatico
                              PRIVATE SIMPATICO_USE_CUCASCADE_STREAM_POOL)
+endif()
+
+option(SIMPATICO_ENABLE_MELD "Build Meld's decoders beside the NVRTC JIT" OFF)
+set(SIMPATICO_MELD_SOURCE_DIR
+    ""
+    CACHE PATH "Meld's source tree, for SIMPATICO_ENABLE_MELD")
+if(SIMPATICO_ENABLE_MELD)
+  if(NOT EXISTS "${SIMPATICO_MELD_SOURCE_DIR}/lib/Codec/CMakeLists.txt")
+    message(
+      FATAL_ERROR
+        "SIMPATICO_ENABLE_MELD needs SIMPATICO_MELD_SOURCE_DIR to name Meld's "
+        "source tree; '${SIMPATICO_MELD_SOURCE_DIR}' is not one")
+  endif()
+  # Only Meld's codec library, which needs MLIR and nothing else of Meld, unless
+  # the engine building Simpatico has built all of Meld already.
+  if(NOT TARGET MeldDecoderCompiler)
+    block()
+    set(MELD_CODEC_ONLY ON)
+    add_subdirectory("${SIMPATICO_MELD_SOURCE_DIR}"
+                     "${CMAKE_CURRENT_BINARY_DIR}/meld" EXCLUDE_FROM_ALL)
+    endblock()
+  endif()
+  # Meld sets its include directories per directory, not per target.
+  get_directory_property(
+    simpatico_meld_include_dirs DIRECTORY "${SIMPATICO_MELD_SOURCE_DIR}"
+                                          INCLUDE_DIRECTORIES)
+  set_source_files_properties(
+    src/bridge/meld_backend.cpp PROPERTIES INCLUDE_DIRECTORIES
+                                           "${simpatico_meld_include_dirs}")
+  target_link_libraries(simpatico PRIVATE MeldDecoderCompiler)
+  target_compile_definitions(simpatico PRIVATE SIMPATICO_WITH_MELD)
+  message(
+    STATUS "Simpatico: Meld decode backend from ${SIMPATICO_MELD_SOURCE_DIR}")
 endif()
 
 function(add_codegen_host_test name)
@@ -208,6 +287,10 @@ add_codegen_host_test(test_plan_tree)
 add_codegen_host_test(test_fused_tree_build)
 add_codegen_host_test(test_jit_kernel_cache_plain)
 add_codegen_host_test(test_jit_kernel_cache)
+add_codegen_host_test(test_jit_kernel_cache_single_flight)
+target_link_options(
+  test_jit_kernel_cache_single_flight PRIVATE "-Wl,--wrap=nvrtcCompileProgram"
+  "-Wl,--wrap=cuLibraryLoadData")
 add_codegen_host_test(test_fused_operator_sweep)
 add_codegen_host_test(test_operator_sweep)
 add_codegen_host_test(test_representation_contract)
@@ -224,6 +307,9 @@ add_codegen_host_test(test_row_id_space)
 add_codegen_host_test(test_chunk_row_set_convert)
 add_codegen_host_test(test_decompress_column_rows)
 add_codegen_host_test(test_render_signature_contract)
+if(SIMPATICO_ENABLE_MELD)
+  add_codegen_host_test(test_meld_decode)
+endif()
 
 # Multi-mode CLI. Target is simpatico_cli to avoid clashing with the lib target;
 # the installed binary is named 'simpatico'.
@@ -246,6 +332,8 @@ add_test(NAME plan_tree COMMAND test_plan_tree)
 add_test(NAME fused_tree_build COMMAND test_fused_tree_build)
 add_test(NAME jit_kernel_cache_plain COMMAND test_jit_kernel_cache_plain)
 add_test(NAME jit_kernel_cache COMMAND test_jit_kernel_cache)
+add_test(NAME jit_kernel_cache_single_flight
+         COMMAND test_jit_kernel_cache_single_flight)
 add_test(NAME fused_operator_sweep COMMAND test_fused_operator_sweep)
 add_test(NAME operator_sweep COMMAND test_operator_sweep)
 add_test(NAME representation_contract COMMAND test_representation_contract)
@@ -258,3 +346,6 @@ add_test(NAME row_id_space COMMAND test_row_id_space)
 add_test(NAME chunk_row_set_convert COMMAND test_chunk_row_set_convert)
 add_test(NAME decompress_column_rows COMMAND test_decompress_column_rows)
 add_test(NAME render_signature_contract COMMAND test_render_signature_contract)
+if(SIMPATICO_ENABLE_MELD)
+  add_test(NAME meld_decode COMMAND test_meld_decode)
+endif()

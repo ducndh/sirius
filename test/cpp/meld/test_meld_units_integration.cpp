@@ -1,0 +1,336 @@
+/*
+ * Copyright 2026, Sirius Contributors.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+// Aggregates, grouped and not, handed to Meld (SET meld_units = true), against DuckDB on the CPU,
+// over a lineitem of doubles and a few integer and date keys. Every value is dyadic and small, so
+// every sum is exact whatever order the batches are added in, and the answers compare exactly.
+
+#include "meld/meld_unit.hpp"
+
+#include <catch.hpp>
+#include <duckdb.hpp>
+#include <utils/dynamic_filter_test_utils.hpp>
+#include <utils/gpu_execution_fixture.hpp>
+#include <utils/parquet_fixture_utils.hpp>
+
+#include <cstdint>
+#include <string>
+
+namespace {
+
+class MeldUnitsFixture : public sirius::test::GpuExecutionFixture {
+ public:
+  MeldUnitsFixture()
+  {
+    run_ok(
+      "CREATE TABLE lineitem AS SELECT "
+      "(i % 50)::DOUBLE AS l_quantity, "
+      "((i % 97) * 0.25)::DOUBLE AS l_extendedprice, "
+      "((i % 11) * 0.0078125)::DOUBLE AS l_discount, "
+      "(i % 7 + 1)::INTEGER AS l_linenumber, "
+      "CASE WHEN i % 5 = 0 THEN NULL ELSE i % 1009 END::BIGINT AS l_suppkey, "
+      "DATE '1994-01-01' + (i % 30)::INTEGER AS l_shipdate, "
+      "(i % 50000)::BIGINT AS l_orderkey, "
+      "CASE WHEN i % 7 = 0 THEN NULL ELSE (i % 13) * 0.5 END::DOUBLE AS l_tax "
+      "FROM range(200000) t(i);");
+    run_ok("CHECKPOINT;");
+    run_ok("SET meld_units = true;");
+  }
+
+  ~MeldUnitsFixture() { con->Query("SET meld_units = false;"); }
+
+  /// Runs @p query on the GPU and on the CPU and compares them, and checks Meld ran batches of it.
+  void compare_in_meld(std::string const& query)
+  {
+    auto const before = sirius::meld::meld_unit::batches_run();
+    compare_gpu_vs_cpu(query);
+    CHECK(sirius::meld::meld_unit::batches_run() > before);
+  }
+
+  /// The same, for a query Meld does not support.
+  void compare_without_meld(std::string const& query)
+  {
+    auto const before = sirius::meld::meld_unit::batches_run();
+    compare_gpu_vs_cpu(query);
+    CHECK(sirius::meld::meld_unit::batches_run() == before);
+  }
+
+  sirius::test::scratch_dir dir{"meld_units"};
+};
+
+std::string const q6 =
+  "SELECT sum(l_extendedprice * l_discount) AS revenue FROM {} "
+  "WHERE l_quantity < 24 AND l_discount BETWEEN 0.0390625 AND 0.0625";
+
+std::string over(std::string const& query, std::string const& table)
+{
+  auto text = query;
+  text.replace(text.find("{}"), 2, table);
+  return text;
+}
+
+/// Small scan batches while it lives, so that every key's rows are spread over several and the
+/// partial answers Meld leaves for each batch are only merged into the groups by Sirius.
+class small_batches {
+ public:
+  explicit small_batches(duckdb::Connection& con) : _con(con)
+  {
+    auto const previous = con.Query("SELECT current_setting('scan_task_batch_size')::UBIGINT");
+    REQUIRE_FALSE(previous->HasError());
+    _previous = previous->Collection().GetValue(0, 0).GetValue<std::uint64_t>();
+    REQUIRE_FALSE(con.Query("SET scan_task_batch_size = 1048576")->HasError());
+  }
+  small_batches(small_batches const&)            = delete;
+  small_batches& operator=(small_batches const&) = delete;
+  ~small_batches() { _con.Query("SET scan_task_batch_size = " + std::to_string(_previous)); }
+
+ private:
+  duckdb::Connection& _con;
+  std::uint64_t _previous = 0;
+};
+
+}  // namespace
+
+TEST_CASE_METHOD(MeldUnitsFixture, "Meld runs Q6 over doubles", "[meld_units][integration]")
+{
+  compare_in_meld(over(q6, "lineitem"));
+}
+
+TEST_CASE_METHOD(MeldUnitsFixture,
+                 "Meld runs the filter DuckDB leaves above the scan",
+                 "[meld_units][integration]")
+{
+  sirius::test::disabled_optimizers_guard no_pushdown(*con, "filter_pushdown");
+  compare_in_meld(over(q6, "lineitem"));
+}
+
+TEST_CASE_METHOD(MeldUnitsFixture,
+                 "Meld runs COUNT(*), AVG, MIN and MAX beside a SUM",
+                 "[meld_units][integration]")
+{
+  compare_in_meld(
+    "SELECT count(*), sum(l_extendedprice), avg(l_discount), min(l_quantity), "
+    "max(l_extendedprice * l_discount) FROM lineitem WHERE l_quantity >= 10");
+}
+
+TEST_CASE_METHOD(MeldUnitsFixture,
+                 "Meld runs Q6 over a Parquet table pinned on the GPU",
+                 "[meld_units][integration]")
+{
+  auto const parquet = dir.file("lineitem.parquet");
+  run_ok("COPY lineitem TO '" + parquet + "' (FORMAT PARQUET);");
+  run_ok("CREATE VIEW p_lineitem AS SELECT * FROM read_parquet('" + parquet + "');");
+  run_ok("CALL pin_table('" + parquet + "', tier='gpu', name='p_lineitem');");
+  compare_in_meld(over(q6, "p_lineitem"));
+  run_ok("CALL unpin_table('p_lineitem');");
+}
+
+namespace {
+
+/// Doubles with NaN and NULL among them, and dates, with the filters left above the scan for Meld.
+class MeldSpecialValuesFixture : public MeldUnitsFixture {
+ public:
+  MeldSpecialValuesFixture()
+  {
+    run_ok(
+      "CREATE TABLE special AS SELECT "
+      "CASE WHEN i % 7 = 0 THEN 'NaN'::DOUBLE WHEN i % 13 = 0 THEN NULL "
+      "ELSE ((i % 41) - 20)::DOUBLE END AS p, "
+      "CASE WHEN i % 5 = 0 THEN 'NaN'::DOUBLE ELSE (i % 3)::DOUBLE END AS q, "
+      "DATE '1994-01-01' + (i % 730)::INTEGER AS d "
+      "FROM range(100000) t(i);");
+    run_ok("CHECKPOINT;");
+  }
+
+  sirius::test::disabled_optimizers_guard no_pushdown{*con, "filter_pushdown"};
+};
+
+}  // namespace
+
+TEST_CASE_METHOD(MeldSpecialValuesFixture,
+                 "Meld compares NaN as DuckDB does",
+                 "[meld_units][integration]")
+{
+  auto const condition = GENERATE(as<std::string>{},
+                                  "p > 20",
+                                  "p >= 20",
+                                  "p < 20",
+                                  "p <= 20",
+                                  "p = 'NaN'::DOUBLE",
+                                  "p <> 1",
+                                  "p < 'NaN'::DOUBLE",
+                                  "p > q",
+                                  "p >= q",
+                                  "p < q",
+                                  "p <= q",
+                                  "p = q",
+                                  "p <> q",
+                                  "p BETWEEN -5 AND 5",
+                                  "p BETWEEN q AND 10",
+                                  "q BETWEEN p AND 'NaN'::DOUBLE");
+  CAPTURE(condition);
+  compare_in_meld("SELECT count(*), count(p), sum(q) FROM special WHERE " + condition);
+}
+
+TEST_CASE_METHOD(MeldSpecialValuesFixture,
+                 "Meld orders NaN above every number in MIN and MAX",
+                 "[meld_units][integration]")
+{
+  compare_in_meld("SELECT min(p), max(p), min(q), max(q) FROM special WHERE d > DATE '1994-03-01'");
+  // Only NaN is above every number, so these see only NaNs.
+  compare_in_meld("SELECT min(p), max(p), count(p) FROM special WHERE p > 1e300");
+}
+
+TEST_CASE_METHOD(MeldSpecialValuesFixture,
+                 "Meld skips NULL in aggregates and filters",
+                 "[meld_units][integration]")
+{
+  compare_in_meld("SELECT count(*), count(p), sum(p), avg(p) FROM special WHERE q < 2");
+  compare_in_meld("SELECT count(*), sum(q) FROM special WHERE p < 5 OR p > 10");
+}
+
+TEST_CASE_METHOD(MeldSpecialValuesFixture, "Meld filters on dates", "[meld_units][integration]")
+{
+  compare_in_meld(
+    "SELECT count(*), sum(q), min(p) FROM special "
+    "WHERE d >= DATE '1994-06-01' AND d < DATE '1995-01-01'");
+}
+
+TEST_CASE_METHOD(MeldSpecialValuesFixture,
+                 "Meld answers a filter no row passes",
+                 "[meld_units][integration]")
+{
+  // Only a NaN is above 2, and it is not below 3; DuckDB's statistics do not see that.
+  compare_in_meld(
+    "SELECT count(*), count(p), sum(p), avg(q), min(p), max(q) FROM special "
+    "WHERE q > 2 AND q < 3");
+}
+
+TEST_CASE_METHOD(MeldUnitsFixture,
+                 "Meld runs a grouped COUNT(*), SUM, AVG, MIN and MAX",
+                 "[meld_units][integration]")
+{
+  compare_in_meld(
+    "SELECT l_linenumber, count(*), sum(l_extendedprice), avg(l_discount), min(l_quantity), "
+    "max(l_extendedprice * l_discount) FROM lineitem WHERE l_quantity >= 10 "
+    "GROUP BY l_linenumber");
+}
+
+TEST_CASE_METHOD(MeldUnitsFixture,
+                 "Meld groups the NULL keys together",
+                 "[meld_units][integration]")
+{
+  compare_in_meld(
+    "SELECT l_suppkey, count(*), count(l_suppkey), sum(l_quantity) FROM lineitem "
+    "WHERE l_discount > 0.03 GROUP BY l_suppkey");
+}
+
+TEST_CASE_METHOD(MeldUnitsFixture,
+                 "Meld runs a Q6 grouped by two keys, one a date",
+                 "[meld_units][integration]")
+{
+  compare_in_meld(
+    "SELECT l_linenumber, l_shipdate, sum(l_extendedprice * l_discount) AS revenue "
+    "FROM lineitem WHERE l_quantity < 24 AND l_discount BETWEEN 0.0390625 AND 0.0625 "
+    "GROUP BY l_linenumber, l_shipdate");
+}
+
+TEST_CASE_METHOD(MeldUnitsFixture,
+                 "Sirius merges the groups Meld leaves on the GPU batch by batch",
+                 "[meld_units][integration]")
+{
+  small_batches batches_of_a_few_keys{*con};
+
+  auto const batches = sirius::meld::meld_unit::batches_run();
+  auto const left    = sirius::meld::meld_unit::answers_left_on_device();
+  auto const rows    = sirius::meld::meld_unit::rows_answered();
+  compare_in_meld(
+    "SELECT l_orderkey, count(*), sum(l_extendedprice), min(l_quantity), max(l_discount) "
+    "FROM lineitem GROUP BY l_orderkey");
+  auto const ran = sirius::meld::meld_unit::batches_run() - batches;
+  CHECK(ran > 1);
+  CHECK(sirius::meld::meld_unit::answers_left_on_device() - left == ran);
+  // More rows than the 50000 groups there are: what Sirius merged.
+  CHECK(sirius::meld::meld_unit::rows_answered() - rows > 50000);
+}
+
+TEST_CASE_METHOD(MeldUnitsFixture,
+                 "Meld answers the batches a grouped filter leaves no row of",
+                 "[meld_units][integration]")
+{
+  small_batches batches_of_a_few_keys{*con};
+  sirius::test::disabled_optimizers_guard no_pushdown(*con, "filter_pushdown");
+  // The first leaves rows of the first thousand keys only, which are in some batches and not in
+  // others. The second leaves no row: every quantity is whole, which DuckDB's statistics do not
+  // see.
+  auto const condition =
+    GENERATE(as<std::string>{}, "l_orderkey < 1000", "l_quantity > 48.5 AND l_quantity < 49");
+  CAPTURE(condition);
+  compare_in_meld(
+    "SELECT l_linenumber, count(*), sum(l_extendedprice), avg(l_discount), min(l_quantity) "
+    "FROM lineitem WHERE " +
+    condition + " GROUP BY l_linenumber");
+}
+
+TEST_CASE_METHOD(MeldUnitsFixture,
+                 "Meld answers NULL for a group whose measure is NULL in every batch",
+                 "[meld_units][integration]")
+{
+  small_batches batches_of_a_few_keys{*con};
+  // l_tax is NULL wherever l_linenumber is 1.
+  compare_in_meld(
+    "SELECT l_linenumber, avg(l_tax), sum(l_tax), count(l_tax), min(l_tax), max(l_tax), count(*) "
+    "FROM lineitem GROUP BY l_linenumber");
+}
+
+TEST_CASE_METHOD(MeldUnitsFixture, "Meld does not support FIRST", "[meld_units][integration]")
+{
+  // l_quantity is l_orderkey % 50, so any of a group's values is its value.
+  compare_without_meld(
+    "SELECT l_orderkey, first(l_quantity), count(*) FROM lineitem GROUP BY l_orderkey");
+}
+
+TEST_CASE_METHOD(MeldUnitsFixture,
+                 "Meld does not support a floating point key",
+                 "[meld_units][integration]")
+{
+  compare_without_meld("SELECT l_quantity, count(*) FROM lineitem GROUP BY l_quantity");
+}
+
+TEST_CASE_METHOD(MeldUnitsFixture,
+                 "Meld does not support a COUNT(DISTINCT)",
+                 "[meld_units][integration]")
+{
+  compare_without_meld(
+    "SELECT l_linenumber, count(DISTINCT l_suppkey) FROM lineitem GROUP BY l_linenumber");
+}
+
+TEST_CASE_METHOD(MeldUnitsFixture,
+                 "Meld does not support an integer sum",
+                 "[meld_units][integration]")
+{
+  compare_without_meld("SELECT sum(l_quantity::INTEGER) FROM lineitem WHERE l_discount > 0.03");
+  compare_without_meld(
+    "SELECT l_linenumber, sum(l_quantity::INTEGER) FROM lineitem GROUP BY l_linenumber");
+}
+
+TEST_CASE_METHOD(MeldUnitsFixture,
+                 "Meld is not used when meld_units is off",
+                 "[meld_units][integration]")
+{
+  run_ok("SET meld_units = false;");
+  compare_without_meld(over(q6, "lineitem"));
+}

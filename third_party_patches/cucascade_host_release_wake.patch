@@ -1,0 +1,69 @@
+diff --git a/include/cucascade/memory/fixed_size_host_memory_resource.hpp b/include/cucascade/memory/fixed_size_host_memory_resource.hpp
+index 0bf2d68..b2a8769 100644
+--- a/include/cucascade/memory/fixed_size_host_memory_resource.hpp
++++ b/include/cucascade/memory/fixed_size_host_memory_resource.hpp
+@@ -400,6 +400,15 @@ class fixed_size_host_memory_resource : public chunked_resource_info {
+   {
+   }
+ 
++  /**
++   * @brief Wake reservation waiters on this channel whenever blocks charged to the pool are
++   * returned outside a reservation, e.g. when a host batch is spilled to disk.
++   */
++  void set_release_channel(std::shared_ptr<notification_channel> channel)
++  {
++    _release_channel = std::move(channel);
++  }
++
+  protected:
+   /**
+    * @brief grows reservation by a `bytes` size
+@@ -509,6 +518,7 @@ class fixed_size_host_memory_resource : public chunked_resource_info {
+   /// reserve_for_pools() keeps it before a pool's upstream memory is taken.
+   std::vector<void*> _free_blocks;
+   mutable std::mutex _mutex;
++  std::shared_ptr<notification_channel> _release_channel;
+   utils::atomic_bounded_counter<size_t> _allocated_bytes{0};
+   utils::atomic_peak_tracker<size_t> _peak_allocated_bytes{0};
+ 
+diff --git a/include/cucascade/memory/notification_channel.hpp b/include/cucascade/memory/notification_channel.hpp
+index e2aad43..c9d9bfe 100644
+--- a/include/cucascade/memory/notification_channel.hpp
++++ b/include/cucascade/memory/notification_channel.hpp
+@@ -78,9 +78,10 @@ struct notification_channel : std::enable_shared_from_this<notification_channel>
+   /// @brief Stop the channel; every current and future wait() returns SHUTDOWN.
+   void shutdown();
+ 
+- private:
++  /// Wake every waiter; for memory returned to the space outside a reservation.
+   void notify();
+ 
++ private:
+   void release_notifier();
+ 
+   void acquire_notifier();
+diff --git a/src/memory/fixed_size_host_memory_resource.cpp b/src/memory/fixed_size_host_memory_resource.cpp
+index 508e60b..36f8cea 100644
+--- a/src/memory/fixed_size_host_memory_resource.cpp
++++ b/src/memory/fixed_size_host_memory_resource.cpp
+@@ -484,6 +484,8 @@ void fixed_size_host_memory_resource::return_allocated_chunks(std::span<std::byt
+     _free_blocks.push_back(block);
+   }
+   _allocated_bytes.sub(reclaimed_bytes);
++  // A reservation waiter is otherwise woken only by another reservation being released.
++  if (reclaimed_bytes > 0 && _release_channel) { _release_channel->notify(); }
+ }
+ 
+ bool fixed_size_host_memory_resource::do_reserve(std::size_t bytes, std::size_t mem_limit)
+diff --git a/src/memory/memory_space.cpp b/src/memory/memory_space.cpp
+index 276568a..4151a1f 100644
+--- a/src/memory/memory_space.cpp
++++ b/src/memory/memory_space.cpp
+@@ -160,6 +160,7 @@ memory_space::memory_space(const host_memory_space_config& config)
+                                                       config.initial_pool_threads);
+   auto& host_allocator =
+     std::get<std::unique_ptr<fixed_size_host_memory_resource>>(_reservation_allocator);
++  host_allocator->set_release_channel(_notification_channel);
+   _reservation_allocator_resource.emplace(fixed_size_host_resource_ref{*host_allocator});
+   // Register so cross-tier code paths (e.g. representation_converter's
+   // peer-DMA-broken host-staging branch) can borrow blocks from this pool

@@ -16,11 +16,14 @@
 
 #include "config.hpp"
 
+#include "distribution_defaults.hpp"
+
 namespace duckdb {
 
-std::string Config::LOG_BACKEND = "spdlog";
-std::string Config::LOG_LEVEL   = "info";
-std::string Config::LOG_DIR     = "log";
-int Config::LOG_FLUSH_SECONDS   = 3;
+std::string Config::LOG_BACKEND = sirius::distribution_defaults ? "duckdb" : "spdlog";
+
+std::string Config::LOG_LEVEL = "info";
+std::string Config::LOG_DIR   = "log";
+int Config::LOG_FLUSH_SECONDS = 3;
 
 }  // namespace duckdb

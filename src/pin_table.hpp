@@ -72,12 +72,16 @@ class host_pin_placement;
  * it is the type passed to `compress_with_plan` and therefore reproduced by decompression.
  * `native` records the declared logical type's native cuDF mapping when available, otherwise the
  * decoded type. Planning uses it to validate narrow sidecars, and DuckDB cache serving uses it to
- * reject projected type drift.
+ * reject projected type drift. `dictionary_keys_bytes` marks a compressed column whose decode can
+ * return its codes and keys as a DICTIONARY32 carrier, with the bytes its keys take.
  */
 struct pinned_column_storage_meta {
   cudf::data_type carrier{cudf::type_id::EMPTY};  ///< actual stored / compress-input cuDF type
   bool narrowed{false};  ///< carrier is narrower than the pin-time native mapping
   cudf::data_type native{cudf::type_id::EMPTY};  ///< declared-native mapping or decoded fallback
+  /// Bytes (offsets plus chars) of the keys of a string `dictionary` value root; empty when the
+  /// column is compressed without one, or the compressor did not record them.
+  std::optional<std::size_t> dictionary_keys_bytes;
 };
 
 /// Chunk-major stored-column metadata: element [c][i] describes cached column i of chunk c.
@@ -208,6 +212,8 @@ struct host_pin_result {
 /// and @ref materialize_all_batches_compressed.
 struct compression_pin_config {
   bool enabled{false};
+  /// Empty selects the spill policy automatically for each materialized chunk.
+  /// Nonempty is an explicit, already column-selected table plan.
   std::string plan_dsl;
   std::size_t min_batch_size_bytes{0};
   /// Keep the compressed form only if header+payload <= this fraction of the
@@ -215,7 +221,38 @@ struct compression_pin_config {
   /// compression_config::max_compressed_fraction.
   double max_compressed_fraction{0.95};
   std::vector<std::string> column_names;
+  /// Automatic plans only: pin uncompressed when the first chunk's bytes per row, times
+  /// table_rows, come to less than this. 0 (or an unknown table_rows of 0) disables the check.
+  std::size_t min_pin_bytes{0};
+  std::size_t table_rows{0};
 };
+
+#ifdef SIRIUS_TEST_PIN_STAGING_OVERRIDES
+namespace testing {
+/// Fail the calling thread's Nth final compressed-GPU payload allocation (one-based).
+/// Zero only counts attempts. Decode, plan selection and encoding are not intercepted.
+/// Available only in the unit-test variant of pin_table.cpp.
+class scoped_pin_staging_failure {
+ public:
+  explicit scoped_pin_staging_failure(std::size_t fail_at);
+  ~scoped_pin_staging_failure();
+  scoped_pin_staging_failure(scoped_pin_staging_failure const&)            = delete;
+  scoped_pin_staging_failure& operator=(scoped_pin_staging_failure const&) = delete;
+
+  [[nodiscard]] std::size_t attempts() const noexcept { return attempts_; }
+  [[nodiscard]] bool failed() const noexcept { return failed_; }
+
+ private:
+  friend void before_pin_staging_allocation();
+  scoped_pin_staging_failure* previous_;
+  std::size_t fail_at_;
+  std::size_t attempts_{0};
+  bool failed_{false};
+};
+
+void before_pin_staging_allocation();
+}  // namespace testing
+#endif
 
 /// One GPU-tier chunk of a compression-enabled pin, in emission order. Exactly
 /// one form is populated: a batch that qualified for compression carries
@@ -236,6 +273,8 @@ struct device_pin_chunk {
 /// chunks may be interleaved within a single pin.
 struct device_pin_result {
   std::vector<device_pin_chunk> chunks;
+  /// Optional native statistics captured before encoding, parallel to chunks.
+  std::vector<std::vector<duckdb::unique_ptr<duckdb::BaseStatistics>>> chunk_stats;
   /// Chunk-major stored-column metadata, recorded from each GPU table right before it is
   /// compressed or split into device columns. Parallel to @c chunks and their columns.
   pinned_column_storage_matrix column_storage;
@@ -284,16 +323,15 @@ host_pin_result materialize_pin_to_host(
 /// fails to compress usefully) is kept as an uncompressed device chunk instead, so
 /// @c device_pin_result::chunks may interleave the two forms in emission order.
 /// Carrier narrowing runs before compression exactly as in @ref materialize_pin_to_host.
-/// Zone-map capture is forced off:
-/// @c device_pin_result carries no statistics and @c insert_pinned_entry_device stores
-/// none, so device pins keep the statless-pin serving behavior.
+/// When requested, zone maps are captured before narrowing and compression, carried
+/// in @c device_pin_result, and retained by @c insert_pinned_entry_device.
 ///
 /// \param pinned_column_types Pin-time DuckDB type of each batch column, in batch-column
-///                            (column_ids) order — drives the carrier narrowing. Empty is
-///                            valid only when narrowing is off.
+///                            (column_ids) order — drives narrowing and zone-map capture.
+///                            Empty is valid only when narrowing is off and yields no stats.
 /// \param compression         Per-table Simpatico settings; disabled pins every chunk
 ///                            uncompressed.
-/// \param options             Per-pin materialization behavior (carrier narrowing).
+/// \param options             Per-pin materialization behavior (narrowing and statistics).
 device_pin_result materialize_all_batches_compressed(
   op::scan::gpu_ingestible& ingestible,
   std::span<cucascade::memory::memory_space* const> gpu_spaces,

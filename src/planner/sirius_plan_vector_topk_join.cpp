@@ -514,6 +514,14 @@ std::optional<global_topk_match> match_global_topk(duckdb::LogicalTopN& op)
 
 }  // namespace
 
+bool is_vector_perrow_topk_delim_join(duckdb::LogicalComparisonJoin& op)
+{
+  auto const match = match_topk_delim_join(op);
+  if (!match) { return false; }
+  auto const sub = match_topk_subquery(*op.children[match->subquery_child_idx]);
+  return sub && extract_topk_params(*sub, match->dim).has_value();
+}
+
 duckdb::unique_ptr<sirius::op::sirius_physical_operator>
 sirius_physical_plan_generator::try_plan_vector_perrow_topk_join(duckdb::LogicalComparisonJoin& op)
 {

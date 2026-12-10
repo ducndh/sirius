@@ -40,7 +40,8 @@ struct arrow_import_binding {
   // A mixed outer scan can supply its own single empty carrier instead.
   bool emit_empty_source = true;
 };
-// One active input per shared gate; the last input owner returns its permit.
+// Reads serialize through the shared gate. Qualified queues retain up to two
+// independent roots; affine readers hold the gate through final input retirement.
 // Materialization borrows the caller's allocator and stream. Both must outlive
 // output destruction and any completion required by queued reads or frees.
 class arrow_import_ingestible final : public gpu_ingestible {
@@ -67,7 +68,7 @@ class arrow_import_ingestible final : public gpu_ingestible {
     cucascade::memory::memory_space const&,
     ::cuda::stream_ref,
     bool                                                   = false,
-    std::shared_ptr<sirius::like_multiliteral_cache const> = {},
+    std::shared_ptr<sirius::expression_query_caches const> = {},
     expression_query_policy                                = {},
     scan_execution_context                                 = {}) override;
   std::unique_ptr<cudf::table> post_filter_and_project(
@@ -75,7 +76,7 @@ class arrow_import_ingestible final : public gpu_ingestible {
     cucascade::memory::memory_space const&,
     ::cuda::stream_ref,
     bool                                                   = false,
-    std::shared_ptr<sirius::like_multiliteral_cache const> = {},
+    std::shared_ptr<sirius::expression_query_caches const> = {},
     std::unique_ptr<cudf::column>*                         = nullptr,
     std::span<size_t const>                                = {},
     expression_query_policy                                = {}) override;

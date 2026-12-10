@@ -91,11 +91,10 @@ grep -E "CMake Error|error:" build.log | head; grep CMAKE_CUDA_ARCHITECTURES: bu
 
 ### cuCascade patch
 
-The branch needs two changes to the `cucascade` submodule (base commit `f4c553c`) that are not in
-upstream cuCascade yet: a `direct_io` option for the disk tier (`O_DIRECT` reads and writes; the
-engine's `memory.disk.direct_io` key passes it through, and the build fails without it), and a
-wake-up of reservation waiters when fixed-size host blocks return to the pool. They are carried as
-`third_party_patches/cucascade_direct_io_and_wake.patch`; `third_party_patches/apply.sh` checks the
+The branch needs one change to the `cucascade` submodule that is not in upstream cuCascade yet: a
+wake-up of reservation waiters when fixed-size host blocks return to the pool outside a
+reservation, as when a host batch is spilled to disk. It is carried as
+`third_party_patches/cucascade_host_release_wake.patch`; `third_party_patches/apply.sh` checks the
 submodule is at the recorded commit and applies the patch once. Afterwards `git status` shows
 `cucascade` as modified, which is expected. Run it again after any `git submodule update`, which
 resets the submodule.
@@ -136,7 +135,7 @@ sirius:
       disk_id: 0
       capacity_bytes: 700000000000    # below the drive's free space, see Sizing
       downgrade_root_dirs: /mnt/tier/disk_tier
-      direct_io: true                 # read the corpus back with O_DIRECT, not through the page cache
+      allow_gds: false                # spill through io_uring rather than cuFile
   executor:
     scan_manager:
       uring_n_reactors: 16

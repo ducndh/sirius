@@ -17,7 +17,6 @@
 #include "telemetry/telemetry_context.hpp"
 
 #include "log/logging.hpp"
-#include "op/sirius_physical_delim_join.hpp"
 #include "op/sirius_physical_operator.hpp"
 #include "pipeline/sirius_pipeline.hpp"
 #include "sirius_config.hpp"
@@ -44,9 +43,6 @@ quent::Context make_quent_context(const sirius::telemetry_config& config)
 
   const auto capture =
     config.enable_nvtx ? quent::NvtxCapture::Enabled : quent::NvtxCapture::Disabled;
-  if (config.exporter != QUENT_NDJSON_EXPORTER) {
-    throw std::invalid_argument(std::format("unknown Quent exporter: {}", config.exporter));
-  }
   return quent::Context::ndjson(config.output_directory, capture);
 }
 
@@ -201,13 +197,22 @@ void emit_plan_telemetry(const quent::Context& context,
       return chain;
     }();
 
+    quent::DynamicAttributes custom_attributes;
+    for (const auto& op : operators) {
+      if (auto attributes = op.get().telemetry_attributes()) {
+        custom_attributes.add(
+          std::format("{}({})", op.get().get_name(), op.get().get_operator_id()),
+          std::move(*attributes));
+      }
+    }
+
     quent::Handle<quent::Operator> operator_handle =
       operator_observer->handle(quent::operator_::OperatorId{pipeline_uuid});
     operator_handle.declaration({
       .plan_id           = plan_handle.id(),
       .label             = operator_chain,
       .type_name         = std::format("Pipeline Id {}", pipeline->get_pipeline_id()),
-      .custom_attributes = {},
+      .custom_attributes = std::move(custom_attributes),
     });
 
     // Receiver ports on pipeline source operators.

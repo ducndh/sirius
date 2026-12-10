@@ -64,26 +64,19 @@ class sirius_physical_order : public sirius_physical_operator {
   duckdb::vector<std::size_t> projections;
   bool is_index_sort;
 
-  bool is_source() const override { return true; }
-  bool is_sink() const override { return true; }
+  //! Under a SORT_KEY_SAMPLE it runs inside that operator's pipeline; otherwise it ends its own.
+  bool is_source() const override { return !feeds_sort_key_sample(); }
+  bool is_sink() const override { return !feeds_sort_key_sample(); }
 
   std::unique_ptr<operator_data> execute(const operator_data& input_data,
                                          ::cuda::stream_ref stream) override;
 
-  /// The key rows execute() kept, a few of every batch it sorted, sorted together (key columns
-  /// only, in @c orders' order). Null when none were kept. A range sort cuts its partition
-  /// boundaries from these: every batch has passed through here on the device, whereas the
-  /// batches a later operator can afford to bring back are a handful, and where the input's order
-  /// follows the key at all a handful of batches does not look like the input.
-  [[nodiscard]] std::unique_ptr<cudf::table> sorted_key_sample(
-    const std::vector<cudf::order>& column_order,
-    const std::vector<cudf::null_order>& null_precedence,
-    ::cuda::stream_ref stream,
-    rmm::device_async_resource_ref mr) const;
-
  private:
-  mutable std::mutex _key_sample_mutex;
-  std::vector<std::unique_ptr<cudf::table>> _key_samples;
+  [[nodiscard]] bool feeds_sort_key_sample() const noexcept
+  {
+    auto const* parent = get_parent_op();
+    return parent != nullptr && parent->type == SiriusPhysicalOperatorType::SORT_KEY_SAMPLE;
+  }
 };
 
 }  // namespace op
