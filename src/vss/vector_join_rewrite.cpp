@@ -1103,9 +1103,10 @@ class corpus_lists_chooser {
       std::fprintf(stderr, "[vecjoin-plan] placement: %s; %s\n", where.c_str(), why);
     }
     if (placement.in_memory) { return std::nullopt; }
-    auto const name = register_statement_clustering(
+    req.statement = register_statement_clustering(
       _context, ctx, *table, req.right.column, req.dim, req.metric, n_clusters);
-    auto const* centroids  = find_clustering_centroids(ctx, name);
+    auto const& name       = statement_clustering_name(*req.statement);
+    auto const* centroids  = statement_centroids(*req.statement);
     req.statement_clusters = 0;
     req.search_mode        = vector_join_search_mode::approx;
     req.clustering         = name;

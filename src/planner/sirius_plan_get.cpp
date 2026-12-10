@@ -1543,9 +1543,10 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
     if (!req.build_from_scan || !req.cluster_on_ingest || req.clustering.empty()) {
       return "the corpus is not clustered as it is scanned";
     }
-    auto ctx = context.registered_state->Get<duckdb::SiriusContext>("sirius_state");
-    auto const* cents =
-      ctx ? sirius::vss::find_clustering_centroids(*ctx, req.clustering) : nullptr;
+    auto ctx          = context.registered_state->Get<duckdb::SiriusContext>("sirius_state");
+    auto const* cents = req.statement != nullptr ? sirius::vss::statement_centroids(*req.statement)
+                        : ctx ? sirius::vss::find_clustering_centroids(*ctx, req.clustering)
+                              : nullptr;
     if (cents == nullptr) { return "no clustering"; }
     if (!sirius::op::sirius_physical_vector_join_stream::scanned_search_reads_half(
           req, static_cast<std::int64_t>(cents->size()))) {
@@ -1729,7 +1730,13 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
         throw duckdb::InvalidInputException(
           "sirius_knn_join: clustering requires the Sirius context to be initialized");
       }
-      statement_clustering = sirius::vss::find_statement_clustering(req.clustering);
+      statement_clustering = req.statement;
+      if (statement_clustering == nullptr &&
+          sirius::vss::is_statement_clustering_name(req.clustering)) {
+        throw duckdb::InvalidInputException(
+          "sirius_knn_join: the clustering this statement fits for itself was not kept with it; "
+          "run the statement again");
+      }
       centroids = statement_clustering != nullptr
                     ? sirius::vss::statement_centroids(*statement_clustering)
                     : sirius::vss::find_clustering_centroids(*sirius_ctx, req.clustering);

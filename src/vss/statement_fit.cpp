@@ -63,6 +63,7 @@
 #include <memory>
 #include <mutex>
 #include <stdexcept>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 
@@ -74,7 +75,8 @@ constexpr std::int64_t kVectorRows = STANDARD_VECTOR_SIZE;
 /// A storage block: a window of fewer bytes still loads one.
 constexpr std::int64_t kBlockBytes = std::int64_t{256} << 10;
 
-constexpr std::uint64_t kMaxSampleThreads = 16;
+constexpr std::uint64_t kMaxSampleThreads   = 16;
+constexpr std::string_view kStatementPrefix = "__sirius_statement_";
 
 /// Bytes the calling thread has had read from storage (Linux), or 0 where that is not counted.
 std::uint64_t thread_storage_read_bytes()
@@ -257,21 +259,22 @@ struct statement_clustering {
   std::shared_ptr<const pinned_index_entry> entry;
   const cudf::column* centroids{nullptr};
   std::atomic<bool> fitted{false};
+  std::uint64_t id{0};
 };
 
 namespace {
 
-/// The latest registration under each name. Plans hold their own registration, so replacing one
-/// here frees its column only once no plan holds it.
-std::mutex& registry_mutex()
+/// Statement clusterings by id. Only the statements hold them, so an entry here outlives neither
+/// its statement nor the Sirius context whose memory its centroids are in.
+struct clustering_ids {
+  std::mutex mutex;
+  std::uint64_t next{1};
+  std::unordered_map<std::uint64_t, std::weak_ptr<statement_clustering>> held;
+};
+clustering_ids& ids()
 {
-  static std::mutex m;
-  return m;
-}
-std::unordered_map<std::string, std::shared_ptr<statement_clustering>>& registry()
-{
-  static std::unordered_map<std::string, std::shared_ptr<statement_clustering>> r;
-  return r;
+  static clustering_ids registry;
+  return registry;
 }
 
 void collect_statement_clusterings(sirius::op::sirius_physical_operator const& op,
@@ -289,13 +292,13 @@ void collect_statement_clusterings(sirius::op::sirius_physical_operator const& o
 
 }  // namespace
 
-std::string register_statement_clustering(duckdb::ClientContext& context,
-                                          duckdb::SiriusContext& ctx,
-                                          duckdb::DuckTableEntry& table,
-                                          const std::string& column,
-                                          std::int64_t dim,
-                                          const std::string& metric,
-                                          std::int64_t n_clusters)
+std::shared_ptr<statement_clustering> register_statement_clustering(duckdb::ClientContext& context,
+                                                                    duckdb::SiriusContext& ctx,
+                                                                    duckdb::DuckTableEntry& table,
+                                                                    const std::string& column,
+                                                                    std::int64_t dim,
+                                                                    const std::string& metric,
+                                                                    std::int64_t n_clusters)
 {
   auto const table_rows = static_cast<std::int64_t>(table.GetStorage().GetTotalRows());
   auto handle           = std::make_shared<statement_clustering>();
@@ -307,8 +310,8 @@ std::string register_statement_clustering(duckdb::ClientContext& context,
   spec.dim              = dim;
   spec.metric           = metric;
   spec.n_clusters       = resolve_n_clusters(n_clusters, std::max<std::int64_t>(table_rows, 1));
-  spec.name = "__sirius_statement_" + std::to_string(context.GetConnectionId()) + "_" + spec.table +
-              "_" + column + "_" + metric;
+  spec.name = std::string{kStatementPrefix} + std::to_string(context.GetConnectionId()) + "_" +
+              spec.table + "_" + column + "_" + metric;
 
   auto gpu_spaces =
     ctx.get_memory_manager().get_memory_spaces_for_tier(cucascade::memory::Tier::GPU);
@@ -348,12 +351,28 @@ std::string register_statement_clustering(duckdb::ClientContext& context,
   req.dim         = dim;
   req.metric      = metric;
   auto const* key = zeros.get();
-  std::lock_guard<std::mutex> lock(registry_mutex());
   store_clustering(ctx, req, std::move(zeros), table_rows, spec.n_clusters);
-  spec.entry            = ctx.get_cuvs_index_cache().find(spec.name);
-  spec.centroids        = key;
-  registry()[spec.name] = std::move(handle);
-  return req.name;
+  spec.entry     = ctx.get_cuvs_index_cache().find(spec.name);
+  spec.centroids = key;
+  auto& registry = ids();
+  std::lock_guard<std::mutex> lock(registry.mutex);
+  std::erase_if(registry.held, [](auto const& kv) { return kv.second.expired(); });
+  spec.id = registry.next++;
+  registry.held.emplace(spec.id, handle);
+  return handle;
+}
+
+std::uint64_t statement_clustering_id(statement_clustering const& clustering)
+{
+  return clustering.id;
+}
+
+std::shared_ptr<statement_clustering> find_statement_clustering(std::uint64_t id)
+{
+  auto& registry = ids();
+  std::lock_guard<std::mutex> lock(registry.mutex);
+  auto const it = registry.held.find(id);
+  return it == registry.held.end() ? nullptr : it->second.lock();
 }
 
 void run_statement_fits(duckdb::ClientContext& context,
@@ -396,6 +415,10 @@ void run_statement_fits(duckdb::ClientContext& context,
     req.metric          = spec.metric;
     req.spec.n_clusters = spec.n_clusters;
     auto const t1       = std::chrono::steady_clock::now();
+    auto const gpu_spaces =
+      ctx.get_memory_manager().get_memory_spaces_for_tier(cucascade::memory::Tier::GPU);
+    if (gpu_spaces.empty()) { throw std::runtime_error("vector join: no GPU memory space"); }
+    device_context_guard device_guard{gpu_spaces.front()->get_device_id()};
     // Declared first, so the fitted column is freed while its stream lives.
     rmm::cuda_stream fit_stream;
     std::unique_ptr<cudf::column> fitted;
@@ -451,11 +474,14 @@ void run_statement_fits(duckdb::ClientContext& context,
   }
 }
 
-std::shared_ptr<statement_clustering> find_statement_clustering(const std::string& name)
+bool is_statement_clustering_name(const std::string& name)
 {
-  std::lock_guard<std::mutex> lock(registry_mutex());
-  auto const it = registry().find(name);
-  return it == registry().end() ? nullptr : it->second;
+  return name.starts_with(kStatementPrefix);
+}
+
+const std::string& statement_clustering_name(statement_clustering const& clustering)
+{
+  return clustering.name;
 }
 
 const cudf::column* statement_centroids(statement_clustering const& clustering)
