@@ -399,17 +399,13 @@ kmeans_fit_result fit_centroids(duckdb::SiriusContext& ctx,
 
 }  // namespace
 
-kmeans_fit_result run_kmeans_fit(duckdb::SiriusContext& ctx, const kmeans_fit_request& req)
+void store_clustering(duckdb::SiriusContext& ctx,
+                      const kmeans_fit_request& req,
+                      std::unique_ptr<cudf::column> centroids,
+                      std::int64_t n_rows,
+                      std::int64_t n_clusters)
 {
-  static const std::string fn = "sirius_kmeans_fit";
-  auto const c = resolve_context(ctx, fn, req.catalog, req.schema, req.table, req.table_identity);
-  device_context_guard device_guard{c.target_gpu};
-  std::unique_ptr<cudf::column> centroids;
-  auto const fitted = fit_centroids(ctx, fn, req, c, /*erase_named=*/true, centroids);
-  auto const n_rows     = fitted.n_rows;
-  auto const n_clusters = fitted.n_clusters;
-  auto const metric     = ann_distance_type_from_metric(req.metric);
-  auto& index_cache     = ctx.get_cuvs_index_cache();
+  auto& index_cache = ctx.get_cuvs_index_cache();
   index_metadata meta;
   meta.kind           = index_kind::kmeans_centroids;
   meta.catalog_name   = req.catalog;
@@ -419,11 +415,119 @@ kmeans_fit_result run_kmeans_fit(duckdb::SiriusContext& ctx, const kmeans_fit_re
   meta.dim            = req.dim;
   meta.num_rows       = n_rows;
   meta.n_lists        = n_clusters;
-  meta.metric         = metric;
+  meta.metric         = ann_distance_type_from_metric(req.metric);
   meta.resident_bytes = static_cast<std::size_t>(centroids->size()) * sizeof(float);
   index_cache.insert(
     req.name, std::move(meta), make_cuvs_index(std::move(centroids)), rmm::cuda_stream{});
+}
+
+kmeans_fit_result run_kmeans_fit(duckdb::SiriusContext& ctx, const kmeans_fit_request& req)
+{
+  static const std::string fn = "sirius_kmeans_fit";
+  auto const c = resolve_context(ctx, fn, req.catalog, req.schema, req.table, req.table_identity);
+  device_context_guard device_guard{c.target_gpu};
+  std::unique_ptr<cudf::column> centroids;
+  auto const fitted = fit_centroids(ctx, fn, req, c, /*erase_named=*/true, centroids);
+  store_clustering(ctx, req, std::move(centroids), fitted.n_rows, fitted.n_clusters);
   return fitted;
+}
+
+kmeans_fit_result fit_centroids_on_rows(duckdb::SiriusContext& ctx,
+                                        const kmeans_fit_request& req,
+                                        std::vector<float> const& rows,
+                                        std::int64_t n_rows,
+                                        std::int64_t table_rows,
+                                        std::unique_ptr<cudf::column>& centroids)
+{
+  static const std::string fn = "vector join";
+  auto gpu_spaces =
+    ctx.get_memory_manager().get_memory_spaces_for_tier(cucascade::memory::Tier::GPU);
+  if (gpu_spaces.empty()) {
+    throw duckdb::InvalidInputException(fn + ": no GPU memory space available");
+  }
+  if (n_rows <= 0 || static_cast<std::int64_t>(rows.size()) < n_rows * req.dim) {
+    throw duckdb::InvalidInputException(fn + ": no rows to fit a clustering on");
+  }
+  auto* space = const_cast<cucascade::memory::memory_space*>(gpu_spaces.front());
+  device_context_guard device_guard{space->get_device_id()};
+  // As in fit_centroids: the centroids outlive every stream here, so they live on the default one.
+  auto stream = cudf::get_default_stream();
+
+  auto const n_clusters = resolve_n_clusters(req.spec.n_clusters, n_rows);
+  auto train_rows =
+    resolve_train_rows(req.spec.train_rows > 0 ? req.spec.train_rows : n_rows, n_rows, n_clusters);
+  // The admission check of fit_centroids: the sample, train_centroids' copy of it and its scratch.
+  auto const vec_bytes = static_cast<std::size_t>(req.dim) * sizeof(float);
+  auto const fixed_bytes =
+    static_cast<std::size_t>(n_clusters) * vec_bytes * 2 + (std::size_t{1} << 20);
+  auto const footprint_of = [&](std::int64_t r) {
+    return static_cast<std::size_t>(r) * vec_bytes * 3 + fixed_bytes;
+  };
+  auto& index_cache = ctx.get_cuvs_index_cache();
+  auto reservation =
+    index_cache.reserve_index_memory(footprint_of(train_rows), space->get_device_id());
+  constexpr std::int64_t kMinRowsPerCentroid = 32;
+  if (!reservation) {
+    auto const room =
+      static_cast<std::size_t>(0.9 * static_cast<double>(space->get_available_memory()));
+    auto const fit_rows =
+      room > fixed_bytes ? static_cast<std::int64_t>((room - fixed_bytes) / (vec_bytes * 3)) : 0;
+    if (fit_rows >= std::min(n_rows, n_clusters * kMinRowsPerCentroid)) {
+      train_rows = std::min(train_rows, fit_rows);
+      reservation =
+        index_cache.reserve_index_memory(footprint_of(train_rows), space->get_device_id());
+    }
+  }
+  if (!reservation) {
+    throw duckdb::InvalidInputException(
+      fn + ": not enough free GPU memory to train " + std::to_string(n_clusters) +
+      " centroids: need ~" +
+      std::to_string(footprint_of(std::min(n_rows, n_clusters * kMinRowsPerCentroid)) >> 20) +
+      " MiB");
+  }
+  reservation.reset();
+  auto const mr = space->get_default_allocator();
+
+  // The rows trained on: every one, or an even stride through them when the device took fewer.
+  auto values = cudf::make_numeric_column(cudf::data_type{cudf::type_id::FLOAT32},
+                                          static_cast<cudf::size_type>(train_rows * req.dim),
+                                          cudf::mask_state::UNALLOCATED,
+                                          stream,
+                                          mr);
+  auto* out   = values->mutable_view().data<float>();
+  if (train_rows == n_rows) {
+    CUDF_CUDA_TRY(cudaMemcpyAsync(out,
+                                  rows.data(),
+                                  static_cast<std::size_t>(n_rows) * vec_bytes,
+                                  cudaMemcpyHostToDevice,
+                                  stream.get()));
+  } else {
+    std::vector<float> picked(static_cast<std::size_t>(train_rows * req.dim));
+    for (std::int64_t i = 0; i < train_rows; ++i) {
+      auto const from = (i * n_rows) / train_rows;
+      std::memcpy(picked.data() + i * req.dim, rows.data() + from * req.dim, vec_bytes);
+    }
+    CUDF_CUDA_TRY(cudaMemcpyAsync(
+      out, picked.data(), picked.size() * sizeof(float), cudaMemcpyHostToDevice, stream.get()));
+    stream.sync();
+  }
+  cudf::numeric_scalar<std::int32_t> const zero(0, true, stream);
+  cudf::numeric_scalar<std::int32_t> const width(static_cast<std::int32_t>(req.dim), true, stream);
+  auto offsets =
+    cudf::sequence(static_cast<cudf::size_type>(train_rows + 1), zero, width, stream, mr);
+  auto sample          = cudf::make_lists_column(static_cast<cudf::size_type>(train_rows),
+                                                 std::move(offsets),
+                                                 std::move(values),
+                                                 0,
+                                                 rmm::device_buffer{});
+  clustering_spec spec = req.spec;
+  spec.n_clusters      = n_clusters;
+  spec.train_rows      = train_rows;
+  spec.metric          = ann_distance_type_from_metric(req.metric);
+  centroids =
+    train_centroids(std::vector<cudf::column_view>{sample->view()}, req.dim, spec, stream, mr);
+  stream.sync();
+  return kmeans_fit_result{n_clusters, req.dim, train_rows, table_rows};
 }
 
 std::unique_ptr<cucascade::host_data_representation> run_kmeans_assign(

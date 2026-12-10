@@ -38,13 +38,18 @@ struct vector_join_request;
 /// pinned_corpus (built now and kept when it has none that answer), or, for a corpus the join
 /// scans (@p pinned_corpus null), through codes or lists the join builds over its scan; or by brute
 /// force, which returns false. @p approximate lets the session's vector_join_probes make it an
-/// approximate join. Sets the request's search mode, clustering, probes and statement_clusters.
+/// approximate join; @p asked_clusters > 0 does so with that many clusters and @p asked_probes
+/// probes, in place of the session's settings. A scanned table whose clustered copy would not fit
+/// in memory gets centroids fitted here and the engine's label, sort and merge build
+/// (cluster_on_ingest). Sets the request's search mode, clustering, probes and statement_clusters.
 bool choose_corpus_lists(duckdb::ClientContext& context,
                          vector_join_request& req,
                          duckdb::TableCatalogEntry* pinned_corpus,
                          std::uint64_t rows,
                          double probe_rows,
-                         bool approximate);
+                         bool approximate,
+                         std::int64_t asked_clusters = 0,
+                         std::int64_t asked_probes   = 0);
 
 /**
  * @brief Turn plain-SQL vector joins in an optimized DuckDB plan into the vector-join operator.

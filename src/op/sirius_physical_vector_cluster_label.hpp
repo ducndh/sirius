@@ -70,6 +70,9 @@ class sirius_physical_vector_cluster_label : public sirius_physical_operator {
   /// order: what a partition on cluster-id ranges directly above this operator reads.
   void sort_by_label(bool on) { _sort_by_label = on; }
 
+  /// The centroids it labels by, borrowed.
+  [[nodiscard]] const cudf::column* centroids() const { return _centroids; }
+
   /// Emit the vector column in half precision: each value's IEEE half bits in an INT16 child, which
   /// the join's chunk source widens as it stages a chunk. The join then reads half the bytes on
   /// every pass. Only for values that all survive the rounding (the join would otherwise score

@@ -15,6 +15,7 @@ target_sources(
           vector_join_rewrite.cpp
           pinned_column.cpp
           run_preset.cpp
+          statement_fit.cpp
           table_rows.cpp
           vector_search.cpp
           vector_search_ann.cpp
