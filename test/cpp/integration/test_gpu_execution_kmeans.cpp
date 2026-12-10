@@ -8504,3 +8504,116 @@ TEST_CASE("a statement that asks for clusters runs whether its corpus fits in me
     CHECK(log.find("of 602000 rows read in") != std::string::npos);
   }
 }
+
+namespace {
+
+/// 64 blobs in 128 dimensions: centres uniform in [-1, 1] per value, rows within 0.5 of theirs.
+/// @p blob is the SQL for row i's blob.
+std::string blob_rows_sql(std::string const& table, int rows, std::string const& blob)
+{
+  return "CREATE OR REPLACE TABLE " + table +
+         " AS SELECT i AS id, list_transform(range(128), lambda j: ((hash(b, j, 1) % 2000) / "
+         "1000.0 - 1 + (hash(i, j, 2) % 1000) / 1000.0 - 0.5)::FLOAT)::FLOAT[128] AS vec FROM "
+         "(SELECT i, " +
+         blob + " AS b FROM range(" + std::to_string(rows) + ") t(i)) ORDER BY i;";
+}
+
+/// A Sirius session whose 250 MB host pool sends a 300,000-row corpus of 128 values to the disk
+/// build (its clustered copy would hold 307 MB of the pool), with a probe table 'bp' of two rows
+/// of each blob.
+struct blob_session {
+  sirius::test::scratch_dir scratch;
+  sirius::test::shared_test_env env;
+  duckdb::Connection con;
+
+  static std::filesystem::path config(sirius::test::scratch_dir const& scratch,
+                                      std::uint64_t host_bytes)
+  {
+    auto const disk = scratch.path() / "disk";
+    std::filesystem::create_directories(disk);
+    return write_block_rows_yaml(scratch, 4000000000, host_bytes, disk.string());
+  }
+
+  explicit blob_session(std::string const& name, std::uint64_t host_bytes = 250000000)
+    : scratch{name}, env{config(scratch, host_bytes)}, con{env.make_connection()}
+  {
+    ok_rows(con, "ATTACH " + scratch.file_literal("blobs.db") + " AS bdb;");
+    ok_rows(con, "USE bdb;");
+    ok_rows(con, blob_rows_sql("bp", 128, "i % 64"));
+    ok_rows(con, "CHECKPOINT;");
+  }
+};
+
+/// Each probe row's 10 nearest corpus ids by DuckDB on the CPU, as (probe id, corpus id) pairs.
+std::set<std::pair<std::string, std::string>> nearest_ids(duckdb::Connection& con,
+                                                          std::string const& corpus)
+{
+  std::set<std::pair<std::string, std::string>> out;
+  for (auto const& r :
+       ok_rows(con,
+               "SELECT p.id, unnest(min_by(c.id, array_distance(p.vec, c.vec), 10)) FROM bp p, " +
+                 corpus + " c GROUP BY p.id;")) {
+    out.emplace(r.at(0), r.at(1));
+  }
+  return out;
+}
+
+std::string blob_join_sql(std::string const& corpus, int clusters, int probes)
+{
+  return "SELECT left_id, right_id FROM sirius_knn_join('bp','vec','" + corpus +
+         "','vec', metric => 'l2', k => 10, n_clusters => " + std::to_string(clusters) +
+         ", n_probes => " + std::to_string(probes) +
+         ", left_output_columns => ['id'], right_output_columns => ['id'], probe_source => 'scan', "
+         "build_source => 'scan');";
+}
+
+struct phase_debug_on {
+  phase_debug_on() { ::setenv("SIRIUS_VECTOR_JOIN_PHASE_DEBUG", "1", 1); }
+  ~phase_debug_on() { ::unsetenv("SIRIUS_VECTOR_JOIN_PHASE_DEBUG"); }
+};
+
+}  // namespace
+
+TEST_CASE("a statement fit samples the row groups a table holds whatever their row ids",
+          "[vss][kmeans][approx][scan_bounded][isolated_context]")
+{
+  // Deleting whole row groups, or updating an array column (a delete and an append), then
+  // checkpointing leaves row ids that do not run from 0 to the row count. Every cluster is probed,
+  // so the join answers as the exact join.
+  blob_session s{"statement_fit_row_ids"};
+  phase_debug_on debug;
+  auto& con = s.con;
+  ok_rows(con, blob_rows_sql("gap", 600000, "hash(i, 3) % 64"));
+  ok_rows(con, "CHECKPOINT;");
+  ok_rows(con, "DELETE FROM gap WHERE id < 245760;");
+  ok_rows(con, "CHECKPOINT;");
+  ok_rows(con, blob_rows_sql("upd", 300000, "hash(i, 3) % 64"));
+  ok_rows(con, "CHECKPOINT;");
+  ok_rows(
+    con,
+    "UPDATE upd SET vec = list_transform(vec, lambda x: x + 50)::FLOAT[128] WHERE id % 2 = 0;");
+  ok_rows(con, "CHECKPOINT;");
+  REQUIRE(ok_rows(con, "SELECT min(rowid) > 0 FROM gap;").at(0).at(0) == "true");
+  REQUIRE(ok_rows(con, "SELECT count(*) > max(rowid) - min(rowid) FROM upd;").at(0).at(0) ==
+          "false");
+  for (auto const& [corpus, live] :
+       {std::pair<std::string, int>{"gap", 354240}, std::pair<std::string, int>{"upd", 300000}}) {
+    INFO("corpus " << corpus);
+    auto const oracle = nearest_ids(con, corpus);
+    std::string log;
+    std::vector<std::vector<std::string>> rows;
+    {
+      stderr_to_string capture{log};
+      rows = ok_rows(con, blob_join_sql(corpus, 16, 16));
+    }
+    INFO("stderr: " << log);
+    CHECK(log.find("label, sort and merge build") != std::string::npos);
+    CHECK(log.find("of " + std::to_string(live) + " rows read in") != std::string::npos);
+    std::set<std::pair<std::string, std::string>> got;
+    for (auto const& r : rows) {
+      got.emplace(r.at(0), r.at(1));
+    }
+    CHECK(got == oracle);
+  }
+}
+

@@ -37,9 +37,13 @@ class SiriusContext;
 
 namespace sirius::vss {
 
-/// Rows of a stored table's vector column read for a k-means fit: whole windows at evenly spaced
-/// vector starts over the whole table, so the sample follows the table's rows in any stored order
-/// and reads about its own size in bytes rather than the table.
+/// Rows a stored table holds that no committed delete removed, counted from its row groups'
+/// version information without reading a column.
+[[nodiscard]] std::int64_t live_table_rows(duckdb::DuckTableEntry& table);
+
+/// Rows of a stored table's vector column read for a k-means fit: windows of consecutive rows
+/// starting on vectors spread evenly over the stored row groups, so the sample follows the
+/// table's rows in any stored order and reads about its own size in bytes rather than the table.
 struct table_sample {
   std::vector<float> rows;  ///< n_rows rows of dim values, row-major
   std::int64_t n_rows{0};
@@ -52,7 +56,8 @@ struct table_sample {
 };
 
 /// About @p want rows of column @p column (FLOAT[@p dim]) of @p table, in at least @p min_windows
-/// windows when the table has that many vectors (2,048 rows each). NULL rows are skipped.
+/// windows when the table has that many vectors (2,048 rows each). NULL rows and rows this
+/// transaction does not see are skipped; table_rows is live_table_rows.
 [[nodiscard]] table_sample sample_table_rows(duckdb::ClientContext& context,
                                              duckdb::DuckTableEntry& table,
                                              std::uint64_t column,
