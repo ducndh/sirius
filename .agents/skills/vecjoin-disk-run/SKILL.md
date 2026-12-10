@@ -24,6 +24,28 @@ what decides success. Measured on two machines: a GH200 (aarch64, sm_90a, NVMe t
 (465 GB), and an A100 40 GB (x86, sm_80) with one SATA SSD for both table and tier, 32.2M rows (132 GB). Never on
 Blackwell.
 
+### Statement forms that do not work at this size yet
+
+Run the statement `scripts/run_join.sh` writes. Do not write your own launcher with a different form: the forms
+below go through the same `sirius_knn_join` but were never run on a corpus larger than memory.
+
+- **K-means fitted inside the join** (`SET vector_join_clusters = N`, or any statement without `clustering =>`).
+  That form keeps the cluster-ordered copy of the corpus in GPU or host memory only. When it fits neither, the engine
+  log says `building lists over the scanned corpus declined, searching its rows as scanned` (INFO level, easy to
+  miss) and the join then compares every row with every row. On 249M x 768-d rows on a GB300 that was 16,456 tasks
+  of about 197 s: weeks. A larger host pool does not fix it (failed the same way at 150 GB and at 400 GB). Fit the
+  centroids first (`prepare_data.sh centroids`, section 3) and pass them, which is what `run_join.sh` does. If you
+  ever see that log line on a large table, stop the run.
+- **Threshold joins** (`EPS=...` in `run_join.sh`): correct on small tables, measured only up to 5.4M rows through
+  the disk tier (280 s for 290M pairs on the A100 machine). Run the 5M-row step of the ladder first and watch the
+  first full-size block before leaving it alone. Known issue at this commit: an approximate threshold join ranks by
+  a formula that loses precision when rows are far from the origin compared with their distance to each other, so
+  pairs can be missed or added. Unit-norm embeddings are the least exposed. The fix is not on this branch yet.
+- **`count(*)` over the join** works, but logs `output batch 0 column count mismatch: got 1, expected 3` once per
+  task. That warning is harmless here.
+
+Use the tip of this branch, not an earlier commit of it.
+
 ## 2. Preflight
 
 ```bash
