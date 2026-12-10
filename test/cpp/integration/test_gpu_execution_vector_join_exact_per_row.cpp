@@ -708,7 +708,7 @@ TEST_CASE_METHOD(VectorJoinFixture,
   expect_error(*con,
                "SELECT * FROM sirius_knn_join('ap_probe','vec','ap_corpus','vec', "
                "n_clusters => 8, k => 4);",
-               "belongs to sirius_kmeans_fit");
+               "could not be fitted over table 'ap_corpus'");
   expect_error(*con,
                "SELECT * FROM sirius_knn_join('ap_probe','vec','ap_corpus','vec', "
                "n_probes => 4, k => 4);",

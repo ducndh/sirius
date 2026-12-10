@@ -8471,6 +8471,14 @@ TEST_CASE("a statement that asks for clusters runs whether its corpus fits in me
         std::this_thread::sleep_for(std::chrono::seconds(2));
         blocker.reset();
       });
+      // A failed check below must not leave the thread joinable.
+      struct join_on_exit {
+        std::thread& thread;
+        ~join_on_exit()
+        {
+          if (thread.joinable()) { thread.join(); }
+        }
+      } joined{release};
       log.clear();
       {
         stderr_to_string capture{log};
