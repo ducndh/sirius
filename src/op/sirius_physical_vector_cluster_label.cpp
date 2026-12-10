@@ -85,7 +85,7 @@ std::unique_ptr<operator_data> sirius_physical_vector_cluster_label::execute(
   const operator_data& input_data, ::cuda::stream_ref stream)
 {
   nvtx_scoped_range nvtx_range{"sirius_physical_vector_cluster_label::execute"};
-  if (vss::statement_centroids_unfitted(_centroids)) {
+  if (_statement != nullptr && !vss::statement_clustering_fitted(*_statement)) {
     throw invalid_input_exception(
       "[sirius_physical_vector_cluster_label] the statement's clustering was not fitted before "
       "its rows were labelled");

@@ -34,6 +34,9 @@ class SiriusContext;
 }  // namespace duckdb
 
 namespace sirius {
+namespace vss {
+struct statement_clustering;
+}  // namespace vss
 namespace op {
 
 /**
@@ -72,6 +75,13 @@ class sirius_physical_vector_cluster_label : public sirius_physical_operator {
 
   /// The centroids it labels by, borrowed.
   [[nodiscard]] const cudf::column* centroids() const { return _centroids; }
+
+  /// The statement clustering whose centroids it labels by, held for the life of the plan: each
+  /// execution fits it before any row is labelled (vss::run_statement_fits).
+  void fit_in_statement(std::shared_ptr<vss::statement_clustering> clustering)
+  { _statement = std::move(clustering); }
+  [[nodiscard]] std::shared_ptr<vss::statement_clustering> const& statement() const
+  { return _statement; }
 
   /// Emit the vector column in half precision: each value's IEEE half bits in an INT16 child, which
   /// the join's chunk source widens as it stages a chunk. The join then reads half the bytes on
@@ -149,6 +159,7 @@ class sirius_physical_vector_cluster_label : public sirius_physical_operator {
   std::size_t _vector_column;
   std::size_t _label_index;
   const cudf::column* _centroids;
+  std::shared_ptr<vss::statement_clustering> _statement;
   std::int64_t _dim;
   cuvs::distance::DistanceType _metric;
   bool _sort_by_label{false};

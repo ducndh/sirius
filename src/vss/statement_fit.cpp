@@ -50,6 +50,7 @@
 #include <cucascade/memory/memory_space.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -173,9 +174,8 @@ statement_placement place_statement_lists(duckdb::SiriusContext& ctx,
   return out;
 }
 
-namespace {
-
-/// A statement clustering as registered at bind: what run_statement_fits needs to fit it.
+/// What run_statement_fits needs to fit a statement clustering, and the cache entry that owns its
+/// centroid column.
 struct statement_clustering {
   std::string name;
   std::string catalog;
@@ -185,48 +185,36 @@ struct statement_clustering {
   std::int64_t dim{0};
   std::string metric;
   std::int64_t n_clusters{0};
-  bool fitted{false};
-  /// The index cache's entry: a registration whose entry the cache has dropped (a re-fit, a reset,
-  /// a dropped pin) no longer stands for any column, whatever now sits at its address.
-  std::weak_ptr<const pinned_index_entry> entry;
+  std::shared_ptr<const pinned_index_entry> entry;
+  const cudf::column* centroids{nullptr};
+  std::atomic<bool> fitted{false};
 };
 
-/// Keyed by the centroid column the index cache holds under the clustering's name, which plans
-/// borrow: a pointer the cache has dropped is dropped here too when its name is registered again.
+namespace {
+
+/// The latest registration under each name. Plans hold their own registration, so replacing one
+/// here frees its column only once no plan holds it.
 std::mutex& registry_mutex()
 {
   static std::mutex m;
   return m;
 }
-std::unordered_map<const cudf::column*, statement_clustering>& registry()
+std::unordered_map<std::string, std::shared_ptr<statement_clustering>>& registry()
 {
-  static std::unordered_map<const cudf::column*, statement_clustering> r;
+  static std::unordered_map<std::string, std::shared_ptr<statement_clustering>> r;
   return r;
 }
 
-/// The registration of @p centroids, under registry_mutex(), or nullptr; drops it when the cache
-/// no longer holds that column under its name.
-statement_clustering* live_registration(const cudf::column* centroids)
-{
-  auto it = registry().find(centroids);
-  if (it == registry().end()) { return nullptr; }
-  auto const entry = it->second.entry.lock();
-  auto* held       = entry != nullptr ? entry->index_as<std::unique_ptr<cudf::column>>() : nullptr;
-  if (held == nullptr || held->get() != centroids) {
-    registry().erase(it);
-    return nullptr;
-  }
-  return &it->second;
-}
-
-void collect_label_centroids(sirius::op::sirius_physical_operator const& op,
-                             std::vector<const cudf::column*>& out)
+void collect_statement_clusterings(sirius::op::sirius_physical_operator const& op,
+                                   std::vector<std::shared_ptr<statement_clustering>>& out)
 {
   if (op.type == sirius::op::SiriusPhysicalOperatorType::VECTOR_CLUSTER_LABEL) {
-    out.push_back(op.Cast<sirius::op::sirius_physical_vector_cluster_label>().centroids());
+    if (auto held = op.Cast<sirius::op::sirius_physical_vector_cluster_label>().statement()) {
+      if (std::find(out.begin(), out.end(), held) == out.end()) { out.push_back(std::move(held)); }
+    }
   }
   for (auto const& child : op.get_children()) {
-    collect_label_centroids(child.get(), out);
+    collect_statement_clusterings(child.get(), out);
   }
 }
 
@@ -241,14 +229,15 @@ std::string register_statement_clustering(duckdb::ClientContext& context,
                                           std::int64_t n_clusters)
 {
   auto const table_rows = static_cast<std::int64_t>(table.GetStorage().GetTotalRows());
-  statement_clustering spec;
-  spec.catalog    = table.ParentCatalog().GetName().GetIdentifierName();
-  spec.schema     = table.ParentSchema().name.GetIdentifierName();
-  spec.table      = table.name.GetIdentifierName();
-  spec.column     = column;
-  spec.dim        = dim;
-  spec.metric     = metric;
-  spec.n_clusters = resolve_n_clusters(n_clusters, std::max<std::int64_t>(table_rows, 1));
+  auto handle           = std::make_shared<statement_clustering>();
+  auto& spec            = *handle;
+  spec.catalog          = table.ParentCatalog().GetName().GetIdentifierName();
+  spec.schema           = table.ParentSchema().name.GetIdentifierName();
+  spec.table            = table.name.GetIdentifierName();
+  spec.column           = column;
+  spec.dim              = dim;
+  spec.metric           = metric;
+  spec.n_clusters       = resolve_n_clusters(n_clusters, std::max<std::int64_t>(table_rows, 1));
   spec.name = "__sirius_statement_" + std::to_string(context.GetConnectionId()) + "_" + spec.table +
               "_" + column + "_" + metric;
 
@@ -282,22 +271,19 @@ std::string register_statement_clustering(duckdb::ClientContext& context,
   stream.sync();
 
   kmeans_fit_request req;
-  req.name    = spec.name;
-  req.catalog = spec.catalog;
-  req.schema  = spec.schema;
-  req.table   = spec.table;
-  req.column  = column;
-  req.dim     = dim;
-  req.metric  = metric;
-  std::lock_guard<std::mutex> lock(registry_mutex());
-  for (auto it = registry().begin(); it != registry().end();) {
-    it = it->second.name == spec.name || it->second.entry.expired() ? registry().erase(it)
-                                                                    : std::next(it);
-  }
+  req.name        = spec.name;
+  req.catalog     = spec.catalog;
+  req.schema      = spec.schema;
+  req.table       = spec.table;
+  req.column      = column;
+  req.dim         = dim;
+  req.metric      = metric;
   auto const* key = zeros.get();
+  std::lock_guard<std::mutex> lock(registry_mutex());
   store_clustering(ctx, req, std::move(zeros), table_rows, spec.n_clusters);
-  spec.entry = ctx.get_cuvs_index_cache().find(spec.name);
-  registry().emplace(key, std::move(spec));
+  spec.entry            = ctx.get_cuvs_index_cache().find(spec.name);
+  spec.centroids        = key;
+  registry()[spec.name] = std::move(handle);
   return req.name;
 }
 
@@ -305,16 +291,12 @@ void run_statement_fits(duckdb::ClientContext& context,
                         duckdb::SiriusContext& ctx,
                         sirius::op::sirius_physical_operator& plan)
 {
-  std::vector<const cudf::column*> used;
-  collect_label_centroids(plan, used);
-  for (auto const* centroids : used) {
-    statement_clustering spec;
-    {
-      std::lock_guard<std::mutex> lock(registry_mutex());
-      auto const* live = live_registration(centroids);
-      if (live == nullptr) { continue; }
-      spec = *live;
-    }
+  std::vector<std::shared_ptr<statement_clustering>> held;
+  collect_statement_clusterings(plan, held);
+  for (auto const& handle : held) {
+    auto const& spec      = *handle;
+    auto const* centroids = spec.centroids;
+    handle->fitted.store(false);
     auto const t0 = std::chrono::steady_clock::now();
     auto& entry = duckdb::Catalog::GetEntry(context,
                                             duckdb::CatalogType::TABLE_ENTRY,
@@ -362,10 +344,7 @@ void run_statement_fits(duckdb::ClientContext& context,
                              static_cast<std::size_t>(from.size()) * sizeof(float),
                              cudaMemcpyDeviceToDevice));
     double const train_seconds = seconds_since(t1);
-    {
-      std::lock_guard<std::mutex> lock(registry_mutex());
-      if (auto* live = live_registration(centroids)) { live->fitted = true; }
-    }
+    handle->fitted.store(true);
     SIRIUS_LOG_INFO(
       "[vector_join] fitted {} clusters of '{}' in the statement on {} of its {} rows, read in {} "
       "windows of {} ({:.3f} s), k-means {:.3f} s",
@@ -394,11 +373,17 @@ void run_statement_fits(duckdb::ClientContext& context,
   }
 }
 
-bool statement_centroids_unfitted(const cudf::column* centroids)
+std::shared_ptr<statement_clustering> find_statement_clustering(const std::string& name)
 {
   std::lock_guard<std::mutex> lock(registry_mutex());
-  auto const* live = live_registration(centroids);
-  return live != nullptr && !live->fitted;
+  auto const it = registry().find(name);
+  return it == registry().end() ? nullptr : it->second;
 }
+
+const cudf::column* statement_centroids(statement_clustering const& clustering)
+{ return clustering.centroids; }
+
+bool statement_clustering_fitted(statement_clustering const& clustering)
+{ return clustering.fitted.load(); }
 
 }  // namespace sirius::vss
