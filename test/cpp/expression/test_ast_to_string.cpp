@@ -538,7 +538,7 @@ TEST_CASE("ast to_string - function names round-trip through from_duckdb_functio
 {
   // Appending an enumerator brings this id into range and fails the check below; extend the
   // count to cover it.
-  constexpr uint16_t count = 39;
+  constexpr uint16_t count = 45;
   CHECK_THROWS_AS(sirius::to_duckdb_function_name(static_cast<sirius::function_id>(count)),
                   sirius::internal_exception);
   for (uint16_t raw = 0; raw < count; ++raw) {
