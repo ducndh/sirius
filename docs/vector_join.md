@@ -30,10 +30,14 @@ rows.
 
 ## Clusters built by the statement
 
-Without `clustering =>`, an approximate join over a scanned corpus (`vector_join_clusters = n`)
-fits n centroids and builds its lists inside the statement. The lists are held on the device or
-in the engine's host pool; a corpus whose lists fit neither (FP16 lists take about 2 x rows x
-dimensions bytes) is searched without them, every probe row against every corpus row. That search
+Without `clustering =>`, an approximate join over a scanned corpus (`vector_join_clusters = n`,
+or `n_clusters => n`) fits n centroids when the statement starts, on rows sampled across the
+corpus, and builds its lists inside the statement. Lists that fit on the device or in the engine's
+host pool (FP16 lists take about 2 x rows x dimensions bytes) are built there after the scan;
+larger ones are built by the engine's label, sort and merge pipeline, which spills to the disk
+tier. One `[vecjoin-plan] placement:` line says which, and the fit's time is a
+`[vecjoin-phase] statement fit` line. A corpus whose lists cannot be built either way (its width
+is not a multiple of 16) is searched without them, every probe row against every corpus row. That search
 logs a WARNING and a `[vecjoin-lists]` line on stderr with the reason, the distance evaluations it
 will do and the time they take at the planner's brute-force rate for the GPU. Past
 `SIRIUS_VSS_UNCLUSTERED_SECONDS` (default 900) the statement fails instead, and the error names
