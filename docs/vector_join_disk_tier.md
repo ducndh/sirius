@@ -107,8 +107,8 @@ ulimit -n $(ulimit -Hn)
 NVIDIA_TF32_OVERRIDE=0 pixi run build/release/test/cpp/sirius_unittest "[vss],[vector_join]"
 ```
 
-On an RTX A5000 at this branch's tip: 397 test cases: 394 passed, 2 skipped, 1 failed as expected
-(a known issue tagged `[!shouldfail]`, see Known issues) (48 minutes). Compare
+On an RTX A5000 at this branch's tip: 400 test cases: 397 passed, 2 skipped, 1 failed as expected
+(a known issue tagged `[!shouldfail]`, see Known issues) (49 minutes). Compare
 case counts, not assertion totals: one case's assertion count varies from run to run. On an A100 40 GB, the same cases fail as on the base
 branch (see Known issues): 4 planner-path cases always, and a near-tie case in some runs.
 

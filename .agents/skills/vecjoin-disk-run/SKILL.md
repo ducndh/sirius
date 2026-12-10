@@ -64,7 +64,7 @@ Unit gate (needs the GPU to itself):
 ```bash
 ulimit -n $(ulimit -Hn); NVIDIA_TF32_OVERRIDE=0 pixi run build/release/test/cpp/sirius_unittest "[vss],[vector_join]" > gate.log 2>&1; tail -3 gate.log
 ```
-Acceptable: 397 cases: 394 passed, 2 skipped, 1 failed as expected (`[!shouldfail]`), as on our RTX A5000 at this commit (48 minutes there). Four planner-path cases can
+Acceptable: 400 cases: 397 passed, 2 skipped, 1 failed as expected (`[!shouldfail]`), as on our RTX A5000 at this commit (49 minutes there). Four planner-path cases can
 fail on a GPU whose measured rates differ from the reference (see the doc's Known issues); rerun those with
 `SIRIUS_VSS_DEVICE_RATES=reference`. On an A100 40 GB (387 cases, the commit before the general default): 383 passed, 2 failed (`exact_per_row.cpp:781`, which passes with
 the reference rates, and the near-tie case at `kmeans.cpp:3347`, which fails in some runs and passes in others). Any other failure: stop and report it with the case name and assertion.
