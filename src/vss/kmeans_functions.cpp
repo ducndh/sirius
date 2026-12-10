@@ -434,13 +434,23 @@ kmeans_fit_result run_kmeans_fit(duckdb::SiriusContext& ctx, const kmeans_fit_re
   return fitted;
 }
 
+namespace {
+
+/// How long a fit waits for other work to release device memory, and how often it checks for a
+/// cancel while it waits.
+constexpr std::chrono::seconds kMaxDeviceWait{600};
+constexpr std::chrono::milliseconds kDeviceWaitSlice{50};
+
+}  // namespace
+
 kmeans_fit_result fit_centroids_on_rows(duckdb::SiriusContext& ctx,
                                         const kmeans_fit_request& req,
                                         std::vector<float> const& rows,
                                         std::int64_t n_rows,
                                         std::int64_t table_rows,
                                         rmm::cuda_stream_view stream,
-                                        std::unique_ptr<cudf::column>& centroids)
+                                        std::unique_ptr<cudf::column>& centroids,
+                                        std::function<bool()> const& cancelled)
 {
   static const std::string fn = "vector join";
   auto gpu_spaces =
@@ -489,9 +499,26 @@ kmeans_fit_result fit_centroids_on_rows(duckdb::SiriusContext& ctx,
       std::lock_guard<std::mutex> lock(granted_mutex);
       reservation = std::move(granted);
     }
-    // Nothing left to spill: wait for reservations to be released; with none outstanding, this
-    // takes what there is.
-    if (!reservation) { reservation = space->make_reservation(need); }
+    // Nothing left to spill: wait for reservations to be released, in slices so the statement can
+    // be cancelled, for at most kMaxDeviceWait; with none outstanding, take what there is.
+    while (!reservation) {
+      if (cancelled && cancelled()) { throw duckdb::InterruptException(); }
+      if (space->get_active_reservation_count() == 0) {
+        reservation = space->make_reservation_upto(need);
+        break;
+      }
+      auto const waited = std::chrono::steady_clock::now() - t0;
+      if (waited >= kMaxDeviceWait) {
+        throw duckdb::InvalidInputException(
+          fn + ": waited " +
+          std::to_string(std::chrono::duration_cast<std::chrono::seconds>(waited).count()) +
+          " s for " + std::to_string(need >> 20) +
+          " MiB of GPU memory to fit the centroids while other work held it; run the statement "
+          "when the device is less busy");
+      }
+      std::this_thread::sleep_for(kDeviceWaitSlice);
+      reservation = space->make_reservation_or_null(need);
+    }
   }
   result.admission_seconds =
     std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();

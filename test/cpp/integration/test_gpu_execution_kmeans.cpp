@@ -8658,3 +8658,57 @@ TEST_CASE("a statement fit samples every place in a vector",
   CHECK(found[1] / asked[1] >= 0.95);
 }
 
+TEST_CASE("a statement fit that waits for GPU memory can be cancelled",
+          "[vss][kmeans][approx][scan_bounded][isolated_context]")
+{
+  blob_session s{"statement_fit_cancel"};
+  auto& con = s.con;
+  ok_rows(con, blob_rows_sql("cc", 300000, "hash(i, 3) % 64"));
+  ok_rows(con, "CHECKPOINT;");
+  auto ctx = sirius::test::get_registered_sirius_context(con);
+  auto const gpu_spaces =
+    ctx->get_memory_manager().get_memory_spaces_for_tier(cucascade::memory::Tier::GPU);
+  REQUIRE_FALSE(gpu_spaces.empty());
+  auto& space         = *const_cast<cucascade::memory::memory_space*>(gpu_spaces.front());
+  auto const free_now = space.get_available_memory();
+  REQUIRE(free_now > (std::size_t{1} << 20));
+  auto blocker = space.make_reservation_or_null(free_now - (std::size_t{512} << 10));
+  REQUIRE(blocker != nullptr);
+  // The holder lets go only after 20 s; the statement is cancelled after 1 s.
+  std::atomic<bool> done{false};
+  std::thread release([&] {
+    for (int i = 0; i < 200 && !done.load(); ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    blocker.reset();
+  });
+  struct join_on_exit {
+    std::thread& thread;
+    std::atomic<bool>& done;
+    ~join_on_exit()
+    {
+      done.store(true);
+      if (thread.joinable()) { thread.join(); }
+    }
+  } joined{release, done};
+  std::thread cancel([&con] {
+    std::this_thread::sleep_for(std::chrono::seconds(1));
+    con.Interrupt();
+  });
+  auto const t0     = std::chrono::steady_clock::now();
+  auto const result = con.Query(blob_join_sql("cc", 64, 4));
+  auto const waited = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  cancel.join();
+  bool const held_on = !done.load();
+  done.store(true);
+  release.join();
+  REQUIRE(result);
+  INFO("returned after " << waited << " s: " << (result->HasError() ? result->GetError() : "ok"));
+  CHECK(result->HasError());
+  CHECK(held_on);
+  CHECK(waited < 10.0);
+  CHECK(result->GetError().find("nterrupt") != std::string::npos);
+  // The session goes on.
+  CHECK(ok_rows(con, "SELECT count(*) FROM cc;").at(0).at(0) == "300000");
+}
+
