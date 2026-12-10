@@ -53,20 +53,18 @@
 #include "helper/type_conversions.hpp"
 #include "io/path_utils.hpp"
 #include "log/logging.hpp"
+#include "op/scan/duckdb_block_layout.hpp"
 #include "op/scan/duckdb_mvcc_visibility.hpp"
 #include "op/scan/iceberg_metadata_reader.hpp"
 #include "op/scan/parquet_scan_types.hpp"
 #include "op/sirius_physical_filter.hpp"
-#include "op/sirius_physical_table_scan.hpp"
 #include "op/sirius_physical_merge_sort.hpp"
 #include "op/sirius_physical_order.hpp"
 #include "op/sirius_physical_sort_partition.hpp"
-#include "op/sirius_physical_vector_cluster_label.hpp"
-#include "vss/distance_metric.hpp"
+#include "op/sirius_physical_table_scan.hpp"
 #include "op/sirius_physical_top_n.hpp"
-#include "op/scan/duckdb_block_layout.hpp"
+#include "op/sirius_physical_vector_cluster_label.hpp"
 #include "planner/connector_registry.hpp"
-#include "vss/table_rows.hpp"
 #include "planner/scan_returned_types.hpp"
 #include "planner/scan_source_names.hpp"
 #include "planner/sirius_physical_plan_generator.hpp"
@@ -74,12 +72,15 @@
 #include "scan_manager/sirius_scan_manager.hpp"
 #include "sirius_context.hpp"
 #include "transparent/read_view_registry.hpp"
+#include "vss/distance_metric.hpp"
 #include "vss/kmeans_functions.hpp"
 #include "vss/run_preset.hpp"
 #include "vss/sirius_physical_vector_join_materialize.hpp"
 #include "vss/sirius_physical_vector_join_reduce_local.hpp"
 #include "vss/sirius_physical_vector_join_select.hpp"
 #include "vss/sirius_physical_vector_join_stream.hpp"
+#include "vss/statement_fit.hpp"
+#include "vss/table_rows.hpp"
 #include "vss/vector_join.hpp"
 #include "vss/vector_join_binding.hpp"
 
@@ -2137,6 +2138,9 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
     // has no route to the session's index cache, while the planner does. The cache owns the
     // centroids, so the operator borrows them for the life of the query.
     const cudf::column* centroids = nullptr;
+    // A clustering the statement fits for itself: held by its label operator, which keeps the
+    // centroids every operator here borrows alive for the life of the plan.
+    std::shared_ptr<sirius::vss::statement_clustering> statement_clustering;
     // Borrowed for the life of the query: the context is the session's, the clustered path
     // reports what it pruned to it, and a streamed corpus asks its downgrade executor for room.
     auto sirius_ctx = context.registered_state->Get<duckdb::SiriusContext>("sirius_state");
@@ -2147,7 +2151,10 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
         throw duckdb::InvalidInputException(
           "sirius_knn_join: clustering requires the Sirius context to be initialized");
       }
-      centroids = sirius::vss::find_clustering_centroids(*sirius_ctx, req.clustering);
+      statement_clustering = sirius::vss::find_statement_clustering(req.clustering);
+      centroids = statement_clustering != nullptr
+                    ? sirius::vss::statement_centroids(*statement_clustering)
+                    : sirius::vss::find_clustering_centroids(*sirius_ctx, req.clustering);
       if (centroids == nullptr) {
         throw duckdb::InvalidInputException("sirius_knn_join: no clustering named '" +
                                             req.clustering + "'; run sirius_kmeans_fit first");
@@ -2248,6 +2255,7 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
         sirius::vss::join_selection_distance_type_from_metric(req.metric,
                                                               /*exact_unexpanded=*/false),
         cardinality);
+      label->fit_in_statement(statement_clustering);
       auto* label_ptr = label.get();
       // SIRIUS_VSS_TIER_HALF=1: the corpus goes to the tiers in half precision (see store_half()),
       // for values that survive it. =2: for any values, each batch also carrying its FP32 rows and

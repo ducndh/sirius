@@ -8408,6 +8408,30 @@ TEST_CASE("a statement that asks for clusters runs whether its corpus fits in me
     }
     INFO("EXPLAIN stderr: " << log);
     CHECK(log.find("[vecjoin-phase] statement fit") == std::string::npos);
+    auto const fits_in = [](std::string const& text) {
+      std::size_t n = 0;
+      for (auto at = text.find("[vecjoin-phase] statement fit"); at != std::string::npos;
+           at      = text.find("[vecjoin-phase] statement fit", at + 1)) {
+        ++n;
+      }
+      return n;
+    };
+    auto const near_sql = "SELECT left_id, distance FROM " + join + " WHERE left_id % 3000 = 0;";
+    // A prepared statement holds the clustering it was planned with after another statement over
+    // the same table and column registers the name again, and fits it when it runs.
+    ok_rows(con, "PREPARE near AS " + near_sql);
+    ok_rows(con, "SELECT count(*) FROM " + join + ";");
+    log.clear();
+    std::vector<std::pair<std::string, long long>> got;
+    {
+      stderr_to_string capture{log};
+      got = distance_multiset(con, "EXECUTE near;");
+    }
+    {
+      INFO("EXECUTE stderr: " << log);
+      CHECK(distance_mismatches(got, nearest.at("sf_probe")) == 0);
+      CHECK(fits_in(log) == 1);
+    }
     // Rows added between two statements: the next one fits on the table as it is now.
     ok_rows(con, "INSERT INTO sf_corpus SELECT id + 600000, vec FROM sf_corpus WHERE id < 2000;");
     ok_rows(con, "CHECKPOINT;");

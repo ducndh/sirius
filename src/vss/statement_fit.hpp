@@ -17,6 +17,7 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -77,12 +78,16 @@ struct statement_placement {
                                                         std::int64_t rows,
                                                         std::int64_t dim);
 
+/// A clustering a statement fits for itself. Holding it keeps its centroid column alive, so a plan
+/// that holds it may borrow the column after the name is registered again.
+struct statement_clustering;
+
 /// Registers the clustering a statement over @p table fits for itself, @p n_clusters centroids
 /// of @p column (FLOAT[@p dim]) for @p metric, under a name kept per connection, table, column
 /// and metric, and returns the name. What is stored under it now is a column of zeros of the
 /// clustering's shape, which plans built from the statement borrow (EXPLAIN and a validation plan
 /// included); no row is read and nothing is trained until the statement runs
-/// (run_statement_fits). A later registration under the same name replaces it.
+/// (run_statement_fits). A later registration under the same name replaces it for new plans.
 [[nodiscard]] std::string register_statement_clustering(duckdb::ClientContext& context,
                                                         duckdb::SiriusContext& ctx,
                                                         duckdb::DuckTableEntry& table,
@@ -91,15 +96,22 @@ struct statement_placement {
                                                         const std::string& metric,
                                                         std::int64_t n_clusters);
 
+/// The statement clustering registered under @p name, or null when @p name is not one.
+[[nodiscard]] std::shared_ptr<statement_clustering> find_statement_clustering(
+  const std::string& name);
+
+/// The centroid column @p clustering holds.
+[[nodiscard]] const cudf::column* statement_centroids(statement_clustering const& clustering);
+
 /// At the start of each execution of @p plan: fits every statement clustering its corpus labels
-/// borrow, on rows sampled from the table as it is now (sample_table_rows; sirius_kmeans_fit's
+/// hold, on rows sampled from the table as it is now (sample_table_rows; sirius_kmeans_fit's
 /// default of 128 rows a centroid and its iterations), and writes the centroids over the zeros in
 /// place. Prints each fit as a phase line under SIRIUS_VECTOR_JOIN_PHASE_DEBUG.
 void run_statement_fits(duckdb::ClientContext& context,
                         duckdb::SiriusContext& ctx,
                         sirius::op::sirius_physical_operator& plan);
 
-/// Whether @p centroids are a statement clustering's zeros that no execution has fitted yet.
-[[nodiscard]] bool statement_centroids_unfitted(const cudf::column* centroids);
+/// Whether this execution of the statement has fitted @p clustering.
+[[nodiscard]] bool statement_clustering_fitted(statement_clustering const& clustering);
 
 }  // namespace sirius::vss
