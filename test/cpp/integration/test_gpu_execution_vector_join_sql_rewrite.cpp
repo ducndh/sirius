@@ -401,9 +401,13 @@ TEST_CASE_METHOD(SqlRewriteFixture,
   REQUIRE(got == expected);
 }
 
+// Known change, not fixed here: a statement that names a vector distance is bound with
+// delim_join_as_cte = false, so its correlated subquery without a vector is a delim join too. Sirius
+// no longer runs delim joins (e6f83e57 removed the operator), so this query runs on DuckDB.
+// [!shouldfail] flags the day it runs on the GPU again; the case after it checks the answer.
 TEST_CASE_METHOD(SqlRewriteFixture,
                  "a top-k rewritten under a correlated subquery keeps DuckDB's answer",
-                 "[integration][gpu_execution][array][vss][vector_join][sql_rewrite]")
+                 "[integration][gpu_execution][array][vss][vector_join][sql_rewrite][!shouldfail]")
 {
   SqlRewriteTables tables(*this);
   // Vec-H q2's shape, scaled down: the top-k joins beside a correlated subquery that repeats the
@@ -415,6 +419,24 @@ TEST_CASE_METHOD(SqlRewriteFixture,
     "(SELECT vec FROM sr_one)) AS d FROM sr_corpus ORDER BY d LIMIT 40) r WHERE k.cat = c.cat AND "
     "c.id = r.id AND length(k.name) >= 2 AND c.id >= (SELECT min(c2.id) FROM sr_cats k2, sr_corpus "
     "c2 WHERE k2.cat = c2.cat AND length(k2.name) >= 2 AND c2.cat = c.cat) ORDER BY r.d, r.id;");
+}
+
+TEST_CASE_METHOD(SqlRewriteFixture,
+                 "a top-k beside a correlated subquery gives DuckDB's answer",
+                 "[integration][gpu_execution][array][vss][vector_join][sql_rewrite]")
+{
+  SqlRewriteTables tables(*this);
+  auto const sql =
+    "SELECT r.id, k.name, c.cat, r.d FROM sr_cats k, sr_corpus c, (SELECT id, array_distance(vec, "
+    "(SELECT vec FROM sr_one)) AS d FROM sr_corpus ORDER BY d LIMIT 40) r WHERE k.cat = c.cat AND "
+    "c.id = r.id AND length(k.name) >= 2 AND c.id >= (SELECT min(c2.id) FROM sr_cats k2, sr_corpus "
+    "c2 WHERE k2.cat = c2.cat AND length(k2.name) >= 2 AND c2.cat = c.cat) ORDER BY r.d, r.id;";
+  con->Query("SET gpu_execution = false;");
+  auto const expected = sorted_rows(*con, sql);
+  con->Query("SET gpu_execution = true;");
+  auto const got = sorted_rows(*con, sql);
+  REQUIRE(got.size() == expected.size());
+  REQUIRE(rows_match(got, expected));
 }
 
 TEST_CASE_METHOD(SqlRewriteFixture,
