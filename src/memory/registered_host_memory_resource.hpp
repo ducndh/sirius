@@ -22,10 +22,14 @@
 #include <cuda/stream>
 #include <cuda_runtime_api.h>
 
-#include <numa.h>
+#include <linux/mempolicy.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 
 #include <algorithm>
+#include <array>
+#include <climits>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -82,7 +86,7 @@ class registered_host_memory_resource final {
       ::munmap(base + size, tail);
     }
 
-    if (_numa_node >= 0 && numa_available() >= 0) { numa_tonode_memory(base, size, _numa_node); }
+    bind_to_node(base, size, _numa_node);
     if (_huge_pages) { ::madvise(base, size, MADV_HUGEPAGE); }
     touch(base, size);
 
@@ -95,6 +99,25 @@ class registered_host_memory_resource final {
                                cudaGetErrorString(status));
     }
     return base;
+  }
+
+  /// Binds the pages of [base, base + size) to NUMA node @p node (MPOL_BIND), best effort: the
+  /// pages keep the default policy when the node is negative or unknown or the kernel refuses.
+  static void bind_to_node(void* base, std::size_t size, int node) noexcept
+  {
+    constexpr int max_nodes = 1024;
+    constexpr int word_bits = static_cast<int>(sizeof(unsigned long) * CHAR_BIT);
+    if (node < 0 || node >= max_nodes) { return; }
+    std::array<unsigned long, max_nodes / word_bits> nodes{};
+    nodes[static_cast<std::size_t>(node / word_bits)] |= 1UL << (node % word_bits);
+    // The kernel reads maxnode - 1 bits.
+    (void)::syscall(SYS_mbind,
+                    base,
+                    static_cast<unsigned long>(size),
+                    static_cast<unsigned long>(MPOL_BIND),
+                    nodes.data(),
+                    static_cast<unsigned long>(max_nodes + 1),
+                    0UL);
   }
 
   void deallocate([[maybe_unused]] ::cuda::stream_ref stream,
