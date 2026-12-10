@@ -8617,3 +8617,44 @@ TEST_CASE("a statement fit samples the row groups a table holds whatever their r
   }
 }
 
+TEST_CASE("a statement fit samples every place in a vector",
+          "[vss][kmeans][approx][scan_bounded][isolated_context]")
+{
+  // A row's blob is one of 0..31 in the first half of its 2,048-row vector and one of 32..63 in
+  // the second: a sample that keeps the same rows of every vector fits no centroid to half the
+  // blobs, and their probe rows find fewer of their neighbours in 4 of 64 clusters.
+  blob_session s{"statement_fit_in_vector"};
+  phase_debug_on debug;
+  auto& con = s.con;
+  ok_rows(
+    con,
+    blob_rows_sql("stripe",
+                  300000,
+                  "CASE WHEN i % 2048 < 1024 THEN hash(i, 3) % 32 ELSE 32 + hash(i, 3) % 32 END"));
+  ok_rows(con, "CHECKPOINT;");
+  auto const oracle = nearest_ids(con, "stripe");
+  std::string log;
+  std::vector<std::vector<std::string>> rows;
+  {
+    stderr_to_string capture{log};
+    rows = ok_rows(con, blob_join_sql("stripe", 64, 4));
+  }
+  INFO("stderr: " << log);
+  CHECK(log.find("label, sort and merge build") != std::string::npos);
+  std::set<std::pair<std::string, std::string>> got;
+  for (auto const& r : rows) {
+    got.emplace(r.at(0), r.at(1));
+  }
+  std::array<double, 2> found{0, 0};
+  std::array<double, 2> asked{0, 0};
+  for (auto const& pair : oracle) {
+    auto const half = std::stoi(pair.first) % 64 < 32 ? 0 : 1;
+    asked[half] += 1;
+    found[half] += got.count(pair) > 0 ? 1 : 0;
+  }
+  INFO("recall@10 of probes of blobs 0-31 " << found[0] / asked[0] << ", of 32-63 "
+                                            << found[1] / asked[1]);
+  CHECK(found[0] / asked[0] >= 0.95);
+  CHECK(found[1] / asked[1] >= 0.95);
+}
+
