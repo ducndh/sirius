@@ -62,6 +62,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <iterator>
 #include <map>
 #include <numeric>
 #include <optional>
@@ -8236,4 +8237,188 @@ TEST_CASE_METHOD(KMeansFixture,
                               "k => 10, clustering => 'rfl_c', n_probes => 4, left_output_columns "
                               "=> ['id'], right_output_columns => ['id']);");
   CHECK(rows_not_nearest(answer, rows, rows, reference_kth(rows, rows, k), k) == 0);
+}
+
+namespace {
+
+// (probe id, distance) pairs a join gives and the oracle does not, or the other way round, other
+// than pairs at the radius @p eps, which FP32 rounding may put on either side of it. Distances are
+// distance_multiset's thousandths, so the same pair may differ by one between the two.
+std::size_t radius_mismatches(std::vector<std::pair<std::string, long long>> const& a,
+                              std::vector<std::pair<std::string, long long>> const& b,
+                              double eps)
+{
+  std::vector<std::pair<std::string, long long>> only_a, only_b;
+  std::set_difference(a.begin(), a.end(), b.begin(), b.end(), std::back_inserter(only_a));
+  std::set_difference(b.begin(), b.end(), a.begin(), a.end(), std::back_inserter(only_b));
+  std::vector<bool> matched(only_b.size(), false);
+  auto const at       = std::llround(eps * 1000.0);
+  std::size_t missing = 0;
+  for (auto const& p : only_a) {
+    auto it = std::lower_bound(only_b.begin(), only_b.end(), std::make_pair(p.first, p.second - 1));
+    bool found = false;
+    for (; it != only_b.end() && it->first == p.first && it->second <= p.second + 1; ++it) {
+      auto const k = static_cast<std::size_t>(it - only_b.begin());
+      if (!matched[k]) {
+        matched[k] = true;
+        found      = true;
+        break;
+      }
+    }
+    missing += !found && std::llabs(p.second - at) > 2;
+  }
+  for (std::size_t k = 0; k < only_b.size(); ++k) {
+    missing += !matched[k] && std::llabs(only_b[k].second - at) > 2;
+  }
+  return missing;
+}
+
+}  // namespace
+
+TEST_CASE("a statement that asks for clusters runs whether its corpus fits in memory or not",
+          "[vss][kmeans][approx][scan_bounded][isolated_context]")
+{
+  RUN_IN_EACH_TIER();
+  // 600,000 rows of 128 values, 307 MB as FP32. Built in memory, the clustered copy holds them and
+  // the FP32 copy its lists keep at once, 614 MB: a 1 GB host pool holds that, and a 250 MB one
+  // cannot hold even the copy. Every cluster is probed, so each join answers as the exact join,
+  // which DuckDB computes on the CPU for every 3,000th probe row.
+  bool const fits = GENERATE(true, false);
+  INFO((fits ? "host pool of 1 GB" : "host pool of 250 MB"));
+  sirius::test::scratch_dir scratch{fits ? "statement_fit_memory" : "statement_fit_disk"};
+  auto const disk = scratch.path() / "disk";
+  std::filesystem::create_directories(disk);
+  sirius::test::shared_test_env env(
+    write_block_rows_yaml(scratch, 4000000000, fits ? 1000000000 : 250000000, disk.string()));
+  auto con = env.make_connection();
+  ok_rows(con, "ATTACH " + scratch.file_literal("statement_fit.db") + " AS sf;");
+  ok_rows(con, "USE sf;");
+  create_scanned_join_tables(con, "sf", 600000, 16);
+  struct unset_on_exit {
+    ~unset_on_exit()
+    {
+      ::unsetenv("SIRIUS_VSS_UNCLUSTERED_SECONDS");
+      ::unsetenv("SIRIUS_VECTOR_JOIN_PHASE_DEBUG");
+    }
+  } unset_env;
+  // Searching without the clusters the statement asked for fails instead of answering exhaustively.
+  ::setenv("SIRIUS_VSS_UNCLUSTERED_SECONDS", "0", 1);
+  ::setenv("SIRIUS_VECTOR_JOIN_PHASE_DEBUG", "1", 1);
+
+  auto const top_k = [&](std::string const& probe) {
+    return distance_multiset(
+      con,
+      "SELECT left_id, unnest(d) AS distance FROM (SELECT p.id AS left_id, "
+      "min_by(array_distance(p.vec, c.vec), array_distance(p.vec, c.vec), 10) AS d FROM " +
+        probe + " p, sf_corpus c WHERE p.id % 3000 = 0 GROUP BY p.id);");
+  };
+  std::map<std::string, std::vector<std::pair<std::string, long long>>> const nearest = {
+    {"sf_probe", top_k("sf_probe")}, {"sf_corpus", top_k("sf_corpus")}};
+  REQUIRE(nearest.at("sf_probe").size() == 100u * 10u);
+  REQUIRE(nearest.at("sf_corpus").size() == 200u * 10u);
+  // The radius: the median of the two-table join's 10th-nearest distances, about 10 pairs a row.
+  std::map<std::string, long long> kth;
+  for (auto const& [id, d] : nearest.at("sf_probe")) {
+    kth[id] = std::max(kth[id], d);
+  }
+  std::vector<long long> kths;
+  for (auto const& [id, d] : kth) {
+    kths.push_back(d);
+  }
+  std::nth_element(kths.begin(), kths.begin() + kths.size() / 2, kths.end());
+  double const eps   = static_cast<double>(kths[kths.size() / 2]) / 1000.0 + 0.0005;
+  auto const eps_sql = std::to_string(eps);
+  std::map<std::string, std::vector<std::pair<std::string, long long>>> within;
+  for (auto const* probe : {"sf_probe", "sf_corpus"}) {
+    within[probe] = distance_multiset(
+      con,
+      std::string{"SELECT p.id AS left_id, array_distance(p.vec, c.vec) AS distance FROM "} +
+        probe + " p, sf_corpus c WHERE p.id % 3000 = 0 AND array_distance(p.vec, c.vec) <= " +
+        eps_sql + ";");
+  }
+
+  struct statement {
+    std::string probe;
+    bool threshold;
+    bool by_argument;  ///< n_clusters => 16, n_probes => 16 instead of the session's settings
+  };
+  for (auto const& s : {statement{"sf_probe", false, false},
+                        statement{"sf_corpus", false, false},
+                        statement{"sf_probe", true, false},
+                        statement{"sf_corpus", true, true}}) {
+    INFO("probe " << s.probe << (s.threshold ? ", threshold" : ", top-k")
+                  << (s.by_argument ? ", n_clusters argument" : ", vector_join_clusters"));
+    if (s.by_argument) {
+      ok_rows(con, "RESET vector_join_clusters;");
+      ok_rows(con, "RESET vector_join_probes;");
+    } else {
+      ok_rows(con, "SET vector_join_clusters = 16;");
+      ok_rows(con, "SET vector_join_probes = 16;");
+    }
+    auto const sql =
+      "SELECT left_id, distance FROM sirius_knn_join('" + s.probe +
+      "','vec','sf_corpus','vec', metric => 'l2', " +
+      (s.threshold ? "join_mode => 'threshold', eps => " + eps_sql : std::string{"k => 10"}) +
+      (s.by_argument ? ", n_clusters => 16, n_probes => 16" : "") +
+      ", left_output_columns => ['id'], right_output_columns => ['id'], probe_source => 'scan', "
+      "build_source => 'scan') WHERE left_id % 3000 = 0;";
+    std::string log;
+    std::vector<std::pair<std::string, long long>> got;
+    {
+      stderr_to_string capture{log};
+      got = distance_multiset(con, sql);
+    }
+    UNSCOPED_INFO("stderr: " << log);
+    if (s.threshold) {
+      CHECK(radius_mismatches(got, within.at(s.probe), eps) == 0);
+      CHECK(got.size() + 10 >= within.at(s.probe).size());
+    } else {
+      REQUIRE(got.size() == nearest.at(s.probe).size());
+      CHECK(distance_mismatches(got, nearest.at(s.probe)) == 0);
+    }
+    auto const count = [&](std::string const& needle) {
+      std::size_t n = 0;
+      for (auto at = log.find(needle); at != std::string::npos; at = log.find(needle, at + 1)) {
+        ++n;
+      }
+      return n;
+    };
+    if (fits) {
+      // The lists the join builds after its scan, which fit its centroids on the scanned rows.
+      CHECK(count("[vecjoin-phase] statement lists") == 1);
+      CHECK(count("[vecjoin-phase] statement fit") == 0);
+    } else {
+      // Centroids fitted once, in the statement and its phase lines, and the corpus clustered by
+      // the engine's build as it is scanned.
+      CHECK(count("[vecjoin-plan] placement: to the engine's label, sort and merge build") == 1);
+      CHECK(count("[vecjoin-phase] statement fit") == 1);
+      CHECK(count("[vecjoin-phase] statement lists") == 0);
+    }
+  }
+  if (!fits) {
+    // EXPLAIN binds and plans the statement but reads no rows and fits nothing.
+    ok_rows(con, "SET vector_join_clusters = 16;");
+    ok_rows(con, "SET vector_join_probes = 16;");
+    auto const join = std::string{"sirius_knn_join('sf_probe','vec','sf_corpus','vec', "} +
+                      "metric => 'l2', k => 10, left_output_columns => ['id'], "
+                      "right_output_columns => ['id'], probe_source => 'scan', build_source => "
+                      "'scan')";
+    std::string log;
+    {
+      stderr_to_string capture{log};
+      ok_rows(con, "EXPLAIN SELECT left_id, distance FROM " + join + ";");
+    }
+    INFO("EXPLAIN stderr: " << log);
+    CHECK(log.find("[vecjoin-phase] statement fit") == std::string::npos);
+    // Rows added between two statements: the next one fits on the table as it is now.
+    ok_rows(con, "INSERT INTO sf_corpus SELECT id + 600000, vec FROM sf_corpus WHERE id < 2000;");
+    ok_rows(con, "CHECKPOINT;");
+    log.clear();
+    {
+      stderr_to_string capture{log};
+      ok_rows(con, "SELECT count(*) FROM " + join + ";");
+    }
+    INFO("stderr: " << log);
+    CHECK(log.find("of 602000 rows read in") != std::string::npos);
+  }
 }
