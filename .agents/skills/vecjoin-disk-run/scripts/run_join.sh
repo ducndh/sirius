@@ -83,7 +83,7 @@ dropped=no; [ "${DROP_CACHES:-0}" = 1 ] && sync && echo 3 | sudo -n tee /proc/sy
   echo "k=$K"; echo "nprobes=$NPROBES"; echo "eps=${EPS:-}"; echo "answer=$ANSWER"
   echo "gpu=$(nvidia-smi --query-gpu=name,compute_cap,memory.total --format=csv,noheader 2>/dev/null | head -1)"
   echo "host=$(uname -m), $(awk '/MemTotal/ {printf "%.0f GiB", $2/1048576}' /proc/meminfo), $(nproc) cpus"
-  echo "config=$CONFIG"; grep -E "usage_limit|capacity_bytes|direct_io|downgrade_root_dirs" "$CONFIG" | tr -s ' ' | sed 's/^ /config_line=/'
+  echo "config=$CONFIG"; grep -E "usage_limit|capacity_bytes|allow_gds|downgrade_root_dirs" "$CONFIG" | tr -s ' ' | sed 's/^ /config_line=/'
   echo "mem_max=${MEM_MAX:-}"; echo "tier_dev=$TDEV"; echo "data_dev=$DDEV"; echo "page_cache_dropped=$dropped"
   [ "$TDEV" = "$DDEV" ] && echo "same_device=1 (source and tier on one drive: timings mix both)"
 } > "$M"

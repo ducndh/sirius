@@ -56,7 +56,7 @@ DB=/path/to/your.duckdb TIER_DIR=/path/on/tier/drive/vj_tier $S/preflight.sh | t
 Why: the GPU decides the build, RAM and the cgroup decide the host pool, and the drives decide whether timings mean
 anything. Record from it: GPU model and compute capability, driver (CUDA 13 needs 580+), RAM and memory limit, NUMA
 nodes, the source drive and the tier drive (model, free space, filesystem), whether they are the same disk (if so,
-say so in every result: reads of both mix), and whether O_DIRECT works on the tier (else `DIRECT_IO=0`). Use XFS
+say so in every result: reads of both mix), and whether O_DIRECT works on the tier (else cuCascade falls back to buffered I/O). Use XFS
 for the tier if you can choose (ext4 serialized DuckDB's parallel writes for us). On a machine with one drive (one
 SATA SSD with an ext4 root, say) put both on it and say so in every result. Preflight warns if the driver is older than
 580 (the CUDA 13 environment needs it; on Ubuntu with NVIDIA's CUDA repo: `sudo apt-get install cuda-drivers-580`,
@@ -66,7 +66,7 @@ missing.
 Build for the current GPU only (a `-real` build for one architecture does not run on another):
 ```bash
 git submodule sync && git submodule update --init --depth 1 duckdb cucascade substrait sirius-duckdb/duckdb sirius-duckdb/extension-ci-tools
-./third_party_patches/apply.sh          # cuCascade patch (direct I/O, waiter wake-up); git status then shows cucascade modified
+./third_party_patches/apply.sh          # cuCascade patch (waiter wake-up); git status then shows cucascade modified
 pixi install                            # pixi >= 0.78; on aarch64 pixi picks the linux-aarch64 environment itself
 ulimit -n $(ulimit -Hn); pixi run sccache --stop-server 2>/dev/null
 ARCH=100-real    # compute capability 10.0 (B200/GB200); 10.3 (B300/GB300): 103-real; 100f-real covers both

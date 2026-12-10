@@ -7,7 +7,8 @@
 #   GPU_FRACTION      share of device memory the engine may use                                   [0.563]
 #   GPU_BYTES         absolute device limit in bytes; wins over GPU_FRACTION                       [unset]
 #   HOST_POOL_GB      engine host pool in GB; must leave room for DuckDB and per-row state         [80]
-#   DIRECT_IO         1: the tier reads and writes with O_DIRECT                                    [1]
+#   DIRECT_IO         1: the tier goes through io_uring (allow_gds: false), which reads and writes    [1]
+#                     with O_DIRECT where the filesystem allows it; 0: cuFile where the mount serves GDS
 #   DOWNGRADE_THREADS threads moving batches down the tiers                                         [1]
 #   SORT_PART_BYTES   build's cluster-range size, at most 4e9; lowered to what the GPU limit holds   [4000000000]
 #                     (a range's merge holds about 4x its bytes on the device: see below)
@@ -40,7 +41,7 @@ fi
 mkdir -p "$TIER_DIR"; touch "$TIER_DIR/.vecjoin_tier"
 tier_abs=$(cd "$TIER_DIR" && pwd)
 if [ -n "${GPU_BYTES:-}" ]; then gpu_line="usage_limit_bytes: $GPU_BYTES"; else gpu_line="usage_limit_fraction: $GPU_FRACTION"; fi
-direct=""; [ "$DIRECT_IO" = 1 ] && direct="      direct_io: true"
+direct=""; [ "$DIRECT_IO" = 1 ] && direct="      allow_gds: false"
 cat > "$out" <<YAML
 sirius:
   telemetry:

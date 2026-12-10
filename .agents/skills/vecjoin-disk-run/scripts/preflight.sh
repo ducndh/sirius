@@ -43,7 +43,7 @@ fi
 if [ -n "${TIER_DIR:-}" ]; then
   mkdir -p "$TIER_DIR"; f=$TIER_DIR/.preflight_odirect
   if dd if=/dev/zero of="$f" bs=1M count=256 oflag=direct status=none 2> /dev/null && dd if="$f" of=/dev/null bs=1M iflag=direct status=none 2> /dev/null; then
-    say "O_DIRECT" "works in TIER_DIR (keep direct_io: true)"
-  else say "O_DIRECT" "FAILED in TIER_DIR: set DIRECT_IO=0 for make_config.sh"; fi
+    say "O_DIRECT" "works in TIER_DIR (keep DIRECT_IO=1)"
+  else say "O_DIRECT" "FAILED in TIER_DIR: cuCascade falls back to buffered I/O there"; fi
   rm -f "$f"
 fi
