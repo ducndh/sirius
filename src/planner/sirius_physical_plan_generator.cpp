@@ -2686,15 +2686,30 @@ void sirius_physical_plan_generator::insert_gpu_pipeline_operators(
 
 namespace {
 
+//! Whether a delim join is a per-row vector top-k join. The matcher reads positional references,
+//! and the plan's bindings are not resolved yet, so it reads a resolved copy.
+bool is_perrow_topk_before_resolution(duckdb::ClientContext& context, duckdb::LogicalOperator& op)
+{
+  try {
+    auto copy = op.Copy(context);
+    copy->ResolveOperatorTypes();
+    duckdb::ColumnBindingResolver resolver;
+    resolver.VisitOperator(*copy);
+    return is_vector_perrow_topk_delim_join(copy->Cast<duckdb::LogicalComparisonJoin>());
+  } catch (std::exception&) {
+    return false;
+  }
+}
+
 //! A delim join other than a per-row vector top-k join, which is planned as its own operator.
-bool has_delim_join(duckdb::LogicalOperator& op)
+bool has_delim_join(duckdb::ClientContext& context, duckdb::LogicalOperator& op)
 {
   if (op.type == duckdb::LogicalOperatorType::LOGICAL_DELIM_JOIN &&
-      !is_vector_perrow_topk_delim_join(op.Cast<duckdb::LogicalComparisonJoin>())) {
+      !is_perrow_topk_before_resolution(context, op)) {
     return true;
   }
   for (auto const& child : op.children) {
-    if (has_delim_join(*child)) { return true; }
+    if (has_delim_join(context, *child)) { return true; }
   }
   return false;
 }
@@ -2709,7 +2724,7 @@ sirius_physical_plan_generator::create_plan(duckdb::unique_ptr<duckdb::LogicalOp
   // a delim join instead. Such a plan is declined here, before any pass reads it; every other
   // plan runs under either value of the setting. The per-row vector top-k join, which reaches the
   // planner as a delim join, is exempt.
-  if (has_delim_join(*op)) {
+  if (has_delim_join(context, *op)) {
     constexpr auto message =
       "the plan has a delim join, which Sirius does not run. It comes from a correlated subquery "
       "planned with delim_join_as_cte = false; SET delim_join_as_cte = true (DuckDB's default) to "
