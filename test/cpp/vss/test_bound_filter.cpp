@@ -1015,7 +1015,7 @@ TEST_CASE("merge throughput, full against row merge", "[.][vss_bench]")
         auto n  = to_device(acc_n);
         auto b  = to_device(bound);
         stream().sync();
-        cudaEventRecord(start, stream().value());
+        cudaEventRecord(start, stream().get());
         if (which == 0) {
           sirius::vss::merge_bound_candidates_full(
             d.data(), n.data(), n_rows, k, cand, n_cand, b.data(), stream(), mr);
@@ -1023,7 +1023,7 @@ TEST_CASE("merge throughput, full against row merge", "[.][vss_bench]")
           sirius::vss::merge_bound_candidates(
             d.data(), n.data(), n_rows, k, cand, n_cand, b.data(), stream(), mr);
         }
-        cudaEventRecord(stop, stream().value());
+        cudaEventRecord(stop, stream().get());
         cudaEventSynchronize(stop);
         float t = 0;
         cudaEventElapsedTime(&t, start, stop);
