@@ -61,6 +61,7 @@
 #include <duckdb/storage/table/column_segment.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -68,6 +69,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -708,12 +710,98 @@ void batched_h2d(std::vector<void*> const& dst,
 #endif
 }
 
+/// How long a split's host staging may stay out of reach before the scan gives up.
+constexpr std::chrono::seconds kUnreachableStagingWait{30};
+/// How long the pool may stay unchanged, short of a split's host staging, before the scan gives
+/// up: the reservations in the way may belong to work that waits on this scan.
+constexpr std::chrono::seconds kStalledStagingWait{60};
+
+/// A reservation of @p bytes of host staging from the HOST space on @p numa_node, or another HOST
+/// space, waiting while other work holds the memory. A host pool can hold memory outside any
+/// reservation (the I/O reactors' pinned staging, rows kept past what was reserved for them);
+/// releasing every reservation does not return that. A request larger than what is left of the
+/// pool's limit after it in every HOST space can wait forever, so once that has lasted
+/// kUnreachableStagingWait the scan fails and says what the pool would need. So can a request
+/// that only the release of reservations held by the same query would satisfy; a pool whose
+/// reservations and allocations have not changed for kStalledStagingWait ends the wait as well.
+std::unique_ptr<cucascade::memory::reservation> reserve_host_staging(
+  cucascade::memory::memory_reservation_manager& host_mem_mgr,
+  int numa_node,
+  std::size_t bytes,
+  std::size_t row_groups)
+{
+  namespace ccm = cucascade::memory;
+  auto spaces   = host_mem_mgr.get_memory_spaces_for_tier(ccm::Tier::HOST);
+  std::stable_partition(spaces.begin(), spaces.end(), [&](ccm::memory_space const* space) {
+    return space->get_device_id() == numa_node;
+  });
+  struct held {
+    std::size_t limit, outside, reserved;
+  };
+  auto const holding = [](ccm::memory_space const& space) {
+    auto const* fsmr     = space.get_memory_resource_as<ccm::fixed_size_host_memory_resource>();
+    auto const allocated = fsmr != nullptr ? fsmr->get_total_allocated_bytes() : std::size_t{0};
+    auto const reserved  = space.get_total_reserved_memory();
+    return held{space.get_max_memory(), allocated - std::min(allocated, reserved), reserved};
+  };
+  auto const fail = [&](std::string const& why) {
+    auto const h      = holding(*spaces.front());
+    auto const mib    = [](std::size_t b) { return std::to_string((b + (1 << 20) - 1) >> 20); };
+    auto const wanted = bytes + h.outside + h.reserved;
+    auto const need   = std::max<std::size_t>(wanted - std::min(wanted, h.limit), 1);
+    throw std::runtime_error(
+      std::string(kTag) + " a split of " + std::to_string(row_groups) + " row groups stages " +
+      mib(bytes) + " MiB of stored column data in the host pool at once, and the pool " + why +
+      ": " + mib(h.outside) + " MiB of its " + mib(h.limit) +
+      " MiB limit is held outside reservations and " + mib(h.reserved) +
+      " MiB is reserved. Raise the host memory capacity by at least " + mib(need) + " MiB");
+  };
+  std::optional<std::chrono::steady_clock::time_point> out_of_reach_since;
+  std::vector<held> last;
+  auto unchanged_since = std::chrono::steady_clock::now();
+  for (;;) {
+    bool reachable = false;
+    std::vector<held> now_held;
+    for (auto const* space : spaces) {
+      auto* writable = const_cast<ccm::memory_space*>(space);
+      if (auto reservation = writable->make_reservation_or_null(bytes)) { return reservation; }
+      auto const h = holding(*space);
+      reachable    = reachable || bytes + h.outside <= h.limit;
+      now_held.push_back(h);
+    }
+    auto const now = std::chrono::steady_clock::now();
+    auto const changed =
+      now_held.size() != last.size() ||
+      !std::equal(now_held.begin(), now_held.end(), last.begin(), [](held const& a, held const& b) {
+        return a.outside == b.outside && a.reserved == b.reserved;
+      });
+    if (changed) {
+      last            = std::move(now_held);
+      unchanged_since = now;
+    }
+    if (reachable) {
+      out_of_reach_since.reset();
+    } else if (!out_of_reach_since) {
+      out_of_reach_since = now;
+    }
+    if (out_of_reach_since && now - *out_of_reach_since >= kUnreachableStagingWait) {
+      fail("cannot grant it");
+    }
+    if (now - unchanged_since >= kStalledStagingWait) {
+      fail("has held its reservations unchanged for " +
+           std::to_string(kStalledStagingWait.count()) + " s while it waited");
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+}
+
 void submit_and_await(rmm::device_buffer& device_buf,
                       staging_state const& s,
                       cucascade::io::datasource& datasource,
                       cucascade::memory::memory_reservation_manager& host_mem_mgr,
                       int host_numa_node,
                       std::size_t coalesce_max_gap,
+                      std::size_t row_groups,
                       ::cuda::stream_ref stream)
 {
   namespace ccm = cucascade::memory;
@@ -784,11 +872,9 @@ void submit_and_await(rmm::device_buffer& device_buf,
   // back to another host space; guard that it shares the block size the pieces were laid out
   // against, otherwise the per-block offsets would be wrong.
   std::size_t const host_bytes = (cur_block + 1) * bsz;
-  ccm::any_memory_space_in_tier_with_preference host_req(ccm::Tier::HOST,
-                                                         static_cast<std::size_t>(host_numa_node));
   namespace acct           = sirius::vss::build_account;
   auto const reserve_start = acct::now_if_enabled();
-  auto reservation         = host_mem_mgr.request_reservation(host_req, host_bytes);
+  auto reservation = reserve_host_staging(host_mem_mgr, host_numa_node, host_bytes, row_groups);
   if (acct::enabled()) {
     acct::get().scan_host_reserve.add(host_bytes, reserve_start, acct::clock::now());
   }
@@ -1090,6 +1176,7 @@ std::unique_ptr<cudf::table> decode_duckdb_native_split(
                      sirius_st->get_memory_manager(),
                      host_numa,
                      coalesce_max_gap,
+                     row_groups.size(),
                      stream);
   } else if (!staging.host_copies.empty()) {
     // All-host split: no file io, no staging blocks, no SiriusContext needed.
