@@ -1742,8 +1742,20 @@ class rewriter {
     for (auto const& b : corpus_bindings) {
       corpus_set.insert(b);
     }
+    // DuckDB may carry a correlated column through the aggregate as a field rather than read it
+    // from the group: that field is the probe's own value of the column.
+    auto const field_col = [&](const Expression& f) {
+      auto const& b = f.Cast<duckdb::BoundColumnRefExpression>().Binding();
+      auto const at = vec_at(b);
+      return at < delim_bindings.size() ? join_col{false, ColumnBinding{}, call->kind, delim_cols[at]}
+                                        : join_col{false, b, call->kind};
+    };
     for (auto const& f : fields) {
       if (auto const fc = as_distance_call(*f); fc && same_pair(*fc, delim_vec, corpus_vec)) {
+        continue;
+      }
+      if (f->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
+          vec_at(f->Cast<duckdb::BoundColumnRefExpression>().Binding()) < delim_bindings.size()) {
         continue;
       }
       if (f->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF ||
@@ -1765,8 +1777,7 @@ class rewriter {
         if (auto const fc = as_distance_call(f)) {
           sub_cols.push_back({true, ColumnBinding{}, fc->kind});
         } else {
-          sub_cols.push_back(
-            {false, f.Cast<duckdb::BoundColumnRefExpression>().Binding(), call->kind});
+          sub_cols.push_back(field_col(f));
         }
         continue;
       }
@@ -1799,8 +1810,7 @@ class rewriter {
       if (auto const fc = as_distance_call(f)) {
         sub_cols.push_back({true, ColumnBinding{}, fc->kind});
       } else {
-        sub_cols.push_back(
-          {false, f.Cast<duckdb::BoundColumnRefExpression>().Binding(), call->kind});
+        sub_cols.push_back(field_col(f));
       }
     }
 
