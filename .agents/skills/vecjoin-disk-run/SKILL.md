@@ -26,6 +26,27 @@ what decides success. Measured on two machines: a GH200 (aarch64, sm_90a, NVMe t
 (465 GB), and an A100 40 GB (x86, sm_80) with one SATA SSD for both table and tier, 32.2M rows (132 GB). Never on
 Blackwell.
 
+### Statement forms that do not work at this size yet
+
+Run the statement `scripts/run_join.sh` writes. Do not write your own launcher with a different form: the forms
+below go through the same `sirius_knn_join` but were never run on a corpus larger than memory.
+
+- **K-means fitted inside the join** (`SET vector_join_clusters = N`, or any statement without `clustering =>`).
+  That form keeps the cluster-ordered copy of the corpus in GPU or host memory only. When it fits neither, the
+  statement now fails within minutes with an error that says so (before this commit range it logged
+  `building lists over the scanned corpus declined, searching its rows as scanned` and compared every row with every
+  row: on 249M x 768-d rows on a GB300, 16,456 tasks of about 197 s). A larger host pool does not fix it (failed the
+  same way at 150 GB and at 400 GB). Fit the centroids first (`prepare_data.sh centroids`, section 3) and pass them,
+  which is what `run_join.sh` does.
+- **Threshold joins** (`EPS=...` in `run_join.sh`): correct on small tables, measured only up to 5.4M rows through
+  the disk tier (280 s for 290M pairs on the A100 machine). Run the 5M-row step of the ladder first and watch the
+  first full-size block before leaving it alone. Earlier commits of this work ranked an approximate threshold join
+  by a formula that loses precision when rows are far from the origin compared with their distance to each other,
+  so pairs could be missed or added; this branch ranks from the differences and returns the exact pairs.
+- **`count(*)` over the join** works and no longer logs a column count mismatch.
+
+Use the tip of this branch, not an earlier commit of it.
+
 ## 2. Preflight
 
 ```bash
