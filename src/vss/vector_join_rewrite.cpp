@@ -78,6 +78,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <format>
 #include <functional>
 #include <limits>
 #include <optional>
@@ -679,7 +680,18 @@ class corpus_lists_chooser {
     }
     if (!choice) {
       auto const* build_env = std::getenv("SIRIUS_VSS_BUILD_IN_QUERY");
-      if (build_env != nullptr && std::strcmp(build_env, "0") == 0) { return false; }
+      if (build_env != nullptr && std::strcmp(build_env, "0") == 0) {
+        auto const line = std::format(
+          "'{}' has no clustering to probe {} clusters of, and SIRIUS_VSS_BUILD_IN_QUERY=0 "
+          "forbids fitting one in the statement, so it is joined exactly",
+          table,
+          c);
+        SIRIUS_LOG_WARN("[vector_join_rewrite] {}", line);
+        if (std::getenv("SIRIUS_VECTOR_JOIN_PHASE_DEBUG") != nullptr) {
+          std::fprintf(stderr, "[vecjoin-plan] %s\n", line.c_str());
+        }
+        return false;
+      }
       if (req.dim % 16 != 0) { return false; }
       auto n_clusters = std::min(fixed_clusters, n_rows);
       if (n_clusters == 0) {

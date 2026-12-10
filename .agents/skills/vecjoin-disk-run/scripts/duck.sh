@@ -25,5 +25,5 @@ numa=(); [ -n "${NUMA_NODE:-}" ] && numa=(numactl --membind="$NUMA_NODE")
 ulimit -n "$(ulimit -Hn)"
 cd "$SIRIUS_DIR" && exec "${numa[@]}" pixi run -q --manifest-path "$SIRIUS_DIR/pixi.toml" env \
   ${CONFIG:+SIRIUS_CONFIG_FILE=$CONFIG} SIRIUS_LOG_BACKEND=spdlog SIRIUS_LOG_LEVEL="${LOG_LEVEL:-info}" \
-  SIRIUS_LOG_DIR="$LOG_DIR" SIRIUS_VSS_BUILD_IN_QUERY=0 \
+  SIRIUS_LOG_DIR="$LOG_DIR" \
   stdbuf -oL -eL "$cli" -unsigned -no-agent -cmd "LOAD '$ext'" -cmd "SET memory_limit='${DUCK_MEM:-30GB}'" "$db"

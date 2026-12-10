@@ -3743,7 +3743,8 @@ static unique_ptr<FunctionData> VectorJoinBindImpl(ClientContext& context,
     if (asked_clusters > 0 && !clustered) {
       throw BinderException("sirius_knn_join: n_clusters => " + std::to_string(asked_clusters) +
                             " could not be fitted over table '" + req.right.table +
-                            "' (its vectors must be FLOAT arrays of a multiple of 16 values)");
+                            "' (its vectors must be FLOAT arrays of a multiple of 16 values, "
+                            "and SIRIUS_VSS_BUILD_IN_QUERY must not be 0)");
     }
   }
 

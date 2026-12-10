@@ -370,7 +370,7 @@ CPUs the process may use (its affinity mask and cgroup CPU quota), not the machi
 | `SIRIUS_VSS_JOIN_ACCOUNT` | `0` | `1`: one `[vecjoin-account]` line per block task and one per join, splitting each task's wall time into stages (probe load, routing, first bound, FP16 filter, corpus chunk wait and staging, re-score, merge, pair-once's reverse stages, results). Stages that issue device work synchronize the stream at their end, and the filter kernels are also timed with CUDA events. |
 | `SIRIUS_VSS_BUILD_ACCOUNT` | `0` | `1`: `[build-account]` lines in the engine log, the build's pipeline times. |
 | `SIRIUS_VSS_HALF_TIMES` | `0` | `1`: a `half times:` line per block (contender log and settle times). |
-| `SIRIUS_VSS_BUILD_IN_QUERY` | unset | Only affects the SQL rewrite of plain distance queries, not `sirius_knn_join`; our runs set `0`. |
+| `SIRIUS_VSS_BUILD_IN_QUERY` | unset | `0`: no clustering or code layout is built inside a statement. A join that asks for clusters it has none for (`SET vector_join_clusters`, `vector_join_probes`) then runs exactly, with a warning in the engine log; one that passes `n_clusters =>` fails at bind. A named `clustering =>` is not affected. |
 
 ## Measured results (one machine, one dataset)
 
