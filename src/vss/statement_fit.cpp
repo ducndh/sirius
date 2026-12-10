@@ -480,7 +480,9 @@ void run_statement_fits(duckdb::ClientContext& context,
     rmm::cuda_stream fit_stream;
     std::unique_ptr<cudf::column> fitted;
     auto const result = fit_centroids_on_rows(
-      ctx, req, sample.rows, sample.n_rows, table_rows, fit_stream.view(), fitted);
+      ctx, req, sample.rows, sample.n_rows, table_rows, fit_stream.view(), fitted, [&context] {
+        return context.IsInterrupted();
+      });
     if (fitted->size() != centroids->size() ||
         fitted->child(cudf::lists_column_view::child_column_index).size() !=
           centroids->child(cudf::lists_column_view::child_column_index).size()) {

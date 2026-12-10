@@ -22,6 +22,7 @@
 #include <rmm/cuda_stream_view.hpp>
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -97,16 +98,18 @@ kmeans_fit_result run_kmeans_fit(duckdb::SiriusContext& ctx, const kmeans_fit_re
 /// @p n_rows rows of req.dim FP32 values, row-major, of which it trains on req.spec.train_rows (all
 /// when 0). It runs on @p stream under a reservation of the GPU space for the sample, its copy and
 /// the scratch, which charges what cuVS allocates on that stream. Short of room it asks the space's
-/// downgrade executor to spill for it, then waits for reservations to be released; only what is
-/// still missing then costs it rows, down to 32 a centroid. The centroids go to @p centroids, a
-/// LIST<FLOAT> column of req.spec.n_clusters rows freed on @p stream; nothing is stored.
+/// downgrade executor to spill for it, then waits for reservations to be released, for at most
+/// ten minutes and checking @p cancelled (when set) as it waits; only what is still missing then
+/// costs it rows, down to 32 a centroid. The centroids go to @p centroids, a LIST<FLOAT> column of
+/// req.spec.n_clusters rows freed on @p stream; nothing is stored.
 kmeans_fit_result fit_centroids_on_rows(duckdb::SiriusContext& ctx,
                                         const kmeans_fit_request& req,
                                         std::vector<float> const& rows,
                                         std::int64_t n_rows,
                                         std::int64_t table_rows,
                                         rmm::cuda_stream_view stream,
-                                        std::unique_ptr<cudf::column>& centroids);
+                                        std::unique_ptr<cudf::column>& centroids,
+                                        std::function<bool()> const& cancelled = {});
 
 /// Stores @p centroids, a clustering of req's column over @p n_rows rows, under req.name,
 /// replacing what was there.
