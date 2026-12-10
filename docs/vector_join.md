@@ -17,8 +17,13 @@ error, and the neighbours it returns are those of the FP32 rows, up to ties at t
 The `distance` it reports is to the corpus row's half-precision copy (and from the probe row's
 own copy where the block reads one), so it can differ from the FP32 distance by up to the two
 rows' rounding errors |x - half(x)|: at most 3.5e-4 of the distance on generic (rotated) FP32 data
-in our measurements. `SIRIUS_VSS_HALF_EXACT_DISTANCES=1` reports FP32 distances instead, at the
-cost of reading the FP32 rows of every reported pair at the end of each probe block.
+in our measurements. That figure holds only while a row's rounding error is small against the
+distance to its neighbours. On rows far from the origin and close to each other it is not: a
+4-row table at norm about 4e4 reported 0.0 for true distances of 0.10, 0.90 and 2.10, and an
+`ORDER BY distance` then orders by the reported values. The neighbours are still those of the
+FP32 rows. `SIRIUS_VSS_HALF_EXACT_DISTANCES=1` reports FP32 distances instead, at the cost of
+reading the FP32 rows of every reported pair at the end of each probe block (measured on 32.2M
+rows on a SATA drive: 4,660 s against 2,983 s).
 `SIRIUS_VSS_TIER_HALF=0` (or `SIRIUS_VSS_PRESET=fp32-tier`) keeps the corpus in FP32. Every other
 join (threshold, inner product, cosine, a pinned corpus) computes its distances from the FP32
 rows.
