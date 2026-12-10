@@ -3117,7 +3117,7 @@ void normalize_rows(float const* x,
   unsigned long long zeros = 0;
   CUDF_CUDA_TRY(cudaMemcpyAsync(
     &zeros, zero_rows.data(), sizeof(zeros), cudaMemcpyDeviceToHost, stream.get()));
-  stream.synchronize();
+  stream.sync();
   if (zeros != 0) {
     throw std::invalid_argument("cosine distance is undefined for a zero vector: " +
                                 std::to_string(zeros) + " row(s) of the join's input are zero");
