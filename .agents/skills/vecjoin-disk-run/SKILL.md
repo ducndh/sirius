@@ -31,15 +31,14 @@ Blackwell.
 Run the statement `scripts/run_join.sh` writes. Do not write your own launcher with a different form: the forms
 below go through the same `sirius_knn_join` but were never run on a corpus larger than memory.
 
-- **K-means fitted inside the join** (`SET vector_join_clusters = N`, or any statement without `clustering =>`).
-  That form keeps the cluster-ordered copy of the corpus in GPU or host memory only. When it fits neither, the
-  statement now fails within minutes with an error that says so (before this commit range it logged
-  `building lists over the scanned corpus declined, searching its rows as scanned` and compared every row with every
-  row: on 249M x 768-d rows on a GB300, 16,456 tasks of about 197 s). A larger host pool does not fix it (failed the
-  same way at 150 GB and at 400 GB). Fit the centroids first (`prepare_data.sh centroids`, section 3) and pass them,
-  which is what `run_join.sh` does.
+- **K-means fitted inside the join** (`SET vector_join_clusters = N`, or `n_clusters => N` without `clustering =>`).
+  The statement fits its centroids on a sample when it starts, then builds the clustered corpus through the
+  disk tier when it fits neither GPU nor host memory. Measured at 32.2M x 1024 on the A100 machine with 2,304
+  clusters (top-k: 3,049 s including a 103 s fit, recall@10 0.986); never run at 249M x 768 on a GB300. Passing
+  centroids fitted first (`prepare_data.sh centroids`, section 3) is still what `run_join.sh` does.
 - **Threshold joins** (`EPS=...` in `run_join.sh`): correct on small tables, measured only up to 5.4M rows through
-  the disk tier (280 s for 290M pairs on the A100 machine). Run the 5M-row step of the ladder first and watch the
+  the disk tier (280 s for 290M pairs on the A100 machine), and once at 32.2M x 1024 (8,697 s for 915M pairs,
+  centroids fitted in the statement, every block read almost the whole corpus). Run the 5M-row step of the ladder first and watch the
   first full-size block before leaving it alone. Earlier commits of this work ranked an approximate threshold join
   by a formula that loses precision when rows are far from the origin compared with their distance to each other,
   so pairs could be missed or added; this branch ranks from the differences and returns the exact pairs.
