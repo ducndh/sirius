@@ -92,14 +92,14 @@ struct statement_placement {
 struct statement_clustering;
 
 /// Registers the clustering a statement over @p table fits for itself, @p n_clusters centroids
-/// of @p column (FLOAT[@p dim]) for @p metric, under a name kept per connection, table, column
-/// and metric. What is stored under the name now is a column of zeros of the clustering's shape,
-/// which plans built from the statement borrow (EXPLAIN and a validation plan included); no row is
-/// read and nothing is trained until the statement runs (run_statement_fits). A later
-/// registration under the same name replaces it in the index cache, not in plans that hold it.
+/// of @p column (FLOAT[@p dim]) for @p metric, under a name kept per connection, catalog, schema,
+/// table, column and metric, or returns the one a plan of the same connection still holds under
+/// that name and shape. Nothing is allocated, no row is read and nothing is trained here: plans
+/// ask for its centroid column (statement_centroids), and the statement fits it when it runs
+/// (run_statement_fits). A later registration under the same name and another shape replaces the
+/// column in the index cache, not in plans that hold it.
 [[nodiscard]] std::shared_ptr<statement_clustering> register_statement_clustering(
   duckdb::ClientContext& context,
-  duckdb::SiriusContext& ctx,
   duckdb::DuckTableEntry& table,
   const std::string& column,
   std::int64_t dim,
@@ -119,8 +119,17 @@ struct statement_clustering;
 /// Whether @p name is one register_statement_clustering stores under.
 [[nodiscard]] bool is_statement_clustering_name(const std::string& name);
 
-/// The centroid column @p clustering holds.
-[[nodiscard]] const cudf::column* statement_centroids(statement_clustering const& clustering);
+/// The centroid column @p clustering holds: zeros of its shape, stored under its name in @p ctx's
+/// index cache, made the first time a plan asks, until the statement's fit writes over them. A
+/// statement that is only bound or prepared, and bound again when it runs, holds no column.
+[[nodiscard]] const cudf::column* statement_centroids(duckdb::SiriusContext& ctx,
+                                                      statement_clustering& clustering);
+
+/// Statement clusterings some plan holds that no execution has fitted.
+[[nodiscard]] std::size_t unfitted_statement_clusterings();
+
+/// The centroids @p clustering fits.
+[[nodiscard]] std::int64_t statement_clustering_clusters(statement_clustering const& clustering);
 
 /// At the start of each execution of @p plan: fits every statement clustering its corpus labels
 /// hold, on rows sampled from the table as it is now (sample_table_rows; sirius_kmeans_fit's

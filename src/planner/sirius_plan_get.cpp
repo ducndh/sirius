@@ -1966,9 +1966,10 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
       return "the corpus is not clustered as it is scanned";
     }
     auto ctx          = context.registered_state->Get<duckdb::SiriusContext>("sirius_state");
-    auto const* cents = req.statement != nullptr ? sirius::vss::statement_centroids(*req.statement)
-                        : ctx ? sirius::vss::find_clustering_centroids(*ctx, req.clustering)
-                              : nullptr;
+    auto const* cents = !ctx ? nullptr
+                        : req.statement != nullptr
+                          ? sirius::vss::statement_centroids(*ctx, *req.statement)
+                          : sirius::vss::find_clustering_centroids(*ctx, req.clustering);
     if (cents == nullptr) { return "no clustering"; }
     if (!sirius::op::sirius_physical_vector_join_stream::scanned_search_reads_half(
           req, static_cast<std::int64_t>(cents->size()))) {
@@ -2160,7 +2161,7 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
           "run the statement again");
       }
       centroids = statement_clustering != nullptr
-                    ? sirius::vss::statement_centroids(*statement_clustering)
+                    ? sirius::vss::statement_centroids(*sirius_ctx, *statement_clustering)
                     : sirius::vss::find_clustering_centroids(*sirius_ctx, req.clustering);
       if (centroids == nullptr) {
         throw duckdb::InvalidInputException("sirius_knn_join: no clustering named '" +

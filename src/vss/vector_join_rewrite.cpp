@@ -1104,15 +1104,14 @@ class corpus_lists_chooser {
     }
     if (placement.in_memory) { return std::nullopt; }
     req.statement = register_statement_clustering(
-      _context, ctx, *table, req.right.column, req.dim, req.metric, n_clusters);
+      _context, *table, req.right.column, req.dim, req.metric, n_clusters);
     auto const& name       = statement_clustering_name(*req.statement);
-    auto const* centroids  = statement_centroids(*req.statement);
     req.statement_clusters = 0;
     req.search_mode        = vector_join_search_mode::approx;
     req.clustering         = name;
     req.cluster_on_ingest  = true;
     return exact_lists_choice{
-      name, static_cast<std::int64_t>(centroids->size()), list_encoding::float16, false, false};
+      name, statement_clustering_clusters(*req.statement), list_encoding::float16, false, false};
   }
 
  private:
