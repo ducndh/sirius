@@ -159,7 +159,9 @@ table_sample sample_table_rows(duckdb::ClientContext& context,
     groups.back().first_vector + (groups.back().count + kVectorRows - 1) / kVectorRows;
 
   // One window in each of `windows` equal stretches of the stored vectors (2,048 rows), so a
-  // table stored in some order (by topic, by cluster) is sampled across that order. Each is at
+  // table stored in some order (by topic, by cluster) is sampled across that order. Within its
+  // vector a window sits at an offset that varies from window to window, so a table whose rows
+  // follow some order inside every vector is sampled across that order too. Each window is at
   // least a block's worth of rows (fewer still loads the block), and there are at least
   // min_windows of them.
   auto const row_bytes  = dim * static_cast<std::int64_t>(sizeof(float));
@@ -206,9 +208,18 @@ table_sample sample_table_rows(duckdb::ClientContext& context,
             return v < g.first_vector;
           }));
         auto const first        = group->start + (vector_index - group->first_vector) * kVectorRows;
-        auto const rows         = std::min(window_rows, group->start + group->count - first);
+        auto const span         = std::min(kVectorRows, group->start + group->count - first);
+        auto const rows         = std::min(window_rows, span);
+        // Offsets from a multiplicative hash of the window index, spread over the vector.
+        auto const slack = span - rows;
+        auto const skip =
+          slack == 0
+            ? std::int64_t{0}
+            : static_cast<std::int64_t>(
+                ((static_cast<std::uint64_t>(w) + 1) * std::uint64_t{0x9E3779B97F4A7C15} >> 11) %
+                static_cast<std::uint64_t>(slack + 1));
         for (std::int64_t r = 0; r < rows; ++r) {
-          ids[r] = static_cast<duckdb::row_t>(first + r);
+          ids[r] = static_cast<duckdb::row_t>(first + skip + r);
         }
         chunk.Reset();
         duckdb::ColumnFetchState fetch_state;

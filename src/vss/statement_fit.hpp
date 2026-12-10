@@ -42,8 +42,9 @@ namespace sirius::vss {
 [[nodiscard]] std::int64_t live_table_rows(duckdb::DuckTableEntry& table);
 
 /// Rows of a stored table's vector column read for a k-means fit: windows of consecutive rows
-/// starting on vectors spread evenly over the stored row groups, so the sample follows the
-/// table's rows in any stored order and reads about its own size in bytes rather than the table.
+/// spread evenly over the stored row groups and over the positions inside a vector, so the sample
+/// follows the table's rows in any stored order and reads about its own size in bytes rather
+/// than the table.
 struct table_sample {
   std::vector<float> rows;  ///< n_rows rows of dim values, row-major
   std::int64_t n_rows{0};
