@@ -61,6 +61,7 @@
 #include <cstring>
 #include <exception>
 #include <format>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -98,6 +99,49 @@ double seconds_since(std::chrono::steady_clock::time_point t0)
 
 }  // namespace
 
+namespace {
+
+/// A stored row group: its first row id and its rows, deleted ones included.
+struct stored_group {
+  std::int64_t start{0};
+  std::int64_t count{0};
+  std::int64_t first_vector{0};  ///< vectors of the row groups before it
+};
+
+/// The table's row groups as stored, and the rows committed in them that no committed delete
+/// removed. Row ids need not run on from one row group to the next: deletes and updates leave
+/// gaps once a checkpoint rewrites the groups.
+std::vector<stored_group> stored_groups(duckdb::DuckTableEntry& table, std::int64_t* live_rows)
+{
+  std::vector<stored_group> groups;
+  std::int64_t vectors = 0;
+  std::int64_t live    = 0;
+  auto const tree      = table.GetStorage().GetRowGroupCollection()->GetRowGroups();
+  auto const n         = static_cast<std::int64_t>(tree->GetSegmentCount());
+  for (std::int64_t i = 0; i < n; ++i) {
+    auto const node = tree->GetSegmentByIndex(i);
+    if (!node) { continue; }
+    auto const count = static_cast<std::int64_t>(node->GetCount());
+    if (count == 0) { continue; }
+    groups.push_back({static_cast<std::int64_t>(node->GetRowStart()), count, vectors});
+    vectors += (count + kVectorRows - 1) / kVectorRows;
+    if (live_rows != nullptr) {
+      live += static_cast<std::int64_t>(node->GetNode().GetCommittedRowCount());
+    }
+  }
+  if (live_rows != nullptr) { *live_rows = live; }
+  return groups;
+}
+
+}  // namespace
+
+std::int64_t live_table_rows(duckdb::DuckTableEntry& table)
+{
+  std::int64_t live = 0;
+  (void)stored_groups(table, &live);
+  return live;
+}
+
 table_sample sample_table_rows(duckdb::ClientContext& context,
                                duckdb::DuckTableEntry& table,
                                std::uint64_t column,
@@ -108,14 +152,16 @@ table_sample sample_table_rows(duckdb::ClientContext& context,
   auto const t0 = std::chrono::steady_clock::now();
   auto& storage = table.GetStorage();
   table_sample out;
-  out.table_rows = static_cast<std::int64_t>(storage.GetTotalRows());
-  if (out.table_rows == 0 || want <= 0 || dim <= 0) { return out; }
+  auto const groups = stored_groups(table, &out.table_rows);
+  if (out.table_rows == 0 || groups.empty() || want <= 0 || dim <= 0) { return out; }
   want = std::min(want, out.table_rows);
+  auto const n_vectors =
+    groups.back().first_vector + (groups.back().count + kVectorRows - 1) / kVectorRows;
 
-  // Windows start at vector starts, where a scan begins reading. Each is at least a block's worth
-  // of rows (fewer still loads the block), and there are at least min_windows of them, so that a
-  // table stored in some order (by topic, by cluster) is sampled across that order.
-  auto const n_vectors  = (out.table_rows + kVectorRows - 1) / kVectorRows;
+  // One window in each of `windows` equal stretches of the stored vectors (2,048 rows), so a
+  // table stored in some order (by topic, by cluster) is sampled across that order. Each is at
+  // least a block's worth of rows (fewer still loads the block), and there are at least
+  // min_windows of them.
   auto const row_bytes  = dim * static_cast<std::int64_t>(sizeof(float));
   auto const block_rows = std::max<std::int64_t>(1, kBlockBytes / row_bytes);
   auto windows          = std::max<std::int64_t>(min_windows, (want + block_rows - 1) / block_rows);
@@ -124,7 +170,6 @@ table_sample sample_table_rows(duckdb::ClientContext& context,
   out.windows            = windows;
   out.window_rows        = window_rows;
 
-  auto& transaction = duckdb::DuckTransaction::Get(context, table.ParentCatalog());
   duckdb::vector<duckdb::StorageIndex> column_ids{duckdb::StorageIndex(column)};
   auto const type = table.GetColumns().GetColumn(duckdb::PhysicalIndex(column)).Type();
   if (type.id() != duckdb::LogicalTypeId::ARRAY ||
@@ -138,58 +183,51 @@ table_sample sample_table_rows(duckdb::ClientContext& context,
   std::vector<std::int64_t> kept(static_cast<std::size_t>(windows), 0);
 
   // A window costs a few block reads that wait on the drive, so windows are read by several
-  // threads at once, each over its own windows with its own scan state.
+  // threads at once. Rows are fetched by row id, which reads only the blocks holding them and
+  // leaves out the rows this transaction does not see.
+  auto& transaction    = duckdb::DuckTransaction::Get(context, table.ParentCatalog());
   auto const n_threads = static_cast<std::int64_t>(std::clamp<std::uint64_t>(
     duckdb::TaskScheduler::GetScheduler(context).NumberOfThreads(), 1, kMaxSampleThreads));
   auto const workers   = std::min<std::int64_t>(n_threads, windows);
   std::vector<std::uint64_t> bytes_read(static_cast<std::size_t>(workers), 0);
   std::vector<std::exception_ptr> errors(static_cast<std::size_t>(workers));
-  auto const row_groups   = storage.GetRowGroupCollection()->GetRowGroups();
   auto const read_windows = [&](std::int64_t worker) {
     try {
       auto const io_before = thread_storage_read_bytes();
       duckdb::DataChunk chunk;
       chunk.Initialize(duckdb::Allocator::DefaultAllocator(),
                        duckdb::vector<duckdb::LogicalType>{type});
+      duckdb::Vector row_ids(duckdb::LogicalType::ROW_TYPE);
+      auto* ids = duckdb::FlatVector::GetDataMutable<duckdb::row_t>(row_ids);
       for (std::int64_t w = worker; w < windows; w += workers) {
-        // The middle of each of `windows` equal stretches of the table's vectors.
         auto const vector_index = ((2 * w + 1) * n_vectors) / (2 * windows);
-        auto first              = vector_index * kVectorRows;
-        // A scan starts on a vector of its row group, and a row group need not start on a
-        // multiple of the vector size: a window that does not would read from the vector's start.
-        if (auto const group = row_groups->GetSegment(static_cast<duckdb::idx_t>(first))) {
-          auto const group_start = static_cast<std::int64_t>(group->GetRowStart());
-          first = group_start + (first - group_start) / kVectorRows * kVectorRows;
+        auto const group        = std::prev(std::upper_bound(
+          groups.begin(), groups.end(), vector_index, [](std::int64_t v, stored_group const& g) {
+            return v < g.first_vector;
+          }));
+        auto const first        = group->start + (vector_index - group->first_vector) * kVectorRows;
+        auto const rows         = std::min(window_rows, group->start + group->count - first);
+        for (std::int64_t r = 0; r < rows; ++r) {
+          ids[r] = static_cast<duckdb::row_t>(first + r);
         }
-        auto const last = std::min(first + window_rows, out.table_rows);
-        if (first >= last) { continue; }
-        duckdb::TableScanState state;
-        state.Initialize(column_ids);
-        storage.GetRowGroupCollection()->InitializeScanWithOffset(duckdb::QueryContext(context),
-                                                                  state.table_state,
-                                                                  column_ids,
-                                                                  static_cast<duckdb::idx_t>(first),
-                                                                  static_cast<duckdb::idx_t>(last));
-        auto* to           = out.rows.data() + static_cast<std::size_t>(w) * window_values;
-        std::int64_t taken = 0;
-        std::int64_t valid = 0;
-        while (taken < last - first) {
-          chunk.Reset();
-          if (!state.table_state.Scan(transaction, chunk) || chunk.size() == 0) { break; }
-          auto& vec = chunk.data[0];
-          vec.Flatten(chunk.size());
-          auto& child          = duckdb::ArrayVector::GetEntry(vec);
-          auto const* values   = duckdb::FlatVector::GetData<float>(child);
-          auto const& validity = duckdb::FlatVector::Validity(vec);
-          auto const n =
-            std::min<std::int64_t>(static_cast<std::int64_t>(chunk.size()), last - first - taken);
-          for (std::int64_t r = 0; r < n; ++r) {
-            if (!validity.RowIsValid(static_cast<duckdb::idx_t>(r))) { continue; }
-            std::memcpy(
-              to + valid * dim, values + r * dim, static_cast<std::size_t>(dim) * sizeof(float));
-            ++valid;
-          }
-          taken += static_cast<std::int64_t>(chunk.size());
+        chunk.Reset();
+        duckdb::ColumnFetchState fetch_state;
+        storage.Fetch(
+          transaction, chunk, column_ids, row_ids, static_cast<duckdb::idx_t>(rows), fetch_state);
+        auto const n = static_cast<std::int64_t>(chunk.size());
+        if (n == 0) { continue; }
+        auto& vec = chunk.data[0];
+        vec.Flatten(chunk.size());
+        auto& child          = duckdb::ArrayVector::GetEntry(vec);
+        auto const* values   = duckdb::FlatVector::GetData<float>(child);
+        auto const& validity = duckdb::FlatVector::Validity(vec);
+        auto* to             = out.rows.data() + static_cast<std::size_t>(w) * window_values;
+        std::int64_t valid   = 0;
+        for (std::int64_t r = 0; r < n; ++r) {
+          if (!validity.RowIsValid(static_cast<duckdb::idx_t>(r))) { continue; }
+          std::memcpy(
+            to + valid * dim, values + r * dim, static_cast<std::size_t>(dim) * sizeof(float));
+          ++valid;
         }
         kept[static_cast<std::size_t>(w)] = valid;
       }
@@ -209,7 +247,7 @@ table_sample sample_table_rows(duckdb::ClientContext& context,
   for (auto const& e : errors) {
     if (e) { std::rethrow_exception(e); }
   }
-  // Windows with NULL rows leave gaps; close them up in window order.
+  // Windows with NULL or deleted rows leave gaps; close them up in window order.
   std::size_t at = 0;
   for (std::int64_t w = 0; w < windows; ++w) {
     auto const n    = static_cast<std::size_t>(kept[static_cast<std::size_t>(w)] * dim);
@@ -308,7 +346,7 @@ std::shared_ptr<statement_clustering> register_statement_clustering(duckdb::Clie
                                                                     const std::string& metric,
                                                                     std::int64_t n_clusters)
 {
-  auto const table_rows = static_cast<std::int64_t>(table.GetStorage().GetTotalRows());
+  auto const table_rows = live_table_rows(table);
   auto handle           = std::make_shared<statement_clustering>();
   auto& spec            = *handle;
   spec.catalog          = table.ParentCatalog().GetName().GetIdentifierName();
@@ -404,7 +442,7 @@ void run_statement_fits(duckdb::ClientContext& context,
       throw std::runtime_error("vector join: '" + spec.table + "' is no longer a stored table");
     }
     auto const physical   = table->GetColumn(duckdb::Identifier(spec.column)).Physical().index;
-    auto const table_rows = static_cast<std::int64_t>(table->GetStorage().GetTotalRows());
+    auto const table_rows = live_table_rows(*table);
     auto const sample     = sample_table_rows(context,
                                               *table,
                                               static_cast<std::uint64_t>(physical),
