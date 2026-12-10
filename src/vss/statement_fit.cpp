@@ -25,6 +25,7 @@
 #include "duckdb/parallel/task_scheduler.hpp"
 #include "duckdb/storage/data_table.hpp"
 #include "duckdb/storage/table/row_group_collection.hpp"
+#include "duckdb/storage/table/row_group_segment_tree.hpp"
 #include "duckdb/storage/table/scan_state.hpp"
 #include "duckdb/transaction/duck_transaction.hpp"
 #include "log/logging.hpp"
@@ -143,6 +144,7 @@ table_sample sample_table_rows(duckdb::ClientContext& context,
   auto const workers   = std::min<std::int64_t>(n_threads, windows);
   std::vector<std::uint64_t> bytes_read(static_cast<std::size_t>(workers), 0);
   std::vector<std::exception_ptr> errors(static_cast<std::size_t>(workers));
+  auto const row_groups   = storage.GetRowGroupCollection()->GetRowGroups();
   auto const read_windows = [&](std::int64_t worker) {
     try {
       auto const io_before = thread_storage_read_bytes();
@@ -152,8 +154,14 @@ table_sample sample_table_rows(duckdb::ClientContext& context,
       for (std::int64_t w = worker; w < windows; w += workers) {
         // The middle of each of `windows` equal stretches of the table's vectors.
         auto const vector_index = ((2 * w + 1) * n_vectors) / (2 * windows);
-        auto const first        = vector_index * kVectorRows;
-        auto const last         = std::min(first + window_rows, out.table_rows);
+        auto first              = vector_index * kVectorRows;
+        // A scan starts on a vector of its row group, and a row group need not start on a
+        // multiple of the vector size: a window that does not would read from the vector's start.
+        if (auto const group = row_groups->GetSegment(static_cast<duckdb::idx_t>(first))) {
+          auto const group_start = static_cast<std::int64_t>(group->GetRowStart());
+          first = group_start + (first - group_start) / kVectorRows * kVectorRows;
+        }
+        auto const last = std::min(first + window_rows, out.table_rows);
         if (first >= last) { continue; }
         duckdb::TableScanState state;
         state.Initialize(column_ids);
