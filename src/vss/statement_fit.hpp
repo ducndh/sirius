@@ -74,14 +74,16 @@ struct statement_placement {
   bool lists_on_device{false};
   bool disk_tier{false};
   double host_need{0.0};      ///< bytes the in-memory build holds in the host pool at its peak
+  double host_held{0.0};      ///< bytes the pool held outside reservations when placed
   double host_capacity{0.0};  ///< the configured host pool
   double device_capacity{0.0};
 };
 
 /// The in-memory build holds, at once, the scanned rows (FP32), the FP32 copy its FLOAT16 lists
-/// keep on the host, and the lists themselves when the device does not admit them (the admission
-/// rule of the build: what is left after them must still be a quarter of the device and 2 GiB).
-/// It goes in memory when that fits the host pool's configured capacity.
+/// keep on the host and its staging, and the lists themselves when the device does not admit them
+/// (the admission rule of the build: what is left after them must still be a quarter of the device
+/// and 2 GiB), beside what the pool already holds outside reservations. It goes in memory when
+/// that fits the host pool's configured capacity.
 [[nodiscard]] statement_placement place_statement_lists(duckdb::SiriusContext& ctx,
                                                         std::int64_t rows,
                                                         std::int64_t dim);

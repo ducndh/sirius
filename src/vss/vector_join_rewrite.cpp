@@ -1073,19 +1073,24 @@ class corpus_lists_chooser {
                                                       duckdb::Identifier(req.right.table)));
     auto* table = dynamic_cast<duckdb::DuckTableEntry*>(&entry);
     if (table == nullptr) { return std::nullopt; }
+    // The rows the table holds less its committed deletes, from its row groups' version
+    // information: the bind-time estimate counts whole row groups.
+    rows                  = static_cast<std::uint64_t>(live_table_rows(*table));
     auto const placement  = place_statement_lists(ctx, static_cast<std::int64_t>(rows), req.dim);
     constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
     char why[512];
-    std::snprintf(why,
-                  sizeof(why),
-                  "built in memory, the clustered copy of %llu rows of %lld values holds %.2f GiB "
-                  "of the host pool at once (the scanned rows and their FP32 copy%s) against its "
-                  "%.2f GiB",
-                  static_cast<unsigned long long>(rows),
-                  static_cast<long long>(req.dim),
-                  placement.host_need / kGiB,
-                  placement.lists_on_device ? ", the lists on the device" : ", and the lists",
-                  placement.host_capacity / kGiB);
+    std::snprintf(
+      why,
+      sizeof(why),
+      "built in memory, the clustered copy of %llu live rows of %lld values holds %.2f GiB "
+      "of the host pool at once (the scanned rows, their FP32 copy and its staging%s, beside "
+      "%.2f GiB the pool holds outside reservations) against its %.2f GiB",
+      static_cast<unsigned long long>(rows),
+      static_cast<long long>(req.dim),
+      placement.host_need / kGiB,
+      placement.lists_on_device ? ", the lists on the device" : ", and the lists",
+      placement.host_held / kGiB,
+      placement.host_capacity / kGiB);
     std::string const where =
       placement.in_memory ? "in memory: lists the join builds after its scan"
       : placement.disk_tier

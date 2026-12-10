@@ -20,6 +20,7 @@
 #include "data/data_batch_utils.hpp"
 #include "downgrade/downgrade_executor.hpp"
 #include "duckdb/common/exception.hpp"
+#include "log/logging.hpp"
 #include "pipeline/batch_lock_utils.hpp"
 #include "scan_manager/sirius_scan_manager.hpp"
 #include "sirius_context.hpp"
@@ -1320,10 +1321,11 @@ cluster_lists_result build_lists(duckdb::SiriusContext& ctx,
     static_cast<std::int64_t>(std::numeric_limits<cudf::size_type>::max());
 
   std::unique_ptr<cucascade::memory::reservation> reservation;
-  // FP32 lists live where the pin does; UINT8 ones are a quarter of the corpus and go to the
-  // device whenever they fit, which is what takes the corpus stream off the query path.
+  // FP32 lists live where the pin does, and a statement's own, with no pin, on the device where
+  // they fit; UINT8 ones are a quarter of the corpus and go to the device whenever they fit, which
+  // is what takes the corpus stream off the query path.
   bool on_device = !host_tier && (c.tier() == cucascade::memory::Tier::GPU ||
-                                  encoding != list_encoding::float32);
+                                  encoding != list_encoding::float32 || !c.pin);
   if (on_device) {
     reservation = reserve_device_lists(index_cache, c, vec_bytes, n_rows);
     on_device   = reservation != nullptr;
@@ -2166,20 +2168,44 @@ statement_lists build_statement_lists(duckdb::SiriusContext& ctx,
   statement_lists out;
   auto const fitted =
     fit_centroids(ctx, fn, fit, c, /*erase_named=*/false, out.centroids);
-  out.lists                  = std::make_unique<cluster_lists>();
-  std::size_t reserved_bytes = 0;
-  out.result                 = build_lists(ctx,
-                           fn,
-                           assign,
-                           storage,
-                           /*host_tier=*/false,
-                           cosine,
-                           c,
-                           out.centroids.get(),
-                           fitted.n_clusters,
-                           ann_distance_type_from_metric(fit.metric),
-                           *out.lists,
-                           reserved_bytes);
+  auto const build = [&](list_storage as) {
+    if (auto const* v = std::getenv("SIRIUS_VSS_TEST_LISTS_DECLINE");
+        v != nullptr && std::string_view{v} == "float16" && as != list_storage::float32) {
+      throw std::runtime_error("SIRIUS_VSS_TEST_LISTS_DECLINE=float16");
+    }
+    out.lists                  = std::make_unique<cluster_lists>();
+    std::size_t reserved_bytes = 0;
+    out.result                 = build_lists(ctx,
+                                             fn,
+                                             assign,
+                                             as,
+                                             /*host_tier=*/false,
+                                             cosine,
+                                             c,
+                                             out.centroids.get(),
+                                             fitted.n_clusters,
+                                             ann_distance_type_from_metric(fit.metric),
+                                             *out.lists,
+                                             reserved_bytes);
+  };
+  // FLOAT16 lists keep an FP32 copy of the rows on the host, and stage it there as they are
+  // built. Where the host pool cannot hold that beside the scanned corpus, FP32 lists on the
+  // device answer exactly without it.
+  try {
+    build(storage);
+  } catch (duckdb::InterruptException const&) {
+    throw;
+  } catch (std::exception const& e) {
+    if (std::getenv("SIRIUS_VECTOR_JOIN_PHASE_DEBUG") != nullptr) {
+      std::fprintf(stderr,
+                   "[vecjoin-lists] float16 lists with their FP32 host copy failed (%s); "
+                   "building FP32 lists instead\n",
+                   e.what());
+    }
+    SIRIUS_LOG_INFO("[vector join] float16 statement lists failed ({}); building FP32 lists",
+                    e.what());
+    build(list_storage::float32);
+  }
   return out;
 }
 

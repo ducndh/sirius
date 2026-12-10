@@ -258,7 +258,8 @@ struct statement_lists {
 
 /// What build_lists_in_query builds over a pinned column -- a fit into @p n_clusters, then lists
 /// that answer exactly (UINT8 when every value is a byte, else FLOAT16 with an FP32 copy; FLOAT16
-/// of unit rows for cosine) -- built over the chunks of a corpus a statement scanned.
+/// of unit rows for cosine) -- built over the chunks of a corpus a statement scanned. FP32 lists
+/// on the device where FLOAT16 ones fail, as when the host pool cannot hold their FP32 copy.
 [[nodiscard]] statement_lists build_statement_lists(duckdb::SiriusContext& ctx,
                                                     op::vector_chunk_source& chunks,
                                                     std::int64_t dim,
