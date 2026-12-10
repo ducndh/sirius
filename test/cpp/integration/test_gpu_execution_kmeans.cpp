@@ -49,6 +49,7 @@
 #include <vss/cluster_lists.hpp>
 #include <vss/pinned_column.hpp>
 #include <vss/sirius_physical_vector_join_materialize.hpp>
+#include <vss/statement_fit.hpp>
 #include <vss/vector_clustering.hpp>
 
 #include <algorithm>
@@ -8710,5 +8711,31 @@ TEST_CASE("a statement fit that waits for GPU memory can be cancelled",
   CHECK(result->GetError().find("nterrupt") != std::string::npos);
   // The session goes on.
   CHECK(ok_rows(con, "SELECT count(*) FROM cc;").at(0).at(0) == "300000");
+}
+
+TEST_CASE("a prepared statement runs on the clustering its preparation registered",
+          "[vss][kmeans][approx][scan_bounded][isolated_context]")
+{
+  // Each run binds the statement again; the clustering it registers is the one the prepared
+  // plan holds, so none is left unfitted once the statement has run. The stored clustering is
+  // named per catalog and schema as well as table, column and metric.
+  blob_session s{"statement_fit_prepared"};
+  auto& con = s.con;
+  ok_rows(con, blob_rows_sql("pp", 300000, "hash(i, 3) % 64"));
+  ok_rows(con, "CHECKPOINT;");
+  auto const join     = blob_join_sql("pp", 16, 16);
+  auto const unfitted = sirius::vss::unfitted_statement_clusterings();
+  ok_rows(con, "PREPARE near AS " + join.substr(0, join.size() - 1));
+  for (int run = 0; run < 2; ++run) {
+    INFO("run " << run);
+    CHECK(ok_rows(con, "EXECUTE near;").size() == 128u * 10u);
+    CHECK(sirius::vss::unfitted_statement_clusterings() == unfitted);
+  }
+  auto const name =
+    "__sirius_statement_" + std::to_string(con.context->GetConnectionId()) + "_bdb_main_pp_vec_l2";
+  CHECK(
+    ok_rows(con, "SELECT count(DISTINCT cluster_id) FROM sirius_kmeans_centroids('" + name + "');")
+      .at(0)
+      .at(0) == "16");
 }
 

@@ -315,8 +315,11 @@ struct statement_clustering {
   std::int64_t n_clusters{0};
   std::shared_ptr<const pinned_index_entry> entry;
   const cudf::column* centroids{nullptr};
+  std::int64_t table_rows{0};
   std::atomic<bool> fitted{false};
   std::uint64_t id{0};
+  /// Guards the centroid column, made the first time a plan asks for it.
+  std::mutex mutex;
 };
 
 namespace {
@@ -350,7 +353,6 @@ void collect_statement_clusterings(sirius::op::sirius_physical_operator const& o
 }  // namespace
 
 std::shared_ptr<statement_clustering> register_statement_clustering(duckdb::ClientContext& context,
-                                                                    duckdb::SiriusContext& ctx,
                                                                     duckdb::DuckTableEntry& table,
                                                                     const std::string& column,
                                                                     std::int64_t dim,
@@ -368,55 +370,35 @@ std::shared_ptr<statement_clustering> register_statement_clustering(duckdb::Clie
   spec.metric           = metric;
   spec.n_clusters       = resolve_n_clusters(n_clusters, std::max<std::int64_t>(table_rows, 1));
   spec.name = std::string{kStatementPrefix} + std::to_string(context.GetConnectionId()) + "_" +
-              spec.table + "_" + column + "_" + metric;
-
-  auto gpu_spaces =
-    ctx.get_memory_manager().get_memory_spaces_for_tier(cucascade::memory::Tier::GPU);
-  if (gpu_spaces.empty()) { throw std::runtime_error("vector join: no GPU memory space"); }
-  auto* space = const_cast<cucascade::memory::memory_space*>(gpu_spaces.front());
-  device_context_guard device_guard{space->get_device_id()};
-  auto stream = cudf::get_default_stream();
-  auto values = cudf::make_numeric_column(cudf::data_type{cudf::type_id::FLOAT32},
-                                          static_cast<cudf::size_type>(spec.n_clusters * dim),
-                                          cudf::mask_state::UNALLOCATED,
-                                          stream,
-                                          space->get_default_allocator());
-  CUDF_CUDA_TRY(cudaMemsetAsync(values->mutable_view().data<float>(),
-                                0,
-                                static_cast<std::size_t>(spec.n_clusters * dim) * sizeof(float),
-                                stream.get()));
-  cudf::numeric_scalar<std::int32_t> const zero(0, true, stream);
-  cudf::numeric_scalar<std::int32_t> const width(static_cast<std::int32_t>(dim), true, stream);
-  auto offsets = cudf::sequence(static_cast<cudf::size_type>(spec.n_clusters + 1),
-                                zero,
-                                width,
-                                stream,
-                                space->get_default_allocator());
-  auto zeros   = cudf::make_lists_column(static_cast<cudf::size_type>(spec.n_clusters),
-                                         std::move(offsets),
-                                         std::move(values),
-                                         0,
-                                         rmm::device_buffer{});
-  stream.sync();
-
-  kmeans_fit_request req;
-  req.name        = spec.name;
-  req.catalog     = spec.catalog;
-  req.schema      = spec.schema;
-  req.table       = spec.table;
-  req.column      = column;
-  req.dim         = dim;
-  req.metric      = metric;
-  auto const* key = zeros.get();
-  store_clustering(ctx, req, std::move(zeros), table_rows, spec.n_clusters);
-  spec.entry     = ctx.get_cuvs_index_cache().find(spec.name);
-  spec.centroids = key;
-  auto& registry = ids();
+              spec.catalog + "_" + spec.schema + "_" + spec.table + "_" + column + "_" + metric;
+  spec.table_rows = table_rows;
+  auto& registry  = ids();
   std::lock_guard<std::mutex> lock(registry.mutex);
   std::erase_if(registry.held, [](auto const& kv) { return kv.second.expired(); });
+  // A connection runs one statement at a time, and each execution fits the clustering it runs
+  // before reading it, so statements of one connection may share one: a prepared statement,
+  // bound again for each run, then runs on the clustering its preparation made.
+  for (auto const& [id, held] : registry.held) {
+    auto same = held.lock();
+    if (same && same->name == spec.name && same->dim == spec.dim &&
+        same->n_clusters == spec.n_clusters) {
+      return same;
+    }
+  }
   spec.id = registry.next++;
   registry.held.emplace(spec.id, handle);
   return handle;
+}
+
+std::size_t unfitted_statement_clusterings()
+{
+  auto& registry = ids();
+  std::lock_guard<std::mutex> lock(registry.mutex);
+  return static_cast<std::size_t>(
+    std::count_if(registry.held.begin(), registry.held.end(), [](auto const& kv) {
+      auto const held = kv.second.lock();
+      return held && !held->fitted.load();
+    }));
 }
 
 std::uint64_t statement_clustering_id(statement_clustering const& clustering)
@@ -440,7 +422,7 @@ void run_statement_fits(duckdb::ClientContext& context,
   collect_statement_clusterings(plan, held);
   for (auto const& handle : held) {
     auto const& spec      = *handle;
-    auto const* centroids = spec.centroids;
+    auto const* centroids = statement_centroids(ctx, *handle);
     handle->fitted.store(false);
     auto const t0 = std::chrono::steady_clock::now();
     auto& entry = duckdb::Catalog::GetEntry(context,
@@ -492,10 +474,12 @@ void run_statement_fits(duckdb::ClientContext& context,
     // The plan's operators borrow this column; its values are replaced, not the column.
     auto const& to   = centroids->child(cudf::lists_column_view::child_column_index);
     auto const& from = fitted->child(cudf::lists_column_view::child_column_index);
-    CUDF_CUDA_TRY(cudaMemcpy(const_cast<float*>(to.view().data<float>()),
-                             from.view().data<float>(),
-                             static_cast<std::size_t>(from.size()) * sizeof(float),
-                             cudaMemcpyDeviceToDevice));
+    CUDF_CUDA_TRY(cudaMemcpyAsync(const_cast<float*>(to.view().data<float>()),
+                                  from.view().data<float>(),
+                                  static_cast<std::size_t>(from.size()) * sizeof(float),
+                                  cudaMemcpyDeviceToDevice,
+                                  fit_stream.value()));
+    fit_stream.synchronize();
     double const train_seconds = seconds_since(t1);
     handle->fitted.store(true);
     auto const gib  = [](double b) { return b / static_cast<double>(std::size_t{1} << 30); };
@@ -543,8 +527,59 @@ const std::string& statement_clustering_name(statement_clustering const& cluster
   return clustering.name;
 }
 
-const cudf::column* statement_centroids(statement_clustering const& clustering)
-{ return clustering.centroids; }
+const cudf::column* statement_centroids(duckdb::SiriusContext& ctx,
+                                        statement_clustering& clustering)
+{
+  std::lock_guard<std::mutex> held(clustering.mutex);
+  auto& spec = clustering;
+  if (spec.centroids != nullptr) { return spec.centroids; }
+  auto gpu_spaces =
+    ctx.get_memory_manager().get_memory_spaces_for_tier(cucascade::memory::Tier::GPU);
+  if (gpu_spaces.empty()) { throw std::runtime_error("vector join: no GPU memory space"); }
+  auto* space = const_cast<cucascade::memory::memory_space*>(gpu_spaces.front());
+  device_context_guard device_guard{space->get_device_id()};
+  auto stream = cudf::get_default_stream();
+  auto values = cudf::make_numeric_column(cudf::data_type{cudf::type_id::FLOAT32},
+                                          static_cast<cudf::size_type>(spec.n_clusters * spec.dim),
+                                          cudf::mask_state::UNALLOCATED,
+                                          stream,
+                                          space->get_default_allocator());
+  CUDF_CUDA_TRY(
+    cudaMemsetAsync(values->mutable_view().data<float>(),
+                    0,
+                    static_cast<std::size_t>(spec.n_clusters * spec.dim) * sizeof(float),
+                    stream.get()));
+  cudf::numeric_scalar<std::int32_t> const zero(0, true, stream);
+  cudf::numeric_scalar<std::int32_t> const width(static_cast<std::int32_t>(spec.dim), true, stream);
+  auto offsets = cudf::sequence(static_cast<cudf::size_type>(spec.n_clusters + 1),
+                                zero,
+                                width,
+                                stream,
+                                space->get_default_allocator());
+  auto zeros   = cudf::make_lists_column(static_cast<cudf::size_type>(spec.n_clusters),
+                                         std::move(offsets),
+                                         std::move(values),
+                                         0,
+                                         rmm::device_buffer{});
+  stream.sync();
+
+  kmeans_fit_request req;
+  req.name        = spec.name;
+  req.catalog     = spec.catalog;
+  req.schema      = spec.schema;
+  req.table       = spec.table;
+  req.column      = spec.column;
+  req.dim         = spec.dim;
+  req.metric      = spec.metric;
+  auto const* key = zeros.get();
+  store_clustering(ctx, req, std::move(zeros), spec.table_rows, spec.n_clusters);
+  spec.entry     = ctx.get_cuvs_index_cache().find(spec.name);
+  spec.centroids = key;
+  return spec.centroids;
+}
+
+std::int64_t statement_clustering_clusters(statement_clustering const& clustering)
+{ return clustering.n_clusters; }
 
 bool statement_clustering_fitted(statement_clustering const& clustering)
 { return clustering.fitted.load(); }
