@@ -18,8 +18,14 @@
 #include <vss/access_path_cost.hpp>
 #include <vss/device_rates.hpp>
 
+#include <unistd.h>
+
 #include <cmath>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <limits>
+#include <string>
 
 using sirius::vss::access_path_cost;
 using sirius::vss::device_rates;
@@ -231,4 +237,37 @@ TEST_CASE("lists a statement builds for itself get more clusters for a larger pr
   s.n_clusters = 16384;
   CHECK(cost.build(s) > build_1k);
   CHECK(cost.probed(s, 64) < search_1k);
+}
+
+TEST_CASE("a cached device rate no GPU has is passed over", "[vss]")
+{
+  device_rates const good{
+    .fp32 = 2.8e13, .f16 = 1.2e14, .int8 = 2.4e14, .pcie = 2.7e10, .hbm = 6.8e11};
+  CHECK(sirius::vss::plausible_device_rates(good));
+  auto bad = good;
+  bad.fp32 = 0.0;
+  CHECK_FALSE(sirius::vss::plausible_device_rates(bad));
+  bad.fp32 = std::numeric_limits<double>::infinity();
+  CHECK_FALSE(sirius::vss::plausible_device_rates(bad));
+  auto fast = good;
+  fast.hbm  = 50 * good.hbm;
+  CHECK(sirius::vss::plausible_device_rates(fast));
+
+  // A good line, then a zero rate for the same GPU: the good line stands.
+  auto const path =
+    std::filesystem::temp_directory_path() / ("sirius_device_rates_" + std::to_string(::getpid()));
+  {
+    std::ofstream out(path);
+    out << "GPU-test 2.8e13 1.2e14 2.4e14 2.7e10 6.8e11 test\n";
+    out << "GPU-test 0 1.2e14 2.4e14 2.7e10 6.8e11 test\n";
+    out << "GPU-other 0 0 0 0 0 other\n";
+  }
+  ::setenv("SIRIUS_VSS_DEVICE_RATES_FILE", path.c_str(), 1);
+  auto const read  = sirius::vss::cached_device_rates("GPU-test");
+  auto const other = sirius::vss::cached_device_rates("GPU-other");
+  ::unsetenv("SIRIUS_VSS_DEVICE_RATES_FILE");
+  std::filesystem::remove(path);
+  REQUIRE(read.has_value());
+  CHECK(read->fp32 == 2.8e13);
+  CHECK_FALSE(other.has_value());
 }

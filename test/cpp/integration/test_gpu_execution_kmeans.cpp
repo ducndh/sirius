@@ -5708,6 +5708,27 @@ TEST_CASE_METHOD(KMeansFixture,
 }
 
 TEST_CASE_METHOD(KMeansFixture,
+                 "a threshold join is not refused for clusters that hold fewer than k rows",
+                 "[integration][gpu_execution][array][vss][kmeans][approx][scan_bounded]")
+{
+  // 16 clusters of about 5 rows, fewer than the default k of 10. A radius as wide as the data
+  // returns every row of the clusters a probe row reaches.
+  create_wide_clustered_join(*this, "srk", false, false, 16, 80, 40);
+  run_ok("SELECT * FROM pin_table(name => 'srk_corpus', tier => 'gpu', format => 'duckdb');");
+  run_ok("SELECT * FROM sirius_kmeans_build_lists('srk_corpus','vec','srk_c');");
+  auto const join = [](int n_probes) {
+    return "SELECT left_id, distance FROM sirius_knn_join('srk_probe','vec','srk_corpus','vec', "
+           "search_mode => 'approx', metric => 'l2', join_mode => 'threshold', eps => 1000.0, "
+           "clustering => 'srk_c', n_probes => " +
+           std::to_string(n_probes) + ");";
+  };
+  auto const one = distance_multiset(*con, join(1));
+  CHECK_FALSE(one.empty());
+  CHECK(one.size() < 40u * 80u);
+  CHECK(distance_multiset(*con, join(16)).size() == 40u * 80u);
+}
+
+TEST_CASE_METHOD(KMeansFixture,
                  "a scanned corpus cuts a slice of duplicates that overflows the pair buffer",
                  "[integration][gpu_execution][array][vss][kmeans][approx][scan_bounded]")
 {
