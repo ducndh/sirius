@@ -66,6 +66,18 @@ std::string device_uuid(int device, std::string& name)
   return id.str();
 }
 
+/// Rates a GPU can have: each finite and within a factor of 100 of the A5000's. A rate outside
+/// that is a failed or corrupted measurement, which would scale the cost model to nonsense.
+bool plausible(device_rates const& r)
+{
+  auto within = [](double value, double reference) {
+    return std::isfinite(value) && value >= reference / 100.0 && value <= reference * 100.0;
+  };
+  return within(r.fp32, kReference.fp32) && within(r.f16, kReference.f16) &&
+         within(r.int8, kReference.int8) && within(r.pcie, kReference.pcie) &&
+         within(r.hbm, kReference.hbm);
+}
+
 std::optional<device_rates> cached_rates(std::string const& uuid)
 {
   std::ifstream in(cache_path());
@@ -75,9 +87,14 @@ std::optional<device_rates> cached_rates(std::string const& uuid)
     std::istringstream fields(line);
     std::string id;
     device_rates r;
-    if (fields >> id >> r.fp32 >> r.f16 >> r.int8 >> r.pcie >> r.hbm && id == uuid) { found = r; }
+    if (fields >> id >> r.fp32 >> r.f16 >> r.int8 >> r.pcie >> r.hbm && id == uuid &&
+        plausible(r)) {
+      found = r;
+    }
   }
-  return found;  // the last line for a device wins, so a re-measurement replaces an older one
+  // The last plausible line for a device wins, so a re-measurement replaces an older one and a
+  // bad line is passed over.
+  return found;
 }
 
 void cache_rates(std::string const& uuid, std::string const& name, device_rates const& r)
@@ -108,10 +125,10 @@ device_scale measure_scale(int device)
   bool const measured = !rates.has_value();
   if (measured) {
     device_rates r;
-    if (!measure_device_rates(r)) {
+    if (!measure_device_rates(r) || !plausible(r)) {
       SIRIUS_LOG_WARN(
-        "[device_rates] GPU {}: the microbenchmarks failed; the vector join's cost model keeps "
-        "the A5000's rates",
+        "[device_rates] GPU {}: the microbenchmarks failed or gave rates no GPU has; the vector "
+        "join's cost model keeps the A5000's rates",
         device);
       return {};
     }
@@ -151,6 +168,13 @@ device_scale measure_scale(int device)
 }
 
 }  // namespace
+
+bool plausible_device_rates(device_rates const& rates) { return plausible(rates); }
+
+std::optional<device_rates> cached_device_rates(std::string const& uuid)
+{
+  return cached_rates(uuid);
+}
 
 device_scale const& current_device_scale()
 {

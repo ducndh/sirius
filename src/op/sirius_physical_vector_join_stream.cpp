@@ -6922,9 +6922,11 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     first_met_rule(edge_clusters);
 
     // A row whose clusters cannot supply k is refused before a single search is issued, rather
-    // than after the merge has silently padded its answer out with misses.
-    auto edge_keys = vss::key_routed_edges(
-      std::move(edge_clusters), n_left, s.n_probes, _op._cluster_rows, k_join, stream, mr);
+    // than after the merge has silently padded its answer out with misses. A threshold join
+    // answers with what lies within its radius, however few, so it needs only one row.
+    auto const fewest_rows = radius_join ? std::int64_t{1} : k_join;
+    auto edge_keys         = vss::key_routed_edges(
+      std::move(edge_clusters), n_left, s.n_probes, _op._cluster_rows, fewest_rows, stream, mr);
     if (edge_keys.refused_row >= 0) {
       auto const r            = edge_keys.refused_row;
       std::int64_t candidates = 0;
@@ -6943,7 +6945,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       }
       throw std::runtime_error("[sirius_physical_vector_join_stream] probe row " +
                                std::to_string(r) + " reaches only " + std::to_string(candidates) +
-                               " corpus rows, fewer than k=" + std::to_string(k_join) +
+                               " corpus rows, fewer than k=" + std::to_string(fewest_rows) +
                                "; raise n_probes or cluster with fewer, larger clusters");
     }
     s.nearest_cluster = std::move(edge_keys.nearest_cluster);

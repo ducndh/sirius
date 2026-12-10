@@ -16,6 +16,9 @@
 
 #pragma once
 
+#include <optional>
+#include <string>
+
 namespace sirius::vss {
 
 /// What the current GPU reaches on five microbenchmarks, one per resource a vector join's cost
@@ -32,6 +35,13 @@ struct device_rates {
 /// Runs the microbenchmarks on the current device (~50 ms, 128 MiB of device and 64 MiB of pinned
 /// host memory while it runs). False when any step fails; @p out is then unspecified.
 bool measure_device_rates(device_rates& out);
+
+/// Whether @p rates are ones a GPU can have: each finite and within a factor of 100 of the
+/// A5000's. Neither a measurement nor a cached line outside that is used.
+[[nodiscard]] bool plausible_device_rates(device_rates const& rates);
+
+/// The rates the cache file holds for the GPU with @p uuid: its last plausible line, if any.
+[[nodiscard]] std::optional<device_rates> cached_device_rates(std::string const& uuid);
 
 /// The current device over the RTX A5000 the vector join's cost constants were fitted on, one
 /// ratio per resource: a constant fitted there is scaled by the ratio of the resource it measures.
