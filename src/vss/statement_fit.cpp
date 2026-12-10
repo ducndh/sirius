@@ -22,6 +22,7 @@
 #include "duckdb/common/types/data_chunk.hpp"
 #include "duckdb/common/types/vector.hpp"
 #include "duckdb/common/vector/array_vector.hpp"
+#include "duckdb/parallel/task_scheduler.hpp"
 #include "duckdb/storage/data_table.hpp"
 #include "duckdb/storage/table/row_group_collection.hpp"
 #include "duckdb/storage/table/scan_state.hpp"
@@ -53,13 +54,16 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cinttypes>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <format>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
+#include <thread>
 #include <unordered_map>
 
 namespace sirius::vss {
@@ -69,6 +73,22 @@ namespace {
 constexpr std::int64_t kVectorRows = STANDARD_VECTOR_SIZE;
 /// A storage block: a window of fewer bytes still loads one.
 constexpr std::int64_t kBlockBytes = std::int64_t{256} << 10;
+
+constexpr std::uint64_t kMaxSampleThreads = 16;
+
+/// Bytes the calling thread has had read from storage (Linux), or 0 where that is not counted.
+std::uint64_t thread_storage_read_bytes()
+{
+  std::FILE* f = std::fopen("/proc/thread-self/io", "r");
+  if (f == nullptr) { return 0; }
+  char line[128];
+  std::uint64_t bytes = 0;
+  while (std::fgets(line, sizeof(line), f) != nullptr) {
+    if (std::sscanf(line, "read_bytes: %" SCNu64, &bytes) == 1) { break; }
+  }
+  std::fclose(f);
+  return bytes;
+}
 
 double seconds_since(std::chrono::steady_clock::time_point t0)
 { return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); }
@@ -110,43 +130,90 @@ table_sample sample_table_rows(duckdb::ClientContext& context,
     throw std::runtime_error("vector join: the sampled column is not FLOAT[" + std::to_string(dim) +
                              "]");
   }
-  duckdb::DataChunk chunk;
-  chunk.Initialize(duckdb::Allocator::DefaultAllocator(),
-                   duckdb::vector<duckdb::LogicalType>{type});
-  out.rows.reserve(static_cast<std::size_t>(windows * window_rows * dim));
+  auto const window_values = static_cast<std::size_t>(window_rows * dim);
+  out.rows.assign(static_cast<std::size_t>(windows) * window_values, 0.0F);
+  std::vector<std::int64_t> kept(static_cast<std::size_t>(windows), 0);
 
-  for (std::int64_t w = 0; w < windows; ++w) {
-    // The middle of each of `windows` equal stretches of the table's vectors.
-    auto const vector_index = ((2 * w + 1) * n_vectors) / (2 * windows);
-    auto const first        = vector_index * kVectorRows;
-    auto const last         = std::min(first + window_rows, out.table_rows);
-    if (first >= last) { continue; }
-    duckdb::TableScanState state;
-    state.Initialize(column_ids);
-    storage.GetRowGroupCollection()->InitializeScanWithOffset(duckdb::QueryContext(context),
-                                                              state.table_state,
-                                                              column_ids,
-                                                              static_cast<duckdb::idx_t>(first),
-                                                              static_cast<duckdb::idx_t>(last));
-    std::int64_t taken = 0;
-    while (taken < last - first) {
-      chunk.Reset();
-      if (!state.table_state.Scan(transaction, chunk) || chunk.size() == 0) { break; }
-      auto& vec = chunk.data[0];
-      vec.Flatten(chunk.size());
-      auto& child          = duckdb::ArrayVector::GetEntry(vec);
-      auto const* values   = duckdb::FlatVector::GetData<float>(child);
-      auto const& validity = duckdb::FlatVector::Validity(vec);
-      auto const n =
-        std::min<std::int64_t>(static_cast<std::int64_t>(chunk.size()), last - first - taken);
-      for (std::int64_t r = 0; r < n; ++r) {
-        if (!validity.RowIsValid(static_cast<duckdb::idx_t>(r))) { continue; }
-        auto const* row = values + r * dim;
-        out.rows.insert(out.rows.end(), row, row + dim);
-        ++out.n_rows;
+  // A window costs a few block reads that wait on the drive, so windows are read by several
+  // threads at once, each over its own windows with its own scan state.
+  auto const n_threads = static_cast<std::int64_t>(std::clamp<std::uint64_t>(
+    duckdb::TaskScheduler::GetScheduler(context).NumberOfThreads(), 1, kMaxSampleThreads));
+  auto const workers   = std::min<std::int64_t>(n_threads, windows);
+  std::vector<std::uint64_t> bytes_read(static_cast<std::size_t>(workers), 0);
+  std::vector<std::exception_ptr> errors(static_cast<std::size_t>(workers));
+  auto const read_windows = [&](std::int64_t worker) {
+    try {
+      auto const io_before = thread_storage_read_bytes();
+      duckdb::DataChunk chunk;
+      chunk.Initialize(duckdb::Allocator::DefaultAllocator(),
+                       duckdb::vector<duckdb::LogicalType>{type});
+      for (std::int64_t w = worker; w < windows; w += workers) {
+        // The middle of each of `windows` equal stretches of the table's vectors.
+        auto const vector_index = ((2 * w + 1) * n_vectors) / (2 * windows);
+        auto const first        = vector_index * kVectorRows;
+        auto const last         = std::min(first + window_rows, out.table_rows);
+        if (first >= last) { continue; }
+        duckdb::TableScanState state;
+        state.Initialize(column_ids);
+        storage.GetRowGroupCollection()->InitializeScanWithOffset(duckdb::QueryContext(context),
+                                                                  state.table_state,
+                                                                  column_ids,
+                                                                  static_cast<duckdb::idx_t>(first),
+                                                                  static_cast<duckdb::idx_t>(last));
+        auto* to           = out.rows.data() + static_cast<std::size_t>(w) * window_values;
+        std::int64_t taken = 0;
+        std::int64_t valid = 0;
+        while (taken < last - first) {
+          chunk.Reset();
+          if (!state.table_state.Scan(transaction, chunk) || chunk.size() == 0) { break; }
+          auto& vec = chunk.data[0];
+          vec.Flatten(chunk.size());
+          auto& child          = duckdb::ArrayVector::GetEntry(vec);
+          auto const* values   = duckdb::FlatVector::GetData<float>(child);
+          auto const& validity = duckdb::FlatVector::Validity(vec);
+          auto const n =
+            std::min<std::int64_t>(static_cast<std::int64_t>(chunk.size()), last - first - taken);
+          for (std::int64_t r = 0; r < n; ++r) {
+            if (!validity.RowIsValid(static_cast<duckdb::idx_t>(r))) { continue; }
+            std::memcpy(
+              to + valid * dim, values + r * dim, static_cast<std::size_t>(dim) * sizeof(float));
+            ++valid;
+          }
+          taken += static_cast<std::int64_t>(chunk.size());
+        }
+        kept[static_cast<std::size_t>(w)] = valid;
       }
-      taken += static_cast<std::int64_t>(chunk.size());
+      bytes_read[static_cast<std::size_t>(worker)] = thread_storage_read_bytes() - io_before;
+    } catch (...) {
+      errors[static_cast<std::size_t>(worker)] = std::current_exception();
     }
+  };
+  std::vector<std::thread> threads;
+  for (std::int64_t t = 1; t < workers; ++t) {
+    threads.emplace_back(read_windows, t);
+  }
+  read_windows(0);
+  for (auto& t : threads) {
+    t.join();
+  }
+  for (auto const& e : errors) {
+    if (e) { std::rethrow_exception(e); }
+  }
+  // Windows with NULL rows leave gaps; close them up in window order.
+  std::size_t at = 0;
+  for (std::int64_t w = 0; w < windows; ++w) {
+    auto const n    = static_cast<std::size_t>(kept[static_cast<std::size_t>(w)] * dim);
+    auto const from = static_cast<std::size_t>(w) * window_values;
+    if (at != from) {
+      std::memmove(out.rows.data() + at, out.rows.data() + from, n * sizeof(float));
+    }
+    at += n;
+    out.n_rows += kept[static_cast<std::size_t>(w)];
+  }
+  out.rows.resize(at);
+  out.threads = workers;
+  for (auto const b : bytes_read) {
+    out.storage_bytes += b;
   }
   out.seconds = seconds_since(t0);
   return out;
@@ -361,13 +428,16 @@ void run_statement_fits(duckdb::ClientContext& context,
                             result.rows_before_shrink)
                         : std::string{};
     auto const what = std::format(
-      "{} clusters on {} of {} rows read in {} windows of {} ({:.3f} s), k-means {:.3f} s{}",
+      "{} clusters on {} of {} rows read in {} windows of {} by {} threads ({:.3f} s, {:.2f} GiB "
+      "from storage), k-means {:.3f} s{}",
       result.n_clusters,
       result.train_rows,
       table_rows,
       sample.windows,
       sample.window_rows,
+      sample.threads,
       sample.seconds,
+      gib(static_cast<double>(sample.storage_bytes)),
       train_seconds,
       room);
     SIRIUS_LOG_INFO("[vector_join] fitted '{}' in the statement: {}", spec.table, what);

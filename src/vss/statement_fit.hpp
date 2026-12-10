@@ -46,6 +46,8 @@ struct table_sample {
   std::int64_t table_rows{0};
   std::int64_t windows{0};
   std::int64_t window_rows{0};
+  std::int64_t threads{0};         ///< threads that read the windows
+  std::uint64_t storage_bytes{0};  ///< bytes they had read from storage, where Linux counts them
   double seconds{0.0};
 };
 
