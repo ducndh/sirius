@@ -50,6 +50,7 @@
 
 #include <cuda_runtime_api.h>
 
+#include <cucascade/memory/fixed_size_host_memory_resource.hpp>
 #include <cucascade/memory/memory_space.hpp>
 
 #include <algorithm>
@@ -297,8 +298,20 @@ statement_placement place_statement_lists(duckdb::SiriusContext& ctx,
     std::max(static_cast<double>(std::size_t{2} << 30), out.device_capacity / 4);
   out.lists_on_device = half_lists + r * sizeof(std::int32_t) + static_cast<double>(1 << 24) <=
                         out.device_capacity - headroom;
-  out.host_need       = 2.0 * fp32_rows + (out.lists_on_device ? 0.0 : half_lists);
-  out.in_memory       = out.host_need <= out.host_capacity;
+  // What the pool holds outside reservations (the I/O reactors' pinned staging among it) stays
+  // held through the build. On top of the rows and their copy, the build stages the copy through
+  // the pool and rounds every allocation up to whole blocks: an eighth of the rows covered every
+  // build measured at 200,000 to 600,000 rows of 128 values.
+  if (!host.empty()) {
+    auto const* fsmr =
+      host.front()->get_memory_resource_as<cucascade::memory::fixed_size_host_memory_resource>();
+    auto const allocated = fsmr != nullptr ? fsmr->get_total_allocated_bytes() : std::size_t{0};
+    auto const reserved  = host.front()->get_total_reserved_memory();
+    out.host_held        = static_cast<double>(allocated - std::min(allocated, reserved));
+  }
+  out.host_need =
+    2.0 * fp32_rows + fp32_rows / 8.0 + out.host_held + (out.lists_on_device ? 0.0 : half_lists);
+  out.in_memory = out.host_need <= out.host_capacity;
   return out;
 }
 

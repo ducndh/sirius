@@ -8737,3 +8737,75 @@ TEST_CASE("a prepared statement runs on the clustering its preparation registere
       .at(0) == "16");
 }
 
+TEST_CASE("a statement's lists are built in memory only where the host pool holds the build",
+          "[vss][kmeans][approx][scan_bounded][isolated_context]")
+{
+  // 200,000 rows of 128 values are 102 MB as FP32: the rows and their FP32 copy fit the 250 MB
+  // pool, but not with the copy's staging and what the pool holds for the scan's I/O, so the
+  // corpus goes to the label, sort and merge build. Where the FLOAT16 build still fails, FP32
+  // lists on the device answer instead. Both answer as the exact join: every cluster is probed.
+  struct env_var {
+    char const* name;
+    env_var(char const* n, char const* v) : name{n} { ::setenv(n, v, 1); }
+    ~env_var() { ::unsetenv(name); }
+  };
+  blob_session s{"statement_fit_placement"};
+  phase_debug_on debug;
+  env_var exact_or_fail{"SIRIUS_VSS_UNCLUSTERED_SECONDS", "0"};
+  auto& con = s.con;
+  ok_rows(con, blob_rows_sql("mm", 200000, "hash(i, 3) % 64"));
+  ok_rows(con, "CHECKPOINT;");
+  auto const oracle = nearest_ids(con, "mm");
+  auto const answer = [&](std::string& log) {
+    stderr_to_string capture{log};
+    std::set<std::pair<std::string, std::string>> got;
+    for (auto const& r : ok_rows(con, blob_join_sql("mm", 16, 16))) {
+      got.emplace(r.at(0), r.at(1));
+    }
+    return got;
+  };
+  {
+    std::string log;
+    auto const got = answer(log);
+    INFO("stderr: " << log);
+    CHECK(log.find("label, sort and merge build") != std::string::npos);
+    CHECK(got == oracle);
+  }
+  {
+    // The bind-time estimate counts whole row groups; the placement counts the rows left.
+    ok_rows(con, blob_rows_sql("few", 122880, "hash(i, 3) % 64"));
+    ok_rows(con, "CHECKPOINT;");
+    ok_rows(con, "DELETE FROM few WHERE id >= 40;");
+    std::string log;
+    {
+      stderr_to_string capture{log};
+      ok_rows(con,
+              "EXPLAIN SELECT left_id, right_id FROM sirius_knn_join('bp','vec','few','vec', "
+              "metric => 'l2', k => 10, n_clusters => 4, n_probes => 4, left_output_columns => "
+              "['id'], right_output_columns => ['id'], probe_source => 'scan', build_source => "
+              "'scan');");
+    }
+    INFO("stderr: " << log);
+    CHECK(log.find("copy of 40 live rows") != std::string::npos);
+  }
+  {
+    // A 400 MB pool takes the build in memory; FLOAT16 lists made to fail leave FP32 lists.
+    blob_session big{"statement_fit_fp32_lists", 400000000};
+    env_var decline{"SIRIUS_VSS_TEST_LISTS_DECLINE", "float16"};
+    ok_rows(big.con, blob_rows_sql("mm", 200000, "hash(i, 3) % 64"));
+    ok_rows(big.con, "CHECKPOINT;");
+    std::string log;
+    std::set<std::pair<std::string, std::string>> got;
+    {
+      stderr_to_string capture{log};
+      for (auto const& r : ok_rows(big.con, blob_join_sql("mm", 16, 16))) {
+        got.emplace(r.at(0), r.at(1));
+      }
+    }
+    INFO("stderr: " << log);
+    CHECK(log.find("in memory: lists the join builds after its scan") != std::string::npos);
+    CHECK(log.find("building FP32 lists instead") != std::string::npos);
+    CHECK(got == nearest_ids(big.con, "mm"));
+  }
+}
+
