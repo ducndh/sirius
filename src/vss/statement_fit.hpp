@@ -1,0 +1,105 @@
+/*
+ * Copyright 2026, Sirius Contributors.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace cudf {
+class column;
+}  // namespace cudf
+
+namespace sirius::op {
+class sirius_physical_operator;
+}  // namespace sirius::op
+
+namespace duckdb {
+class ClientContext;
+class DuckTableEntry;
+class SiriusContext;
+}  // namespace duckdb
+
+namespace sirius::vss {
+
+/// Rows of a stored table's vector column read for a k-means fit: whole windows at evenly spaced
+/// vector starts over the whole table, so the sample follows the table's rows in any stored order
+/// and reads about its own size in bytes rather than the table.
+struct table_sample {
+  std::vector<float> rows;  ///< n_rows rows of dim values, row-major
+  std::int64_t n_rows{0};
+  std::int64_t table_rows{0};
+  std::int64_t windows{0};
+  std::int64_t window_rows{0};
+  double seconds{0.0};
+};
+
+/// About @p want rows of column @p column (FLOAT[@p dim]) of @p table, in at least @p min_windows
+/// windows when the table has that many vectors (2,048 rows each). NULL rows are skipped.
+[[nodiscard]] table_sample sample_table_rows(duckdb::ClientContext& context,
+                                             duckdb::DuckTableEntry& table,
+                                             std::uint64_t column,
+                                             std::int64_t dim,
+                                             std::int64_t want,
+                                             std::int64_t min_windows);
+
+/// Where the clustered copy of a scanned corpus of @p rows rows of @p dim values goes when a
+/// statement asks for clusters: the lists the join builds after its scan (on the GPU or in pinned
+/// host blocks), or the disk-tier build (label, sort, merge) under centroids fitted first.
+struct statement_placement {
+  bool in_memory{true};
+  bool lists_on_device{false};
+  bool disk_tier{false};
+  double host_need{0.0};      ///< bytes the in-memory build holds in the host pool at its peak
+  double host_capacity{0.0};  ///< the configured host pool
+  double device_capacity{0.0};
+};
+
+/// The in-memory build holds, at once, the scanned rows (FP32), the FP32 copy its FLOAT16 lists
+/// keep on the host, and the lists themselves when the device does not admit them (the admission
+/// rule of the build: what is left after them must still be a quarter of the device and 2 GiB).
+/// It goes in memory when that fits the host pool's configured capacity.
+[[nodiscard]] statement_placement place_statement_lists(duckdb::SiriusContext& ctx,
+                                                        std::int64_t rows,
+                                                        std::int64_t dim);
+
+/// Registers the clustering a statement over @p table fits for itself, @p n_clusters centroids
+/// of @p column (FLOAT[@p dim]) for @p metric, under a name kept per connection, table, column
+/// and metric, and returns the name. What is stored under it now is a column of zeros of the
+/// clustering's shape, which plans built from the statement borrow (EXPLAIN and a validation plan
+/// included); no row is read and nothing is trained until the statement runs
+/// (run_statement_fits). A later registration under the same name replaces it.
+[[nodiscard]] std::string register_statement_clustering(duckdb::ClientContext& context,
+                                                        duckdb::SiriusContext& ctx,
+                                                        duckdb::DuckTableEntry& table,
+                                                        const std::string& column,
+                                                        std::int64_t dim,
+                                                        const std::string& metric,
+                                                        std::int64_t n_clusters);
+
+/// At the start of each execution of @p plan: fits every statement clustering its corpus labels
+/// borrow, on rows sampled from the table as it is now (sample_table_rows; sirius_kmeans_fit's
+/// default of 128 rows a centroid and its iterations), and writes the centroids over the zeros in
+/// place. Prints each fit as a phase line under SIRIUS_VECTOR_JOIN_PHASE_DEBUG.
+void run_statement_fits(duckdb::ClientContext& context,
+                        duckdb::SiriusContext& ctx,
+                        sirius::op::sirius_physical_operator& plan);
+
+/// Whether @p centroids are a statement clustering's zeros that no execution has fitted yet.
+[[nodiscard]] bool statement_centroids_unfitted(const cudf::column* centroids);
+
+}  // namespace sirius::vss

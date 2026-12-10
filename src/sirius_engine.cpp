@@ -40,6 +40,7 @@
 #include "sirius_context.hpp"
 #include "telemetry-bridge/gen/quent.hpp"
 #include "telemetry/nvtx.hpp"
+#include "vss/statement_fit.hpp"
 
 #ifdef SIRIUS_WITH_MELD_UNITS
 #include "meld/meld_units_pass.hpp"
@@ -352,6 +353,8 @@ void sirius_engine::initialize_internal(op::sirius_physical_operator& plan)
   query_handle_.planning();
 
   sirius_physical_plan = &plan;
+  // Centroids a statement fits for itself, before any of its rows are scanned and labelled.
+  sirius::vss::run_statement_fits(context, *sirius_ctx_ptr, plan);
 
   std::vector<cucascade::memory::memory_space const*> gpu_spaces;
   for (auto const* space :

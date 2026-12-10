@@ -17,36 +17,37 @@
 #include "op/sirius_physical_vector_cluster_label.hpp"
 
 #include "data/data_batch_utils.hpp"
+#include "log/logging.hpp"
 #include "pipeline/sirius_pipeline.hpp"
 #include "sirius/exception.hpp"
 #include "sirius_context.hpp"
-#include "log/logging.hpp"
 #include "telemetry/nvtx.hpp"
 #include "vss/cluster_lists.hpp"
+#include "vss/statement_fit.hpp"
 #include "vss/vector_clustering.hpp"
 
+#include <cudf/binaryop.hpp>
 #include <cudf/column/column.hpp>
 #include <cudf/column/column_factories.hpp>
-#include <cudf/unary.hpp>
-#include <cudf/binaryop.hpp>
 #include <cudf/copying.hpp>
 #include <cudf/cudf_utils.hpp>
 #include <cudf/filling.hpp>
-#include <cudf/scalar/scalar.hpp>
 #include <cudf/lists/lists_column_view.hpp>
+#include <cudf/scalar/scalar.hpp>
 #include <cudf/sorting.hpp>
 #include <cudf/table/table_view.hpp>
+#include <cudf/unary.hpp>
+
+#include <raft/core/device_resources.hpp>
 
 #include <rmm/cuda_stream_view.hpp>
 #include <rmm/device_buffer.hpp>
 #include <rmm/device_uvector.hpp>
 
-#include <raft/core/device_resources.hpp>
+#include <cuda_runtime_api.h>
 
 #include <cucascade/data/data_batch.hpp>
 #include <cucascade/data/data_repository.hpp>
-
-#include <cuda_runtime_api.h>
 
 #include <cstdint>
 #include <cstring>
@@ -84,6 +85,11 @@ std::unique_ptr<operator_data> sirius_physical_vector_cluster_label::execute(
   const operator_data& input_data, ::cuda::stream_ref stream)
 {
   nvtx_scoped_range nvtx_range{"sirius_physical_vector_cluster_label::execute"};
+  if (vss::statement_centroids_unfitted(_centroids)) {
+    throw invalid_input_exception(
+      "[sirius_physical_vector_cluster_label] the statement's clustering was not fitted before "
+      "its rows were labelled");
+  }
   auto& input        = dynamic_cast<const pipelineable_operator_data&>(input_data);
   auto input_batches = input.get_read_only_batches();
   rmm::cuda_stream_view const task_stream{stream.get()};

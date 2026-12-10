@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace cucascade {
 class host_data_representation;
@@ -29,6 +30,10 @@ class host_data_representation;
 namespace duckdb {
 class SiriusContext;
 }  // namespace duckdb
+
+namespace cudf {
+class column;
+}  // namespace cudf
 
 namespace sirius::vss {
 
@@ -81,6 +86,25 @@ struct kmeans_fit_result {
 };
 
 kmeans_fit_result run_kmeans_fit(duckdb::SiriusContext& ctx, const kmeans_fit_request& req);
+
+/// The fit of run_kmeans_fit over rows already read to the host, of a table of @p table_rows rows:
+/// @p n_rows rows of req.dim FP32 values, row-major, of which it trains on req.spec.train_rows (all
+/// when 0), fewer when the device cannot hold them, down to 32 a centroid. The centroids go to
+/// @p centroids, a LIST<FLOAT> column of req.spec.n_clusters rows; nothing is stored.
+kmeans_fit_result fit_centroids_on_rows(duckdb::SiriusContext& ctx,
+                                        const kmeans_fit_request& req,
+                                        std::vector<float> const& rows,
+                                        std::int64_t n_rows,
+                                        std::int64_t table_rows,
+                                        std::unique_ptr<cudf::column>& centroids);
+
+/// Stores @p centroids, a clustering of req's column over @p n_rows rows, under req.name,
+/// replacing what was there.
+void store_clustering(duckdb::SiriusContext& ctx,
+                      const kmeans_fit_request& req,
+                      std::unique_ptr<cudf::column> centroids,
+                      std::int64_t n_rows,
+                      std::int64_t n_clusters);
 
 /// Result columns: `row_id INT64`, `cluster_id INT32`, `distance FLOAT32`.
 std::unique_ptr<cucascade::host_data_representation> run_kmeans_assign(

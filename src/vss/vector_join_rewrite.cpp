@@ -69,6 +69,7 @@
 #include "vss/cuvs_index_cache.hpp"
 #include "vss/device_rates.hpp"
 #include "vss/kmeans_functions.hpp"
+#include "vss/statement_fit.hpp"
 #include "vss/vector_join.hpp"
 #include "vss/vector_join_binding.hpp"
 
@@ -613,6 +614,14 @@ class corpus_lists_chooser {
  public:
   explicit corpus_lists_chooser(duckdb::ClientContext& context) : _context(context) {}
 
+  /// The statement's own cluster count and probes (sirius_knn_join's n_clusters and n_probes), in
+  /// place of the session's vector_join_clusters and vector_join_probes.
+  void ask_clusters(std::int64_t n_clusters, std::int64_t n_probes)
+  {
+    _asked_clusters = n_clusters;
+    _asked_probes   = n_probes;
+  }
+
   /// `SET vector_join_probes = c` (c > 0) makes a join that can go through cluster lists
   /// approximate, as `ivfflat.probes` does in pgvector: each probe row searches its n_p nearest
   /// clusters. The lists are those of the clustering `vector_join_clustering` names, when it is
@@ -640,19 +649,22 @@ class corpus_lists_chooser {
                              bool scanned)
   {
     duckdb::Value setting;
-    if (!_context.TryGetCurrentSetting("vector_join_probes", setting) || setting.IsNull()) {
-      return false;
+    double c                    = static_cast<double>(_asked_probes);
+    std::int64_t fixed_clusters = _asked_clusters;
+    if (_asked_clusters == 0) {
+      if (!_context.TryGetCurrentSetting("vector_join_probes", setting) || setting.IsNull()) {
+        return false;
+      }
+      // Negative and NaN values are refused by the SET; any that reach here run the exact join.
+      c = setting.GetValue<double>();
+      if (_context.TryGetCurrentSetting("vector_join_clusters", setting) && !setting.IsNull()) {
+        fixed_clusters = std::max<std::int64_t>(setting.GetValue<std::int64_t>(), 0);
+      }
     }
-    // Negative and NaN values are refused by the SET; any that reach here run the exact join.
-    auto const c = setting.GetValue<double>();
     if (!(c > 0.0)) { return false; }
-    bool const cosine           = req.metric == "cosine";
-    bool const ip               = req.metric == "ip";
-    auto const n_rows           = static_cast<std::int64_t>(rows);
-    std::int64_t fixed_clusters = 0;
-    if (_context.TryGetCurrentSetting("vector_join_clusters", setting) && !setting.IsNull()) {
-      fixed_clusters = std::max<std::int64_t>(setting.GetValue<std::int64_t>(), 0);
-    }
+    bool const cosine = req.metric == "cosine";
+    bool const ip     = req.metric == "ip";
+    auto const n_rows = static_cast<std::int64_t>(rows);
     std::optional<exact_lists_choice> choice;
     if (!scanned && _context.TryGetCurrentSetting("vector_join_clustering", setting) &&
         !setting.IsNull() && !setting.ToString().empty()) {
@@ -680,16 +692,19 @@ class corpus_lists_chooser {
         n_clusters =
           choose_cluster_count(access_path_cost{current_device_scale()}, shape, c).n_clusters;
       }
-      choice = scanned ? lists_in_statement(req, n_clusters)
-                       : build_lists_in_query(ctx,
-                                              req,
-                                              catalog,
-                                              schema,
-                                              table,
-                                              column,
-                                              rows,
-                                              n_clusters,
-                                              auto_lists_name(table, column, req.metric));
+      if (scanned) { choice = fit_for_engine_build(req, ctx, n_clusters, rows); }
+      if (scanned && !choice) { choice = lists_in_statement(req, n_clusters); }
+      if (!scanned) {
+        choice = build_lists_in_query(ctx,
+                                      req,
+                                      catalog,
+                                      schema,
+                                      table,
+                                      column,
+                                      rows,
+                                      n_clusters,
+                                      auto_lists_name(table, column, req.metric));
+      }
     }
     if (!choice) { return false; }
     req.n_probes = fixed_clusters == 0 &&
@@ -1024,9 +1039,73 @@ class corpus_lists_chooser {
       _context, ctx, name, catalog, schema, table, column, cosine, static_cast<std::int64_t>(rows));
   }
 
+  /// A scanned table whose clustered copy the in-memory build cannot hold (place_statement_lists):
+  /// centroids fitted now, on rows read from the stored table, and the corpus labelled, sorted
+  /// and merged as it is scanned, as under a named clustering (cluster_on_ingest), which spills
+  /// to the disk tier. Nullopt leaves the lists to the join, as before: a corpus they fit, or one
+  /// that does not come straight from a table.
+  std::optional<exact_lists_choice> fit_for_engine_build(vector_join_request& req,
+                                                         duckdb::SiriusContext& ctx,
+                                                         std::int64_t n_clusters,
+                                                         std::uint64_t rows)
+  {
+    if (!req.build_from_scan || req.right.is_view || req.right.from_relation ||
+        req.right.table.empty()) {
+      return std::nullopt;
+    }
+    auto& entry =
+      duckdb::Catalog::GetEntry(_context,
+                                duckdb::CatalogType::TABLE_ENTRY,
+                                duckdb::QualifiedName(duckdb::Identifier(req.right.catalog),
+                                                      duckdb::Identifier(req.right.schema),
+                                                      duckdb::Identifier(req.right.table)));
+    auto* table = dynamic_cast<duckdb::DuckTableEntry*>(&entry);
+    if (table == nullptr) { return std::nullopt; }
+    auto const placement  = place_statement_lists(ctx, static_cast<std::int64_t>(rows), req.dim);
+    constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
+    char why[512];
+    std::snprintf(why,
+                  sizeof(why),
+                  "built in memory, the clustered copy of %llu rows of %lld values holds %.2f GiB "
+                  "of the host pool at once (the scanned rows and their FP32 copy%s) against its "
+                  "%.2f GiB",
+                  static_cast<unsigned long long>(rows),
+                  static_cast<long long>(req.dim),
+                  placement.host_need / kGiB,
+                  placement.lists_on_device ? ", the lists on the device" : ", and the lists",
+                  placement.host_capacity / kGiB);
+    std::string const where =
+      placement.in_memory ? "in memory: lists the join builds after its scan"
+      : placement.disk_tier
+        ? "to the engine's label, sort and merge build, which spills to the disk tier, under "
+          "centroids fitted now"
+        : "to the engine's label, sort and merge build under centroids fitted now (no disk tier "
+          "is configured, so it must fit the host pool)";
+    SIRIUS_LOG_INFO(
+      "[vector_join_rewrite] '{}': {} clusters asked; the clustered corpus goes {}. {}",
+      req.right.table,
+      n_clusters,
+      where,
+      why);
+    if (std::getenv("SIRIUS_VECTOR_JOIN_PHASE_DEBUG") != nullptr) {
+      std::fprintf(stderr, "[vecjoin-plan] placement: %s; %s\n", where.c_str(), why);
+    }
+    if (placement.in_memory) { return std::nullopt; }
+    auto const name = register_statement_clustering(
+      _context, ctx, *table, req.right.column, req.dim, req.metric, n_clusters);
+    auto const* centroids  = find_clustering_centroids(ctx, name);
+    req.statement_clusters = 0;
+    req.search_mode        = vector_join_search_mode::approx;
+    req.clustering         = name;
+    req.cluster_on_ingest  = true;
+    return exact_lists_choice{
+      name, static_cast<std::int64_t>(centroids->size()), list_encoding::float16, false, false};
+  }
 
  private:
   duckdb::ClientContext& _context;
+  std::int64_t _asked_clusters{0};
+  std::int64_t _asked_probes{0};
 };
 
 class rewriter {
@@ -3359,9 +3438,12 @@ bool choose_corpus_lists(duckdb::ClientContext& context,
                          duckdb::TableCatalogEntry* pinned_corpus,
                          std::uint64_t rows,
                          double probe_rows,
-                         bool approximate)
+                         bool approximate,
+                         std::int64_t asked_clusters,
+                         std::int64_t asked_probes)
 {
   corpus_lists_chooser chooser{context};
+  if (asked_clusters > 0) { chooser.ask_clusters(asked_clusters, asked_probes); }
   if (pinned_corpus != nullptr) {
     return chooser.use_lists(req,
                              pinned_corpus->ParentCatalog().GetName().GetIdentifierName(),

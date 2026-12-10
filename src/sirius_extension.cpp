@@ -3431,11 +3431,13 @@ static unique_ptr<FunctionData> VectorJoinBindImpl(ClientContext& context,
   // An approximate run is only honest when something actually prunes. The clustering is what
   // does that, so approx without one would again be an exhaustive search calling itself
   // approximate -- the exact state the refusal below existed to prevent.
-  if (req.search_mode == vector_join_search_mode::approx && req.clustering.empty()) {
+  if (req.search_mode == vector_join_search_mode::approx && req.clustering.empty() &&
+      req.n_clusters == 0) {
     throw BinderException(
       "sirius_knn_join: search_mode => 'approx' needs clustering => '<name>' from "
-      "sirius_kmeans_fit, and cluster_column => '<col>' naming the corpus's cluster id; without "
-      "one it would run an exhaustive search and report itself as approximate");
+      "sirius_kmeans_fit, and cluster_column => '<col>' naming the corpus's cluster id, or "
+      "n_clusters => <count> for the join to fit its own; without one it would run an "
+      "exhaustive search and report itself as approximate");
   }
   if (!req.clustering.empty()) {
     if (req.search_mode != vector_join_search_mode::approx) {
@@ -3469,15 +3471,26 @@ static unique_ptr<FunctionData> VectorJoinBindImpl(ClientContext& context,
                             "'; run sirius_kmeans_fit first");
     }
   }
-  // n_clusters describes a clustering, which sirius_kmeans_fit owns; the join only consumes one.
-  if (req.n_clusters > 0) {
+  // n_clusters => N asks the join to fit N clusters itself, as `SET vector_join_clusters` does; a
+  // named clustering already has its count.
+  if (req.n_clusters > 0 && !req.clustering.empty()) {
     throw BinderException(
-      "sirius_knn_join: n_clusters belongs to sirius_kmeans_fit, which trains the clustering; "
-      "the join takes clustering => '<name>' and probes it with n_probes");
+      "sirius_knn_join: n_clusters asks the join to fit its own clustering; clustering => '" +
+      req.clustering + "' names one already fitted, with its own count");
   }
-  if (req.n_probes > 1 && req.clustering.empty()) {
+  if (req.n_clusters > 0 && search_mode_is_set &&
+      req.search_mode != vector_join_search_mode::approx) {
+    throw BinderException("sirius_knn_join: n_clusters makes the search approximate");
+  }
+  if (req.n_clusters > 0 && !req.build_cluster_column.empty()) {
     throw BinderException(
-      "sirius_knn_join: n_probes only means anything with clustering => '<name>'");
+      "sirius_knn_join: n_clusters asks the join to fit its own clustering; cluster_column "
+      "names a corpus already clustered");
+  }
+  if (req.n_probes > 1 && req.clustering.empty() && req.n_clusters == 0) {
+    throw BinderException(
+      "sirius_knn_join: n_probes only means anything with clustering => '<name>' or "
+      "n_clusters => <count>");
   }
   // 'ip' is DuckDB's inner product: the score is q.x (output_type 'similarity', the default) or
   // array_negative_inner_product's -q.x ('distance'), and eps bounds that score, so it may be
@@ -3701,6 +3714,12 @@ static unique_ptr<FunctionData> VectorJoinBindImpl(ClientContext& context,
   // The exact join over the corpus's codes, as the plain-SQL rewrite runs the same join: built
   // now and kept beside a pinned corpus, or by the join over a corpus it scans. With no
   // search_mode, the session's vector_join_probes makes it approximate as it does plain SQL.
+  auto const asked_clusters = req.n_clusters;
+  if (asked_clusters > 0) {
+    // The choice below sets the search mode it picks; the count is not a field the join reads.
+    req.search_mode = vector_join_search_mode::exact_gemm;
+    req.n_clusters  = 0;
+  }
   if (req.clustering.empty() && req.build_cluster_column.empty() &&
       req.search_mode == vector_join_search_mode::exact_gemm) {
     duckdb::TableCatalogEntry* pinned_corpus = nullptr;
@@ -3712,12 +3731,20 @@ static unique_ptr<FunctionData> VectorJoinBindImpl(ClientContext& context,
                                                        Identifier(req.right.table)))
                          .Cast<duckdb::TableCatalogEntry>();
     }
-    std::ignore = sirius::vss::choose_corpus_lists(context,
-                                                   req,
-                                                   pinned_corpus,
-                                                   result->right_rows,
-                                                   static_cast<double>(result->left_rows),
-                                                   /*approximate=*/!search_mode_is_set);
+    auto const clustered =
+      sirius::vss::choose_corpus_lists(context,
+                                       req,
+                                       pinned_corpus,
+                                       result->right_rows,
+                                       static_cast<double>(result->left_rows),
+                                       /*approximate=*/!search_mode_is_set || asked_clusters > 0,
+                                       asked_clusters,
+                                       req.n_probes);
+    if (asked_clusters > 0 && !clustered) {
+      throw BinderException("sirius_knn_join: n_clusters => " + std::to_string(asked_clusters) +
+                            " could not be fitted over table '" + req.right.table +
+                            "' (its vectors must be FLOAT arrays of a multiple of 16 values)");
+    }
   }
 
   return_types.push_back(LogicalType::FLOAT);
