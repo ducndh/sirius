@@ -80,27 +80,38 @@ struct statement_placement {
                                                         std::int64_t rows,
                                                         std::int64_t dim);
 
-/// A clustering a statement fits for itself. Holding it keeps its centroid column alive, so a plan
-/// that holds it may borrow the column after the name is registered again.
+/// A clustering a statement fits for itself. The statement's bind data holds it and hands it to
+/// the plan's label operator; holding it keeps its centroid column alive, so a plan may borrow the
+/// column after another statement registers the same name. Nothing outside a statement holds it.
 struct statement_clustering;
 
 /// Registers the clustering a statement over @p table fits for itself, @p n_clusters centroids
 /// of @p column (FLOAT[@p dim]) for @p metric, under a name kept per connection, table, column
-/// and metric, and returns the name. What is stored under it now is a column of zeros of the
-/// clustering's shape, which plans built from the statement borrow (EXPLAIN and a validation plan
-/// included); no row is read and nothing is trained until the statement runs
-/// (run_statement_fits). A later registration under the same name replaces it for new plans.
-[[nodiscard]] std::string register_statement_clustering(duckdb::ClientContext& context,
-                                                        duckdb::SiriusContext& ctx,
-                                                        duckdb::DuckTableEntry& table,
-                                                        const std::string& column,
-                                                        std::int64_t dim,
-                                                        const std::string& metric,
-                                                        std::int64_t n_clusters);
+/// and metric. What is stored under the name now is a column of zeros of the clustering's shape,
+/// which plans built from the statement borrow (EXPLAIN and a validation plan included); no row is
+/// read and nothing is trained until the statement runs (run_statement_fits). A later
+/// registration under the same name replaces it in the index cache, not in plans that hold it.
+[[nodiscard]] std::shared_ptr<statement_clustering> register_statement_clustering(
+  duckdb::ClientContext& context,
+  duckdb::SiriusContext& ctx,
+  duckdb::DuckTableEntry& table,
+  const std::string& column,
+  std::int64_t dim,
+  const std::string& metric,
+  std::int64_t n_clusters);
 
-/// The statement clustering registered under @p name, or null when @p name is not one.
-[[nodiscard]] std::shared_ptr<statement_clustering> find_statement_clustering(
-  const std::string& name);
+/// An id for @p clustering, unique in the process, which a copy of the statement's plan carries
+/// in place of the clustering itself (find_statement_clustering).
+[[nodiscard]] std::uint64_t statement_clustering_id(statement_clustering const& clustering);
+
+/// The statement clustering @p id names while a statement still holds it, else null.
+[[nodiscard]] std::shared_ptr<statement_clustering> find_statement_clustering(std::uint64_t id);
+
+/// The name @p clustering is stored under in the index cache.
+[[nodiscard]] const std::string& statement_clustering_name(statement_clustering const& clustering);
+
+/// Whether @p name is one register_statement_clustering stores under.
+[[nodiscard]] bool is_statement_clustering_name(const std::string& name);
 
 /// The centroid column @p clustering holds.
 [[nodiscard]] const cudf::column* statement_centroids(statement_clustering const& clustering);

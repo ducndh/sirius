@@ -22,10 +22,13 @@
 #include "vss/cagra_settings.hpp"
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
 namespace sirius::vss {
+
+struct statement_clustering;
 
 enum class vector_join_mode : std::uint8_t {
   global_top_k,
@@ -147,6 +150,10 @@ struct vector_join_request {
   /// exhaustive join. When set, each probe batch visits only the corpus chunks holding clusters
   /// its rows were assigned to, which is what makes the join approximate.
   std::string clustering;
+  /// When the statement fits @c clustering for itself (vss::register_statement_clustering): the
+  /// clustering, which the plan's label operator takes over. A copy of the plan carries its id
+  /// and finds it again while the statement holds it; the planner refuses a copy that cannot.
+  std::shared_ptr<statement_clustering> statement;
   /// Column on the corpus table holding each row's cluster id, as emitted by
   /// `sirius_kmeans_assign`. Pruning is only effective when the corpus is stored in cluster
   /// order, since a chunk is skipped on its [min, max] cluster range.

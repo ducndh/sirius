@@ -41,6 +41,7 @@
 #include "scan_manager/mvcc_mask_cache.hpp"
 #include "scan_manager/sirius_scan_manager.hpp"
 #include "sirius_context.hpp"
+#include "vss/statement_fit.hpp"
 
 #include <algorithm>
 #include <limits>
@@ -507,6 +508,11 @@ void serialize_vector_join_bind_data(duckdb::Serializer& serializer,
   serializer.WriteProperty(131, "clustering", req.clustering);
   serializer.WriteProperty(132, "build_cluster_column", req.build_cluster_column);
   serializer.WritePropertyWithDefault(170, "cluster_on_ingest", req.cluster_on_ingest, false);
+  serializer.WritePropertyWithDefault<std::uint64_t>(
+    171,
+    "statement_clustering",
+    req.statement != nullptr ? statement_clustering_id(*req.statement) : 0,
+    0);
   duckdb::vector<std::string> pred_columns;
   duckdb::vector<std::uint8_t> pred_ops;
   duckdb::vector<duckdb::Value> pred_values;
@@ -567,6 +573,9 @@ duckdb::unique_ptr<duckdb::FunctionData> deserialize_vector_join_bind_data(
   req.build_cluster_column = deserializer.ReadProperty<std::string>(132, "build_cluster_column");
   req.cluster_on_ingest =
     deserializer.ReadPropertyWithExplicitDefault<bool>(170, "cluster_on_ingest", false);
+  auto const statement_id =
+    deserializer.ReadPropertyWithExplicitDefault<std::uint64_t>(171, "statement_clustering", 0);
+  if (statement_id != 0) { req.statement = find_statement_clustering(statement_id); }
   auto const pred_columns =
     deserializer.ReadProperty<duckdb::vector<std::string>>(133, "predicate_columns");
   auto const pred_ops =
