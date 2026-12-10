@@ -24,6 +24,8 @@
 
 #include <atomic>
 #include <memory>
+#include <cuda/stream>
+
 #include <cstdint>
 #include <vector>
 
@@ -35,9 +37,7 @@ namespace sirius::vss {
 
 /// (probe row, corpus id, squared distance) triples appended by the bound-filtered search.
 struct bound_candidates {
-  bound_candidates(int64_t capacity,
-                   rmm::cuda_stream_view stream,
-                   rmm::device_async_resource_ref mr);
+  bound_candidates(int64_t capacity, ::cuda::stream_ref stream, rmm::device_async_resource_ref mr);
 
   rmm::device_uvector<int32_t> rows;
   rmm::device_uvector<int64_t> ids;
@@ -74,7 +74,7 @@ void bound_filter_int8(int8_t const* x,
                        int64_t dim,
                        float const* bound,
                        bound_candidates& out,
-                       rmm::cuda_stream_view stream);
+                       ::cuda::stream_ref stream);
 
 /// One slice of a grouped bounded search: probe rows @p rows (@p m of them) against @p n corpus
 /// rows starting at @p x, with norms @p x_sq and ids id_base + j (or id_map[j]).
@@ -211,7 +211,7 @@ void bound_filter_group(std::vector<bound_slice> const& slices,
                         int64_t dim,
                         float const* bound,
                         bound_candidates& out,
-                        rmm::cuda_stream_view stream,
+                        ::cuda::stream_ref stream,
                         rmm::device_async_resource_ref mr,
                         f16_prefix_filter* prefix = nullptr);
 
@@ -266,7 +266,7 @@ void bound_filter_f16(std::uint16_t const* x,
                       float const* bound,
                       float16_slack const& slack,
                       bound_candidates& out,
-                      rmm::cuda_stream_view stream,
+                      ::cuda::stream_ref stream,
                       f16_prefix_filter* prefix = nullptr);
 
 /**
@@ -286,7 +286,7 @@ void exact_distances(float const* probe,
                      int64_t n_pairs,
                      exact_rows const& source,
                      int64_t dim,
-                     rmm::cuda_stream_view stream,
+                     ::cuda::stream_ref stream,
                      rmm::device_async_resource_ref mr,
                      float const* certain_below = nullptr,
                      float certain_value        = 0.f,
@@ -304,14 +304,14 @@ void gather_exact_rows(exact_rows const& source,
                        int64_t count,
                        int64_t dim,
                        float* out,
-                       rmm::cuda_stream_view stream);
+                       ::cuda::stream_ref stream);
 
 /// bound[r] = the largest of row r's k distances (+inf when any is a miss; any sign).
 void row_max_bound(float const* acc_distances,
                    int64_t n_rows,
                    int64_t k,
                    float* bound,
-                   rmm::cuda_stream_view stream);
+                   ::cuda::stream_ref stream);
 
 /// bound[rows[i]] is lowered to the largest of the k distances of row i of @p distances ([m x k])
 /// where that is smaller; @p rows are distinct. A miss among the k (+inf) leaves the bound alone.
@@ -323,10 +323,10 @@ void lower_bound_to_row_max(float const* distances,
                             rmm::cuda_stream_view stream);
 
 /// Every one of the n entries becomes a miss: id -1 at +inf.
-void fill_misses(float* distances, int64_t* ids, int64_t n, rmm::cuda_stream_view stream);
+void fill_misses(float* distances, int64_t* ids, int64_t n, ::cuda::stream_ref stream);
 
 /// ids[i] = id_map[ids[i]] for every ids[i] >= 0.
-void map_ids(int64_t* ids, int64_t n, int64_t const* id_map, rmm::cuda_stream_view stream);
+void map_ids(int64_t* ids, int64_t n, int64_t const* id_map, ::cuda::stream_ref stream);
 
 /**
  * @brief Merge the first @p n_candidates of @p candidates into a nearest-first [n_rows x k]
@@ -346,7 +346,7 @@ void merge_bound_candidates(float* acc_distances,
                             bound_candidates const& candidates,
                             int64_t n_candidates,
                             float* bound,
-                            rmm::cuda_stream_view stream,
+                            ::cuda::stream_ref stream,
                             rmm::device_async_resource_ref mr,
                             int64_t piece_candidates = 0);
 
@@ -366,14 +366,11 @@ void merge_bound_candidates_full(float* acc_distances,
 std::size_t merge_bound_candidates_scratch(int64_t n_rows, int64_t k, int64_t n_candidates);
 
 /// bound[r] = acc_distances[r * k + k - 1].
-void kth_distance_bound(float const* acc_distances,
-                        int64_t n_rows,
-                        int64_t k,
-                        float* bound,
-                        rmm::cuda_stream_view stream);
+void kth_distance_bound(
+  float const* acc_distances, int64_t n_rows, int64_t k, float* bound, ::cuda::stream_ref stream);
 
 /// d[i] = sqrt(d[i]) for i in [0, n).
-void sqrt_in_place(float* d, int64_t n, rmm::cuda_stream_view stream);
+void sqrt_in_place(float* d, int64_t n, ::cuda::stream_ref stream);
 
 /// Most sample rows the seed kernels hold per probe row in shared memory; a larger sample goes
 /// through device memory and a segmented sort.
@@ -402,7 +399,7 @@ void seed_bound_int8(int8_t const* x,
                      int k,
                      int64_t max_count,
                      float* bound,
-                     rmm::cuda_stream_view stream,
+                     ::cuda::stream_ref stream,
                      rmm::device_async_resource_ref mr);
 
 /**
@@ -422,11 +419,11 @@ void seed_bound_f16(uint16_t const* x,
                     int k,
                     int64_t max_count,
                     float* bound,
-                    rmm::cuda_stream_view stream,
+                    ::cuda::stream_ref stream,
                     rmm::device_async_resource_ref mr);
 
 /// d[i] *= factor for i in [0, n).
-void scale_in_place(float* d, int64_t n, float factor, rmm::cuda_stream_view stream);
+void scale_in_place(float* d, int64_t n, float factor, ::cuda::stream_ref stream);
 
 /// Each of the @p n rows of @p x (@p dim components) divided by its L2 norm, into @p out (which
 /// may be @p x). A row whose squared norm leaves FP32's normal range is scaled by a power of two
@@ -436,11 +433,11 @@ void normalize_rows(float const* x,
                     int64_t n,
                     int64_t dim,
                     float* out,
-                    rmm::cuda_stream_view stream,
+                    ::cuda::stream_ref stream,
                     bool zero_rows_are_errors = true);
 
 /// bound[i] = value for i in [0, n): the fixed radius a threshold join searches with.
-void fill_bound(float* bound, int64_t n, float value, rmm::cuda_stream_view stream);
+void fill_bound(float* bound, int64_t n, float value, ::cuda::stream_ref stream);
 
 /// The pairs a radius join keeps from a candidate buffer, in buffer order.
 struct radius_pairs {
@@ -459,7 +456,7 @@ radius_pairs take_within(bound_candidates const& candidates,
                          float max_distance,
                          int64_t const* id_map,
                          bool take_sqrt,
-                         rmm::cuda_stream_view stream,
+                         ::cuda::stream_ref stream,
                          rmm::device_async_resource_ref mr);
 
 // Measurement only (SIRIUS_VSS_COUNTS=1 in the join); none of these change an answer.

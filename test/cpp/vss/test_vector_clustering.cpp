@@ -30,6 +30,7 @@
 #include <cudf/column/column_factories.hpp>
 #include <cudf/column/column_view.hpp>
 #include <cudf/lists/lists_column_view.hpp>
+#include <cudf/null_mask.hpp>
 #include <cudf/types.hpp>
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/error.hpp>
@@ -84,8 +85,11 @@ std::unique_ptr<cudf::column> make_vectors(std::vector<float> const& values, cud
              sizeof(std::int32_t) * offsets.size(),
              cudaMemcpyHostToDevice);
 
-  return cudf::make_lists_column(
-    n_rows, std::move(offsets_col), std::move(child), 0, rmm::device_buffer{});
+  return cudf::make_lists_column(n_rows,
+                                 std::move(offsets_col),
+                                 std::move(child),
+                                 0,
+                                 cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
 }
 
 template <typename T>
@@ -588,8 +592,8 @@ TEST_CASE("scatter_rows moves whole rows of any width", "[vss][kmeans]")
     }
     rmm::device_uvector<std::uint8_t> src_d(src.size(), stream), out_d(src.size(), stream);
     rmm::device_uvector<std::int64_t> dest_d(dest.size(), stream);
-    CUDF_CUDA_TRY(cudaMemcpyAsync(
-      src_d.data(), src.data(), src.size(), cudaMemcpyHostToDevice, stream.get()));
+    CUDF_CUDA_TRY(
+      cudaMemcpyAsync(src_d.data(), src.data(), src.size(), cudaMemcpyHostToDevice, stream.get()));
     CUDF_CUDA_TRY(cudaMemcpyAsync(dest_d.data(),
                                   dest.data(),
                                   dest.size() * sizeof(std::int64_t),
@@ -602,8 +606,8 @@ TEST_CASE("scatter_rows moves whole rows of any width", "[vss][kmeans]")
                               reinterpret_cast<std::byte*>(out_d.data()),
                               stream);
     std::vector<std::uint8_t> out(src.size());
-    CUDF_CUDA_TRY(cudaMemcpyAsync(
-      out.data(), out_d.data(), out.size(), cudaMemcpyDeviceToHost, stream.get()));
+    CUDF_CUDA_TRY(
+      cudaMemcpyAsync(out.data(), out_d.data(), out.size(), cudaMemcpyDeviceToHost, stream.get()));
     stream.sync();
     std::int64_t wrong = 0;
     for (std::int64_t i = 0; i < n; ++i) {

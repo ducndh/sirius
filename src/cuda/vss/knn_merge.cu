@@ -36,7 +36,7 @@ knn_result knn_merge_parts_topk(raft::device_resources const& res,
                                 int64_t n_samples,
                                 int64_t n_parts,
                                 int64_t k,
-                                rmm::cuda_stream_view stream,
+                                ::cuda::stream_ref stream,
                                 rmm::device_async_resource_ref mr)
 {
   CUDF_EXPECTS(n_samples >= 1 && n_parts >= 1 && k >= 1,

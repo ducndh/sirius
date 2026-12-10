@@ -433,8 +433,8 @@ std::unique_ptr<cucascade::host_data_representation> run_kmeans_assign(
   auto const c = resolve_context(ctx, fn, req.catalog, req.schema, req.table, req.table_identity);
   device_context_guard device_guard{c.target_gpu};
   rmm::cuda_stream stream_owner;
-  auto stream   = stream_owner.view();
-  auto const mr = c.space->get_default_allocator();
+  ::cuda::stream_ref stream = stream_owner;
+  auto const mr             = c.space->get_default_allocator();
 
   const auto* entry = find_clustering_entry(ctx, req.clustering);
   if (entry == nullptr) {
@@ -697,9 +697,9 @@ cluster_lists_result build_lists(duckdb::SiriusContext& ctx,
   // do); per-chunk scratch uses the owned one.
   auto const persistent = cudf::get_default_stream();
   rmm::cuda_stream stream_owner;
-  auto stream       = stream_owner.view();
-  auto const mr     = c.space->get_default_allocator();
-  auto& index_cache = ctx.get_cuvs_index_cache();
+  ::cuda::stream_ref stream = stream_owner;
+  auto const mr             = c.space->get_default_allocator();
+  auto& index_cache         = ctx.get_cuvs_index_cache();
 
   auto const n_rows     = c.n_rows();
   auto const dim        = req.dim;
@@ -2019,7 +2019,7 @@ statement_lists build_statement_lists(duckdb::SiriusContext& ctx,
 
 cucascade::read_only_data_batch lock_host_list_chunk(const cluster_lists& lists,
                                                      std::size_t chunk,
-                                                     rmm::cuda_stream_view stream)
+                                                     ::cuda::stream_ref stream)
 {
   auto const& batch = lists.chunk_batches.at(chunk);
   {
@@ -2042,7 +2042,7 @@ void copy_host_list_rows(const cluster_lists& lists,
                          std::int64_t row0,
                          std::int64_t rows,
                          std::byte* dst,
-                         rmm::cuda_stream_view stream)
+                         ::cuda::stream_ref stream)
 {
   auto const* data = ro.get_data();
   if (data == nullptr) { throw std::runtime_error("[vss] cluster list chunk has no data"); }
@@ -2077,8 +2077,8 @@ std::unique_ptr<cucascade::host_data_representation> run_kmeans_centroids(
   auto* space = const_cast<cucascade::memory::memory_space*>(gpu_spaces.front());
   device_context_guard device_guard{space->get_device_id()};
   rmm::cuda_stream stream_owner;
-  auto stream   = stream_owner.view();
-  auto const mr = space->get_default_allocator();
+  ::cuda::stream_ref stream = stream_owner;
+  auto const mr             = space->get_default_allocator();
 
   const auto* entry = find_clustering_entry(ctx, clustering);
   if (entry == nullptr) {

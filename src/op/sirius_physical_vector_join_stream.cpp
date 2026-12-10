@@ -391,7 +391,7 @@ class gpu_pinned_chunk_source : public vector_chunk_source {
 
   staged_vector_chunk stage(std::size_t i,
                             cucascade::memory::memory_space& /*space*/,
-                            rmm::cuda_stream_view /*stream*/) override
+                            ::cuda::stream_ref /*stream*/) override
   {
     return staged_vector_chunk{_views.at(i), nullptr, nullptr};
   }
@@ -426,13 +426,13 @@ class gathered_exact_chunk_source : public vector_chunk_source {
 
   staged_vector_chunk stage(std::size_t i,
                             cucascade::memory::memory_space& space,
-                            rmm::cuda_stream_view stream) override
+                            ::cuda::stream_ref stream) override
   {
     return gather(i, space, stream, /*own_reservation=*/true);
   }
   staged_vector_chunk stage_for_task(std::size_t i,
                                      cucascade::memory::memory_space& space,
-                                     rmm::cuda_stream_view stream) override
+                                     ::cuda::stream_ref stream) override
   {
     return gather(i, space, stream, /*own_reservation=*/false);
   }
@@ -539,13 +539,13 @@ class host_pinned_chunk_source : public vector_chunk_source {
 
   staged_vector_chunk stage(std::size_t i,
                             cucascade::memory::memory_space& space,
-                            rmm::cuda_stream_view stream) override
+                            ::cuda::stream_ref stream) override
   {
     return copy_in(i, space, stream, /*own_reservation=*/true);
   }
   staged_vector_chunk stage_for_task(std::size_t i,
                                      cucascade::memory::memory_space& space,
-                                     rmm::cuda_stream_view stream) override
+                                     ::cuda::stream_ref stream) override
   {
     return copy_in(i, space, stream, /*own_reservation=*/false);
   }
@@ -553,7 +553,7 @@ class host_pinned_chunk_source : public vector_chunk_source {
  private:
   staged_vector_chunk copy_in(std::size_t i,
                               cucascade::memory::memory_space& space,
-                              rmm::cuda_stream_view stream,
+                              ::cuda::stream_ref stream,
                               bool own_reservation)
   {
     auto const& chunk = _pin.host_chunks.at(i);
@@ -897,13 +897,13 @@ class materialized_chunk_source : public vector_chunk_source {
 
   staged_vector_chunk stage(std::size_t i,
                             cucascade::memory::memory_space& space,
-                            rmm::cuda_stream_view stream) override
+                            ::cuda::stream_ref stream) override
   {
     return resident(i, space, stream, /*own_reservation=*/true);
   }
   staged_vector_chunk stage_for_task(std::size_t i,
                                      cucascade::memory::memory_space& space,
-                                     rmm::cuda_stream_view stream) override
+                                     ::cuda::stream_ref stream) override
   {
     return resident(i, space, stream, /*own_reservation=*/false);
   }
@@ -1155,7 +1155,7 @@ class materialized_chunk_source : public vector_chunk_source {
   /// @p defer, when given, may be handed the read of a chunk on disk in place of running it.
   staged_vector_chunk resident(std::size_t i,
                                cucascade::memory::memory_space& space,
-                               rmm::cuda_stream_view stream,
+                               ::cuda::stream_ref stream,
                                bool own_reservation,
                                std::function<void()>* defer = nullptr)
   {
@@ -1440,9 +1440,9 @@ class materialized_chunk_source : public vector_chunk_source {
         "[sirius_physical_vector_join_stream] build-side batch is on disk and no HOST memory "
         "space is available to restore it");
     }
-    std::ignore   = cucascade::data_batch::to_idle(std::move(ro));
-    auto prepared = pipeline::lock_and_prepare_batch(
-      batch, _host_space, ::cuda::stream_ref{rmm::cuda_stream_per_thread.get()});
+    std::ignore = cucascade::data_batch::to_idle(std::move(ro));
+    auto prepared =
+      pipeline::lock_and_prepare_batch(batch, _host_space, ::cuda::stream_ref{cudaStreamPerThread});
     if (!prepared) {
       throw std::runtime_error(
         "[sirius_physical_vector_join_stream] could not restore a disk-resident build batch");
@@ -1594,14 +1594,14 @@ class source_chunk_source : public vector_chunk_source {
 
   staged_vector_chunk stage(std::size_t i,
                             cucascade::memory::memory_space& space,
-                            rmm::cuda_stream_view stream) override
+                            ::cuda::stream_ref stream) override
   {
     if (i >= _splits.size()) { return _parked->stage(i - _splits.size(), space, stream); }
     return read(i, space, stream);
   }
   staged_vector_chunk stage_for_task(std::size_t i,
                                      cucascade::memory::memory_space& space,
-                                     rmm::cuda_stream_view stream) override
+                                     ::cuda::stream_ref stream) override
   {
     if (i >= _splits.size()) { return _parked->stage_for_task(i - _splits.size(), space, stream); }
     return read(i, space, stream);
@@ -1693,7 +1693,7 @@ class source_chunk_source : public vector_chunk_source {
 /// A pushed-down predicate's constant, as the cuDF scalar its column compares against.
 std::unique_ptr<cudf::scalar> predicate_scalar(duckdb::Value const& v,
                                                cudf::data_type type,
-                                               rmm::cuda_stream_view stream)
+                                               ::cuda::stream_ref stream)
 {
   switch (type.id()) {
     case cudf::type_id::BOOL8:
@@ -1764,7 +1764,7 @@ filtered_chunk filter_corpus_chunk(const scan_manager::pinned_entry& pin,
                                    vss::dataset_matrix_view vectors,
                                    std::int64_t row_base,
                                    cucascade::memory::memory_space& space,
-                                   rmm::cuda_stream_view stream,
+                                   ::cuda::stream_ref stream,
                                    rmm::device_async_resource_ref mr,
                                    telemetry::batch_telemetry_info const& telemetry_info)
 {
@@ -1817,7 +1817,7 @@ filtered_chunk filter_corpus_chunk(const scan_manager::pinned_entry& pin,
 void copy_earlier_keys(cudf::column_view const& keys,
                        std::int64_t* out,
                        std::string const& name,
-                       rmm::cuda_stream_view stream,
+                       ::cuda::stream_ref stream,
                        rmm::device_async_resource_ref mr)
 {
   if (!cudf::is_integral_not_bool(keys.type())) {
@@ -2018,7 +2018,7 @@ void ensure_device_headroom(duckdb::SiriusContext* ctx,
 /// Keeping the last few in flight is what lets a corpus larger than the pool stream at all.
 class borrow_window {
  public:
-  explicit borrow_window(rmm::cuda_stream_view stream) : _stream(stream) {}
+  explicit borrow_window(::cuda::stream_ref stream) : _stream(stream) {}
   borrow_window(const borrow_window&)            = delete;
   borrow_window& operator=(const borrow_window&) = delete;
   ~borrow_window()
@@ -2055,7 +2055,7 @@ class borrow_window {
     _held.pop_front();
   }
 
-  rmm::cuda_stream_view _stream;
+  ::cuda::stream_ref _stream;
   std::deque<held> _held;
 };
 
@@ -2103,7 +2103,7 @@ class cluster_lists_chunk_source : public vector_chunk_source {
 
   staged_vector_chunk stage(std::size_t i,
                             cucascade::memory::memory_space& space,
-                            rmm::cuda_stream_view stream) override
+                            ::cuda::stream_ref stream) override
   { return staged_chunk(i, space, stream, /*own_reservation=*/true); }
   staged_vector_chunk stage_for_pair(std::size_t i,
                                      cucascade::memory::memory_space& space,
@@ -2234,8 +2234,8 @@ class cluster_lists_chunk_source : public vector_chunk_source {
 staged_vector_chunk stage_for_fold(vector_chunk_source& source,
                                    std::size_t j,
                                    cucascade::memory::memory_space& space,
-                                   rmm::cuda_stream_view stage_on,
-                                   rmm::cuda_stream_view stream)
+                                   ::cuda::stream_ref stage_on,
+                                   ::cuda::stream_ref stream)
 {
   try {
     return source.stage(j, space, stage_on);
@@ -4172,7 +4172,7 @@ std::unique_ptr<operator_data> sirius_physical_vector_join_stream::get_next_task
 //===----------------------------------------------------------------------===//
 void sirius_physical_vector_join_stream::ensure_cluster_index(
   ::cucascade::memory::memory_space& space,
-  rmm::cuda_stream_view stream,
+  ::cuda::stream_ref stream,
   rmm::device_async_resource_ref mr)
 {
   std::lock_guard<std::mutex> const lock(_op_mutex);
@@ -4513,7 +4513,7 @@ void sirius_physical_vector_join_stream::ensure_cluster_index(
 
 void sirius_physical_vector_join_stream::ensure_earlier_keys(
   ::cucascade::memory::memory_space& space,
-  rmm::cuda_stream_view stream,
+  ::cuda::stream_ref stream,
   rmm::device_async_resource_ref mr)
 {
   std::lock_guard<std::mutex> const lock(_op_mutex);

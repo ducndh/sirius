@@ -26,6 +26,8 @@
 #include <rmm/device_uvector.hpp>
 #include <rmm/resource_ref.hpp>
 
+#include <cuda/stream>
+
 #include <cucascade/data/data_batch.hpp>
 #include <cucascade/memory/common.hpp>
 #include <cucascade/memory/fixed_size_host_memory_resource.hpp>
@@ -198,7 +200,7 @@ struct cluster_lists {
 /// tier first if the downgrade executor moved it there.
 [[nodiscard]] ::cucascade::read_only_data_batch lock_host_list_chunk(const cluster_lists& lists,
                                                                      std::size_t chunk,
-                                                                     rmm::cuda_stream_view stream);
+                                                                     ::cuda::stream_ref stream);
 
 /// Copy rows [row0, row0 + rows) of a locked HOST-tier chunk into device memory at @p dst,
 /// walking its pinned blocks densely. Issued on @p stream and not waited for: keep @p ro alive
@@ -208,7 +210,7 @@ void copy_host_list_rows(const cluster_lists& lists,
                          std::int64_t row0,
                          std::int64_t rows,
                          std::byte* dst,
-                         rmm::cuda_stream_view stream);
+                         ::cuda::stream_ref stream);
 
 /// What a lists build did, for the table function to report.
 struct cluster_lists_result {
@@ -323,7 +325,7 @@ void scatter_row_ids(std::int64_t const* dest,
                      std::int64_t n,
                      std::int64_t row_base,
                      std::int64_t* row_ids,
-                     rmm::cuda_stream_view stream);
+                     ::cuda::stream_ref stream);
 
 /// Row dest[i] of @p out = row i of @p src for i in [0, n), rows of @p row_bytes bytes; the
 /// destinations are distinct. One launch moves a grouped chunk into the lists, however many
@@ -333,7 +335,7 @@ void scatter_rows(std::byte const* src,
                   std::int64_t const* dest,
                   std::int64_t n,
                   std::byte* out,
-                  rmm::cuda_stream_view stream);
+                  ::cuda::stream_ref stream);
 
 /// Adds to @p out the number of the @p n values that are nonzero and below 2^-63 in magnitude
 /// (their squares underflow FP32, so the coding error a screen's limit is widened by could too).
@@ -346,7 +348,7 @@ void count_tiny_nonzero(float const* values,
 void count_non_uint8(float const* values,
                      std::int64_t n,
                      unsigned long long* out,
-                     rmm::cuda_stream_view stream);
+                     ::cuda::stream_ref stream);
 
 /// out[i] = in[i] - 128 as int8, for values already known to be integers in [0, 255]. Byte-valued
 /// lists are stored this way: L2 does not change under the shift, and int8 is what the
@@ -354,25 +356,22 @@ void count_non_uint8(float const* values,
 void narrow_to_shifted_int8(float const* in,
                             std::int64_t n,
                             std::int8_t* out,
-                            rmm::cuda_stream_view stream);
+                            ::cuda::stream_ref stream);
 
 /// out[i] = in[i] + 128 as FP32: the stored bytes back to the pinned values.
 void widen_shifted_int8(std::int8_t const* in,
                         std::int64_t n,
                         float* out,
-                        rmm::cuda_stream_view stream);
+                        ::cuda::stream_ref stream);
 
 /// out[i] = in[i] rounded to IEEE half (stored as its 16 bits).
 void narrow_to_float16(float const* in,
                        std::int64_t n,
                        std::uint16_t* out,
-                       rmm::cuda_stream_view stream);
+                       ::cuda::stream_ref stream);
 
 /// out[i] = in[i] (IEEE half bits) as FP32.
-void widen_float16(std::uint16_t const* in,
-                   std::int64_t n,
-                   float* out,
-                   rmm::cuda_stream_view stream);
+void widen_float16(std::uint16_t const* in, std::int64_t n, float* out, ::cuda::stream_ref stream);
 
 /// Raises max_bits[j] / lowers min_bits[j] to the largest / smallest component j over @p rows rows
 /// of @p d floats; the bits are order-preserving encodings (see decode_ordered_float).
@@ -381,7 +380,7 @@ void column_min_max(float const* x,
                     std::int64_t d,
                     unsigned int* min_bits,
                     unsigned int* max_bits,
-                    rmm::cuda_stream_view stream);
+                    ::cuda::stream_ref stream);
 
 /// The float an order-preserving encoding from column_min_max stands for.
 float decode_ordered_float(unsigned int bits);
@@ -425,7 +424,7 @@ void rotate_rows(float const* x,
                  std::int64_t d,
                  float const* rotation,
                  float* out,
-                 rmm::cuda_stream_view stream);
+                 ::cuda::stream_ref stream);
 
 /// column_min_max over the rows rotate_rows would write, without writing them unless @p out is
 /// given, which then receives exactly what rotate_rows writes: false (nothing done) when that path
@@ -436,7 +435,7 @@ void rotate_rows(float const* x,
                                        float const* rotation,
                                        unsigned int* min_bits,
                                        unsigned int* max_bits,
-                                       rmm::cuda_stream_view stream,
+                                       ::cuda::stream_ref stream,
                                        float* out = nullptr);
 
 /// The rotation a list build or a join's probe side applies: a dense matrix or structured signs.
@@ -522,7 +521,7 @@ void quantize_rows_int8(float const* x,
                         std::int8_t* out,
                         float* row_error,
                         unsigned int* max_error_bits,
-                        rmm::cuda_stream_view stream,
+                        ::cuda::stream_ref stream,
                         float norm_slack = 0.f);
 
 /// The code-space bound an int8 search filters with: a pair within squared distance bound[r] in
@@ -535,7 +534,7 @@ void int8_code_limit(float const* bound,
                      float scale,
                      std::int64_t n,
                      float* limit,
-                     rmm::cuda_stream_view stream,
+                     ::cuda::stream_ref stream,
                      bool lower = false);
 
 /// An INT8 seed (seed_bound_int8's k-th code distance b) as an FP32 bound, in place: k rows lie
@@ -547,7 +546,7 @@ void int8_seed_upper_bound(float* bound,
                            float code_error,
                            float scale,
                            std::int64_t n,
-                           rmm::cuda_stream_view stream);
+                           ::cuda::stream_ref stream);
 
 /// |half(x)|^2 per row of FP32 rows @p x and their half-rounded copy @p h, with each row's
 /// rounding error |x - half(x)| to row_error[i] and/or into *max_error_bits, and the largest
@@ -560,7 +559,7 @@ void half_rows_norms(float const* x,
                      float* row_error,
                      unsigned int* max_error_bits,
                      unsigned int* max_norm_bits,
-                     rmm::cuda_stream_view stream);
+                     ::cuda::stream_ref stream);
 
 /// The bound an FP16 search filters with: a pair within squared distance bound[r] in FP32 has
 /// its FP16-computed distance within (sqrt(bound[r]) + probe_error[r] + row_error)^2 plus the
@@ -577,7 +576,7 @@ void float16_bound_limit(float const* bound,
                          std::int64_t d,
                          std::int64_t n,
                          float* limit,
-                         rmm::cuda_stream_view stream,
+                         ::cuda::stream_ref stream,
                          bool lower         = false,
                          bool inner_product = false);
 
@@ -647,7 +646,7 @@ void float16_seed_upper_bound(float* bound,
                               float row_norm,
                               std::int64_t d,
                               std::int64_t n,
-                              rmm::cuda_stream_view stream,
+                              ::cuda::stream_ref stream,
                               bool inner_product = false);
 
 /// What int8_seed_upper_bound (@p int8) or float16_seed_upper_bound turns a code distance into an
@@ -747,7 +746,7 @@ void int8_row_sq_norms(std::int8_t const* x,
                        std::int64_t rows,
                        std::int64_t d,
                        std::int32_t* out,
-                       rmm::cuda_stream_view stream);
+                       ::cuda::stream_ref stream);
 
 /// out[i] = |x_i|^2 per FP32 row; *max_bits is raised to the largest one's bit pattern.
 void float_row_sq_norms(float const* x,
@@ -755,7 +754,7 @@ void float_row_sq_norms(float const* x,
                         std::int64_t d,
                         float* out,
                         unsigned int* max_bits,
-                        rmm::cuda_stream_view stream);
+                        ::cuda::stream_ref stream);
 
 /// out[i, :] = src[rows[i], :] for rows of @p row_bytes bytes.
 void gather_bytes(void const* src,
@@ -763,19 +762,19 @@ void gather_bytes(void const* src,
                   std::int64_t const* rows,
                   std::int64_t m,
                   void* out,
-                  rmm::cuda_stream_view stream);
+                  ::cuda::stream_ref stream);
 
 /// out[i] = src[rows[i]].
 void gather_int32(std::int32_t const* src,
                   std::int64_t const* rows,
                   std::int64_t m,
                   std::int32_t* out,
-                  rmm::cuda_stream_view stream);
+                  ::cuda::stream_ref stream);
 
 /// INT32 offsets 0, dim, ..., n * dim into @p out (n + 1 entries).
 void fill_list_offsets(std::int32_t* out,
                        std::int64_t n,
                        std::int64_t dim,
-                       rmm::cuda_stream_view stream);
+                       ::cuda::stream_ref stream);
 
 }  // namespace sirius::vss

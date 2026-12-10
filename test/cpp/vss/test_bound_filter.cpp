@@ -49,7 +49,7 @@ namespace {
 using sirius::vss::bound_candidates;
 using sirius::vss::bound_slice;
 
-rmm::cuda_stream_view stream() { return cudf::get_default_stream(); }
+::cuda::stream_ref stream() { return cudf::get_default_stream(); }
 
 template <class T>
 rmm::device_uvector<T> to_device(std::vector<T> const& h)
@@ -68,9 +68,9 @@ std::vector<T> to_host(rmm::device_uvector<T> const& d, std::size_t n)
 {
   std::vector<T> h(n);
   if (n > 0) {
-    REQUIRE(cudaMemcpyAsync(
-              h.data(), d.data(), n * sizeof(T), cudaMemcpyDeviceToHost, stream().get()) ==
-            cudaSuccess);
+    REQUIRE(
+      cudaMemcpyAsync(h.data(), d.data(), n * sizeof(T), cudaMemcpyDeviceToHost, stream().get()) ==
+      cudaSuccess);
   }
   stream().sync();
   return h;
@@ -1091,9 +1091,8 @@ TEST_CASE("bounded search throughput", "[.][vss_bench]")
       auto const d_bnd = to_device(bound);
       bound_candidates out(64 << 20, stream(), mr);
       auto run = [&] {
-        REQUIRE(
-          cudaMemsetAsync(out.count.data(), 0, sizeof(unsigned long long), stream().get()) ==
-          cudaSuccess);
+        REQUIRE(cudaMemsetAsync(out.count.data(), 0, sizeof(unsigned long long), stream().get()) ==
+                cudaSuccess);
         if (f16) {
           sirius::vss::bound_filter_f16(xh.data(),
                                         d_sqh.data(),
@@ -1209,9 +1208,8 @@ TEST_CASE("grouped bounded search throughput", "[.][vss_bench]")
       }
       bound_candidates out(64 << 20, stream(), mr);
       auto run = [&] {
-        REQUIRE(
-          cudaMemsetAsync(out.count.data(), 0, sizeof(unsigned long long), stream().get()) ==
-          cudaSuccess);
+        REQUIRE(cudaMemsetAsync(out.count.data(), 0, sizeof(unsigned long long), stream().get()) ==
+                cudaSuccess);
         sirius::vss::bound_filter_group(
           slices,
           f16,

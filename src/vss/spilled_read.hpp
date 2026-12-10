@@ -18,8 +18,7 @@
 
 #include <cudf/utilities/error.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
-
+#include <cuda/stream>
 #include <cuda_runtime_api.h>
 
 #include <fcntl.h>
@@ -104,7 +103,7 @@ inline void copy_file_to_device_impl(int fd,
                                      std::size_t offset,
                                      std::size_t size,
                                      void* dst,
-                                     rmm::cuda_stream_view stream,
+                                     ::cuda::stream_ref stream,
                                      std::string const& what,
                                      bool allow_direct)
 {
@@ -205,7 +204,7 @@ inline void copy_file_to_device(int fd,
                                 std::size_t offset,
                                 std::size_t size,
                                 void* dst,
-                                rmm::cuda_stream_view stream,
+                                ::cuda::stream_ref stream,
                                 std::string const& what)
 {
   detail::copy_file_to_device_impl(fd, offset, size, dst, stream, what, true);

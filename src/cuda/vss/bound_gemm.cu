@@ -935,7 +935,7 @@ bool launch_small(T const* x,
                   float const* bound,
                   slack_terms slack,
                   bound_candidates& out,
-                  rmm::cuda_stream_view stream)
+                  ::cuda::stream_ref stream)
 {
   if (m > small_m_limit() || dim > kSmallMaxDim) { return false; }
   auto const grid =
@@ -1498,7 +1498,7 @@ int grid_for(int64_t n) { return static_cast<int>(std::clamp<int64_t>((n + 255) 
 }  // namespace
 
 bound_candidates::bound_candidates(int64_t capacity,
-                                   rmm::cuda_stream_view stream,
+                                   ::cuda::stream_ref stream,
                                    rmm::device_async_resource_ref mr)
   : rows(static_cast<std::size_t>(capacity), stream, mr),
     ids(static_cast<std::size_t>(capacity), stream, mr),
@@ -1530,7 +1530,7 @@ void bound_filter_int8(int8_t const* x,
                        int64_t dim,
                        float const* bound,
                        bound_candidates& out,
-                       rmm::cuda_stream_view stream)
+                       ::cuda::stream_ref stream)
 {
   if (n == 0 || m == 0) { return; }
   CUDF_EXPECTS(bound_filter_int8_supports(dim, /*rescored=*/true),
@@ -1943,7 +1943,7 @@ void bound_filter_group(std::vector<bound_slice> const& slices,
                         int64_t dim,
                         float const* bound,
                         bound_candidates& out,
-                        rmm::cuda_stream_view stream,
+                        ::cuda::stream_ref stream,
                         rmm::device_async_resource_ref mr,
                         f16_prefix_filter* prefix)
 {
@@ -2144,7 +2144,7 @@ void bound_filter_f16(std::uint16_t const* x,
                       float const* bound,
                       float16_slack const& slack,
                       bound_candidates& out,
-                      rmm::cuda_stream_view stream,
+                      ::cuda::stream_ref stream,
                       f16_prefix_filter* prefix)
 {
   if (n == 0 || m == 0) { return; }
@@ -2310,7 +2310,7 @@ void exact_distances(float const* probe,
                      int64_t n_pairs,
                      exact_rows const& source,
                      int64_t dim,
-                     rmm::cuda_stream_view stream,
+                     ::cuda::stream_ref stream,
                      rmm::device_async_resource_ref mr,
                      float const* certain_below,
                      float certain_value,
@@ -2381,7 +2381,7 @@ void gather_exact_rows(exact_rows const& source,
                        int64_t count,
                        int64_t dim,
                        float* out,
-                       rmm::cuda_stream_view stream)
+                       ::cuda::stream_ref stream)
 {
   if (count <= 0) { return; }
   auto const warps_per_block = 8;
@@ -2393,7 +2393,7 @@ void gather_exact_rows(exact_rows const& source,
 }
 
 void row_max_bound(
-  float const* acc_distances, int64_t n_rows, int64_t k, float* bound, rmm::cuda_stream_view stream)
+  float const* acc_distances, int64_t n_rows, int64_t k, float* bound, ::cuda::stream_ref stream)
 {
   if (n_rows == 0) { return; }
   row_max_kernel<<<grid_for(n_rows), 256, 0, stream.get()>>>(acc_distances, n_rows, k, bound);
@@ -2412,14 +2412,14 @@ void lower_bound_to_row_max(float const* distances,
   CUDF_CUDA_TRY(cudaGetLastError());
 }
 
-void fill_misses(float* distances, int64_t* ids, int64_t n, rmm::cuda_stream_view stream)
+void fill_misses(float* distances, int64_t* ids, int64_t n, ::cuda::stream_ref stream)
 {
   if (n == 0) { return; }
   fill_misses_kernel<<<grid_for(n), 256, 0, stream.get()>>>(distances, ids, n);
   CUDF_CUDA_TRY(cudaGetLastError());
 }
 
-void map_ids(int64_t* ids, int64_t n, int64_t const* id_map, rmm::cuda_stream_view stream)
+void map_ids(int64_t* ids, int64_t n, int64_t const* id_map, ::cuda::stream_ref stream)
 {
   if (n == 0) { return; }
   map_ids_kernel<<<grid_for(n), 256, 0, stream.get()>>>(ids, n, id_map);
@@ -2468,7 +2468,7 @@ void merge_bound_candidates(float* acc_distances,
                             bound_candidates const& candidates,
                             int64_t n_candidates,
                             float* bound,
-                            rmm::cuda_stream_view stream,
+                            ::cuda::stream_ref stream,
                             rmm::device_async_resource_ref mr,
                             int64_t piece_candidates)
 {
@@ -2632,7 +2632,7 @@ std::size_t merge_bound_candidates_scratch(int64_t n_rows, int64_t k, int64_t n_
 }
 
 void kth_distance_bound(
-  float const* acc_distances, int64_t n_rows, int64_t k, float* bound, rmm::cuda_stream_view stream)
+  float const* acc_distances, int64_t n_rows, int64_t k, float* bound, ::cuda::stream_ref stream)
 {
   if (n_rows == 0) { return; }
   kth_bound_kernel<<<grid_for(n_rows), 256, 0, stream.get()>>>(acc_distances, n_rows, k, bound);
@@ -3040,7 +3040,7 @@ void seed_bound_int8(int8_t const* x,
                      int k,
                      int64_t max_count,
                      float* bound,
-                     rmm::cuda_stream_view stream,
+                     ::cuda::stream_ref stream,
                      rmm::device_async_resource_ref mr)
 {
   if (n == 0) { return; }
@@ -3070,7 +3070,7 @@ void seed_bound_f16(uint16_t const* x,
                     int k,
                     int64_t max_count,
                     float* bound,
-                    rmm::cuda_stream_view stream,
+                    ::cuda::stream_ref stream,
                     rmm::device_async_resource_ref mr)
 {
   if (n == 0) { return; }
@@ -3088,7 +3088,7 @@ void seed_bound_f16(uint16_t const* x,
   CUDF_CUDA_TRY(cudaGetLastError());
 }
 
-void scale_in_place(float* d, int64_t n, float factor, rmm::cuda_stream_view stream)
+void scale_in_place(float* d, int64_t n, float factor, ::cuda::stream_ref stream)
 {
   if (n == 0) { return; }
   scale_kernel<<<grid_for(n), 256, 0, stream.get()>>>(d, n, factor);
@@ -3099,7 +3099,7 @@ void normalize_rows(float const* x,
                     int64_t n,
                     int64_t dim,
                     float* out,
-                    rmm::cuda_stream_view stream,
+                    ::cuda::stream_ref stream,
                     bool zero_rows_are_errors)
 {
   if (n == 0) { return; }
@@ -3124,14 +3124,14 @@ void normalize_rows(float const* x,
   }
 }
 
-void sqrt_in_place(float* d, int64_t n, rmm::cuda_stream_view stream)
+void sqrt_in_place(float* d, int64_t n, ::cuda::stream_ref stream)
 {
   if (n == 0) { return; }
   sqrt_kernel<<<grid_for(n), 256, 0, stream.get()>>>(d, n);
   CUDF_CUDA_TRY(cudaGetLastError());
 }
 
-void fill_bound(float* bound, int64_t n, float value, rmm::cuda_stream_view stream)
+void fill_bound(float* bound, int64_t n, float value, ::cuda::stream_ref stream)
 {
   if (n == 0) { return; }
   fill_kernel<<<grid_for(n), 256, 0, stream.get()>>>(bound, n, value);
@@ -3143,7 +3143,7 @@ radius_pairs take_within(bound_candidates const& candidates,
                          float max_distance,
                          int64_t const* id_map,
                          bool take_sqrt,
-                         rmm::cuda_stream_view stream,
+                         ::cuda::stream_ref stream,
                          rmm::device_async_resource_ref mr)
 {
   radius_pairs out{rmm::device_uvector<int32_t>(0, stream, mr),

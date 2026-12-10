@@ -28,6 +28,7 @@
 #include <cudf/concatenate.hpp>
 #include <cudf/copying.hpp>
 #include <cudf/filling.hpp>
+#include <cudf/null_mask.hpp>
 #include <cudf/scalar/scalar.hpp>
 #include <cudf/stream_compaction.hpp>
 #include <cudf/table/table.hpp>
@@ -96,7 +97,7 @@ strided_rows strided_row_sample(std::int64_t rows, std::int64_t take, std::uint6
 std::unique_ptr<cudf::column> sample_vector_rows(cudf::column_view const& vectors,
                                                  std::int64_t take,
                                                  std::uint64_t seed,
-                                                 rmm::cuda_stream_view stream,
+                                                 ::cuda::stream_ref stream,
                                                  rmm::device_async_resource_ref mr)
 {
   auto const rows   = chunk_row_count(vectors);
@@ -137,7 +138,7 @@ std::int64_t resolve_train_rows(std::int64_t requested,
 std::unique_ptr<cudf::column> train_centroids(std::vector<cudf::column_view> const& chunks,
                                               std::int64_t dim,
                                               clustering_spec const& spec,
-                                              rmm::cuda_stream_view stream,
+                                              ::cuda::stream_ref stream,
                                               rmm::device_async_resource_ref mr)
 {
   if (dim <= 0) { throw std::invalid_argument("train_centroids: dim must be >= 1"); }
@@ -209,7 +210,7 @@ std::unique_ptr<cudf::column> train_centroids(std::vector<cudf::column_view> con
                                  std::move(offsets),
                                  std::move(centroid_values),
                                  0,
-                                 rmm::device_buffer{});
+                                 cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
 }
 
 std::unique_ptr<cudf::column> mean_centroid(std::vector<cudf::column_view> const& chunks,
@@ -316,7 +317,7 @@ cluster_assignment assign_to_centroids(raft::device_resources const& res,
                                        assignment_spec const& spec,
                                        std::int64_t row_id_base,
                                        cuvs::distance::DistanceType metric,
-                                       rmm::cuda_stream_view stream,
+                                       ::cuda::stream_ref stream,
                                        rmm::device_async_resource_ref mr)
 {
   return assign_to_centroids(res,
