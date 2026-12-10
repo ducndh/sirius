@@ -181,7 +181,17 @@ struct disk_memory_options : block_base<disk_memory_options> {
                                     .describe("let spills use GPUDirect Storage where it is served")
                                     .build();
 
-  auto fields() { return field_list(disk_id, capacity_bytes, downgrade_root_dirs, allow_gds); }
+  auto fields()
+  {
+    return field_list(
+      disk_id,
+      capacity_bytes,
+      downgrade_root_dirs,
+      allow_gds,
+      removed("direct_io",
+              "removed; the disk tier uses O_DIRECT where the filesystem allows it, through "
+              "io_uring unless allow_gds lets it use cuFile"));
+  }
 };
 
 /// `sirius.memory`: memory spaces described per tier. Mutually exclusive with non-empty
