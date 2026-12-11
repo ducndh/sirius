@@ -8732,11 +8732,77 @@ TEST_CASE("a prepared statement runs on the clustering its preparation registere
     CHECK(sirius::vss::unfitted_statement_clusterings() == unfitted);
   }
   auto const name =
-    "__sirius_statement_" + std::to_string(con.context->GetConnectionId()) + "_bdb_main_pp_vec_l2";
+    "__sirius_statement_" + std::to_string(con.context->GetConnectionId()) + "_bdb.main.pp.vec_l2";
   CHECK(
     ok_rows(con, "SELECT count(DISTINCT cluster_id) FROM sirius_kmeans_centroids('" + name + "');")
       .at(0)
       .at(0) == "16");
+}
+
+TEST_CASE("one statement over main.x_y and main_x.y fits a clustering for each",
+          "[vss][kmeans][approx][scan_bounded][isolated_context]")
+{
+  // The two tables' catalog, schema, table and column names joined with '_' are the same string;
+  // their blobs have other centres, so either one labelled with the other's centroids finds few
+  // of its neighbours in 4 of 64 clusters.
+  blob_session s{"statement_fit_names"};
+  phase_debug_on debug;
+  auto& con             = s.con;
+  auto const blobs_from = [](std::string const& table, int rows, int seed) {
+    return "CREATE OR REPLACE TABLE " + table +
+           " AS SELECT i AS id, list_transform(range(128), lambda j: ((hash(b, j, " +
+           std::to_string(seed) +
+           ") % 2000) / 1000.0 - 1 + (hash(i, j, 2) % 1000) / 1000.0 - 0.5)::FLOAT)::FLOAT[128] "
+           "AS vec FROM (SELECT i, hash(i, 3) % 64 AS b FROM range(" +
+           std::to_string(rows) + ") t(i)) ORDER BY i;";
+  };
+  ok_rows(con, "CREATE SCHEMA main_x;");
+  ok_rows(con, blobs_from("main.x_y", 300000, 1));
+  ok_rows(con, blobs_from("main_x.y", 300000, 7));
+  ok_rows(con, blobs_from("main.px", 128, 1));
+  ok_rows(con, blobs_from("main_x.py", 128, 7));
+  ok_rows(con, "CHECKPOINT;");
+  auto const join = [](
+                      std::string const& tag, std::string const& probe, std::string const& corpus) {
+    return "SELECT '" + tag + "' AS part, left_id, right_id FROM sirius_knn_join('" + probe +
+           "','vec','" + corpus +
+           "','vec', metric => 'l2', k => 10, n_clusters => 64, n_probes => 4, "
+           "left_output_columns => ['id'], right_output_columns => ['id'], probe_source => 'scan', "
+           "build_source => 'scan')";
+  };
+  std::string log;
+  std::vector<std::vector<std::string>> rows;
+  {
+    stderr_to_string capture{log};
+    rows = ok_rows(
+      con,
+      join("a", "main.px", "main.x_y") + " UNION ALL " + join("b", "main_x.py", "main_x.y") + ";");
+  }
+  std::size_t fits = 0;
+  for (auto at = log.find("] statement fit"); at != std::string::npos;
+       at      = log.find("] statement fit", at + 1)) {
+    ++fits;
+  }
+  CHECK(fits == 2u);
+  std::map<std::string, std::set<std::pair<std::string, std::string>>> got;
+  for (auto const& r : rows) {
+    got[r.at(0)].emplace(r.at(1), r.at(2));
+  }
+  for (auto const& [part, probe, corpus] :
+       {std::tuple<std::string, std::string, std::string>{"a", "main.px", "main.x_y"},
+        std::tuple<std::string, std::string, std::string>{"b", "main_x.py", "main_x.y"}}) {
+    double found = 0;
+    double asked = 0;
+    for (auto const& r :
+         ok_rows(con,
+                 "SELECT p.id, unnest(min_by(c.id, array_distance(p.vec, c.vec), 10)) FROM " +
+                   probe + " p, " + corpus + " c GROUP BY p.id;")) {
+      asked += 1;
+      found += got[part].count({r.at(0), r.at(1)}) > 0 ? 1 : 0;
+    }
+    INFO("part " << part << " recall@10 " << found / asked);
+    CHECK(found / asked >= 0.95);
+  }
 }
 
 TEST_CASE("a statement's lists are built in memory only where the host pool holds the build",

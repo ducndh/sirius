@@ -23,6 +23,7 @@
 #include "duckdb/common/types/vector.hpp"
 #include "duckdb/common/vector/array_vector.hpp"
 #include "duckdb/parallel/task_scheduler.hpp"
+#include "duckdb/parser/keyword_helper.hpp"
 #include "duckdb/storage/data_table.hpp"
 #include "duckdb/storage/table/row_group_collection.hpp"
 #include "duckdb/storage/table/row_group_segment_tree.hpp"
@@ -319,6 +320,8 @@ statement_placement place_statement_lists(duckdb::SiriusContext& ctx,
 /// centroid column.
 struct statement_clustering {
   std::string name;
+  void const* database{nullptr};
+  duckdb::idx_t connection{0};
   std::string catalog;
   std::string schema;
   std::string table;
@@ -382,18 +385,28 @@ std::shared_ptr<statement_clustering> register_statement_clustering(duckdb::Clie
   spec.dim              = dim;
   spec.metric           = metric;
   spec.n_clusters       = resolve_n_clusters(n_clusters, std::max<std::int64_t>(table_rows, 1));
-  spec.name = std::string{kStatementPrefix} + std::to_string(context.GetConnectionId()) + "_" +
-              spec.catalog + "_" + spec.schema + "_" + spec.table + "_" + column + "_" + metric;
+  spec.database         = context.db.get();
+  spec.connection       = context.GetConnectionId();
+  auto const part       = [](std::string const& identifier) {
+    return duckdb::KeywordHelper::RequiresQuotes(identifier)
+             ? duckdb::KeywordHelper::WriteQuotedAndEscaped(identifier, '"')
+             : identifier;
+  };
+  spec.name       = std::string{kStatementPrefix} + std::to_string(spec.connection) + "_" +
+                    part(spec.catalog) + "." + part(spec.schema) + "." + part(spec.table) + "." +
+                    part(column) + "_" + metric;
   spec.table_rows = table_rows;
   auto& registry  = ids();
   std::lock_guard<std::mutex> lock(registry.mutex);
   std::erase_if(registry.held, [](auto const& kv) { return kv.second.expired(); });
   // A connection runs one statement at a time, and each execution fits the clustering it runs
-  // before reading it, so statements of one connection may share one: a prepared statement,
-  // bound again for each run, then runs on the clustering its preparation made.
+  // before reading it, so statements of one connection of one database may share one: a prepared
+  // statement, bound again for each run, then runs on the clustering its preparation made.
   for (auto const& [id, held] : registry.held) {
     auto same = held.lock();
-    if (same && same->name == spec.name && same->dim == spec.dim &&
+    if (same && same->database == spec.database && same->connection == spec.connection &&
+        same->catalog == spec.catalog && same->schema == spec.schema && same->table == spec.table &&
+        same->column == spec.column && same->metric == spec.metric && same->dim == spec.dim &&
         same->n_clusters == spec.n_clusters) {
       return same;
     }
