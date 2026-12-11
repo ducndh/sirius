@@ -8422,6 +8422,13 @@ half_radius_totals check_half_radius(duckdb::Connection& con,
     auto const half_pairs = id_pairs(half.rows);
     auto const differing  = pairs_differing_past_band(half_pairs, pairs, left_rows, corpus, eps, band);
     if (differing > 0) { WARN(differing << " pairs differ from the FP32 tier's"); }
+    {
+      // Every pair the rounding leaves open is settled by one evaluation of its FP32 distance,
+      // whatever the probe blocks: other blocks give the same pairs, those at the radius too.
+      scoped_env blocks;
+      blocks.set("SIRIUS_VSS_PROBE_BLOCK_ROWS", "1500");
+      CHECK(id_pairs(run_with_log(con, rows_sql).rows) == half_pairs);
+    }
     auto const half_ids = run_with_log(con, ids_sql);
     CHECK(id_pairs(half_ids.rows) == half_pairs);
     auto const half_count = run_with_log(con, count_sql);

@@ -138,6 +138,11 @@ constexpr double kListsHostShare = 0.8;
 /// which the host's downgrade monitor stops by default, so they do not spill themselves.
 constexpr double kBlockRowsHostShare = 0.6;
 
+/// Candidates a radius join's flush over half-rounded rows decides at a time
+/// (half_radius_flush()): its verdicts and the pairs it takes out, 41 bytes a candidate, stay
+/// within the flush margin.
+constexpr std::int64_t kHalfRadiusFlushPiece = std::int64_t{1} << 20;
+
 /// Device bytes a top-k flush of @p pending bounded candidates allocates beside the candidate
 /// buffer, for a block of @p n_left rows. Its steps run one after another, so this is the largest:
 /// the gap trim (the codes grouped by row, then keep_within_row_limit()), a re-score over a host
@@ -3858,9 +3863,11 @@ std::size_t sirius_physical_vector_join_stream::pair_task_bytes(std::int64_t gat
   // widened, with its norms and rounding errors, and its flush holds each pair's verdict and the
   // pairs taken out (half_radius_flush()).
   std::size_t const edges   = (std::size_t{1} << 20) * (2 * sizeof(std::int64_t) + sizeof(float));
-  std::size_t const waiting = _lists != nullptr ? (std::size_t{1} << 22) * 16
-                              : _half_error_column ? (std::size_t{1} << 22) * (16 + 41) + n * (row + 8)
-                                                   : 0;
+  std::size_t const waiting =
+    _lists != nullptr    ? (std::size_t{1} << 22) * 16
+    : _half_error_column ? (std::size_t{1} << 22) * 16 +
+                             static_cast<std::size_t>(kHalfRadiusFlushPiece) * 41 + n * (row + 8)
+                         : 0;
   return _max_chunk_bytes + (_request.metric == "cosine" ? n * row : 0) + gathered * row +
          std::max(cuvs, gemm) + edges + waiting;
 }
@@ -10070,7 +10077,10 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       // is cut, whatever SIRIUS_VSS_PAIRS_TO_HOST says.
       bool const grows = static_cast<std::size_t>(want) * 16 + step_room(want) <=
                          device_room() + static_cast<std::size_t>(w.candidates->capacity()) * 16;
-      if (sl.n > 1 && ((s.cut_large_slices && s.slice_cuts_forced) || !grows)) {
+      // A radius join over half-rounded rows cuts instead: its filter can pass most pairs, and
+      // a buffer that only amortizes the flush need not grow (radius_join's first size).
+      bool const cut_radius = radius_join && s.half_intervals;
+      if (sl.n > 1 && ((s.cut_large_slices && s.slice_cuts_forced) || !grows || cut_radius)) {
         ++w.slice_cuts;
         auto lo = sl;
         lo.n    = sl.n / 2;
@@ -14036,61 +14046,67 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       auto const* v = std::getenv("SIRIUS_VSS_HALF_EXACT_DISTANCES");
       return v != nullptr && std::string_view{v} == "1";
     }();
-    rmm::device_uvector<std::uint8_t> verdict(static_cast<std::size_t>(n), stream, mr);
-    vss::half_radius_verdicts(w.candidates->distances.data(),
-                              w.candidates->ids.data(),
-                              chunk_error_base,
-                              chunk_error->data(),
-                              s.half_probe ? w.candidates->rows.data() : nullptr,
-                              s.half_probe ? s.probe_half_error->data() : nullptr,
-                              static_cast<double>(vss::half_interval_widening(dim)),
-                              s.search_radius,
-                              exact_distances && !count_only && _request.score_read,
-                              verdict.data(),
-                              n,
-                              stream);
-    auto in   = vss::take_verdict(*w.candidates,
-                                n,
+    auto const piece = std::min<std::int64_t>(n, kHalfRadiusFlushPiece);
+    rmm::device_uvector<std::uint8_t> verdict(static_cast<std::size_t>(piece), stream, mr);
+    for (std::int64_t first = 0; first < n; first += piece) {
+      auto const count = std::min(piece, n - first);
+      vss::half_radius_verdicts(w.candidates->distances.data() + first,
+                                w.candidates->ids.data() + first,
+                                chunk_error_base,
+                                chunk_error->data(),
+                                s.half_probe ? w.candidates->rows.data() + first : nullptr,
+                                s.half_probe ? s.probe_half_error->data() : nullptr,
+                                static_cast<double>(vss::half_interval_widening(dim)),
+                                s.search_radius,
+                                exact_distances && !count_only && _request.score_read,
                                 verdict.data(),
-                                static_cast<std::uint8_t>(vss::half_tier::verdict::in),
-                                s.sqrt_at_end,
-                                stream,
-                                mr);
-    auto open = vss::take_verdict(*w.candidates,
-                                  n,
+                                count,
+                                stream);
+      auto in = vss::take_verdict(*w.candidates,
+                                  first,
+                                  count,
                                   verdict.data(),
-                                  static_cast<std::uint8_t>(vss::half_tier::verdict::open),
-                                  false,
+                                  static_cast<std::uint8_t>(vss::half_tier::verdict::in),
+                                  s.sqrt_at_end,
                                   stream,
                                   mr);
+      w.half_radius_in += static_cast<std::int64_t>(in.rows.size());
+      append_radius_pairs(in);
+      auto open    = vss::take_verdict(*w.candidates,
+                                       first,
+                                       count,
+                                       verdict.data(),
+                                       static_cast<std::uint8_t>(vss::half_tier::verdict::open),
+                                       false,
+                                       stream,
+                                       mr);
+      auto const m = open.rows.size();
+      if (m == 0) { continue; }
+      auto const at = w.half_rows.size();
+      w.half_rows.resize(at + m);
+      w.half_ids.resize(at + m);
+      w.half_distances.resize(at + m);
+      w.half_exact.resize(at + m, 0);
+      CUDF_CUDA_TRY(cudaMemcpyAsync(w.half_rows.data() + at,
+                                    open.rows.data(),
+                                    m * sizeof(std::int32_t),
+                                    cudaMemcpyDeviceToHost,
+                                    stream.get()));
+      CUDF_CUDA_TRY(cudaMemcpyAsync(w.half_ids.data() + at,
+                                    open.ids.data(),
+                                    m * sizeof(std::int64_t),
+                                    cudaMemcpyDeviceToHost,
+                                    stream.get()));
+      CUDF_CUDA_TRY(cudaMemcpyAsync(w.half_distances.data() + at,
+                                    open.distances.data(),
+                                    m * sizeof(float),
+                                    cudaMemcpyDeviceToHost,
+                                    stream.get()));
+      stream.sync();
+      w.half_logged += static_cast<std::int64_t>(m);
+      if (w.half_rows.size() >= kHalfRadiusLogPairs) { settle_half_radius(false); }
+    }
     w.half_radius_candidates += n;
-    w.half_radius_in += static_cast<std::int64_t>(in.rows.size());
-    append_radius_pairs(in);
-    auto const m = open.rows.size();
-    if (m == 0) { return; }
-    auto const at = w.half_rows.size();
-    w.half_rows.resize(at + m);
-    w.half_ids.resize(at + m);
-    w.half_distances.resize(at + m);
-    w.half_exact.resize(at + m, 0);
-    CUDF_CUDA_TRY(cudaMemcpyAsync(w.half_rows.data() + at,
-                                  open.rows.data(),
-                                  m * sizeof(std::int32_t),
-                                  cudaMemcpyDeviceToHost,
-                                  stream.get()));
-    CUDF_CUDA_TRY(cudaMemcpyAsync(w.half_ids.data() + at,
-                                  open.ids.data(),
-                                  m * sizeof(std::int64_t),
-                                  cudaMemcpyDeviceToHost,
-                                  stream.get()));
-    CUDF_CUDA_TRY(cudaMemcpyAsync(w.half_distances.data() + at,
-                                  open.distances.data(),
-                                  m * sizeof(float),
-                                  cudaMemcpyDeviceToHost,
-                                  stream.get()));
-    stream.sync();
-    w.half_logged += static_cast<std::int64_t>(m);
-    if (w.half_rows.size() >= kHalfRadiusLogPairs) { settle_half_radius(false); }
   }
 
   /// Settles a radius join's logged open pairs: each one's FP32 corpus row is read (read_exact()),
@@ -15671,13 +15687,16 @@ std::size_t sirius_physical_vector_join_stream::estimate_for_rows(std::size_t n_
       auto const capacity = std::max<std::size_t>(std::size_t{1} << 22, 4 * n_left * k);
       // A flush works on up to a full buffer; over half-rounded rows a radius join's flush also
       // holds each pair's verdict and the in and open pairs taken out.
-      routed += capacity * 16 + (_request.mode == vss::vector_join_mode::threshold
-                                   ? n_left * k * 32 + (half_intervals ? capacity * 41 : 0)
-                                   : flush_scratch(static_cast<std::int64_t>(capacity),
-                                                   static_cast<std::int64_t>(n_left),
-                                                   static_cast<std::int64_t>(k),
-                                                   half_intervals,
-                                                   pin_rescore));
+      routed +=
+        capacity * 16 +
+        (_request.mode == vss::vector_join_mode::threshold
+           ? n_left * k * 32 +
+               (half_intervals ? std::min<std::size_t>(capacity, kHalfRadiusFlushPiece) * 41 : 0)
+           : flush_scratch(static_cast<std::int64_t>(capacity),
+                           static_cast<std::int64_t>(n_left),
+                           static_cast<std::int64_t>(k),
+                           half_intervals,
+                           pin_rescore));
     }
     if (scan_bounded) {
       std::size_t max_chunk_rows = 0;

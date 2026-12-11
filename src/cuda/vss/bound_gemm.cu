@@ -3142,12 +3142,14 @@ namespace {
 
 struct has_verdict {
   uint8_t const* verdict;
+  int64_t first;
   uint8_t want;
-  __device__ bool operator()(int64_t i) const { return verdict[i] == want; }
+  __device__ bool operator()(int64_t i) const { return verdict[i - first] == want; }
 };
 
 template <typename Keep>
 radius_pairs take_if(bound_candidates const& candidates,
+                     int64_t first,
                      int64_t n_candidates,
                      Keep const& keep,
                      int64_t const* id_map,
@@ -3161,7 +3163,7 @@ radius_pairs take_if(bound_candidates const& candidates,
   if (n_candidates == 0) { return out; }
   rmm::device_uvector<int64_t> picked(n_candidates, stream, mr);
   rmm::device_uvector<int64_t> n_picked(1, stream, mr);
-  thrust::counting_iterator<int64_t> const all(0);
+  thrust::counting_iterator<int64_t> const all(first);
   std::size_t temp_bytes = 0;
   CUDF_CUDA_TRY(cub::DeviceSelect::If(
     nullptr, temp_bytes, all, picked.data(), n_picked.data(), n_candidates, keep, stream.get()));
@@ -3207,6 +3209,7 @@ radius_pairs take_within(bound_candidates const& candidates,
                          rmm::device_async_resource_ref mr)
 {
   return take_if(candidates,
+                 0,
                  n_candidates,
                  within_distance{candidates.distances.data(), max_distance},
                  id_map,
@@ -3216,6 +3219,7 @@ radius_pairs take_within(bound_candidates const& candidates,
 }
 
 radius_pairs take_verdict(bound_candidates const& candidates,
+                          int64_t first,
                           int64_t n_candidates,
                           uint8_t const* verdict,
                           uint8_t want,
@@ -3223,8 +3227,14 @@ radius_pairs take_verdict(bound_candidates const& candidates,
                           ::cuda::stream_ref stream,
                           rmm::device_async_resource_ref mr)
 {
-  return take_if(
-    candidates, n_candidates, has_verdict{verdict, want}, nullptr, take_sqrt, stream, mr);
+  return take_if(candidates,
+                 first,
+                 n_candidates,
+                 has_verdict{verdict, first, want},
+                 nullptr,
+                 take_sqrt,
+                 stream,
+                 mr);
 }
 
 namespace {
