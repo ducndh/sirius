@@ -1955,14 +1955,12 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
   // corpus the beside form does not take stays in FP32.
   auto const tier_half = sirius::vss::tier_half();
   // The joins that allow for a corpus's rounding (the bounded half-precision search's intervals
-  // and settle): a top-k L2 join, and an L2 radius join that keeps every pair within it, run as
-  // one task a probe block.
+  // and settle): a top-k L2 join, and an L2 radius join that keeps every pair within it.
   auto const half_join_refusal = [&]() -> std::string {
     if (req.metric != "l2") { return "not an L2 join"; }
     if (req.mode == sirius::vss::vector_join_mode::per_row_top_k) { return {}; }
     if (req.mode != sirius::vss::vector_join_mode::threshold) { return "not a top-k or threshold join"; }
     if (req.best_only) { return "a best-match threshold join"; }
-    if (req.pair_tasks) { return "a threshold join run as pair tasks"; }
     return {};
   };
   bool const tier_general = tier_half == sirius::vss::tier_half_setting::general ||

@@ -48,6 +48,7 @@
 #include <vss/bound_gemm.hpp>
 #include <vss/cluster_lists.hpp>
 #include <vss/pinned_column.hpp>
+#include <vss/spilled_read.hpp>
 #include <vss/sirius_physical_vector_join_materialize.hpp>
 #include <vss/vector_clustering.hpp>
 
@@ -8331,18 +8332,51 @@ double half_error_of(float const* x, int dim)
   return std::sqrt(s);
 }
 
+/// Pairs in one of @p a and @p b only, as (left_id, right_id). Each must lie within @p band
+/// (relative) of the radius @p eps by FP64 distance: there two FP32 computations of a squared
+/// distance in different summation orders can round to either side of eps squared, and the FP32
+/// tier's exact radius search scores a slice either from the differences in the re-score's order
+/// (its GEMM screen) or through cuVS. Returns how many there are, and fails for one outside it.
+std::size_t pairs_differing_past_band(std::vector<std::pair<std::string, std::string>> const& a,
+                                      std::vector<std::pair<std::string, std::string>> const& b,
+                                      row_set const& left_rows,
+                                      row_set const& corpus,
+                                      double eps,
+                                      double band)
+{
+  std::vector<std::pair<std::string, std::string>> only;
+  std::set_symmetric_difference(a.begin(), a.end(), b.begin(), b.end(), std::back_inserter(only));
+  auto const at_left   = position_of(left_rows);
+  auto const at_corpus = position_of(corpus);
+  std::size_t past     = 0;
+  for (auto const& [l, r] : only) {
+    auto const d = fp64_distance(
+      left_rows.row(at_left.at(std::stol(l))), corpus.row(at_corpus.at(std::stol(r))), corpus.dim);
+    bool const in_a = std::binary_search(a.begin(), a.end(), std::make_pair(l, r));
+    WARN("pair (" << l << ", " << r << ") only in the " << (in_a ? "first" : "second")
+                  << " answer: FP64 distance " << std::setprecision(10) << d << ", "
+                  << (d - eps) / eps << " of eps from it");
+    past += std::abs(d - eps) > band * eps ? 1 : 0;
+  }
+  CHECK(past == 0);
+  return only.size();
+}
+
 /// A threshold join over a general half-tier corpus against the same join over the FP32 tier
 /// (SIRIUS_VSS_TIER_HALF=0), for one data set already in tables <p>_corpus and <p>_probe and
 /// clustering <p>_c: a two-table join and a self-join, returning rows with and without the
 /// distance and a count. The pairs must be the FP32 tier's; a reported distance within the rows'
 /// rounding errors of the FP32 tier's, and its FP32 distance with SIRIUS_VSS_HALF_EXACT_DISTANCES=1.
+/// Pairs may differ only within the band of pairs_differing_past_band(); with @p exact_sums
+/// (integer rows, every squared distance exact in FP32 in any order) not at all.
 /// Returns the half radius lines' totals over the joins.
 half_radius_totals check_half_radius(duckdb::Connection& con,
                                      std::string const& p,
                                      row_set const& corpus,
                                      row_set const& probe,
                                      double eps,
-                                     bool intervals)
+                                     bool intervals,
+                                     bool exact_sums = false)
 {
   half_radius_totals all;
   auto const widening = static_cast<double>(sirius::vss::half_interval_widening(corpus.dim));
@@ -8373,13 +8407,18 @@ half_radius_totals check_half_radius(duckdb::Connection& con,
     auto const pairs = id_pairs(fp32.rows);
     CHECK(id_pairs(fp32_ids.rows) == pairs);
 
-    auto const half = run_with_log(con, rows_sql);
+    // Each squared distance is a sum of dim squares: FP32 rounding of a relative (dim + 8) 2^-24
+    // in any order, half that in the distance; the band allows twice that.
+    double const band = exact_sums ? 0.0 : (corpus.dim + 8) * 0x1p-24;
+    auto const half   = run_with_log(con, rows_sql);
     CHECK(half.tier() == "half precision with rounding errors, FP32 rows read from the table");
-    CHECK(id_pairs(half.rows) == pairs);
+    auto const half_pairs = id_pairs(half.rows);
+    auto const differing  = pairs_differing_past_band(half_pairs, pairs, left_rows, corpus, eps, band);
+    if (differing > 0) { WARN(differing << " pairs differ from the FP32 tier's"); }
     auto const half_ids = run_with_log(con, ids_sql);
-    CHECK(id_pairs(half_ids.rows) == pairs);
+    CHECK(id_pairs(half_ids.rows) == half_pairs);
     auto const half_count = run_with_log(con, count_sql);
-    CHECK(half_count.rows.at(0).at(0) == std::to_string(pairs.size()));
+    CHECK(half_count.rows.at(0).at(0) == std::to_string(half_pairs.size()));
 
     std::map<std::pair<std::string, std::string>, double> want;
     for (auto const& r : fp32.rows) { want[{r.at(0), r.at(1)}] = std::stod(r.at(2)); }
@@ -8398,7 +8437,7 @@ half_radius_totals check_half_radius(duckdb::Connection& con,
       scoped_env exact;
       exact.set("SIRIUS_VSS_HALF_EXACT_DISTANCES", "1");
       auto const printed = run_with_log(con, rows_sql);
-      CHECK(id_pairs(printed.rows) == pairs);
+      CHECK(id_pairs(printed.rows) == half_pairs);
       std::size_t differ = 0;
       for (auto const& r : printed.rows) {
         auto const it = want.find({r.at(0), r.at(1)});
@@ -8466,7 +8505,7 @@ void check_half_radius_data_sets(duckdb::Connection& con, sirius::test::scratch_
     auto const corpus = integer_rows(6000, dim, 16, 3000.f, 535);
     auto const probe  = integer_rows(1500, dim, 16, 3000.f, 535, 1000000);
     setup("hri", corpus, probe);
-    auto const t = check_half_radius(con, "hri", corpus, probe, 4.0, true);
+    auto const t = check_half_radius(con, "hri", corpus, probe, 4.0, true, true);
     CHECK(t.kept > 0);
     CHECK(t.kept < t.open);
   }
@@ -8477,7 +8516,7 @@ void check_half_radius_data_sets(duckdb::Connection& con, sirius::test::scratch_
     auto const corpus = integer_rows(6000, dim, 16, 0.f, 545);
     auto const probe  = integer_rows(1500, dim, 16, 0.f, 545, 1000000);
     setup("hre", corpus, probe);
-    check_half_radius(con, "hre", corpus, probe, 4.0, false);
+    check_half_radius(con, "hre", corpus, probe, 4.0, false, true);
   }
 }
 
@@ -8504,7 +8543,7 @@ TEST_CASE("a threshold join over a general half-tier corpus returns the FP32 tie
 TEST_CASE("a threshold join over a general half-tier corpus spilled to disk returns the FP32 tier's pairs",
           "[vss][kmeans][approx][scan_bounded][isolated_context]")
 {
-  // As above, with the corpus's batches spilled past a 50 MB device share and a 2 MB host share
+  // As above, with the corpus's batches spilled past a 10 MB device share and a 200 KB host share
   // to disk, read back by every probe block of 700 rows.
   scoped_env vars;
   vars.set("SIRIUS_VECTOR_JOIN_PHASE_DEBUG", "1");
@@ -8516,31 +8555,31 @@ TEST_CASE("a threshold join over a general half-tier corpus spilled to disk retu
                                           1000000000,
                                           100000000,
                                           disk.string(),
-                                          "      downgrade_trigger_fraction: 0.02\n"
-                                          "      downgrade_stop_fraction: 0.01\n");
+                                          "      downgrade_trigger_fraction: 0.002\n"
+                                          "      downgrade_stop_fraction: 0.001\n");
   {
     // The device's own share: the corpus scan's batches leave it as soon as they idle.
     std::ifstream in(yaml);
     std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     auto const at = text.find("      reservation_limit_fraction: 1.0\n");
     REQUIRE(at != std::string::npos);
-    text.insert(at, "      downgrade_trigger_fraction: 0.05\n      downgrade_stop_fraction: 0.02\n");
+    text.insert(at, "      downgrade_trigger_fraction: 0.01\n      downgrade_stop_fraction: 0.005\n");
     std::ofstream(yaml) << text;
   }
   sirius::test::shared_test_env env(yaml);
   auto con = env.make_connection();
   ok_rows(con, "ATTACH " + scratch.file_literal("half_radius_disk.db") + " AS hrk;");
   ok_rows(con, "USE hrk;");
-  auto const before = sirius::test::get_vector_join_pair_stats(con);
+  auto const before      = sirius::test::get_vector_join_pair_stats(con);
+  auto const blocks = sirius::test::get_vector_join_block_stats(con).attempts + before.blocks_built;
+  auto const disk_before = sirius::vss::spilled_read_timers().bytes.load();
   check_half_radius_data_sets(con, scratch);
   auto const after = sirius::test::get_vector_join_pair_stats(con);
   CHECK(after.corpus_moved > before.corpus_moved);
-  auto const spilled = [&] {
-    std::size_t files = 0;
-    for (auto const& entry : std::filesystem::recursive_directory_iterator(disk)) {
-      files += entry.is_regular_file();
-    }
-    return files;
-  };
-  INFO("files under the disk tier's directory at the end: " << spilled());
+  // Each of the 14 joins of a data set ran in at least two probe blocks (in pair tasks or not),
+  // each staging the corpus again. Whether a batch is on disk when a block reads it is up to the
+  // monitor's timing.
+  CHECK(sirius::test::get_vector_join_block_stats(con).attempts + after.blocks_built - blocks >= 28);
+  WARN("corpus bytes read back from disk: "
+       << sirius::vss::spilled_read_timers().bytes.load() - disk_before);
 }
