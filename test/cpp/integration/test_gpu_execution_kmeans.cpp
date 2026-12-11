@@ -8419,6 +8419,33 @@ half_radius_totals check_half_radius(duckdb::Connection& con,
     CHECK(id_pairs(half_ids.rows) == half_pairs);
     auto const half_count = run_with_log(con, count_sql);
     CHECK(half_count.rows.at(0).at(0) == std::to_string(half_pairs.size()));
+    {
+      // Blocks that keep their pairs to the end instead of pair tasks. They route a block's rows
+      // in pieces on the host, which can send a row near two centroids to another cluster than
+      // pair tasks do, so the FP32 tier is run that way too.
+      ok_rows(con, "SET vector_join_pair_tasks = false;");
+      tier_answer reference;
+      {
+        scoped_env off;
+        off.set("SIRIUS_VSS_TIER_HALF", "0");
+        reference = try_with_log(con, rows_sql);
+      }
+      auto const blocks  = try_with_log(con, rows_sql);
+      auto const counted = try_with_log(con, count_sql);
+      ok_rows(con, "SET vector_join_pair_tasks = true;");
+      if (!reference.error.empty()) {
+        // Pairs past what the pools hold fail a block that keeps them, on either tier.
+        WARN("without pair tasks the FP32 tier failed: " << reference.error);
+        CHECK(!blocks.error.empty());
+      } else {
+        REQUIRE(blocks.error.empty());
+        REQUIRE(counted.error.empty());
+        pairs_differing_past_band(
+          id_pairs(blocks.rows), id_pairs(reference.rows), left_rows, corpus, eps, band);
+        CHECK(counted.rows.at(0).at(0) == std::to_string(blocks.rows.size()));
+        CHECK((half_radius_lines(blocks.log).lines > 0) == intervals);
+      }
+    }
 
     std::map<std::pair<std::string, std::string>, double> want;
     for (auto const& r : fp32.rows) { want[{r.at(0), r.at(1)}] = std::stod(r.at(2)); }
