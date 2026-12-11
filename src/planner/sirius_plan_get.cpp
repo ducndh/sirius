@@ -1954,13 +1954,22 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
   // scan: its blocks are row ranges of the corpus batches. With SIRIUS_VSS_TIER_HALF unset, a
   // corpus the beside form does not take stays in FP32.
   auto const tier_half = sirius::vss::tier_half();
+  // The joins that allow for a corpus's rounding (the bounded half-precision search's intervals
+  // and settle): a top-k L2 join, and an L2 radius join that keeps every pair within it, run as
+  // one task a probe block.
+  auto const half_join_refusal = [&]() -> std::string {
+    if (req.metric != "l2") { return "not an L2 join"; }
+    if (req.mode == sirius::vss::vector_join_mode::per_row_top_k) { return {}; }
+    if (req.mode != sirius::vss::vector_join_mode::threshold) { return "not a top-k or threshold join"; }
+    if (req.best_only) { return "a best-match threshold join"; }
+    if (req.pair_tasks) { return "a threshold join run as pair tasks"; }
+    return {};
+  };
   bool const tier_general = tier_half == sirius::vss::tier_half_setting::general ||
                             tier_half == sirius::vss::tier_half_setting::automatic;
   // Why the general mode cannot keep this corpus's FP32 rows beside it; empty when it can.
   auto const general_half_refusal = [&](bool probe_shares_build) -> std::string {
-    if (req.metric != "l2" || req.mode != sirius::vss::vector_join_mode::per_row_top_k) {
-      return "not a top-k L2 join";
-    }
+    if (auto const why = half_join_refusal(); !why.empty()) { return why; }
     if (!req.build_from_scan || !req.cluster_on_ingest || req.clustering.empty()) {
       return "the corpus is not clustered as it is scanned";
     }
@@ -2275,9 +2284,8 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
           tier_line = "half precision only (SIRIUS_VSS_TIER_HALF=1)";
           label_ptr->store_half(true);
           stored_value_bytes = 2;
-        } else if (req.metric != "l2" ||
-                   req.mode != sirius::vss::vector_join_mode::per_row_top_k) {
-          tier_line = "FP32: not a top-k L2 join";
+        } else if (auto const why = half_join_refusal(); !why.empty()) {
+          tier_line = "FP32: " + why;
         } else {
           // The FP32 rows are read a row at a time and only for a few pairs, so they need not be
           // sorted with the corpus: they stay in arrival order beside it and each row carries
