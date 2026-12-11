@@ -8437,8 +8437,9 @@ half_radius_totals check_half_radius(duckdb::Connection& con,
         scoped_env off;
         off.set("SIRIUS_VSS_TIER_HALF", "0");
         auto const fp32_other = try_with_log(con, rows_sql);
-        WARN("in other probe blocks the half tier failed (" << other.error << "), the FP32 tier "
-                                                            << (fp32_other.error.empty() ? "did not" : "too"));
+        WARN("in other probe blocks the half tier failed ("
+             << other.error << "), the FP32 tier "
+             << (fp32_other.error.empty() ? "did not" : "too"));
         CHECK(!fp32_other.error.empty());
       }
     }
