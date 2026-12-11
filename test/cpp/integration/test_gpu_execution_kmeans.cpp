@@ -8369,6 +8369,36 @@ double half_error_of(float const* x, int dim)
   return std::sqrt(s);
 }
 
+/// A statement over @p join returning its pairs' count and two sums of per-pair fingerprints,
+/// each term below 2^20 so the DOUBLE sums are exact in any order.
+std::string pair_fingerprint_sql(std::string const& join)
+{
+  return "SELECT count(*), sum(((left_id::BIGINT * 20011 + right_id::BIGINT) % 1000003)::DOUBLE), "
+         "sum(((left_id::BIGINT * 7919 + right_id::BIGINT * 104729) % 999983)::DOUBLE) FROM " +
+         join + ";";
+}
+
+/// pair_fingerprint_sql()'s answer, as numbers.
+std::array<double, 3> pair_fingerprint(std::vector<std::vector<std::string>> const& rows)
+{
+  REQUIRE(rows.size() == 1u);
+  return {std::stod(rows.at(0).at(0)), std::stod(rows.at(0).at(1)), std::stod(rows.at(0).at(2))};
+}
+
+/// The same fingerprint of (left_id, right_id) pairs.
+std::array<double, 3> pair_fingerprint(
+  std::vector<std::pair<std::string, std::string>> const& pairs)
+{
+  std::array<double, 3> out{static_cast<double>(pairs.size()), 0.0, 0.0};
+  for (auto const& [l, r] : pairs) {
+    auto const left  = std::stoll(l);
+    auto const right = std::stoll(r);
+    out[1] += static_cast<double>((left * 20011 + right) % 1000003);
+    out[2] += static_cast<double>((left * 7919 + right * 104729) % 999983);
+  }
+  return out;
+}
+
 /// A threshold join over a general half-tier corpus against the same join over the FP32 tier
 /// (SIRIUS_VSS_TIER_HALF=0), for one data set already in tables <p>_corpus and <p>_probe and
 /// clustering <p>_c: a two-table join and a self-join, returning rows with and without the
@@ -8424,18 +8454,19 @@ half_radius_totals check_half_radius(duckdb::Connection& con,
     if (differing > 0) { WARN(differing << " pairs differ from the FP32 tier's"); }
     {
       // Every pair the rounding leaves open is settled by one evaluation of its FP32 distance,
-      // whatever the probe blocks: other blocks give the same pairs, those at the radius too.
+      // whatever the probe blocks: other blocks give the same pairs, those at the radius too. The
+      // pairs are compared by fingerprint (pair_fingerprint()), so they are aggregated where the
+      // join runs: the whole answer collected into the small pools' host memory can be refused.
+      auto const fingerprint_sql = pair_fingerprint_sql(join);
+      auto const here            = run_with_log(con, fingerprint_sql);
+      CHECK(here.tier() == "half precision with rounding errors, FP32 rows read from the table");
+      CHECK(pair_fingerprint(here.rows) == pair_fingerprint(half_pairs));
       auto const* rows_now = std::getenv("SIRIUS_VSS_PROBE_BLOCK_ROWS");
       REQUIRE(rows_now != nullptr);
       scoped_env blocks;
       blocks.set("SIRIUS_VSS_PROBE_BLOCK_ROWS", std::to_string(2 * std::stol(rows_now) + 1));
-      auto const other = try_with_log(con, rows_sql);
-      if (other.error.empty()) {
-        CHECK(id_pairs(other.rows) == half_pairs);
-      } else {
-        // Pools this small can refuse other blocks a host allocation; that is not a decision.
-        WARN("in other probe blocks the half tier failed: " << other.error);
-      }
+      auto const other = run_with_log(con, fingerprint_sql);
+      CHECK(pair_fingerprint(other.rows) == pair_fingerprint(half_pairs));
     }
     auto const half_ids = run_with_log(con, ids_sql);
     CHECK(id_pairs(half_ids.rows) == half_pairs);
