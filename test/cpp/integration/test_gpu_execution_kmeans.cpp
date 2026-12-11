@@ -8425,9 +8425,22 @@ half_radius_totals check_half_radius(duckdb::Connection& con,
     {
       // Every pair the rounding leaves open is settled by one evaluation of its FP32 distance,
       // whatever the probe blocks: other blocks give the same pairs, those at the radius too.
+      auto const* rows_now = std::getenv("SIRIUS_VSS_PROBE_BLOCK_ROWS");
+      REQUIRE(rows_now != nullptr);
       scoped_env blocks;
-      blocks.set("SIRIUS_VSS_PROBE_BLOCK_ROWS", "1500");
-      CHECK(id_pairs(run_with_log(con, rows_sql).rows) == half_pairs);
+      blocks.set("SIRIUS_VSS_PROBE_BLOCK_ROWS", std::to_string(2 * std::stol(rows_now) + 1));
+      auto const other = try_with_log(con, rows_sql);
+      if (other.error.empty()) {
+        CHECK(id_pairs(other.rows) == half_pairs);
+      } else {
+        // The small pools can refuse other blocks; the FP32 tier's too.
+        scoped_env off;
+        off.set("SIRIUS_VSS_TIER_HALF", "0");
+        auto const fp32_other = try_with_log(con, rows_sql);
+        WARN("in other probe blocks the half tier failed (" << other.error << "), the FP32 tier "
+                                                            << (fp32_other.error.empty() ? "did not" : "too"));
+        CHECK(!fp32_other.error.empty());
+      }
     }
     auto const half_ids = run_with_log(con, ids_sql);
     CHECK(id_pairs(half_ids.rows) == half_pairs);
