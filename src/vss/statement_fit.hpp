@@ -95,11 +95,11 @@ struct statement_clustering;
 
 /// Registers the clustering a statement over @p table fits for itself, @p n_clusters centroids
 /// of @p column (FLOAT[@p dim]) for @p metric, under a name kept per connection, catalog, schema,
-/// table, column and metric, or returns the one a plan of the same connection still holds under
-/// that name and shape. Nothing is allocated, no row is read and nothing is trained here: plans
-/// ask for its centroid column (statement_centroids), and the statement fits it when it runs
-/// (run_statement_fits). A later registration under the same name and another shape replaces the
-/// column in the index cache, not in plans that hold it.
+/// table, column and metric, or returns the one a plan of the same connection and database still
+/// holds for that table, column, metric and shape. Nothing is allocated, no row is read and nothing
+/// is trained here: plans ask for its centroid column (statement_centroids), and the statement fits
+/// it when it runs (run_statement_fits). A later registration under the same name and another shape
+/// replaces the column in the index cache, not in plans that hold it.
 [[nodiscard]] std::shared_ptr<statement_clustering> register_statement_clustering(
   duckdb::ClientContext& context,
   duckdb::DuckTableEntry& table,
