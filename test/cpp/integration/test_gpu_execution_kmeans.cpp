@@ -7440,6 +7440,38 @@ std::pair<std::size_t, std::size_t> threshold_misses(std::vector<std::vector<std
 
 }  // namespace
 
+/// Pairs in one of @p a and @p b only, as (left_id, right_id). Each must lie within @p band
+/// (relative) of the radius @p eps by FP64 distance: there two FP32 computations of a squared
+/// distance in different summation orders can round to either side of eps squared, and the FP32
+/// tier's exact radius search scores a slice either from the differences in the re-score's order
+/// (its GEMM screen) or through cuVS. Returns how many there are, and fails for one outside it.
+std::size_t pairs_differing_past_band(std::vector<std::pair<std::string, std::string>> const& a,
+                                      std::vector<std::pair<std::string, std::string>> const& b,
+                                      row_set const& left_rows,
+                                      row_set const& corpus,
+                                      double eps,
+                                      double band)
+{
+  std::vector<std::pair<std::string, std::string>> only;
+  std::set_symmetric_difference(a.begin(), a.end(), b.begin(), b.end(), std::back_inserter(only));
+  auto const at_left   = position_of(left_rows);
+  auto const at_corpus = position_of(corpus);
+  // The radius as the statement spells it (threshold_scan_join()) and the join reads it.
+  eps              = static_cast<float>(std::stod(std::to_string(eps)));
+  std::size_t past = 0;
+  for (auto const& [l, r] : only) {
+    auto const d = fp64_distance(
+      left_rows.row(at_left.at(std::stol(l))), corpus.row(at_corpus.at(std::stol(r))), corpus.dim);
+    bool const in_a = std::binary_search(a.begin(), a.end(), std::make_pair(l, r));
+    WARN("pair (" << l << ", " << r << ") only in the " << (in_a ? "first" : "second")
+                  << " answer: FP64 distance " << std::setprecision(10) << d << ", "
+                  << (d - eps) / eps << " of eps from it");
+    past += std::abs(d - eps) > band * eps ? 1 : 0;
+  }
+  CHECK(past == 0);
+  return only.size();
+}
+
 TEST_CASE("with no switch a join the general mode does not take runs as with the FP32 tier",
           "[vss][kmeans][approx][scan_bounded][isolated_context]")
 {
@@ -7537,7 +7569,12 @@ TEST_CASE("with no switch a join the general mode does not take runs as with the
       std::sort(out.begin(), out.end());
       return out;
     };
-    CHECK(left_right(answer.rows) == left_right(fp32_answer(sql).rows));
+    pairs_differing_past_band(left_right(answer.rows),
+                              left_right(fp32_answer(sql).rows),
+                              probe,
+                              corpus,
+                              eps,
+                              (dim + 8) * 0x1p-24);
   }
   SECTION("inner product")
   {
@@ -8330,36 +8367,6 @@ double half_error_of(float const* x, int dim)
     s += r * r;
   }
   return std::sqrt(s);
-}
-
-/// Pairs in one of @p a and @p b only, as (left_id, right_id). Each must lie within @p band
-/// (relative) of the radius @p eps by FP64 distance: there two FP32 computations of a squared
-/// distance in different summation orders can round to either side of eps squared, and the FP32
-/// tier's exact radius search scores a slice either from the differences in the re-score's order
-/// (its GEMM screen) or through cuVS. Returns how many there are, and fails for one outside it.
-std::size_t pairs_differing_past_band(std::vector<std::pair<std::string, std::string>> const& a,
-                                      std::vector<std::pair<std::string, std::string>> const& b,
-                                      row_set const& left_rows,
-                                      row_set const& corpus,
-                                      double eps,
-                                      double band)
-{
-  std::vector<std::pair<std::string, std::string>> only;
-  std::set_symmetric_difference(a.begin(), a.end(), b.begin(), b.end(), std::back_inserter(only));
-  auto const at_left   = position_of(left_rows);
-  auto const at_corpus = position_of(corpus);
-  std::size_t past     = 0;
-  for (auto const& [l, r] : only) {
-    auto const d = fp64_distance(
-      left_rows.row(at_left.at(std::stol(l))), corpus.row(at_corpus.at(std::stol(r))), corpus.dim);
-    bool const in_a = std::binary_search(a.begin(), a.end(), std::make_pair(l, r));
-    WARN("pair (" << l << ", " << r << ") only in the " << (in_a ? "first" : "second")
-                  << " answer: FP64 distance " << std::setprecision(10) << d << ", "
-                  << (d - eps) / eps << " of eps from it");
-    past += std::abs(d - eps) > band * eps ? 1 : 0;
-  }
-  CHECK(past == 0);
-  return only.size();
 }
 
 /// A threshold join over a general half-tier corpus against the same join over the FP32 tier
