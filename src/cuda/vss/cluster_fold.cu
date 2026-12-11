@@ -16,6 +16,7 @@
 
 #include "vss/cluster_fold.hpp"
 #include "vss/cluster_lists.hpp"
+#include "vss/half_tier.hpp"
 
 #include <cudf/utilities/error.hpp>
 
@@ -690,6 +691,34 @@ __global__ void half_interval_upper_kernel(float* d,
     float const reach = (sqrtf(fmaxf(b, 0.f)) + e) * (1.f + widening);
     // An error that is not a number (a value outside half's range) bounds nothing.
     d[i] = reach >= 0.f ? reach * reach : INFINITY;
+  }
+}
+
+__global__ void half_radius_verdicts_kernel(float const* d,
+                                            int64_t const* ids,
+                                            int64_t id_base,
+                                            float const* row_error,
+                                            int32_t const* rows,
+                                            float const* probe_error,
+                                            double widening,
+                                            float eps,
+                                            half_tier::bound bound,
+                                            bool open_in,
+                                            uint8_t* verdict,
+                                            int64_t n)
+{
+  for (int64_t i = blockIdx.x * static_cast<int64_t>(blockDim.x) + threadIdx.x; i < n;
+       i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+    float e = row_error[ids[i] - id_base];
+    if (probe_error != nullptr) { e += probe_error[rows[i]]; }
+    half_tier::verdict v;
+    if (e == 0.f) {
+      v = half_tier::within_radius(d[i], eps) ? half_tier::verdict::in : half_tier::verdict::out;
+    } else {
+      v = half_tier::decide(half_tier::interval_of(d[i], e, widening), bound);
+      if (open_in && v == half_tier::verdict::in) { v = half_tier::verdict::open; }
+    }
+    verdict[i] = static_cast<uint8_t>(v);
   }
 }
 
@@ -2445,6 +2474,36 @@ void half_interval_upper(float* d,
   auto const grid = std::min(grid_for(n), 65535);
   half_interval_upper_kernel<<<grid, kBlock, 0, stream.get()>>>(
     d, ids, id_base, row_error, error, widening, n, rows, probe_error);
+  CUDF_CHECK_CUDA(stream.get());
+}
+
+void half_radius_verdicts(float const* d,
+                          int64_t const* ids,
+                          int64_t id_base,
+                          float const* row_error,
+                          int32_t const* rows,
+                          float const* probe_error,
+                          double widening,
+                          float eps,
+                          bool open_in,
+                          uint8_t* verdict,
+                          int64_t n,
+                          rmm::cuda_stream_view stream)
+{
+  if (n == 0) { return; }
+  auto const grid = std::min(grid_for(n), 65535);
+  half_radius_verdicts_kernel<<<grid, kBlock, 0, stream.get()>>>(d,
+                                                                ids,
+                                                                id_base,
+                                                                row_error,
+                                                                rows,
+                                                                probe_error,
+                                                                widening,
+                                                                eps,
+                                                                half_tier::radius_bound(eps),
+                                                                open_in,
+                                                                verdict,
+                                                                n);
   CUDF_CHECK_CUDA(stream.get());
 }
 

@@ -3138,13 +3138,22 @@ void fill_bound(float* bound, int64_t n, float value, ::cuda::stream_ref stream)
   CUDF_CUDA_TRY(cudaGetLastError());
 }
 
-radius_pairs take_within(bound_candidates const& candidates,
-                         int64_t n_candidates,
-                         float max_distance,
-                         int64_t const* id_map,
-                         bool take_sqrt,
-                         ::cuda::stream_ref stream,
-                         rmm::device_async_resource_ref mr)
+namespace {
+
+struct has_verdict {
+  uint8_t const* verdict;
+  uint8_t want;
+  __device__ bool operator()(int64_t i) const { return verdict[i] == want; }
+};
+
+template <typename Keep>
+radius_pairs take_if(bound_candidates const& candidates,
+                     int64_t n_candidates,
+                     Keep const& keep,
+                     int64_t const* id_map,
+                     bool take_sqrt,
+                     ::cuda::stream_ref stream,
+                     rmm::device_async_resource_ref mr)
 {
   radius_pairs out{rmm::device_uvector<int32_t>(0, stream, mr),
                    rmm::device_uvector<int64_t>(0, stream, mr),
@@ -3153,7 +3162,6 @@ radius_pairs take_within(bound_candidates const& candidates,
   rmm::device_uvector<int64_t> picked(n_candidates, stream, mr);
   rmm::device_uvector<int64_t> n_picked(1, stream, mr);
   thrust::counting_iterator<int64_t> const all(0);
-  within_distance const keep{candidates.distances.data(), max_distance};
   std::size_t temp_bytes = 0;
   CUDF_CUDA_TRY(cub::DeviceSelect::If(
     nullptr, temp_bytes, all, picked.data(), n_picked.data(), n_candidates, keep, stream.get()));
@@ -3186,6 +3194,37 @@ radius_pairs take_within(bound_candidates const& candidates,
                                                      out.distances.data());
   CUDF_CUDA_TRY(cudaGetLastError());
   return out;
+}
+
+}  // namespace
+
+radius_pairs take_within(bound_candidates const& candidates,
+                         int64_t n_candidates,
+                         float max_distance,
+                         int64_t const* id_map,
+                         bool take_sqrt,
+                         ::cuda::stream_ref stream,
+                         rmm::device_async_resource_ref mr)
+{
+  return take_if(candidates,
+                 n_candidates,
+                 within_distance{candidates.distances.data(), max_distance},
+                 id_map,
+                 take_sqrt,
+                 stream,
+                 mr);
+}
+
+radius_pairs take_verdict(bound_candidates const& candidates,
+                          int64_t n_candidates,
+                          uint8_t const* verdict,
+                          uint8_t want,
+                          bool take_sqrt,
+                          ::cuda::stream_ref stream,
+                          rmm::device_async_resource_ref mr)
+{
+  return take_if(
+    candidates, n_candidates, has_verdict{verdict, want}, nullptr, take_sqrt, stream, mr);
 }
 
 namespace {

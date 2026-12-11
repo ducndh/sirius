@@ -612,6 +612,26 @@ void half_interval_upper(float* d,
                          std::int32_t const* rows   = nullptr,
                          float const* probe_error   = nullptr);
 
+/// verdict[i] for a radius join over a half-rounded corpus (vss::half_tier): d[i] is the FP32
+/// squared distance from a probe row to the half copy of corpus row ids[i], whose rounding error is
+/// row_error[ids[i] - id_base] (plus probe_error[rows[i]] with @p probe_error, d[i] then computed
+/// from the probe row's half copy too). A pair with no rounding error is decided by the FP32
+/// answer's own test, sqrtf(d[i]) <= @p eps; any other by its interval against
+/// half_tier::radius_bound(@p eps). With @p open_in, a pair the interval puts in is open instead,
+/// unless it has no rounding error.
+void half_radius_verdicts(float const* d,
+                          std::int64_t const* ids,
+                          std::int64_t id_base,
+                          float const* row_error,
+                          std::int32_t const* rows,
+                          float const* probe_error,
+                          double widening,
+                          float eps,
+                          bool open_in,
+                          std::uint8_t* verdict,
+                          std::int64_t n,
+                          rmm::cuda_stream_view stream);
+
 /// limit[r], the largest FP32 squared distance to a half-rounded corpus row a pair of probe row r
 /// may have to be kept (as half_interval_upper() makes it), lowered so that no pair whose
 /// interval's lower end is at or past sqrt(cap[r]) is kept: cap[r] is the squared FP32 k-th
