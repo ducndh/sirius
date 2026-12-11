@@ -115,15 +115,19 @@ quarter. No real data at hand: `pixi run python $S/gen_synthetic.py <dir> 200000
 ## 4. Size the config
 
 ```bash
-TIER_DIR=/tier/vj_tier TIER_GB=<cap> GPU_FRACTION=<f> HOST_POOL_GB=<pool> $S/make_config.sh run.yaml
+TIER_DIR=/tier/vj_tier TIER_GB=<cap> HOST_POOL_GB=<pool> $S/make_config.sh run.yaml
 ```
 Rules from our runs (465 GB FP32 corpus; scale by your FP32 corpus bytes = rows x d x 4):
 - Tier peak: no switch (general mode) ~0.53x the FP32 corpus bytes; `fp32-tier` ~1.02x. Set `TIER_GB` 15-20% above the peak of
   the preset you run, below the drive's free space. `make_config.sh` marks the directory; `run_join.sh` empties
   only a marked directory, before and after each run.
-- GPU: we used 0.563 of 96 GB (54 GB): 10 probe blocks of up to 11.44M rows (1,024-d), each modeled at 37.3 GiB.
-  Each block reads the corpus once, so a larger limit means fewer passes; leave room for the CUDA context and
-  libraries outside the engine (we left 42 GB; limits above 54 GB never ran).
+- GPU: by default the limit is 0.85 x (free - 2 GiB), free being nvidia-smi's total less what is in use when
+  `make_config.sh` runs (`GPU_BYTES` or `GPU_FRACTION` override it). The device holds more than the limit: the pool
+  grows to 1.138x it in the build and keeps that (A100 and B300), and the context sits outside it (0.6 GiB on an A100;
+  22 GiB on a B300, from the first chunk on). If the smoke's `[vecjoin-mem]` lines show more than ~1 GiB between
+  `device used` and pool `held`, add it to `GPU_RESERVE_MIB`. Each block reads the corpus once, so a larger limit means
+  fewer passes, until the host pool caps the block (0.6 x `HOST_POOL_GB` of FP32 probe rows a block). A100 40 GB,
+  32.2M x 1,024-d: the default (33,075 MiB) peaked at 38,211 MiB on the device. GH200 runs used 0.563 of 96 GB.
 - Host: pool 80 GB inside a 166 GB process limit worked at 113.5M rows. Outside the pool: DuckDB's
   `DUCK_MEM` (30 GB); the contender log (17 B a pair, ~3 x k x block rows before it prunes, ~6 GB a block for
   us) once per block running and once more for a kept spare (`SIRIUS_VSS_HALF_LOG_SPARES`, default 1); the crowded

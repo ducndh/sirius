@@ -4,8 +4,11 @@
 # Environment (defaults in brackets):
 #   TIER_DIR          disk tier directory, on the tier drive; created and marked with .vecjoin_tier   [required]
 #   TIER_GB           disk tier capacity in GB (10^9); keep it under the drive's free space          [required]
-#   GPU_FRACTION      share of device memory the engine may use                                   [0.563]
-#   GPU_BYTES         absolute device limit in bytes; wins over GPU_FRACTION                       [unset]
+#   GPU_BYTES         absolute device limit in bytes; wins over the rest                           [unset]
+#   GPU_FRACTION      share of the device's total memory the engine may use                        [unset]
+#   GPU_SHARE         with neither set: the limit is GPU_SHARE x (free - GPU_RESERVE_MIB), free    [0.85]
+#   GPU_RESERVE_MIB     being nvidia-smi's total minus what is in use when this runs (see below)   [2048]
+#   GPU_INDEX         the device nvidia-smi reads (CUDA_VISIBLE_DEVICES' first entry if numeric)   [0]
 #   HOST_POOL_GB      engine host pool in GB; must leave room for DuckDB and per-row state         [80]
 #   DIRECT_IO         1: the tier goes through io_uring (allow_gds: false), which reads and writes    [1]
 #                     with O_DIRECT where the filesystem allows it; 0: cuFile where the mount serves GDS
@@ -18,9 +21,25 @@
 set -euo pipefail
 out=${1:?usage: make_config.sh <out.yaml>}
 : "${TIER_DIR:?set TIER_DIR}" "${TIER_GB:?set TIER_GB}"
-GPU_FRACTION=${GPU_FRACTION:-0.563}; HOST_POOL_GB=${HOST_POOL_GB:-80}; DIRECT_IO=${DIRECT_IO:-1}
+HOST_POOL_GB=${HOST_POOL_GB:-80}; DIRECT_IO=${DIRECT_IO:-1}
 DOWNGRADE_THREADS=${DOWNGRADE_THREADS:-1}; SORT_PART_BYTES=${SORT_PART_BYTES:-4000000000}
 CONCAT_BYTES=${CONCAT_BYTES:-250000000}; REACTORS=${REACTORS:-16}
+# The GPU limit is the engine's pool, which is not all the device holds. The CUDA context and library workspaces sit
+# outside it (0.4-0.6 GiB measured on an A5000 and an A100; a B300 showed 22 GiB there from the first chunk on), and
+# the limit is soft: the build's merges grow the pool past it, and the pool keeps what it grew to (1.138x the limit on
+# both an A100 and a B300). So by default the limit is a share of what is free on the device when this runs:
+# 0.85 x (free - 2 GiB) lets the pool reach 1.176x the limit with 2 GiB beside it. Memory another process holds is
+# left out. Where more than ~1 GiB sits outside the pool (the smoke's [vecjoin-mem] lines: device used minus pool
+# held), add it to GPU_RESERVE_MIB.
+if [ -z "${GPU_BYTES:-}" ] && [ -z "${GPU_FRACTION:-}" ]; then
+  gpu_index=${GPU_INDEX:-$(echo "${CUDA_VISIBLE_DEVICES:-0}" | cut -d, -f1)}; case $gpu_index in ''|*[!0-9]*) gpu_index=0;; esac
+  read -r total_mib used_mib < <(nvidia-smi -i "$gpu_index" --query-gpu=memory.total,memory.used --format=csv,noheader,nounits | tr -d ',')
+  [ -n "${total_mib:-}" ] || { echo "make_config: nvidia-smi gave no memory figures for device $gpu_index; set GPU_BYTES" >&2; exit 2; }
+  GPU_BYTES=$(awk -v t="$total_mib" -v u="$used_mib" -v r="${GPU_RESERVE_MIB:-2048}" -v s="${GPU_SHARE:-0.85}" \
+    'BEGIN {v = s * (t - u - r) * 1048576; printf "%.0f", (v > 0 ? v : 0)}')
+  [ "$GPU_BYTES" -gt 0 ] || { echo "make_config: device $gpu_index has ${total_mib} MiB, ${used_mib} MiB in use: no room left; set GPU_BYTES" >&2; exit 2; }
+  echo "make_config: GPU limit $GPU_BYTES B = ${GPU_SHARE:-0.85} x (${total_mib} MiB total - ${used_mib} MiB in use - ${GPU_RESERVE_MIB:-2048} MiB)"
+fi
 # The build merges each cluster range on the device: its input batches stay held while cudf::merge writes the merged
 # table, and the merged table is copied out in CONCAT_BYTES pieces, so a range peaks at about 4x its bytes (seen: 3
 # ranges' worth allocated and a 4th asked). Ranges are SORT_PART_BYTES of FP32 rows (rows x (4 d + 16) bytes), even in
