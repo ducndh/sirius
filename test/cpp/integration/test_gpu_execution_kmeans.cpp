@@ -8811,38 +8811,76 @@ TEST_CASE("a statement's lists are built in memory only where the host pool hold
   }
 }
 
-TEST_CASE("a scan whose split the host pool can never stage fails and says what it needs",
+struct dense_session {
+  sirius::test::scratch_dir scratch;
+  sirius::test::shared_test_env env;
+  duckdb::Connection con;
+
+  static std::filesystem::path config(sirius::test::scratch_dir const& scratch,
+                                      std::uint64_t host_bytes)
+  {
+    auto const disk = scratch.path() / "disk";
+    std::filesystem::create_directories(disk);
+    return write_block_rows_yaml(scratch, 8000000000, host_bytes, disk.string());
+  }
+
+  // Random values barely compress: a split of three row groups of 128 of them, the split an
+  // 8 GB device limit asks for, is over 120 MB of stored data to stage in the host pool.
+  dense_session(std::string const& tag, std::uint64_t host_bytes)
+    : scratch{tag}, env{config(scratch, host_bytes)}, con{env.make_connection()}
+  {
+    ok_rows(con, "ATTACH " + scratch.file_literal("dense.db") + " AS ddb;");
+    ok_rows(con, "USE ddb;");
+    ok_rows(con, blob_rows_sql("bp", 128, "i % 64"));
+    ok_rows(con, "SELECT setseed(0.25);");
+    ok_rows(con,
+            "CREATE OR REPLACE TABLE dense AS SELECT i AS id, list_transform(range(128), lambda j: "
+            "random()::FLOAT)::FLOAT[128] AS vec FROM range(300000) t(i) ORDER BY i;");
+    ok_rows(con, "CHECKPOINT;");
+  }
+};
+
+TEST_CASE("a scan whose split is larger than the whole host pool fails at once",
           "[vss][kmeans][approx][scan_bounded][isolated_context]")
 {
-  // A split is sized from the device (2.5 % of an 8 GB limit is three row groups), not from the
-  // host pool it is staged in. Random values barely compress: three row groups of 128 of them are
-  // over 120 MB of stored data. At 160 MB the pool cannot hold that beside what it keeps for the
-  // scan's I/O; at 200 MB it could only once reservations the query itself holds are released.
-  // Either way the scan gives up after its wait and the session stays usable.
-  auto const host_bytes = GENERATE(std::uint64_t{160000000}, std::uint64_t{200000000});
-  INFO("host pool " << host_bytes);
-  sirius::test::scratch_dir scratch{"scan_staging_out_of_reach_" + std::to_string(host_bytes)};
-  auto const disk = scratch.path() / "disk";
-  std::filesystem::create_directories(disk);
-  sirius::test::shared_test_env env{
-    write_block_rows_yaml(scratch, 8000000000, host_bytes, disk.string())};
-  auto con = env.make_connection();
-  ok_rows(con, "ATTACH " + scratch.file_literal("dense.db") + " AS ddb;");
-  ok_rows(con, "USE ddb;");
-  ok_rows(con, blob_rows_sql("bp", 128, "i % 64"));
-  ok_rows(con, "SELECT setseed(0.25);");
-  ok_rows(con,
-          "CREATE OR REPLACE TABLE dense AS SELECT i AS id, list_transform(range(128), lambda j: "
-          "random()::FLOAT)::FLOAT[128] AS vec FROM range(300000) t(i) ORDER BY i;");
-  ok_rows(con, "CHECKPOINT;");
+  // Over 120 MB to stage against a 100 MB pool: no release by anyone could make room for it.
+  dense_session s{"scan_staging_over_limit", 100000000};
   auto const t0     = std::chrono::steady_clock::now();
-  auto const r      = con.Query(blob_join_sql("dense", 16, 4));
+  auto const r      = s.con.Query(blob_join_sql("dense", 16, 4));
   auto const waited = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   REQUIRE(r);
   CHECK(r->HasError());
   INFO("error: " << (r->HasError() ? r->GetError() : std::string{"none"}));
-  CHECK(r->GetError().find("stored column data in the host pool at once") != std::string::npos);
-  CHECK(r->GetError().find("Raise the host memory capacity") != std::string::npos);
-  CHECK(waited < 120.0);
-  CHECK(ok_rows(con, "SELECT count(*) FROM bp;").at(0).at(0) == "128");
+  CHECK(r->GetError().find("stored column data in the host pool at once, more than its") !=
+        std::string::npos);
+  CHECK(r->GetError().find("Raise the host memory capacity above") != std::string::npos);
+  CHECK(waited < 30.0);
+  CHECK(ok_rows(s.con, "SELECT count(*) FROM bp;").at(0).at(0) == "128");
+}
+
+TEST_CASE("a scan waits for host staging another holder keeps and answers once it is released",
+          "[vss][kmeans][approx][scan_bounded][isolated_context]")
+{
+  // Another holder keeps most of the pool reserved, unchanged, for longer than a minute. The join
+  // waits for the release however long that takes and then answers.
+  dense_session s{"scan_staging_waits", 400000000};
+  auto ctx    = sirius::test::get_registered_sirius_context(s.con);
+  auto& space = *const_cast<cucascade::memory::memory_space*>(
+    ctx->get_memory_manager().get_memory_spaces_for_tier(cucascade::memory::Tier::HOST).front());
+  auto blocker = space.make_reservation_or_null(std::size_t{250} << 20);
+  REQUIRE(blocker != nullptr);
+  auto const hold = std::chrono::seconds{75};
+  auto const t0   = std::chrono::steady_clock::now();
+  std::thread holder([&] {
+    std::this_thread::sleep_for(hold);
+    blocker.reset();
+  });
+  auto const r      = s.con.Query(blob_join_sql("dense", 16, 4));
+  auto const waited = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  holder.join();
+  REQUIRE(r);
+  INFO("error: " << (r->HasError() ? r->GetError() : std::string{"none"}));
+  REQUIRE_FALSE(r->HasError());
+  CHECK(r->RowCount() == 128u * 10u);
+  CHECK(waited >= 70.0);
 }
