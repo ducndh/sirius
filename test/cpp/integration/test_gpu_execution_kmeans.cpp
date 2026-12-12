@@ -7460,6 +7460,17 @@ float copy_path_squared(float const* q, float const* x, int d)
   return lane[0];
 }
 
+/// |x - h| as the corpus scan records a row's rounding error (half_rows_norms()), its last step
+/// fused or not: the compiler may do either.
+float half_stored_error(float const* x, float const* h, int d, bool fused)
+{
+  float const root = std::sqrt(copy_path_squared(x, h, d));
+  float const pad  = std::sqrt(static_cast<float>(d)) * 0x1p-74f;
+  if (fused) { return std::fma(root, 1.f + 1e-6f, pad); }
+  volatile float const scaled = root * (1.f + 1e-6f);
+  return scaled + pad;
+}
+
 /// The half tier's pairs @p half against the evaluation it decides by (copy_path_squared(),
 /// within_radius()), exactly: each must be within the radius by it, and each pair that only the
 /// FP32 tier's answer @p fp32 has must be past it, the two tiers probing the same clusters. The
@@ -8772,24 +8783,8 @@ TEST_CASE("a half-tier threshold join settles the pairs its rounding only just d
   std::mt19937 gen(1211);
   std::uniform_int_distribution<int> base(600, 900), step(-3, 3);
   std::uniform_real_distribution<float> share(0.0005f, 0.01f);
-  // |x - h| as the corpus scan records it (half_rows_norms()), its last step fused or not.
   auto const stored_error = [](float const* x, float const* h, bool fused) {
-    std::array<float, 32> lane{};
-    for (int c = 0; c < dim; ++c) {
-      float const e = x[c] - h[c];
-      lane[c % 32]  = std::fma(e, e, lane[c % 32]);
-    }
-    for (int o = 16; o > 0; o /= 2) {
-      auto const before = lane;
-      for (int l = 0; l < 32; ++l) {
-        lane[l] = before[l] + before[l ^ o];
-      }
-    }
-    float const root = std::sqrt(lane[0]);
-    float const pad  = std::sqrt(static_cast<float>(dim)) * 0x1p-74f;
-    if (fused) { return std::fma(root, 1.f + 1e-6f, pad); }
-    volatile float const scaled = root * (1.f + 1e-6f);
-    return scaled + pad;
+    return half_stored_error(x, h, dim, fused);
   };
   struct trap {
     std::vector<float> q, x;
@@ -8877,4 +8872,134 @@ TEST_CASE("a half-tier threshold join settles the pairs its rounding only just d
     CHECK(half_radius_lines(answer.log).open > 0);
     CHECK(id_pairs(answer.rows) == want);
   }
+}
+
+TEST_CASE("a half-tier top-k join ranks the pairs its rounding only just orders",
+          "[vss][kmeans][approx][scan_bounded][isolated_context]")
+{
+  // Each probe row q has two corpus rows: x before its half copy h1 = q + u1 on the line through
+  // them (x = h1 - c1 u1), where the interval's lower end is tight, and y beyond its half copy
+  // h2 = q + u2 (y = h2 + c2 u2), where the upper end is. x is the nearer by FP32, yet without the
+  // interval's widening x's lower end would lie past y's upper end and x would be dropped unread.
+  // Each join must answer what the FP32 evaluation does.
+  constexpr int dim = 1024;
+  constexpr int traps_wanted = 3;
+  std::mt19937 gen(1212);
+  std::uniform_int_distribution<int> base(600, 900), step(-3, 3);
+  std::uniform_real_distribution<float> share(0.0005f, 0.01f);
+  auto const rounds_to = [](std::vector<float> const& x, std::vector<float> const& h) {
+    for (std::size_t c = 0; c < x.size(); ++c) {
+      if (to_half(x[c]) != h[c]) { return false; }
+    }
+    return true;
+  };
+  // The square of a distance as the join ranks it, rounded up to an FP32 squared distance.
+  auto const ranked = [](double upper) {
+    auto f = static_cast<float>(upper * upper);
+    if (static_cast<double>(f) < upper * upper) { f = std::nextafter(f, INFINITY); }
+    return std::nextafter(std::sqrt(static_cast<double>(f)), static_cast<double>(INFINITY));
+  };
+  struct trap {
+    std::vector<float> q, x, y;
+  };
+  std::vector<trap> traps;
+  for (int attempt = 0; attempt < 20000 && traps.size() < traps_wanted; ++attempt) {
+    std::vector<float> q(dim), u1(dim), h1(dim), x(dim);
+    for (int c = 0; c < dim; ++c) {
+      q[c]  = static_cast<float>(base(gen));
+      u1[c] = static_cast<float>(step(gen));
+      h1[c] = q[c] + u1[c];
+    }
+    float const c1 = share(gen);
+    for (int c = 0; c < dim; ++c) {
+      x[c] = h1[c] - c1 * u1[c];
+    }
+    if (!rounds_to(x, h1)) { continue; }
+    auto const dx    = static_cast<double>(copy_path_squared(q.data(), x.data(), dim));
+    auto const root1 = std::sqrt(static_cast<double>(copy_path_squared(q.data(), h1.data(), dim)));
+    double lower     = INFINITY;
+    for (bool const fused : {false, true}) {
+      lower = std::min(lower, root1 - half_stored_error(x.data(), h1.data(), dim, fused));
+    }
+    if (!(lower > std::sqrt(dx))) { continue; }
+    // u2: u1's components shuffled, enough of them a step nearer zero that y's copy sits a little
+    // nearer q than x, so that y itself can be moved out to just past x.
+    auto u2 = u1;
+    std::shuffle(u2.begin(), u2.end(), gen);
+    double const target = lower / (1 + 0.004);
+    auto norm2          = [&] {
+      double t = 0;
+      for (auto const v : u2) { t += static_cast<double>(v) * v; }
+      return t;
+    };
+    for (std::size_t c = 0; c < u2.size() && std::sqrt(norm2()) > target; ++c) {
+      if (u2[c] != 0.f) { u2[c] -= u2[c] > 0.f ? 1.f : -1.f; }
+    }
+    std::vector<float> h2(dim), y(dim);
+    for (int c = 0; c < dim; ++c) {
+      h2[c] = q[c] + u2[c];
+    }
+    auto const root2 = std::sqrt(static_cast<double>(copy_path_squared(q.data(), h2.data(), dim)));
+    double const c2_at = lower / std::sqrt(norm2()) - 1;
+    bool found         = false;
+    for (int t = -400; t <= 400 && !found; ++t) {
+      auto const c2 = static_cast<float>(c2_at + t * 2e-9);
+      if (!(c2 > 0.f)) { continue; }
+      for (int c = 0; c < dim; ++c) {
+        y[c] = h2[c] + c2 * u2[c];
+      }
+      if (!rounds_to(y, h2)) { break; }
+      auto const dy = static_cast<double>(copy_path_squared(q.data(), y.data(), dim));
+      if (!(dy > dx)) { continue; }
+      double upper = 0;
+      for (bool const fused : {false, true}) {
+        upper = std::max(upper, root2 + half_stored_error(y.data(), h2.data(), dim, fused));
+      }
+      found = lower > ranked(upper);
+    }
+    if (found) { traps.push_back({q, x, y}); }
+  }
+  REQUIRE(traps.size() == traps_wanted);
+
+  scoped_env vars;
+  vars.set("SIRIUS_VECTOR_JOIN_PHASE_DEBUG", "1");
+  sirius::test::scratch_dir scratch{"half_topk_edge"};
+  sirius::test::shared_test_env env(write_block_rows_yaml(scratch, 4000000000, 4000000000, ""));
+  auto con = env.make_connection();
+  ok_rows(con, "ATTACH " + scratch.file_literal("half_topk_edge.db") + " AS hk;");
+  ok_rows(con, "USE hk;");
+  row_set probe, corpus;
+  probe.dim = corpus.dim = dim;
+  for (std::size_t i = 0; i < traps.size(); ++i) {
+    probe.values.insert(probe.values.end(), traps[i].q.begin(), traps[i].q.end());
+    probe.ids.push_back(1000000 + static_cast<long>(i));
+    for (auto const* row : {&traps[i].x, &traps[i].y}) {
+      corpus.values.insert(corpus.values.end(), row->begin(), row->end());
+      corpus.ids.push_back(static_cast<long>(corpus.ids.size()));
+    }
+  }
+  write_rows_table(con, scratch, "hk_probe", probe);
+  write_rows_table(con, scratch, "hk_corpus", corpus);
+  fit_clustering(con, scratch, "hk", corpus);
+  std::vector<std::pair<std::string, std::string>> want;
+  for (std::size_t a = 0; a < probe.size(); ++a) {
+    std::size_t best = 0;
+    for (std::size_t b = 1; b < corpus.size(); ++b) {
+      if (copy_path_squared(probe.row(a), corpus.row(b), dim) <
+          copy_path_squared(probe.row(a), corpus.row(best), dim)) {
+        best = b;
+      }
+    }
+    want.emplace_back(std::to_string(probe.ids[a]), std::to_string(corpus.ids[best]));
+  }
+  std::sort(want.begin(), want.end());
+  auto const answer = run_with_log(
+    con,
+    "SELECT left_id, right_id FROM sirius_knn_join('hk_probe','vec','hk_corpus','vec', "
+    "probe_source => 'scan', build_source => 'scan', k => 1, left_output_columns => ['id'], "
+    "right_output_columns => ['id'], metric => 'l2', search_mode => 'approx', clustering => "
+    "'hk_c', n_probes => " +
+      std::to_string(corpus.size()) + ");");
+  CHECK(answer.tier() == "half precision with rounding errors, FP32 rows read from the table");
+  CHECK(id_pairs(answer.rows) == want);
 }
