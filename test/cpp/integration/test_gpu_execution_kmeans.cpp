@@ -8530,7 +8530,7 @@ struct blob_session {
   {
     auto const disk = scratch.path() / "disk";
     std::filesystem::create_directories(disk);
-    return write_block_rows_yaml(scratch, 4000000000, host_bytes, disk.string());
+    return write_block_rows_yaml(scratch, 8000000000, host_bytes, disk.string());
   }
 
   explicit blob_session(std::string const& name, std::uint64_t host_bytes = 250000000)
@@ -8881,17 +8881,20 @@ struct dense_session {
   duckdb::Connection con;
 
   static std::filesystem::path config(sirius::test::scratch_dir const& scratch,
-                                      std::uint64_t host_bytes)
+                                      std::uint64_t host_bytes,
+                                      std::string const& host_lines)
   {
     auto const disk = scratch.path() / "disk";
     std::filesystem::create_directories(disk);
-    return write_block_rows_yaml(scratch, 8000000000, host_bytes, disk.string());
+    return write_block_rows_yaml(scratch, 8000000000, host_bytes, disk.string(), host_lines);
   }
 
   // Random values barely compress: a split of three row groups of 128 of them, the split an
   // 8 GB device limit asks for, is over 120 MB of stored data to stage in the host pool.
-  dense_session(std::string const& tag, std::uint64_t host_bytes)
-    : scratch{tag}, env{config(scratch, host_bytes)}, con{env.make_connection()}
+  dense_session(std::string const& tag,
+                std::uint64_t host_bytes,
+                std::string const& host_lines = "")
+    : scratch{tag}, env{config(scratch, host_bytes, host_lines)}, con{env.make_connection()}
   {
     ok_rows(con, "ATTACH " + scratch.file_literal("dense.db") + " AS ddb;");
     ok_rows(con, "USE ddb;");
@@ -8907,17 +8910,24 @@ struct dense_session {
 TEST_CASE("a scan whose split is larger than the whole host pool fails at once",
           "[vss][kmeans][approx][scan_bounded][isolated_context]")
 {
-  // Over 120 MB to stage against a 100 MB pool: no release by anyone could make room for it.
-  dense_session s{"scan_staging_over_limit", 100000000};
+  // Over 120 MB to stage against a 100 MB limit: no release by anyone could make room for it.
+  // The limit is the pool's capacity, or a reservation limit set below a larger capacity, and
+  // the message names the setting that sets it.
+  auto const by_limit = GENERATE(false, true);
+  INFO("reservation limit below the capacity: " << by_limit);
+  dense_session s{std::string{"scan_staging_over_limit_"} + (by_limit ? "reserve" : "capacity"),
+                  by_limit ? 400000000 : 100000000,
+                  by_limit ? "      reservation_limit_bytes: 100000000\n" : ""};
   auto const t0     = std::chrono::steady_clock::now();
   auto const r      = s.con.Query(blob_join_sql("dense", 16, 4));
   auto const waited = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   REQUIRE(r);
   CHECK(r->HasError());
   INFO("error: " << (r->HasError() ? r->GetError() : std::string{"none"}));
-  CHECK(r->GetError().find("stored column data in the host pool at once, more than its") !=
+  CHECK(r->GetError().find("stored column data in the host pool at once, more than the 95.4 MiB") !=
         std::string::npos);
-  CHECK(r->GetError().find("Raise the host memory capacity above") != std::string::npos);
+  CHECK(r->GetError().find(by_limit ? "Raise memory.host.reservation_limit_bytes"
+                                    : "Raise memory.host.capacity_bytes") != std::string::npos);
   CHECK(waited < 30.0);
   CHECK(ok_rows(s.con, "SELECT count(*) FROM bp;").at(0).at(0) == "128");
 }
