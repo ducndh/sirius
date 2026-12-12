@@ -138,6 +138,11 @@ Rules from our runs (465 GB FP32 corpus; scale by your FP32 corpus bytes = rows 
   kill of the run, not of the machine. On Grace machines bind host memory to the CPU's node (`NUMA_NODE=0`).
   If RAM is larger than the table, set `DROP_CACHES=1` (run_join drops the page cache before the run): the tier
   reads with O_DIRECT but the table does not, so a cached table hides the source drive.
+- The host pool is configured without huge pages (`HOST_HUGE_PAGES=false`, `memory.host.huge_pages`). The pool
+  grows while the build runs; with huge pages and a page cache full of the table the kernel compacts memory for
+  every piece and the build's GPU-to-host moves fall under 1 GB/s until the pool is full (a 300 GB pool on a
+  480 GB GH200: 661-693 s builds against 407-424 s without huge pages). Set it to `true` only on a machine where
+  that was measured to be faster.
 - `DOWNGRADE_THREADS=1` and `DIRECT_IO=1` are what ran; `SORT_PART_BYTES=4e9`, `CONCAT_BYTES=2.5e8` likewise at a 54 GB
   GPU limit. The build merges each cluster range on the device at about 4x the range's bytes, so `make_config.sh`
   lowers `SORT_PART_BYTES` to (GPU limit - 0.5 GiB) / 4.4 (3.3e9 at 14.2 GiB); a range that does not fit fails every
