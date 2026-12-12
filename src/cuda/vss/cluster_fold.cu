@@ -696,9 +696,8 @@ __global__ void half_interval_upper_kernel(float* d,
     float e = row_error != nullptr ? row_error[ids[i] - id_base] : error;
     if (probe_error != nullptr) { e += probe_error[rows != nullptr ? rows[i] : i]; }
     if (e == 0.f) { continue; }
-    float const reach = (sqrtf(fmaxf(b, 0.f)) + e) * (1.f + widening);
-    // An error that is not a number (a value outside half's range) bounds nothing.
-    d[i] = reach >= 0.f ? reach * reach : INFINITY;
+    auto const upper = half_tier::interval_of(b, e, static_cast<double>(widening)).upper;
+    d[i]             = upper < INFINITY ? __double2float_ru(upper * upper) : INFINITY;
   }
 }
 

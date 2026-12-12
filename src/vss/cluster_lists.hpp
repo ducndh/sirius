@@ -588,7 +588,7 @@ void float16_bound_limit(float const* bound,
                          bool lower         = false,
                          bool inner_product = false);
 
-/// The relative widening half_interval_upper() applies for width-@p d rows: it covers the FP32
+/// The relative widening half_tier::interval_of() takes for width-@p d rows: it covers the FP32
 /// rounding of the two re-scored distances compared (each a lane-wise sum of m = d / 32 terms and
 /// a warp reduction, relative error up to (m + 7) 2^-24), of the row's rounding error, and of the
 /// arithmetic applying it. The stored error (half_rows_norms) is itself such a sum's root times
@@ -601,8 +601,9 @@ void float16_bound_limit(float const* bound,
 }
 
 /// d[i], the FP32 squared L2 distance from a probe row to the half-rounded copy of a corpus row,
-/// becomes an upper bound of the FP32 squared distance to the row itself, in place:
-/// ((sqrt(d[i]) + e) (1 + widening))^2 with e that row's rounding error |x - half(x)|, read as
+/// becomes an upper bound of the FP32 squared distance to the row itself, in place: the square,
+/// rounded up, of the upper end of the pair's interval (half_tier::interval_of(), widened by
+/// @p widening), with e that row's rounding error |x - half(x)|, read as
 /// row_error[ids[i] - id_base] or, with no @p row_error, @p error for every pair (the triangle
 /// inequality in distances, not squares). A row that equals its half copy (e == 0) keeps d[i]: its
 /// distance is already the exact one. Pairs with ids[i] < 0 and misses (+inf) are left alone.
