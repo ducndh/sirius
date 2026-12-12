@@ -637,8 +637,9 @@ struct half_join_bound {
 /// row_error[ids[i] - id_base] (plus probe_error[rows[i]] with @p probe_error, d[i] then computed
 /// from the probe row's half copy too). Each pair is decided by its interval against @p bound. In
 /// a radius join a pair with no rounding error is decided by the FP32 answer's own test,
-/// sqrtf(d[i]) <= eps, and with @p open_in a pair the interval puts in is open instead. @p rows
-/// may be null in a radius join without @p probe_error.
+/// sqrtf(d[i]) <= eps, and with @p open_in a pair the interval puts in is open instead. A pair
+/// with no corpus row (ids[i] < 0) is out. @p rows may be null in a radius join without
+/// @p probe_error.
 void half_verdicts(float const* d,
                    std::int64_t const* ids,
                    std::int64_t id_base,

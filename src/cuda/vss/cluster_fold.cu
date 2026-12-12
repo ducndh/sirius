@@ -716,6 +716,10 @@ __global__ void half_verdicts_kernel(float const* d,
 {
   for (int64_t i = blockIdx.x * static_cast<int64_t>(blockDim.x) + threadIdx.x; i < n;
        i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+    if (ids[i] < 0) {
+      verdict[i] = static_cast<uint8_t>(half_tier::verdict::out);
+      continue;
+    }
     float e = row_error[ids[i] - id_base];
     if (probe_error != nullptr) { e += probe_error[rows[i]]; }
     half_tier::verdict v;
