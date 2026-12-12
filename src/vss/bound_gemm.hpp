@@ -459,6 +459,17 @@ radius_pairs take_within(bound_candidates const& candidates,
                          ::cuda::stream_ref stream,
                          rmm::device_async_resource_ref mr);
 
+/// As take_within() over candidates [@p first, @p first + @p n_candidates), keeping those whose
+/// verdict[i - first] is @p want (half_verdicts()).
+radius_pairs take_verdict(bound_candidates const& candidates,
+                          int64_t first,
+                          int64_t n_candidates,
+                          uint8_t const* verdict,
+                          uint8_t want,
+                          bool take_sqrt,
+                          ::cuda::stream_ref stream,
+                          rmm::device_async_resource_ref mr);
+
 // Measurement only (SIRIUS_VSS_COUNTS=1 in the join); none of these change an answer.
 
 /**

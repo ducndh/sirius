@@ -562,6 +562,14 @@ void half_rows_norms(float const* x,
                      unsigned int* max_norm_bits,
                      ::cuda::stream_ref stream);
 
+/// Sets row_error[i] to infinity for each row the half-precision search cannot take: one whose
+/// |half(x)|^2, @p sq[i] (half_rows_norms()), has a root of 65504 or more (a NaN included), or
+/// whose error is not a finite number.
+void mark_rows_past_half_range(float const* sq,
+                               float* row_error,
+                               std::int64_t rows,
+                               ::cuda::stream_ref stream);
+
 /// The bound an FP16 search filters with: a pair within squared distance bound[r] in FP32 has
 /// its FP16-computed distance within (sqrt(bound[r]) + probe_error[r] + row_error)^2 plus the
 /// FP32 sums' error for norms up to sqrt(probe_sq[r]) and @p row_norm. With @p lower, the largest
@@ -581,7 +589,7 @@ void float16_bound_limit(float const* bound,
                          bool lower         = false,
                          bool inner_product = false);
 
-/// The relative widening half_interval_upper() applies for width-@p d rows: it covers the FP32
+/// The relative widening half_tier::interval_of() takes for width-@p d rows: it covers the FP32
 /// rounding of the two re-scored distances compared (each a lane-wise sum of m = d / 32 terms and
 /// a warp reduction, relative error up to (m + 7) 2^-24), of the row's rounding error, and of the
 /// arithmetic applying it. The stored error (half_rows_norms) is itself such a sum's root times
@@ -594,8 +602,9 @@ void float16_bound_limit(float const* bound,
 }
 
 /// d[i], the FP32 squared L2 distance from a probe row to the half-rounded copy of a corpus row,
-/// becomes an upper bound of the FP32 squared distance to the row itself, in place:
-/// ((sqrt(d[i]) + e) (1 + widening))^2 with e that row's rounding error |x - half(x)|, read as
+/// becomes an upper bound of the FP32 squared distance to the row itself, in place: the square,
+/// rounded up, of the upper end of the pair's interval (half_tier::interval_of(), widened by
+/// @p widening), with e that row's rounding error |x - half(x)|, read as
 /// row_error[ids[i] - id_base] or, with no @p row_error, @p error for every pair (the triangle
 /// inequality in distances, not squares). A row that equals its half copy (e == 0) keeps d[i]: its
 /// distance is already the exact one. Pairs with ids[i] < 0 and misses (+inf) are left alone.
@@ -613,20 +622,37 @@ void half_interval_upper(float* d,
                          std::int32_t const* rows   = nullptr,
                          float const* probe_error   = nullptr);
 
-/// limit[r], the largest FP32 squared distance to a half-rounded corpus row a pair of probe row r
-/// may have to be kept (as half_interval_upper() makes it), lowered so that no pair whose
-/// interval's lower end is at or past sqrt(cap[r]) is kept: cap[r] is the squared FP32 k-th
-/// distance of k distinct pairs of row r already read, so such a pair can only tie them.
-/// @p error bounds every corpus row's rounding error (plus probe_error[r] when given) and
-/// @p widening must be at least 3 x half_interval_widening(d), which covers the lower end's own
-/// widening. cap[r] = +inf leaves the row's limit alone; cap[r] = 0 keeps none of its pairs.
-void half_cap_limit(float* limit,
-                    float const* cap,
-                    float error,
-                    float widening,
-                    std::int64_t n,
-                    rmm::cuda_stream_view stream,
-                    float const* probe_error = nullptr);
+/// The bound half_verdicts() decides pairs against: a radius join's, the same for every pair, or a
+/// top-k join's, per probe row (half_tier::row_bound(kth[r], cap[r]), @p cap optional).
+struct half_join_bound {
+  float eps{0.f};
+  float const* kth{nullptr};
+  float const* cap{nullptr};
+
+  static half_join_bound radius(float eps) { return {eps, nullptr, nullptr}; }
+  static half_join_bound per_row(float const* kth, float const* cap) { return {0.f, kth, cap}; }
+};
+
+/// verdict[i] of a pair over a half-rounded corpus (vss::half_tier): d[i] is the FP32 squared
+/// distance from probe row rows[i] to the half copy of corpus row ids[i], whose rounding error is
+/// row_error[ids[i] - id_base] (plus probe_error[rows[i]] with @p probe_error, d[i] then computed
+/// from the probe row's half copy too). Each pair is decided by its interval against @p bound. In
+/// a radius join a pair with no rounding error is decided by the FP32 answer's own test,
+/// sqrtf(d[i]) <= eps, and with @p open_in a pair the interval puts in is open instead. A pair
+/// with no corpus row (ids[i] < 0) is out. @p rows may be null in a radius join without
+/// @p probe_error.
+void half_verdicts(float const* d,
+                   std::int64_t const* ids,
+                   std::int64_t id_base,
+                   float const* row_error,
+                   std::int32_t const* rows,
+                   float const* probe_error,
+                   double widening,
+                   half_join_bound const& bound,
+                   bool open_in,
+                   std::uint8_t* verdict,
+                   std::int64_t n,
+                   rmm::cuda_stream_view stream);
 
 /// dst[at[i]] = values[i] for i < @p m.
 void scatter_floats(float* dst,
