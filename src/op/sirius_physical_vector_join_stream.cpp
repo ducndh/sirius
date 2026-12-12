@@ -14129,6 +14129,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   /// held.
   void settle_half_radius(bool last)
   {
+    nvtx_scoped_range const range{"vj settle"};
     auto const total = w.half_rows.size();
     if (total > 0) {
       auto const from = std::chrono::steady_clock::now();
