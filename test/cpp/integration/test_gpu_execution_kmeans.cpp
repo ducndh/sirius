@@ -9393,28 +9393,44 @@ void check_half_radius_data_sets(duckdb::Connection& con, sirius::test::scratch_
     CHECK(t.kept > 0);
     CHECK(t.kept < t.open);
   }
+  // Rows half precision cannot take, each kind in a corpus of its own: the join searches such a
+  // corpus in FP32, two tables as well as a self-join, and answers as the FP32 tier does. A row
+  // with components past half's largest value has an infinite rounding error and a NaN row a NaN
+  // one, either of which sends the corpus to FP32 by itself; a row whose components half holds
+  // and whose norm it does not is caught only by its mark, so it is checked without the others.
+  auto const past_range = [&](std::string const& p, std::uint32_t seed, auto const& change) {
+    auto const clean = with_duplicates(rotated_rows(12000, dim, seed));
+    auto const probe = rotated_rows(3000, dim, seed + 1, 1000000, &clean);
+    auto corpus      = clean;
+    change(corpus.values, static_cast<std::size_t>(dim));
+    write_rows_table(con, scratch, p + "_corpus", corpus);
+    write_rows_table(con, scratch, p + "_probe", probe);
+    fit_clustering(con, scratch, p, spaced_rows(clean, 16));
+    check_half_radius(con, p, corpus, probe, median_kth(clean, probe), false, false, false);
+  };
   SECTION("rows past half precision's range")
   {
-    // 100 rows with components past half's largest value, 100 whose components half holds and
-    // whose norm it does not, and 3 with a NaN component: the join searches such a corpus in
-    // FP32, two tables as well as a self-join, and answers as the FP32 tier does.
-    auto const clean = with_duplicates(rotated_rows(12000, dim, 555));
-    auto const probe = rotated_rows(3000, dim, 556, 1000000, &clean);
-    auto corpus      = clean;
-    auto const d     = static_cast<std::size_t>(dim);
-    for (std::size_t i = 3001; i < 3101; ++i) {
-      for (std::size_t c = 0; c < d; ++c) { corpus.values[i * d + c] += 70000.f; }
-    }
-    for (std::size_t i = 7001; i < 7101; ++i) {
-      for (std::size_t c = 0; c < d; ++c) { corpus.values[i * d + c] += 9000.f; }
-    }
-    for (std::size_t const i : {std::size_t{5}, std::size_t{6001}, std::size_t{9001}}) {
-      corpus.values[i * d + 3] = std::numeric_limits<float>::quiet_NaN();
-    }
-    write_rows_table(con, scratch, "hro_corpus", corpus);
-    write_rows_table(con, scratch, "hro_probe", probe);
-    fit_clustering(con, scratch, "hro", spaced_rows(clean, 16));
-    check_half_radius(con, "hro", corpus, probe, median_kth(clean, probe), false, false, false);
+    past_range("hro", 555, [](std::vector<float>& v, std::size_t d) {
+      for (std::size_t i = 3001; i < 3101; ++i) {
+        for (std::size_t c = 0; c < d; ++c) { v[i * d + c] += 70000.f; }
+      }
+    });
+  }
+  SECTION("rows whose components half precision holds and whose norm it does not")
+  {
+    past_range("hrn", 565, [](std::vector<float>& v, std::size_t d) {
+      for (std::size_t i = 7001; i < 7101; ++i) {
+        for (std::size_t c = 0; c < d; ++c) { v[i * d + c] += 9000.f; }
+      }
+    });
+  }
+  SECTION("rows with a NaN component")
+  {
+    past_range("hrq", 575, [](std::vector<float>& v, std::size_t d) {
+      for (std::size_t const i : {std::size_t{5}, std::size_t{6001}, std::size_t{9001}}) {
+        v[i * d + 3] = std::numeric_limits<float>::quiet_NaN();
+      }
+    });
   }
   SECTION("integer rows half precision holds")
   {
@@ -9725,4 +9741,123 @@ TEST_CASE("a half-tier top-k join ranks the pairs its rounding only just orders"
       std::to_string(corpus.size()) + ");");
   CHECK(answer.tier() == "half precision with rounding errors, FP32 rows read from the table");
   CHECK(id_pairs(answer.rows) == want);
+}
+
+TEST_CASE("a half-tier top-k join keeps a k-th neighbour that equals its half copy",
+          "[vss][kmeans][approx][scan_bounded][isolated_context]")
+{
+  // Probe rows of integers, exact in half precision. Each has 9 near corpus rows (q + 0.3 r) and
+  // 10 far ones (q + 0.66 r), none exact in half, and one row X = q + 4 e_j that is: its interval
+  // is the point 4, and for almost every probe row X is the 10th nearest. A row's bound must keep
+  // a pair whose upper end is exactly the row's k-th smallest upper end.
+  constexpr int dim = 64, rows = 300, k = 10;
+  std::mt19937 gen(1213);
+  std::uniform_int_distribution<int> component(-50, 50), axis(0, dim - 1);
+  std::normal_distribution<double> normal(0.0, 1.0);
+  row_set probe, corpus;
+  probe.dim = corpus.dim = dim;
+  std::vector<std::size_t> exact_rows;
+  for (int i = 0; i < rows; ++i) {
+    std::vector<float> q(dim);
+    for (auto& v : q) { v = static_cast<float>(component(gen)); }
+    probe.values.insert(probe.values.end(), q.begin(), q.end());
+    probe.ids.push_back(1000000 + i);
+    auto const add = [&](double spread, int count) {
+      for (int r = 0; r < count; ++r) {
+        for (int c = 0; c < dim; ++c) {
+          corpus.values.push_back(static_cast<float>(q[c] + spread * normal(gen)));
+        }
+        corpus.ids.push_back(static_cast<long>(corpus.ids.size()));
+      }
+    };
+    add(0.3, 9);
+    auto x = q;
+    x[static_cast<std::size_t>(axis(gen))] += 4.f;
+    exact_rows.push_back(corpus.size());
+    corpus.values.insert(corpus.values.end(), x.begin(), x.end());
+    corpus.ids.push_back(static_cast<long>(corpus.ids.size()));
+    add(0.66, 10);
+  }
+  for (auto const i : exact_rows) {
+    for (int c = 0; c < dim; ++c) { REQUIRE(to_half(corpus.row(i)[c]) == corpus.row(i)[c]); }
+  }
+  auto const kth = reference_kth(corpus, probe, k);
+  std::size_t at_kth = 0;
+  for (std::size_t i = 0; i < probe.size(); ++i) { at_kth += kth[i].kth == 4.0 ? 1 : 0; }
+  REQUIRE(at_kth > probe.size() * 9 / 10);
+
+  scoped_env vars;
+  vars.set("SIRIUS_VECTOR_JOIN_PHASE_DEBUG", "1");
+  sirius::test::scratch_dir scratch{"half_topk_point"};
+  sirius::test::shared_test_env env(write_block_rows_yaml(scratch, 4000000000, 4000000000, ""));
+  auto con = env.make_connection();
+  ok_rows(con, "ATTACH " + scratch.file_literal("half_topk_point.db") + " AS hp;");
+  ok_rows(con, "USE hp;");
+  write_rows_table(con, scratch, "hp_probe", probe);
+  write_rows_table(con, scratch, "hp_corpus", corpus);
+  fit_clustering(con, scratch, "hp", spaced_rows(corpus, 16));
+  auto const answer = run_with_log(
+    con,
+    "SELECT left_id, right_id FROM sirius_knn_join('hp_probe','vec','hp_corpus','vec', "
+    "probe_source => 'scan', build_source => 'scan', k => 10, left_output_columns => ['id'], "
+    "right_output_columns => ['id'], metric => 'l2', search_mode => 'approx', clustering => "
+    "'hp_c', n_probes => 16);");
+  CHECK(answer.tier() == "half precision with rounding errors, FP32 rows read from the table");
+  CHECK(answer.rows.size() == probe.size() * k);
+  CHECK(rows_not_nearest(answer.rows, corpus, probe, kth, k) == 0);
+}
+
+TEST_CASE("a pair-once half-tier self-join counts the later rows' rounding errors",
+          "[vss][kmeans][approx][scan_bounded][isolated_context]")
+{
+  // Rows of multiples of 1/8 near 3000, where half precision's spacing is 2: every row loses up
+  // to 1 a component to the rounding, far more than the gaps between its neighbours' distances,
+  // and FP32 sums of the differences are exact, so many distances tie exactly. The pair-once
+  // self-join keeps each later row's open pairs for that row's own block, whose bounds must count
+  // the later row's rounding error as well as the corpus row's. Probe blocks of 700 rows, the
+  // corpus past a 100 MB host pool onto a disk tier.
+  constexpr int dim = 64, n = 20000, k = 10;
+  std::mt19937 gen(1214);
+  std::uniform_int_distribution<int> offset(0, 7), centre_of(0, 31), step_of(0, 6);
+  constexpr std::array<float, 7> steps{-0.5f, -0.125f, 0.f, 0.f, 0.f, 0.125f, 0.5f};
+  std::vector<float> centres(32 * dim);
+  for (auto& v : centres) { v = 3000.f + static_cast<float>(offset(gen)); }
+  row_set rows;
+  rows.dim = dim;
+  for (int i = 0; i < n; ++i) {
+    auto const c = static_cast<std::size_t>(centre_of(gen));
+    for (int j = 0; j < dim; ++j) {
+      rows.values.push_back(centres[c * dim + static_cast<std::size_t>(j)] +
+                            steps[static_cast<std::size_t>(step_of(gen))]);
+    }
+    rows.ids.push_back(i);
+  }
+  // Every 50th row a copy of the row before it.
+  for (std::size_t i = 49; i < rows.size(); i += 50) {
+    std::copy(rows.row(i - 1), rows.row(i - 1) + dim, rows.values.begin() + static_cast<long>(i * dim));
+  }
+
+  scoped_env vars;
+  vars.set("SIRIUS_VECTOR_JOIN_PHASE_DEBUG", "1");
+  vars.set("SIRIUS_VSS_PROBE_BLOCK_ROWS", "700");
+  vars.set("SIRIUS_VSS_PAIR_ONCE", "1");
+  sirius::test::scratch_dir scratch{"half_pair_once_errors"};
+  auto const disk = scratch.path() / "disk";
+  std::filesystem::create_directories(disk);
+  sirius::test::shared_test_env env(write_block_rows_yaml(scratch, 1000000000, 100000000, disk.string()));
+  auto con = env.make_connection();
+  ok_rows(con, "ATTACH " + scratch.file_literal("half_pair_once_errors.db") + " AS hpo;");
+  ok_rows(con, "USE hpo;");
+  write_rows_table(con, scratch, "hpo_corpus", rows);
+  fit_clustering(con, scratch, "hpo", spaced_rows(rows, 16));
+  auto const answer = run_with_log(
+    con,
+    "SELECT left_id, right_id FROM sirius_knn_join('hpo_corpus','vec','hpo_corpus','vec', "
+    "probe_source => 'scan', build_source => 'scan', k => 10, left_output_columns => ['id'], "
+    "right_output_columns => ['id'], metric => 'l2', search_mode => 'approx', clustering => "
+    "'hpo_c', n_probes => 16);");
+  CHECK(answer.tier().rfind("half precision with rounding errors, FP32 rows read from the table", 0) == 0);
+  CHECK(answer.log.find("pair-once block 3 half intervals") != std::string::npos);
+  CHECK(answer.rows.size() == rows.size() * k);
+  CHECK(rows_not_nearest(answer.rows, rows, rows, reference_kth(rows, rows, k), k) == 0);
 }
