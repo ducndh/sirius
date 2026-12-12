@@ -114,8 +114,7 @@ sirius_engine::sirius_engine(duckdb::ClientContext& context,
                              const std::optional<std::string>& query_label,
                              const std::optional<std::string>& session_label)
   : sirius_engine(runtime_for(context), query_id, inputs_for(context), query_label, session_label)
-{
-}
+{ client_context_ = &context; }
 
 sirius_engine::sirius_engine(const duckdb::SiriusContext::ActiveQuery& window,
                              execution_inputs inputs,
@@ -354,7 +353,7 @@ void sirius_engine::initialize_internal(op::sirius_physical_operator& plan)
 
   sirius_physical_plan = &plan;
   // Centroids a statement fits for itself, before any of its rows are scanned and labelled.
-  sirius::vss::run_statement_fits(context, *sirius_ctx_ptr, plan);
+  sirius::vss::run_statement_fits(client_context_, runtime_, plan);
 
   std::vector<cucascade::memory::memory_space const*> gpu_spaces;
   for (auto const* space :

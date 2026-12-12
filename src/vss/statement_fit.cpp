@@ -440,12 +440,19 @@ std::shared_ptr<statement_clustering> find_statement_clustering(std::uint64_t id
   return it == registry.held.end() ? nullptr : it->second.lock();
 }
 
-void run_statement_fits(duckdb::ClientContext& context,
+void run_statement_fits(duckdb::ClientContext* client,
                         duckdb::SiriusContext& ctx,
                         sirius::op::sirius_physical_operator& plan)
 {
   std::vector<std::shared_ptr<statement_clustering>> held;
   collect_statement_clusterings(plan, held);
+  if (held.empty()) { return; }
+  if (client == nullptr) {
+    throw std::runtime_error(
+      "vector join: a statement that fits its own clusters needs its client session to read "
+      "the table it fits them on");
+  }
+  auto& context = *client;
   for (auto const& handle : held) {
     auto const& spec      = *handle;
     auto const* centroids = statement_centroids(ctx, *handle);

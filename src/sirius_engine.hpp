@@ -135,6 +135,8 @@ class sirius_engine {
                 const std::optional<std::string>& query_label,
                 const std::optional<std::string>& session_label);
   duckdb::SiriusContext& runtime_;
+  /// The client session the engine runs for; null when it was opened from a query window alone.
+  duckdb::ClientContext* client_context_{nullptr};
   execution_inputs inputs_;
   bool plan_users_quiescent_ = true;
   sirius::query_id_t query_id_;

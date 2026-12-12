@@ -137,7 +137,7 @@ struct statement_clustering;
 /// hold, on rows sampled from the table as it is now (sample_table_rows; sirius_kmeans_fit's
 /// default of 128 rows a centroid and its iterations), and writes the centroids over the zeros in
 /// place. Prints each fit as a phase line under SIRIUS_VECTOR_JOIN_PHASE_DEBUG.
-void run_statement_fits(duckdb::ClientContext& context,
+void run_statement_fits(duckdb::ClientContext* context,
                         duckdb::SiriusContext& ctx,
                         sirius::op::sirius_physical_operator& plan);
 
