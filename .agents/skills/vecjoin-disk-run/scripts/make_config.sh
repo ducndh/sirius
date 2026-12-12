@@ -10,6 +10,7 @@
 #   GPU_RESERVE_MIB     being nvidia-smi's total minus what is in use when this runs (see below)   [2048]
 #   GPU_INDEX         the device nvidia-smi reads (CUDA_VISIBLE_DEVICES' first entry if numeric)   [0]
 #   HOST_POOL_GB      engine host pool in GB; must leave room for DuckDB and per-row state         [80]
+#   HOST_HUGE_PAGES   back the host pool with transparent huge pages (true|false)                  [false]
 #   DIRECT_IO         1: the tier goes through io_uring (allow_gds: false), which reads and writes    [1]
 #                     with O_DIRECT where the filesystem allows it; 0: cuFile where the mount serves GDS
 #   DOWNGRADE_THREADS threads moving batches down the tiers                                         [1]
@@ -22,6 +23,7 @@ set -euo pipefail
 out=${1:?usage: make_config.sh <out.yaml>}
 : "${TIER_DIR:?set TIER_DIR}" "${TIER_GB:?set TIER_GB}"
 HOST_POOL_GB=${HOST_POOL_GB:-80}; DIRECT_IO=${DIRECT_IO:-1}
+HOST_HUGE_PAGES=${HOST_HUGE_PAGES:-false}
 DOWNGRADE_THREADS=${DOWNGRADE_THREADS:-1}; SORT_PART_BYTES=${SORT_PART_BYTES:-4000000000}
 CONCAT_BYTES=${CONCAT_BYTES:-250000000}; REACTORS=${REACTORS:-16}
 # The GPU limit is the engine's pool, which is not all the device holds. The CUDA context and library workspaces sit
@@ -81,6 +83,7 @@ $direct
       downgrade_trigger_fraction: 0.85
       downgrade_stop_fraction: 0.7
       initial_number_pools: 10
+      huge_pages: $HOST_HUGE_PAGES
       pool_size: 512
       block_size: 1048576
   executor:
