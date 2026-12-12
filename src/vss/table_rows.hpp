@@ -90,13 +90,15 @@ class table_rows {
   [[nodiscard]] bool covers(std::uint64_t lo, std::uint64_t hi) const;
 
   /// Reads the rows at table positions @p rowids into @p out, @p dim() floats each, in order.
-  /// Returns the seconds it took. Throws on a row outside the recorded row groups or a failed
-  /// read.
+  /// The byte ranges the rows need are read in file order, neighbouring ranges merged into one
+  /// read when the bytes between them cost less to read than a read of their own. Returns the
+  /// seconds it took. Throws on a row outside the recorded row groups or a failed read.
   double read(std::vector<std::int64_t> const& rowids, float* out) const;
 
-  /// Rows read and file reads issued so far, over every call.
+  /// Rows read, file reads issued and bytes they read so far, over every call.
   [[nodiscard]] std::uint64_t rows_read() const { return _rows_read; }
   [[nodiscard]] std::uint64_t file_reads() const { return _file_reads; }
+  [[nodiscard]] std::uint64_t bytes_read() const { return _bytes_read; }
   /// The read and ALPRD layout cache counters so far, as one log line.
   [[nodiscard]] std::string stats() const;
   /// Bytes the ALPRD layout cache holds now, and its cap.
@@ -117,10 +119,25 @@ class table_rows {
     std::vector<std::uint32_t> offsets;  ///< as stored: the last vector's first
   };
   struct reader;
+  /// The bytes of the file one row's values [done, done + take) are decoded from: as they are, or
+  /// one ALPRD vector of n values, of which the row takes values [from, from + take).
+  struct piece {
+    std::uint64_t offset{0};
+    std::uint32_t size{0};
+    std::uint32_t row{0};
+    std::uint32_t done{0};
+    std::uint32_t take{0};
+    std::uint32_t from{0};
+    std::uint32_t n{0};
+    std::shared_ptr<alprd_layout const> layout;  ///< null for uncompressed values
+  };
 
   [[nodiscard]] std::uint64_t file_offset(segment const& s) const;
   [[nodiscard]] std::shared_ptr<alprd_layout const> layout_of(reader& r, segment const& s) const;
-  void read_row(reader& r, std::int64_t rowid, float* out) const;
+  /// Appends the pieces row @p row (table position @p rowid) is decoded from to @p out.
+  void plan_row(reader& r, std::int64_t rowid, std::uint32_t row, std::vector<piece>& out) const;
+  /// Decodes piece @p p from @p bytes, its first byte, into @p out (the rows' output).
+  void decode(piece const& p, std::uint8_t const* bytes, float* out) const;
 
   std::uint64_t _vector_column;
   std::int64_t _dim;
@@ -141,6 +158,7 @@ class table_rows {
   mutable std::atomic<std::uint64_t> _layout_clears{0};
   mutable std::atomic<std::uint64_t> _rows_read{0};
   mutable std::atomic<std::uint64_t> _file_reads{0};
+  mutable std::atomic<std::uint64_t> _bytes_read{0};
 };
 
 }  // namespace sirius::vss

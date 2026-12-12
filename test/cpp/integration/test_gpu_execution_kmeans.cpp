@@ -7005,6 +7005,28 @@ std::pair<std::vector<std::pair<std::string, std::string>>, long> half_table_ans
   return {std::move(out), from_table};
 }
 
+/// (probe id, distance as printed) of @p sql, sorted, and the file reads a row its reads from the
+/// stored table took (the last "table rows so far" phase line); -1 when it read none.
+std::pair<std::vector<std::pair<std::string, std::string>>, double> half_table_reads(
+  duckdb::Connection& con, std::string const& sql)
+{
+  std::string phases;
+  std::vector<std::vector<std::string>> rows;
+  {
+    stderr_to_string capture(phases);
+    rows = ok_rows(con, sql);
+  }
+  std::vector<std::pair<std::string, std::string>> out;
+  for (auto const& r : rows) {
+    out.emplace_back(r.at(0), r.at(1));
+  }
+  std::sort(out.begin(), out.end());
+  auto const line = phases.rfind("table rows so far: ");
+  if (line == std::string::npos) { return {std::move(out), -1.0}; }
+  auto const at = phases.find(" file reads (", line);
+  return {std::move(out), at == std::string::npos ? -1.0 : std::stod(phases.substr(at + 13))};
+}
+
 }  // namespace
 
 TEST_CASE("a general half-tier corpus read back from its table answers as one kept beside it",
@@ -7071,6 +7093,27 @@ TEST_CASE("a general half-tier corpus read back from its table answers as one ke
             CHECK(cuts.second > 0);
             CHECK(cuts.first == kept.first);
           }
+        }
+      }
+      SECTION("neighbouring rows merged into one read")
+      {
+        // Every reported pair's row is read, so most of the table's rows are: rows read together
+        // share their file reads, fewer than one a row, and decode to the values reads of at most
+        // 4 KiB that read no bytes between ranges decode to.
+        for (auto const* probe : {"hft_corpus", "hft_probe"}) {
+          INFO("probe " << probe);
+          auto const kept = answer("0", probe);
+          vars.set("SIRIUS_VSS_HALF_FROM_TABLE", "1");
+          auto const merged = half_table_reads(con, scanned_join_sql("hft", probe));
+          CHECK(merged.first == kept.first);
+          CHECK(merged.second > 0.0);
+          CHECK(merged.second < 0.25);
+          scoped_env small;
+          small.set("SIRIUS_VSS_TABLE_READ_GAP_KB", "0");
+          small.set("SIRIUS_VSS_TABLE_READ_SPAN_KB", "4");
+          auto const short_reads = half_table_reads(con, scanned_join_sql("hft", probe));
+          CHECK(short_reads.first == kept.first);
+          CHECK(short_reads.second > merged.second);
         }
       }
       SECTION("deleted rows")

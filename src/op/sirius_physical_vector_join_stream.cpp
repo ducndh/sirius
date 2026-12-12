@@ -14191,6 +14191,9 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
                    static_cast<long long>(w.half_table_rows),
                    w.half_read_seconds,
                    w.half_radius_seconds);
+      if (_op._half_table != nullptr) {
+        std::fprintf(stderr, "[vecjoin-phase] table rows so far: %s\n", _op._half_table->stats().c_str());
+      }
     }
     w.half_rows      = {};
     w.half_ids       = {};

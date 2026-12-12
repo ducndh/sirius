@@ -25,6 +25,8 @@
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
+#include <iterator>
+#include <limits>
 #include <stdexcept>
 #include <thread>
 
@@ -51,16 +53,39 @@ std::size_t layout_cache_cap(std::size_t need)
   if (forced >= 0) { return static_cast<std::size_t>(std::max<long long>(1, forced)) << 20; }
   return std::clamp(need + need / 8, std::size_t{256} << 20, std::size_t{16} << 30);
 }
+long long env_number(char const* name, long long fallback)
+{
+  auto const* v = std::getenv(name);
+  return v != nullptr && *v != '\0' ? std::strtoll(v, nullptr, 10) : fallback;
+}
+
 // Synchronous readers: 8 KiB random reads of an NVMe reached ~320k a second on 64 threads and
 // ~370k on 128, none more on 256. SIRIUS_VSS_TABLE_READ_THREADS overrides.
 std::size_t read_threads()
 {
-  static std::size_t const n = [] {
-    auto const* v = std::getenv("SIRIUS_VSS_TABLE_READ_THREADS");
-    auto const t  = v != nullptr ? std::strtoll(v, nullptr, 10) : 128;
-    return static_cast<std::size_t>(std::max<long long>(1, t));
-  }();
+  static std::size_t const n =
+    static_cast<std::size_t>(std::max<long long>(1, env_number("SIRIUS_VSS_TABLE_READ_THREADS", 128)));
   return n;
+}
+
+// Bytes between two wanted ranges that are read through rather than skipped: a read costs about
+// a request's time plus its bytes at the drive's rate, so a gap is cheaper to read than to skip
+// while it is under rate / requests a second: 15-35 KB on NVMe drives (8 KiB random reads at
+// 190k-300k a second against 4.4-6.6 GB/s streaming), ~20 KB from the page cache (a system call
+// of ~2 us against a copy at ~10 GB/s). SIRIUS_VSS_TABLE_READ_GAP_KB overrides (0 merges only
+// touching ranges), read at each call.
+std::size_t read_gap_bytes()
+{
+  return static_cast<std::size_t>(std::max<long long>(0, env_number("SIRIUS_VSS_TABLE_READ_GAP_KB", 16)))
+         << 10;
+}
+
+// The longest merged read: past about a MiB a read's own time dwarfs the request cost it saves.
+// SIRIUS_VSS_TABLE_READ_SPAN_KB overrides.
+std::size_t read_span_bytes()
+{
+  return static_cast<std::size_t>(std::max<long long>(4, env_number("SIRIUS_VSS_TABLE_READ_SPAN_KB", 1024)))
+         << 10;
 }
 
 /// Bits [@p bit, @p bit + @p width) of the little-endian bit stream at @p src (@p width at most
@@ -87,6 +112,7 @@ struct table_rows::reader {
   std::byte* buffer{nullptr};
   std::size_t capacity{0};
   std::uint64_t reads{0};
+  std::uint64_t bytes{0};
 
   explicit reader(std::string const& path)
   {
@@ -133,6 +159,7 @@ struct table_rows::reader {
     }
     std::memset(buffer + got, 0, need - got);
     ++reads;
+    bytes += got;
     return buffer + (offset - base);
   }
 };
@@ -236,7 +263,10 @@ std::shared_ptr<table_rows::alprd_layout const> table_rows::layout_of(reader& r,
   return it->second;
 }
 
-void table_rows::read_row(reader& r, std::int64_t rowid, float* out) const
+void table_rows::plan_row(reader& r,
+                          std::int64_t rowid,
+                          std::uint32_t row,
+                          std::vector<piece>& out) const
 {
   row_group const* group = nullptr;
   std::uint64_t first    = 0;
@@ -269,14 +299,18 @@ void table_rows::read_row(reader& r, std::int64_t rowid, float* out) const
     auto const& s     = *std::prev(it);
     auto const within = at - s.start;
     auto take         = std::min(dim - done, s.count - within);
+    piece p;
+    p.row  = row;
+    p.done = static_cast<std::uint32_t>(done);
     if (s.kind == codec::uncompressed) {
-      std::memcpy(out + done,
-                  r.at(file_offset(s) + within * sizeof(float), take * sizeof(float)),
-                  take * sizeof(float));
+      p.offset = file_offset(s) + within * sizeof(float);
+      p.size   = static_cast<std::uint32_t>(take * sizeof(float));
+      p.take   = static_cast<std::uint32_t>(take);
+      out.push_back(std::move(p));
       done += take;
       continue;
     }
-    auto const layout  = layout_of(r, s);
+    auto layout        = layout_of(r, s);
     auto const vectors = layout->offsets.size();
     auto const v       = within / kAlprdVector;
     auto const first_v = v * kAlprdVector;
@@ -289,47 +323,63 @@ void table_rows::read_row(reader& r, std::int64_t rowid, float* out) const
     if (end <= begin || end - begin < 2) {
       throw std::runtime_error("[table_rows] an ALPRD vector's offsets are out of order");
     }
-    auto const* p =
-      reinterpret_cast<std::uint8_t const*>(r.at(file_offset(s) + begin, end - begin));
-    std::uint16_t exceptions = 0;
-    std::memcpy(&exceptions, p, sizeof(exceptions));
-    p += sizeof(exceptions);
-    auto const from = within - first_v;
-    auto* dst       = reinterpret_cast<std::uint32_t*>(out + done);
-    if (exceptions == kAlprdUncompressed) {
-      if (end - begin < 2 + n * sizeof(float)) {
-        throw std::runtime_error("[table_rows] an ALPRD vector is shorter than its values");
-      }
-      std::memcpy(dst, p + from * sizeof(float), take * sizeof(float));
-      done += take;
-      continue;
-    }
-    unsigned const lw   = layout->left_bit_width;
-    unsigned const rw   = layout->right_bit_width;
-    auto const left_sz  = packed_bytes(n, lw);
-    auto const right_sz = packed_bytes(n, rw);
-    if (exceptions > n || end - begin < 2 + left_sz + right_sz + 4 * std::size_t{exceptions}) {
-      throw std::runtime_error("[table_rows] an ALPRD vector is shorter than its parts");
-    }
-    for (std::uint64_t i = 0; i < take; ++i) {
-      auto const j     = from + i;
-      auto const left  = lw == 0 ? 0u : bits_at(p, j * lw, lw);
-      auto const right = rw == 0 ? 0u : bits_at(p + left_sz, j * rw, rw);
-      dst[i]           = (static_cast<std::uint32_t>(layout->dictionary[left & 7]) << rw) | right;
-    }
-    // Exceptions replace the left part of the values they name.
-    auto const* values    = p + left_sz + right_sz;
-    auto const* positions = values + 2 * std::size_t{exceptions};
-    for (std::uint16_t e = 0; e < exceptions; ++e) {
-      std::uint16_t left = 0, pos = 0;
-      std::memcpy(&left, values + 2 * std::size_t{e}, 2);
-      std::memcpy(&pos, positions + 2 * std::size_t{e}, 2);
-      if (pos >= n) { throw std::runtime_error("[table_rows] an ALPRD exception is out of range"); }
-      if (pos < from || pos >= from + take) { continue; }
-      auto const right = rw == 0 ? 0u : bits_at(p + left_sz, std::uint64_t{pos} * rw, rw);
-      dst[pos - from]  = (static_cast<std::uint32_t>(left) << rw) | right;
-    }
+    p.offset = file_offset(s) + begin;
+    p.size   = end - begin;
+    p.take   = static_cast<std::uint32_t>(take);
+    p.from   = static_cast<std::uint32_t>(within - first_v);
+    p.n      = static_cast<std::uint32_t>(n);
+    p.layout = std::move(layout);
+    out.push_back(std::move(p));
     done += take;
+  }
+}
+
+void table_rows::decode(piece const& pc, std::uint8_t const* bytes, float* out) const
+{
+  auto* dst = reinterpret_cast<std::uint32_t*>(out + static_cast<std::size_t>(pc.row) * static_cast<std::size_t>(_dim) + pc.done);
+  if (!pc.layout) {
+    std::memcpy(dst, bytes, pc.size);
+    return;
+  }
+  auto const& layout = *pc.layout;
+  auto const n       = std::uint64_t{pc.n};
+  auto const from    = std::uint64_t{pc.from};
+  auto const take    = std::uint64_t{pc.take};
+  auto const* p      = bytes;
+  std::uint16_t exceptions = 0;
+  std::memcpy(&exceptions, p, sizeof(exceptions));
+  p += sizeof(exceptions);
+  if (exceptions == kAlprdUncompressed) {
+    if (pc.size < 2 + n * sizeof(float)) {
+      throw std::runtime_error("[table_rows] an ALPRD vector is shorter than its values");
+    }
+    std::memcpy(dst, p + from * sizeof(float), take * sizeof(float));
+    return;
+  }
+  unsigned const lw   = layout.left_bit_width;
+  unsigned const rw   = layout.right_bit_width;
+  auto const left_sz  = packed_bytes(n, lw);
+  auto const right_sz = packed_bytes(n, rw);
+  if (exceptions > n || pc.size < 2 + left_sz + right_sz + 4 * std::size_t{exceptions}) {
+    throw std::runtime_error("[table_rows] an ALPRD vector is shorter than its parts");
+  }
+  for (std::uint64_t i = 0; i < take; ++i) {
+    auto const j     = from + i;
+    auto const left  = lw == 0 ? 0u : bits_at(p, j * lw, lw);
+    auto const right = rw == 0 ? 0u : bits_at(p + left_sz, j * rw, rw);
+    dst[i]           = (static_cast<std::uint32_t>(layout.dictionary[left & 7]) << rw) | right;
+  }
+  // Exceptions replace the left part of the values they name.
+  auto const* values    = p + left_sz + right_sz;
+  auto const* positions = values + 2 * std::size_t{exceptions};
+  for (std::uint16_t e = 0; e < exceptions; ++e) {
+    std::uint16_t left = 0, pos = 0;
+    std::memcpy(&left, values + 2 * std::size_t{e}, 2);
+    std::memcpy(&pos, positions + 2 * std::size_t{e}, 2);
+    if (pos >= n) { throw std::runtime_error("[table_rows] an ALPRD exception is out of range"); }
+    if (pos < from || pos >= from + take) { continue; }
+    auto const right = rw == 0 ? 0u : bits_at(p + left_sz, std::uint64_t{pos} * rw, rw);
+    dst[pos - from]  = (static_cast<std::uint32_t>(left) << rw) | right;
   }
 }
 
@@ -337,37 +387,107 @@ double table_rows::read(std::vector<std::int64_t> const& rowids, float* out) con
 {
   auto const from = std::chrono::steady_clock::now();
   if (rowids.empty()) { return 0.0; }
-  std::atomic<std::size_t> next{0};
+  if (rowids.size() > std::numeric_limits<std::uint32_t>::max()) {
+    throw std::runtime_error("[table_rows] too many rows for one read");
+  }
   std::atomic<bool> failed{false};
   std::string error;
   std::mutex error_mutex;
-  auto const dim  = static_cast<std::size_t>(_dim);
-  auto const work = [&] {
-    try {
-      reader r(_path);
-      constexpr std::size_t kStride = 16;
-      for (auto i = next.fetch_add(kStride); i < rowids.size() && !failed;
-           i      = next.fetch_add(kStride)) {
-        for (auto j = i; j < std::min(rowids.size(), i + kStride); ++j) {
-          read_row(r, rowids[j], out + j * dim);
+  auto const run = [&](std::size_t workers, auto const& body) {
+    auto const work = [&](std::size_t t) {
+      try {
+        reader r(_path);
+        body(r, t);
+        _file_reads += r.reads;
+        _bytes_read += r.bytes;
+      } catch (std::exception const& e) {
+        std::lock_guard<std::mutex> lg(error_mutex);
+        if (!failed.exchange(true)) { error = e.what(); }
+      }
+    };
+    std::vector<std::thread> threads;
+    for (std::size_t t = 1; t < workers; ++t) {
+      threads.emplace_back(work, t);
+    }
+    work(0);
+    for (auto& t : threads) {
+      t.join();
+    }
+    if (failed) { throw std::runtime_error(error); }
+  };
+
+  // The pieces each row is decoded from, by contiguous runs of rows (an ALPRD segment's layout,
+  // when not cached, is read here).
+  constexpr std::size_t kPlanRows = 4096;
+  auto const runs = (rowids.size() + kPlanRows - 1) / kPlanRows;
+  std::vector<std::vector<piece>> planned(runs);
+  {
+    std::atomic<std::size_t> next{0};
+    run(std::min(read_threads(), runs), [&](reader& r, std::size_t) {
+      for (auto i = next.fetch_add(1); i < runs && !failed; i = next.fetch_add(1)) {
+        auto const last = std::min(rowids.size(), (i + 1) * kPlanRows);
+        for (auto j = i * kPlanRows; j < last; ++j) {
+          plan_row(r, rowids[j], static_cast<std::uint32_t>(j), planned[i]);
         }
       }
-      _file_reads += r.reads;
-    } catch (std::exception const& e) {
-      std::lock_guard<std::mutex> lg(error_mutex);
-      if (!failed.exchange(true)) { error = e.what(); }
+    });
+  }
+  std::vector<piece> pieces;
+  {
+    std::size_t total = 0;
+    for (auto const& p : planned) {
+      total += p.size();
     }
-  };
-  std::vector<std::thread> threads;
-  auto const n_threads = std::min(read_threads(), (rowids.size() + 63) / 64);
-  for (std::size_t t = 1; t < n_threads; ++t) {
-    threads.emplace_back(work);
+    pieces.reserve(total);
+    for (auto& p : planned) {
+      std::move(p.begin(), p.end(), std::back_inserter(pieces));
+      p = {};
+    }
   }
-  work();
-  for (auto& t : threads) {
-    t.join();
+  auto const by_offset = [](piece const& a, piece const& b) { return a.offset < b.offset; };
+  if (!std::is_sorted(pieces.begin(), pieces.end(), by_offset)) {
+    std::sort(pieces.begin(), pieces.end(), by_offset);
   }
-  if (failed) { throw std::runtime_error(error); }
+  // Reads in file order: a piece joins the read before it while the bytes between them are under
+  // the gap and the read stays within the span (a piece longer than the span is a read alone).
+  auto const gap  = read_gap_bytes();
+  auto const span = read_span_bytes();
+  std::vector<std::size_t> read_begin{0};
+  {
+    auto lo = pieces.front().offset;
+    auto hi = lo + pieces.front().size;
+    for (std::size_t i = 1; i < pieces.size(); ++i) {
+      auto const& p   = pieces[i];
+      auto const end  = std::max(hi, p.offset + p.size);
+      if (p.offset > hi + gap || end - lo > span) {
+        read_begin.push_back(i);
+        lo  = p.offset;
+        hi  = p.offset + p.size;
+        continue;
+      }
+      hi = end;
+    }
+    read_begin.push_back(pieces.size());
+  }
+  auto const reads = read_begin.size() - 1;
+  {
+    std::atomic<std::size_t> next{0};
+    run(std::min(read_threads(), reads), [&](reader& r, std::size_t) {
+      for (auto i = next.fetch_add(1); i < reads && !failed; i = next.fetch_add(1)) {
+        auto const first = read_begin[i];
+        auto const last  = read_begin[i + 1];
+        auto const lo    = pieces[first].offset;
+        std::uint64_t hi = lo;
+        for (auto j = first; j < last; ++j) {
+          hi = std::max(hi, pieces[j].offset + pieces[j].size);
+        }
+        auto const* bytes = reinterpret_cast<std::uint8_t const*>(r.at(lo, hi - lo));
+        for (auto j = first; j < last; ++j) {
+          decode(pieces[j], bytes + (pieces[j].offset - lo), out);
+        }
+      }
+    });
+  }
   _rows_read += rowids.size();
   return std::chrono::duration<double>(std::chrono::steady_clock::now() - from).count();
 }
@@ -387,13 +507,18 @@ std::string table_rows::stats() const
     std::lock_guard<std::mutex> lg(_layout_mutex);
     held = _layout_bytes;
   }
-  char line[512];
-  std::uint64_t const rows = _rows_read, reads = _file_reads;
+  char line[768];
+  std::uint64_t const rows = _rows_read, reads = _file_reads, bytes = _bytes_read;
+  auto const row_bytes = static_cast<double>(rows) * static_cast<double>(_dim) * sizeof(float);
   std::snprintf(line, sizeof(line),
-                "%llu rows in %llu file reads (%.2f a row); ALPRD layouts: %llu hits, %llu misses, "
-                "%llu clears, %.1f MiB held of a %.1f MiB cap, %.1f MiB for all %llu segments; %zu threads",
+                "%llu rows in %llu file reads (%.3f a row) of %.1f MiB (%.2fx the rows' bytes; gap %zu "
+                "KiB, span %zu KiB); ALPRD layouts: %llu hits, %llu misses, %llu clears, %.1f MiB held "
+                "of a %.1f MiB cap, %.1f MiB for all %llu segments; %zu threads",
                 static_cast<unsigned long long>(rows), static_cast<unsigned long long>(reads),
                 rows == 0 ? 0.0 : static_cast<double>(reads) / static_cast<double>(rows),
+                static_cast<double>(bytes) / 1048576.0,
+                row_bytes == 0 ? 0.0 : static_cast<double>(bytes) / row_bytes, read_gap_bytes() >> 10,
+                read_span_bytes() >> 10,
                 static_cast<unsigned long long>(_layout_hits.load()),
                 static_cast<unsigned long long>(_layout_misses.load()),
                 static_cast<unsigned long long>(_layout_clears.load()), held / 1048576.0,

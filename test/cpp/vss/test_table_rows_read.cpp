@@ -1,0 +1,190 @@
+/*
+ * Copyright 2025, Sirius Contributors.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#include "vss/table_rows.hpp"
+
+#include <catch.hpp>
+
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <numeric>
+#include <optional>
+#include <random>
+#include <string>
+#include <unistd.h>
+#include <vector>
+
+namespace {
+
+using sirius::vss::table_rows;
+
+class env_value {
+ public:
+  env_value(char const* name, std::string const& value) : _name(name)
+  {
+    if (auto const* v = std::getenv(name); v != nullptr) { _old = v; }
+    ::setenv(name, value.c_str(), 1);
+  }
+  env_value(env_value const&)            = delete;
+  env_value& operator=(env_value const&) = delete;
+  ~env_value()
+  {
+    if (_old) {
+      ::setenv(_name, _old->c_str(), 1);
+    } else {
+      ::unsetenv(_name);
+    }
+  }
+
+ private:
+  char const* _name;
+  std::optional<std::string> _old;
+};
+
+float value_of(std::int64_t row, std::int64_t j) { return static_cast<float>(row * 1000 + j); }
+
+/// A file laid out as DuckDB stores an uncompressed array column: blocks of kBlock bytes each led
+/// by a kHeader-byte header, after kFileHeader bytes. Two row groups of rows of kDim values, cut
+/// into segments of kSegment values (rows straddle segments), the segments' blocks in shuffled
+/// order so file order differs from row order, each segment kLead bytes into its block.
+struct stored_rows {
+  static constexpr std::int64_t kDim        = 100;
+  static constexpr std::size_t kBlock       = 8192;
+  static constexpr std::size_t kHeader      = 8;
+  static constexpr std::size_t kFileHeader  = 3 * 4096;
+  static constexpr std::uint64_t kSegment   = 1777;
+  static constexpr std::uint64_t kLead      = 40;
+  static constexpr std::int64_t kGroupRows[2] = {3000, 2000};
+
+  std::filesystem::path path;
+  std::unique_ptr<table_rows> rows;
+  std::int64_t total{0};
+
+  stored_rows()
+  {
+    path = std::filesystem::temp_directory_path() /
+           ("sirius_table_rows_" + std::to_string(::getpid()) + ".bin");
+    struct pending {
+      std::int64_t group;
+      std::uint64_t start;
+      std::uint64_t count;
+    };
+    std::vector<pending> segs;
+    for (int g = 0; g < 2; ++g) {
+      auto const values = static_cast<std::uint64_t>(kGroupRows[g] * kDim);
+      for (std::uint64_t at = 0; at < values; at += kSegment) {
+        segs.push_back({g, at, std::min(kSegment, values - at)});
+      }
+    }
+    std::vector<std::int64_t> block(segs.size());
+    std::iota(block.begin(), block.end(), 0);
+    std::shuffle(block.begin(), block.end(), std::mt19937{17});
+    std::vector<char> file(kFileHeader + segs.size() * kBlock, 0);
+    std::vector<std::vector<table_rows::segment>> groups(2);
+    for (std::size_t i = 0; i < segs.size(); ++i) {
+      auto const& s    = segs[i];
+      auto const first = s.group == 0 ? std::int64_t{0} : kGroupRows[0];
+      auto* out = reinterpret_cast<float*>(file.data() + kFileHeader + block[i] * kBlock + kHeader + kLead);
+      for (std::uint64_t v = 0; v < s.count; ++v) {
+        auto const at = s.start + v;
+        out[v]        = value_of(first + static_cast<std::int64_t>(at) / kDim, static_cast<std::int64_t>(at) % kDim);
+      }
+      table_rows::segment seg;
+      seg.block_id     = block[i];
+      seg.block_offset = kLead;
+      seg.start        = s.start;
+      seg.count        = s.count;
+      groups[static_cast<std::size_t>(s.group)].push_back(seg);
+    }
+    std::ofstream(path, std::ios::binary).write(file.data(), static_cast<std::streamsize>(file.size()));
+    rows = std::make_unique<table_rows>(0, kDim, path.string(), kBlock, kHeader, kFileHeader);
+    rows->add_row_group(0, kGroupRows[0], groups[0]);
+    rows->add_row_group(kGroupRows[0], kGroupRows[1], groups[1]);
+    total = kGroupRows[0] + kGroupRows[1];
+  }
+  stored_rows(stored_rows const&)            = delete;
+  stored_rows& operator=(stored_rows const&) = delete;
+  ~stored_rows() { std::filesystem::remove(path); }
+
+  /// Rows that differ from what was stored at their positions.
+  [[nodiscard]] std::int64_t wrong(std::vector<std::int64_t> const& ids, std::vector<float> const& got) const
+  {
+    std::int64_t bad = 0;
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+      for (std::int64_t j = 0; j < kDim; ++j) {
+        if (got[i * kDim + static_cast<std::size_t>(j)] != value_of(ids[i], j)) {
+          ++bad;
+          break;
+        }
+      }
+    }
+    return bad;
+  }
+};
+
+}  // namespace
+
+TEST_CASE("table rows read in merged spans come back as stored, in the order asked", "[vss][table_rows]")
+{
+  stored_rows t;
+  std::mt19937_64 rng{5};
+  // Dense and sparse sets of positions, unsorted, with repeats, across both row groups.
+  for (auto const want : {std::int64_t{4000}, std::int64_t{60}}) {
+    std::vector<std::int64_t> ids(static_cast<std::size_t>(want));
+    for (auto& id : ids) {
+      id = static_cast<std::int64_t>(rng() % static_cast<std::uint64_t>(t.total));
+    }
+    ids.push_back(ids.front());
+    ids.push_back(t.total - 1);
+    ids.push_back(0);
+    for (auto const& [gap, span] : std::vector<std::pair<char const*, char const*>>{
+           {"16", "1024"}, {"0", "4"}, {"1024", "65536"}, {"1", "8"}}) {
+      env_value g{"SIRIUS_VSS_TABLE_READ_GAP_KB", gap};
+      env_value s{"SIRIUS_VSS_TABLE_READ_SPAN_KB", span};
+      INFO("rows " << ids.size() << ", gap " << gap << " KiB, span " << span << " KiB");
+      std::vector<float> got(ids.size() * stored_rows::kDim, -1.f);
+      auto const reads_before = t.rows->file_reads();
+      t.rows->read(ids, got.data());
+      CHECK(t.wrong(ids, got) == 0);
+      auto const reads = t.rows->file_reads() - reads_before;
+      if (std::string{gap} == "1024") {
+        // The whole file is one span of under 64 MiB: one read.
+        CHECK(reads == 1);
+      }
+      if (std::string{gap} == "0" && want > 1000) {
+        // Only touching pieces share a read, of at most 4 KiB.
+        std::vector<std::int64_t> distinct = ids;
+        std::sort(distinct.begin(), distinct.end());
+        distinct.erase(std::unique(distinct.begin(), distinct.end()), distinct.end());
+        CHECK(reads * 4096 >= distinct.size() * stored_rows::kDim * sizeof(float));
+      }
+      if (std::string{gap} == "16" && want > 1000) {
+        // Rows 4 KiB apart on average: neighbours share reads.
+        CHECK(reads * 4 < ids.size());
+      }
+    }
+  }
+  SECTION("a row outside the recorded row groups fails the read")
+  {
+    std::vector<std::int64_t> ids{1, t.total};
+    std::vector<float> got(ids.size() * stored_rows::kDim);
+    CHECK_THROWS(t.rows->read(ids, got.data()));
+  }
+}
