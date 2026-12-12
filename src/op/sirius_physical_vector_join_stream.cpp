@@ -7316,10 +7316,18 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     // it.
     // A radius join takes it only over a corpus stored in half precision, whose rows it allows
     // for (half_radius_flush()); over FP32 rows it keeps the exact radius search.
+    // A corpus row past half's range (an infinite rounding error on record) leaves a radius join
+    // over half-rounded rows nothing to filter it with: the block searches the FP32 rows, as for
+    // a probe row past that range below.
+    bool const corpus_in_f16_range =
+      std::all_of(_op._half_chunk_error.begin(), _op._half_chunk_error.end(), [](float e) {
+        return e < std::numeric_limits<float>::infinity();
+      });
     bool const half_radius =
       radius_join && _op._half_error_column.has_value() && !keyed && !best_only;
     bool const scan_f16_shape = _lists == nullptr && !s.int8_search && gemm_search_enabled() &&
-                                bound_gemm_enabled && l2 && (!radius_join || half_radius) &&
+                                bound_gemm_enabled && l2 &&
+                                (!radius_join || (half_radius && corpus_in_f16_range)) &&
                                 st.earlier_cut == nullptr && s.n_probes > 1 &&
                                 vss::bound_filter_f16_supports(dim) && scan_bounded_enabled();
     bool const f16_lists_shape =

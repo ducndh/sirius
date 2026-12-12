@@ -8589,6 +8589,29 @@ void check_half_radius_data_sets(duckdb::Connection& con, sirius::test::scratch_
     CHECK(t.kept > 0);
     CHECK(t.kept < t.open);
   }
+  SECTION("rows past half precision's range")
+  {
+    // 100 rows with components past half's largest value, 100 whose components half holds and
+    // whose norm it does not, and 3 with a NaN component: the join searches such a corpus in
+    // FP32, two tables as well as a self-join, and answers as the FP32 tier does.
+    auto const clean = with_duplicates(rotated_rows(12000, dim, 555));
+    auto const probe = rotated_rows(3000, dim, 556, 1000000, &clean);
+    auto corpus      = clean;
+    auto const d     = static_cast<std::size_t>(dim);
+    for (std::size_t i = 3001; i < 3101; ++i) {
+      for (std::size_t c = 0; c < d; ++c) { corpus.values[i * d + c] += 70000.f; }
+    }
+    for (std::size_t i = 7001; i < 7101; ++i) {
+      for (std::size_t c = 0; c < d; ++c) { corpus.values[i * d + c] += 9000.f; }
+    }
+    for (std::size_t const i : {std::size_t{5}, std::size_t{6001}, std::size_t{9001}}) {
+      corpus.values[i * d + 3] = std::numeric_limits<float>::quiet_NaN();
+    }
+    write_rows_table(con, scratch, "hro_corpus", corpus);
+    write_rows_table(con, scratch, "hro_probe", probe);
+    fit_clustering(con, scratch, "hro", spaced_rows(clean, 16));
+    check_half_radius(con, "hro", corpus, probe, median_kth(clean, probe), false);
+  }
   SECTION("integer rows half precision holds")
   {
     // Every row equals its half copy: no intervals, and a pair at the radius is kept by the FP32

@@ -561,6 +561,14 @@ void half_rows_norms(float const* x,
                      unsigned int* max_norm_bits,
                      ::cuda::stream_ref stream);
 
+/// Sets row_error[i] to infinity for each row the half-precision search cannot take: one whose
+/// |half(x)|^2, @p sq[i] (half_rows_norms()), has a root of 65504 or more (a NaN included), or
+/// whose error is not a finite number.
+void mark_rows_past_half_range(float const* sq,
+                               float* row_error,
+                               std::int64_t rows,
+                               ::cuda::stream_ref stream);
+
 /// The bound an FP16 search filters with: a pair within squared distance bound[r] in FP32 has
 /// its FP16-computed distance within (sqrt(bound[r]) + probe_error[r] + row_error)^2 plus the
 /// FP32 sums' error for norms up to sqrt(probe_sq[r]) and @p row_norm. With @p lower, the largest

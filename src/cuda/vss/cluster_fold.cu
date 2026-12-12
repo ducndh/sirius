@@ -540,6 +540,14 @@ __global__ void int8_code_limit_kernel(float const* bound,
 // |half(x)|^2 per row, with the row's rounding error |x - half(x)|: to row_error[r] and/or into
 // *max_error_bits, and the largest |half(x)|^2 into *max_norm_bits (all non-negative floats' bits).
 // The error is exactly zero for a row that equals its half copy and positive for any other.
+__global__ void mark_rows_past_half_range_kernel(float const* sq, float* row_error, int64_t rows)
+{
+  for (int64_t r = blockIdx.x * static_cast<int64_t>(blockDim.x) + threadIdx.x; r < rows;
+       r += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+    if (!(sqrtf(sq[r]) < 65504.f && row_error[r] < INFINITY)) { row_error[r] = INFINITY; }
+  }
+}
+
 __global__ void half_rows_norms_kernel(float const* x,
                                        uint16_t const* h,
                                        int64_t rows,
@@ -2437,6 +2445,17 @@ void half_rows_norms(float const* x,
   auto const grid = static_cast<int>(std::min<int64_t>((rows + 7) / 8, 65535));
   half_rows_norms_kernel<<<grid, 256, 0, stream.get()>>>(
     x, h, rows, d, sq, row_error, max_error_bits, max_norm_bits);
+  CUDF_CHECK_CUDA(stream.get());
+}
+
+void mark_rows_past_half_range(float const* sq,
+                               float* row_error,
+                               int64_t rows,
+                               ::cuda::stream_ref stream)
+{
+  if (rows == 0) { return; }
+  auto const grid = static_cast<int>(std::min<int64_t>((rows + 255) / 256, 65535));
+  mark_rows_past_half_range_kernel<<<grid, 256, 0, stream.get()>>>(sq, row_error, rows);
   CUDF_CHECK_CUDA(stream.get());
 }
 

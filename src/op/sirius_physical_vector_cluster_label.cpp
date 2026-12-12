@@ -177,6 +177,10 @@ std::unique_ptr<operator_data> sirius_physical_vector_cluster_label::execute(
                            nullptr,
                            task_stream);
       if (_keep_exact) {
+        // A row the half search cannot take is on record as such: the join then searches its
+        // corpus in FP32 (sirius_physical_vector_join_stream's plan_search()).
+        vss::mark_rows_past_half_range(
+          norms.data(), errors.data(), static_cast<std::int64_t>(rows), task_stream);
         half_errors = std::make_shared<cudf::column>(
           std::move(errors), rmm::device_buffer{0, task_stream, mr}, 0);
       } else {
