@@ -33,6 +33,8 @@
 #include "op/scan/sirius_gpu_scan_operator.hpp"
 #include "scan_manager/sirius_scan_manager.hpp"
 #include "sirius_context.hpp"
+#include "telemetry/nvtx.hpp"
+#include "telemetry/nvtx_injection.hpp"
 #include "vss/access_path_cost.hpp"
 #include "vss/block_host_rows.hpp"
 #include "vss/bound_gemm.hpp"
@@ -87,6 +89,7 @@
 #include <cucascade/memory/memory_space.hpp>
 #include <cucascade/memory/reservation_aware_resource_adaptor.hpp>
 #include <fcntl.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -2330,6 +2333,7 @@ class chunk_read_ahead {
   void run()
   {
     cudaSetDevice(_device);
+    nvtxNameOsThreadA(static_cast<std::uint32_t>(::syscall(SYS_gettid)), "vj chunk reader");
     std::unique_lock<std::mutex> lock(_mutex);
     for (;;) {
       auto const idle_from = std::chrono::steady_clock::now();
@@ -2341,6 +2345,7 @@ class chunk_read_ahead {
       lock.unlock();
       std::exception_ptr error;
       try {
+        nvtx_scoped_range const range{"vj chunk read"};
         read();
       } catch (...) {
         error = std::current_exception();
@@ -2486,14 +2491,30 @@ class block_account {
   std::uint64_t _bytes0{0};
 };
 
-/// The task thread in stage @p s for this scope's life (no-op without an account). With
-/// @p sync_at_end the task stream is synchronized before the stage ends, so the device work the
-/// stage issued counts in it; not when the scope ends in an exception.
+/// The range a stage shows as in Quent's timeline (and nsys): "vj <stage>" in the Sirius domain.
+char const* stage_range_name(int s)
+{
+  static auto const names = [] {
+    std::array<std::string, vector_join_account::n_stages> out;
+    for (int i = 0; i < vector_join_account::n_stages; ++i) {
+      out[static_cast<std::size_t>(i)] = std::string{"vj "} + vector_join_account::name(i);
+    }
+    return out;
+  }();
+  return s >= 0 && s < vector_join_account::n_stages ? names[static_cast<std::size_t>(s)].c_str()
+                                                      : "vj ?";
+}
+
+/// The task thread in stage @p s for this scope's life, as an NVTX range and, with an account,
+/// in its times. With @p sync_at_end and an account the task stream is synchronized before the
+/// stage ends, so the device work the stage issued counts in it; not when the scope ends in an
+/// exception.
 class account_scope {
  public:
   account_scope(block_account* account, int s, bool sync_at_end = false)
     : _account(account), _sync(sync_at_end), _exceptions(std::uncaught_exceptions())
   {
+    _range.emplace(stage_range_name(s));
     if (_account != nullptr) { _previous = _account->enter(s); }
   }
   ~account_scope()
@@ -2503,6 +2524,7 @@ class account_scope {
         cudaStreamSynchronize(_account->stream().value()) == cudaSuccess) {
       _account->harvest();
     }
+    _range.reset();
     _account->enter(_previous);
   }
   account_scope(account_scope const&)            = delete;
@@ -2513,6 +2535,7 @@ class account_scope {
   bool _sync;
   int _exceptions;
   int _previous{vector_join_account::other};
+  std::optional<nvtx_scoped_range> _range;
 };
 
 /// SIRIUS_VSS_TEST_NO_RESCORE=1 (measurement only): the bounded FP16 search keeps its filter's
@@ -4054,15 +4077,17 @@ void sirius_physical_vector_join_stream::on_finalize_operator()
   if (_account.any) {
     auto const span =
       std::chrono::duration<double>(_account.last_end - _account.first_start).count();
-    std::fprintf(stderr,
+    if (vector_join_account::enabled()) {
+      std::fprintf(stderr,
                  "[vecjoin-account] join: tasks %llu, threw %llu (%.3f s), span %.3f s, between "
                  "tasks %.3f s:%s\n",
                  static_cast<unsigned long long>(_account.tasks),
                  static_cast<unsigned long long>(_account.threw),
                  _account.threw_seconds,
                  span,
-                 span - _account.sum.wall,
-                 _account.sum.fields().c_str());
+                   span - _account.sum.wall,
+                   _account.sum.fields().c_str());
+    }
     _account.sum           = vector_join_account{};
     _account.tasks         = 0;
     _account.threw         = 0;
@@ -6153,6 +6178,7 @@ class sirius_physical_vector_join_stream::block_task {
   /// What a pair task found, as its output: one batch per probe chunk with pairs in it.
   [[nodiscard]] std::unique_ptr<operator_data> pair_answer()
   {
+    account_scope const in_stage{acct, vector_join_account::results, true};
     if (count_only) {
       cudf::numeric_scalar<std::int64_t> const count(found.total, true, stream);
       std::vector<std::unique_ptr<cudf::column>> cols;
@@ -6668,8 +6694,14 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       gathered = std::min(gathered, pair_call_rows(dim));
     }
     routed_queries.emplace(static_cast<std::size_t>(gathered * dim), stream, mr);
-    read_ahead.wait();
-    prefetched = stage_next(j);
+    {
+      account_scope const in_stage{acct, vector_join_account::chunk_wait};
+      read_ahead.wait();
+    }
+    {
+      account_scope const in_stage{acct, vector_join_account::chunk_stage};
+      prefetched = stage_next(j);
+    }
     search_chunk(pair_step->chunk);
     if (s.any_bounded) {
       check_group();
@@ -8720,6 +8752,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
           cached_slot[static_cast<std::size_t>(cached_probe[p])] = static_cast<std::int32_t>(p);
         }
         cached_rows.reset(new float[ids.size() * row_floats]);
+        nvtx_scoped_range const range{"vj settle read"};
         w.half_read_seconds += read_fp32_rows(ids, cached_rows.get());
         w.half_probe_rows_read += static_cast<std::int64_t>(ids.size());
       } else {
@@ -8727,6 +8760,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       }
     }
     for (std::size_t at = 0; at < pairs.size();) {
+      std::optional<nvtx_scoped_range> settle_range{std::in_place, "vj settle read"};
       auto const n = piece_size(at);
       refs.clear();
       table_rowids.clear();
@@ -8845,6 +8879,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
         w.ht_probe_rows_moved += st.probe_rows_on_host ? static_cast<std::int64_t>(distinct_probe.size()) : 0;
       }
       auto const r1 = std::chrono::steady_clock::now();
+      settle_range.emplace("vj settle score");
       rmm::device_uvector<float> device_corpus(corpus_rows.size(), stream, mr);
       rmm::device_uvector<std::int32_t> device_rows(n, stream, mr);
       rmm::device_uvector<std::int64_t> device_ids(n, stream, mr);
@@ -14862,7 +14897,11 @@ std::unique_ptr<operator_data> sirius_physical_vector_join_stream::run_build_ste
   auto const b = input.pair_step()->block;
   auto st      = std::make_shared<block_state>();
   found_pairs none;
+  // While NVTX is captured a pair schedule's tasks time their stages as a block task does.
+  std::optional<block_account> account;
+  if (telemetry::nvtx_capture_requested()) { account.emplace(stream); }
   block_task task{*this, *st, none, input, space, stream};
+  if (account) { task.account_with(&*account); }
   task.load_rows();
   task.refuse_what_cannot_run();
   auto chunks = _corpus->num_chunks();
@@ -14900,7 +14939,10 @@ std::unique_ptr<operator_data> sirius_physical_vector_join_stream::run_pair_step
   std::unique_ptr<operator_data> answer;
   {
     found_pairs found;
+    std::optional<block_account> account;
+    if (telemetry::nvtx_capture_requested()) { account.emplace(stream); }
     block_task task{*this, *state, found, input, space, stream};
+    if (account) { task.account_with(&*account); }
     task.prepare_answer();
     if (_centroids != nullptr) {
       block_state::search_run run{_host_pair_blocks};
@@ -15323,7 +15365,10 @@ std::unique_ptr<operator_data> sirius_physical_vector_join_stream::execute_task(
 
   // Before the task's state, so a block's account includes that state's release.
   std::optional<block_account> account;
-  if (vector_join_account::enabled() && _centroids != nullptr) { account.emplace(stream); }
+  if ((vector_join_account::enabled() || telemetry::nvtx_capture_requested()) &&
+      _centroids != nullptr) {
+    account.emplace(stream);
+  }
   struct report_on_exit {
     sirius_physical_vector_join_stream& op;
     std::optional<block_account>& account;
@@ -15338,12 +15383,14 @@ std::unique_ptr<operator_data> sirius_physical_vector_join_stream::execute_task(
       auto const& a  = account->close();
       auto const end = std::chrono::steady_clock::now();
       try {
-        std::fprintf(stderr,
-                     "[vecjoin-account] block %lld rows %lld%s:%s\n",
-                     block,
-                     rows,
-                     threw ? " threw" : "",
-                     a.fields().c_str());
+        if (vector_join_account::enabled()) {
+          std::fprintf(stderr,
+                       "[vecjoin-account] block %lld rows %lld%s:%s\n",
+                       block,
+                       rows,
+                       threw ? " threw" : "",
+                       a.fields().c_str());
+        }
       } catch (...) {
       }
       std::lock_guard<std::mutex> const lock(op._account.mutex);

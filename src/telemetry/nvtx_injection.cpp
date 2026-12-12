@@ -19,6 +19,7 @@
 #include <dlfcn.h>
 #include <link.h>
 
+#include <atomic>
 #include <cstdlib>
 #include <filesystem>
 #include <string_view>
@@ -67,11 +68,21 @@ extern "C" __attribute__((visibility("default"))) void* dlopen(const char* filen
   return real_dlopen(filename, flags);
 }
 
+namespace sirius::telemetry {
+namespace {
+std::atomic<bool> capture_requested{false};
+}  // namespace
+
+bool nvtx_capture_requested() noexcept { return capture_requested.load(std::memory_order_relaxed); }
+
+}  // namespace sirius::telemetry
+
 namespace sirius::telemetry::detail {
 
 void configure_nvtx_injection(bool enabled, const std::string& library) noexcept
 {
   InitializeInjectionNvtx2_fnptr = enabled ? &quent_InitializeInjectionNvtx2 : nullptr;
+  capture_requested.store(enabled, std::memory_order_relaxed);
 
   if (std::getenv("NVTX_INJECTION64_PATH") != nullptr || !enabled) { return; }
 

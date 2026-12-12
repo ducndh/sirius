@@ -18,6 +18,15 @@
 
 #include <string>
 
+namespace sirius::telemetry {
+
+/// Whether the last Quent context made asks for NVTX capture (telemetry.enable_quent and
+/// telemetry.enable_nvtx). Code that pays for its ranges, such as a stream sync so that a range
+/// covers the device work it issued, does so only then.
+[[nodiscard]] bool nvtx_capture_requested() noexcept;
+
+}  // namespace sirius::telemetry
+
 namespace sirius::telemetry::detail {
 
 // Select NVTX discovery before the first instrumented call.
