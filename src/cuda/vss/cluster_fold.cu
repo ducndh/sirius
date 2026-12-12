@@ -702,53 +702,37 @@ __global__ void half_interval_upper_kernel(float* d,
   }
 }
 
-__global__ void half_radius_verdicts_kernel(float const* d,
-                                            int64_t const* ids,
-                                            int64_t id_base,
-                                            float const* row_error,
-                                            int32_t const* rows,
-                                            float const* probe_error,
-                                            double widening,
-                                            float eps,
-                                            half_tier::bound bound,
-                                            bool open_in,
-                                            uint8_t* verdict,
-                                            int64_t n)
+__global__ void half_verdicts_kernel(float const* d,
+                                     int64_t const* ids,
+                                     int64_t id_base,
+                                     float const* row_error,
+                                     int32_t const* rows,
+                                     float const* probe_error,
+                                     double widening,
+                                     half_join_bound join,
+                                     half_tier::bound radius,
+                                     bool open_in,
+                                     uint8_t* verdict,
+                                     int64_t n)
 {
   for (int64_t i = blockIdx.x * static_cast<int64_t>(blockDim.x) + threadIdx.x; i < n;
        i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
     float e = row_error[ids[i] - id_base];
     if (probe_error != nullptr) { e += probe_error[rows[i]]; }
     half_tier::verdict v;
-    if (e == 0.f) {
-      v = half_tier::within_radius(d[i], eps) ? half_tier::verdict::in : half_tier::verdict::out;
+    if (join.kth != nullptr) {
+      auto const r = rows[i];
+      v            = half_tier::decide(
+        half_tier::interval_of(d[i], e, widening),
+        half_tier::row_bound(join.kth[r], join.cap != nullptr ? join.cap[r] : INFINITY));
+    } else if (e == 0.f) {
+      v = half_tier::within_radius(d[i], join.eps) ? half_tier::verdict::in
+                                                   : half_tier::verdict::out;
     } else {
-      v = half_tier::decide(half_tier::interval_of(d[i], e, widening), bound);
+      v = half_tier::decide(half_tier::interval_of(d[i], e, widening), radius);
       if (open_in && v == half_tier::verdict::in) { v = half_tier::verdict::open; }
     }
     verdict[i] = static_cast<uint8_t>(v);
-  }
-}
-
-__global__ void half_cap_limit_kernel(
-  float* limit, float const* cap, float error, float widening, int64_t n, float const* probe_error)
-{
-  for (int64_t r = blockIdx.x * static_cast<int64_t>(blockDim.x) + threadIdx.x; r < n;
-       r += static_cast<int64_t>(gridDim.x) * blockDim.x) {
-    float const c = cap[r];
-    if (!(c < INFINITY)) { continue; }
-    if (c <= 0.f) {
-      limit[r] = -1.f;
-      continue;
-    }
-    float e = error;
-    if (probe_error != nullptr) { e += probe_error[r]; }
-    float keep = nextafterf(c, 0.f);
-    if (e != 0.f) {
-      float const reach = (sqrtf(c) + e) * (1.f + widening);
-      keep              = reach * reach;
-    }
-    limit[r] = fminf(limit[r], keep);
   }
 }
 
@@ -2496,48 +2480,33 @@ void half_interval_upper(float* d,
   CUDF_CHECK_CUDA(stream.get());
 }
 
-void half_radius_verdicts(float const* d,
-                          int64_t const* ids,
-                          int64_t id_base,
-                          float const* row_error,
-                          int32_t const* rows,
-                          float const* probe_error,
-                          double widening,
-                          float eps,
-                          bool open_in,
-                          uint8_t* verdict,
-                          int64_t n,
-                          rmm::cuda_stream_view stream)
+void half_verdicts(float const* d,
+                   int64_t const* ids,
+                   int64_t id_base,
+                   float const* row_error,
+                   int32_t const* rows,
+                   float const* probe_error,
+                   double widening,
+                   half_join_bound const& bound,
+                   bool open_in,
+                   uint8_t* verdict,
+                   int64_t n,
+                   rmm::cuda_stream_view stream)
 {
   if (n == 0) { return; }
   auto const grid = std::min(grid_for(n), 65535);
-  half_radius_verdicts_kernel<<<grid, kBlock, 0, stream.get()>>>(d,
-                                                                ids,
-                                                                id_base,
-                                                                row_error,
-                                                                rows,
-                                                                probe_error,
-                                                                widening,
-                                                                eps,
-                                                                half_tier::radius_bound(eps),
-                                                                open_in,
-                                                                verdict,
-                                                                n);
-  CUDF_CHECK_CUDA(stream.get());
-}
-
-void half_cap_limit(float* limit,
-                    float const* cap,
-                    float error,
-                    float widening,
-                    int64_t n,
-                    rmm::cuda_stream_view stream,
-                    float const* probe_error)
-{
-  if (n == 0) { return; }
-  auto const grid = std::min(grid_for(n), 65535);
-  half_cap_limit_kernel<<<grid, kBlock, 0, stream.get()>>>(
-    limit, cap, error, widening, n, probe_error);
+  half_verdicts_kernel<<<grid, kBlock, 0, stream.get()>>>(d,
+                                                         ids,
+                                                         id_base,
+                                                         row_error,
+                                                         rows,
+                                                         probe_error,
+                                                         widening,
+                                                         bound,
+                                                         half_tier::radius_bound(bound.eps),
+                                                         open_in,
+                                                         verdict,
+                                                         n);
   CUDF_CHECK_CUDA(stream.get());
 }
 

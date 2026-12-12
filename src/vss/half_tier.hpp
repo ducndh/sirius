@@ -77,6 +77,24 @@ inline bound radius_bound(float eps)
           static_cast<double>(std::nextafter(eps, std::numeric_limits<float>::infinity()))};
 }
 
+/// A top-k join's bound for one probe row before its pairs are ranked: none is in, and a pair is
+/// out when its FP32 distance exceeds the root of @p kth, the row's k-th smallest upper end (a
+/// squared FP32 distance, so k pairs are within it), or reaches the root of @p cap, the squared FP32
+/// distance of k pairs already read, which it could only tie. Squared FP32 distances are discrete:
+/// one below cap has a root below sqrt(cap) by far more than the root's double rounding. A cap at
+/// or below zero puts every pair out; an infinite or missing one bounds nothing.
+CUDF_HOST_DEVICE inline bound row_bound(float kth, float cap)
+{
+  double reject = kth < INFINITY ? ::nextafter(::sqrt(static_cast<double>(kth > 0.f ? kth : 0.f)),
+                                               static_cast<double>(INFINITY))
+                                 : static_cast<double>(INFINITY);
+  if (cap < INFINITY) {
+    double const ties = cap > 0.f ? ::nextafter(::sqrt(static_cast<double>(cap)), 0.0) : -1.0;
+    reject            = ties < reject ? ties : reject;
+  }
+  return {-static_cast<double>(INFINITY), reject};
+}
+
 /// The FP32 answer's own test, applied to a pair whose FP32 squared distance @p squared is known.
 CUDF_HOST_DEVICE inline bool within_radius(float squared, float eps)
 {

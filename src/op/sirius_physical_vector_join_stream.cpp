@@ -143,6 +143,10 @@ constexpr double kBlockRowsHostShare = 0.6;
 /// within the flush margin.
 constexpr std::int64_t kHalfRadiusFlushPiece = std::int64_t{1} << 20;
 
+/// Merged candidates a top-k flush over half-rounded rows decides and logs at a time
+/// (keep_half_contenders()), at the same 41 bytes a candidate.
+constexpr std::size_t kHalfLogPart = std::size_t{1} << 22;
+
 /// Device bytes a top-k flush of @p pending bounded candidates allocates beside the candidate
 /// buffer, for a block of @p n_left rows. Its steps run one after another, so this is the largest:
 /// the gap trim (the codes grouped by row, then keep_within_row_limit()), a re-score over a host
@@ -160,8 +164,7 @@ std::size_t flush_scratch(
              rows * 2 * sizeof(std::int32_t) + vss::keep_within_row_limit_scratch(pending));
   auto const rescore = pin_rescore ? vss::exact_distances_pin_scratch(pending) : std::size_t{0};
   auto const merge   = vss::merge_bound_candidates_scratch(n_left, k, pending);
-  auto const log =
-    half_intervals ? rows * sizeof(float) + vss::keep_within_row_limit_scratch(pending) : 0;
+  auto const log = half_intervals ? 41 * std::min(n, kHalfLogPart) : 0;
   auto const kept_aside = half_intervals ? n * sizeof(float) : 0;
   // The gap trim's limits, kept for the block from its first flush on, and the selections' own
   // temporaries, a few KB each, rounded up.
@@ -9278,29 +9281,10 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count();
   }
 
+  /// Logs the merged candidates that may be among their row's k nearest: those the shared test
+  /// (vss::half_verdicts()) leaves open against the row's bound, its k-th upper end and its cap.
   void keep_half_contenders(rmm::device_uvector<float> const& to_half)
   {
-    CUDF_CUDA_TRY(cudaMemcpyAsync(w.candidates->distances.data(),
-                                  to_half.data(),
-                                  static_cast<std::size_t>(w.pending) * sizeof(float),
-                                  cudaMemcpyDeviceToDevice,
-                                  stream.get()));
-    rmm::device_uvector<float> limit(static_cast<std::size_t>(n_left), stream, mr);
-    CUDF_CUDA_TRY(cudaMemcpyAsync(limit.data(),
-                                  s.bound->data(),
-                                  static_cast<std::size_t>(n_left) * sizeof(float),
-                                  cudaMemcpyDeviceToDevice,
-                                  stream.get()));
-    vss::half_interval_upper(limit.data(),
-                             nullptr,
-                             0,
-                             nullptr,
-                             row_half_error,
-                             3 * vss::half_interval_widening(dim),
-                             n_left,
-                             stream,
-                             nullptr,
-                             s.half_probe ? s.probe_half_error->data() : nullptr);
     auto const k = static_cast<std::size_t>(k_join);
     auto const n = static_cast<std::size_t>(n_left);
     // SIRIUS_VSS_HALF_LOG_PAIRS sets the limit itself (tests: a small one settles rows early).
@@ -9315,44 +9299,39 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     // (settle_crowded_tail()) already hold the later parts' pairs on the device. Pairs are
     // addressed by 32-bit positions in the log: before a part that would pass that, the log is
     // pruned to at most k pairs a row.
-    constexpr std::size_t kPart = std::size_t{1} << 22;
-    constexpr std::size_t most  = std::numeric_limits<std::uint32_t>::max();
-    auto const pending          = static_cast<std::size_t>(w.pending);
-    std::optional<rmm::device_uvector<float>> capped;
-    bool caps_stale = true;
-    for (std::size_t first = 0; first < pending; first += kPart) {
-      auto const m = std::min(kPart, pending - first);
-      float const* part_limit = limit.data();
-      if (w.half_cap_dev) {
-        if (caps_stale || !capped) {
-          if (!capped) { capped.emplace(n, stream, mr); }
-          CUDF_CUDA_TRY(cudaMemcpyAsync(capped->data(),
-                                        limit.data(),
-                                        n * sizeof(float),
-                                        cudaMemcpyDeviceToDevice,
-                                        stream.get()));
-          vss::half_cap_limit(capped->data(),
-                              w.half_cap_dev->data(),
-                              row_half_error,
-                              3 * vss::half_interval_widening(dim),
-                              n_left,
-                              stream,
-                              s.half_probe ? s.probe_half_error->data() : nullptr);
-          caps_stale = false;
-        }
-        part_limit = capped->data();
-      }
-      auto const h1   = std::chrono::steady_clock::now();
-      auto const take = static_cast<std::size_t>(vss::keep_within_row_limit(w.candidates->rows.data() + first,
-                                                                            w.candidates->ids.data() + first,
-                                                                            w.candidates->distances.data() + first,
-                                                                            static_cast<std::int64_t>(m),
-                                                                            part_limit,
-                                                                            n_left,
-                                                                            k_join,
-                                                                            nullptr,
-                                                                            stream,
-                                                                            mr));
+    constexpr std::size_t most = std::numeric_limits<std::uint32_t>::max();
+    auto const pending         = static_cast<std::size_t>(w.pending);
+    rmm::device_uvector<std::uint8_t> verdict(std::min(kHalfLogPart, pending), stream, mr);
+    for (std::size_t first = 0; first < pending; first += kHalfLogPart) {
+      auto const m  = std::min(kHalfLogPart, pending - first);
+      auto const h1 = std::chrono::steady_clock::now();
+      vss::half_verdicts(to_half.data() + first,
+                         w.candidates->ids.data() + first,
+                         chunk_error_base,
+                         chunk_error->data(),
+                         w.candidates->rows.data() + first,
+                         s.half_probe ? s.probe_half_error->data() : nullptr,
+                         static_cast<double>(vss::half_interval_widening(dim)),
+                         vss::half_join_bound::per_row(
+                           s.bound->data(), w.half_cap_dev ? w.half_cap_dev->data() : nullptr),
+                         false,
+                         verdict.data(),
+                         static_cast<std::int64_t>(m),
+                         stream);
+      CUDF_CUDA_TRY(cudaMemcpyAsync(w.candidates->distances.data() + first,
+                                    to_half.data() + first,
+                                    m * sizeof(float),
+                                    cudaMemcpyDeviceToDevice,
+                                    stream.get()));
+      auto open = vss::take_verdict(*w.candidates,
+                                    static_cast<std::int64_t>(first),
+                                    static_cast<std::int64_t>(m),
+                                    verdict.data(),
+                                    static_cast<std::uint8_t>(vss::half_tier::verdict::open),
+                                    false,
+                                    stream,
+                                    mr);
+      auto const take = open.rows.size();
       if (half_times()) { w.ht_log_select += since(h1); w.ht_log_kept += static_cast<std::int64_t>(take); }
       if (take == 0) { continue; }
       if (w.half_rows.size() + take > most && !w.half_rows.empty()) { prune_half_log(limit_pairs, true); }
@@ -9371,23 +9350,23 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       w.half_exact.resize(held + take, 0);
       w.half_logged += static_cast<std::int64_t>(take);
       CUDF_CUDA_TRY(cudaMemcpyAsync(w.half_rows.data() + held,
-                                    w.candidates->rows.data() + first,
+                                    open.rows.data(),
                                     take * sizeof(std::int32_t),
                                     cudaMemcpyDeviceToHost,
                                     stream.get()));
       CUDF_CUDA_TRY(cudaMemcpyAsync(w.half_ids.data() + held,
-                                    w.candidates->ids.data() + first,
+                                    open.ids.data(),
                                     take * sizeof(std::int64_t),
                                     cudaMemcpyDeviceToHost,
                                     stream.get()));
       CUDF_CUDA_TRY(cudaMemcpyAsync(w.half_distances.data() + held,
-                                    w.candidates->distances.data() + first,
+                                    open.distances.data(),
                                     take * sizeof(float),
                                     cudaMemcpyDeviceToHost,
                                     stream.get()));
       stream.sync();
       if (half_times()) { w.ht_log_copy += since(h2); }
-      caps_stale = settle_crowded_tail(held) || caps_stale;
+      settle_crowded_tail(held);
       prune_half_log(limit_pairs, false);
     }
   }
@@ -9435,14 +9414,13 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   /// a pair already at its FP32 distance within D, which may be one of the k that make D. The
   /// pairs read within D stay in @p pairs with their FP32 distances, at least k a row when the row
   /// has k, so the pairs that make D stay in the log. D becomes the row's cap, on the host and the
-  /// device (half_cap_limit()). With @p most_reads, a row stops after reading that many pairs: the
+  /// device (keep_half_contenders()). With @p most_reads, a row stops after reading that many pairs: the
   /// pairs past it whose lower ends are under sqrt(D) stay in @p pairs unread. With @p yields,
-  /// adds each settled row with the pairs it read and the pairs it dropped. Returns whether a cap
-  /// changed.
+  /// adds each settled row with the pairs it read and the pairs it dropped.
   struct row_yield {
     std::size_t row, read, dropped;
   };
-  bool settle_lowest_first(std::vector<std::uint32_t>& pairs,
+  void settle_lowest_first(std::vector<std::uint32_t>& pairs,
                            std::vector<std::uint32_t>& dropped,
                            std::size_t most_reads            = std::numeric_limits<std::size_t>::max(),
                            std::vector<row_yield>* yields = nullptr)
@@ -9562,7 +9540,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     }
     w.half_cap_rows += static_cast<std::int64_t>(runs.size());
     pairs.swap(kept);
-    if (changed_rows.empty()) { return false; }
+    if (changed_rows.empty()) { return; }
     auto const n = static_cast<std::size_t>(n_left);
     if (!w.half_cap_dev) {
       w.half_cap_dev.emplace(n, stream, mr);
@@ -9586,7 +9564,6 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     vss::scatter_floats(
       w.half_cap_dev->data(), at.data(), values.data(), static_cast<std::int64_t>(at.size()), stream);
     stream.sync();
-    return true;
   }
 
   /// After an append of the log's pairs from @p from on (row_cap_on()): the new pairs of each
@@ -9598,12 +9575,11 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   /// a settle that drops fewer pairs than it reads doubles the row's trigger over what the row then
   /// holds (row_cap_adapts()), and such a row is settled again only as its log doubles: its reads
   /// at append stay within a few rounds of 4 k, where the final settle reads its open pairs once.
-  /// The log's crowded settles read such a row's pairs whole as well (read_crowded()). Returns
-  /// whether a cap changed.
-  bool settle_crowded_tail(std::size_t from)
+  /// The log's crowded settles read such a row's pairs whole as well (read_crowded()).
+  void settle_crowded_tail(std::size_t from)
   {
     auto const multiple = row_cap_multiple();
-    if (multiple == 0) { return false; }
+    if (multiple == 0) { return; }
     auto const t0    = std::chrono::steady_clock::now();
     auto const total = w.half_rows.size();
     auto const k     = static_cast<std::size_t>(k_join);
@@ -9616,10 +9592,10 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       auto const row = static_cast<std::size_t>(w.half_rows[i]);
       if (w.half_held[row] > w.half_cap_trigger[row]) { tail.push_back(static_cast<std::uint32_t>(i)); }
     }
-    if (tail.empty()) { return false; }
+    if (tail.empty()) { return; }
     std::vector<std::uint32_t> dropped;
     std::vector<row_yield> yields;
-    bool const changed = settle_lowest_first(tail, dropped, 4 * k, &yields);
+    settle_lowest_first(tail, dropped, 4 * k, &yields);
     if (!dropped.empty()) {
       std::vector<std::uint8_t> keep(total - from, 1);
       for (auto const i : dropped) {
@@ -9652,7 +9628,6 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       }
     }
     w.half_cap_seconds += since(t0);
-    return changed;
   }
 
   /// Each probe row's logged pairs again, after a prune changed the log (row_cap_on()).
@@ -12589,11 +12564,10 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     }
   }
 
-  /// After a reverse merge over half-rounded rows: the merged pairs whose interval's lower end may
-  /// be within their reverse row's bound go to the host (po_kept), with their distances as
-  /// re-scored (@p to_half), as keep_half_contenders() logs the forward ones. The test uses the
-  /// block's largest error and a wider margin, so it keeps a superset; po_commit() applies each
-  /// pair's own.
+  /// After a reverse merge over half-rounded rows: the merged pairs the shared test
+  /// (vss::half_verdicts()) leaves open against their reverse row's bound go to the host
+  /// (po_kept), with their distances as re-scored (@p to_half), as keep_half_contenders() logs the
+  /// forward ones.
   void po_keep_open(po_rows& rv, rmm::device_uvector<float> const& to_half, std::int64_t pending)
   {
     auto& cand = *po_cand;
@@ -12602,49 +12576,45 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
                                   static_cast<std::size_t>(pending) * sizeof(float),
                                   cudaMemcpyDeviceToDevice,
                                   stream.get()));
-    rmm::device_uvector<float> limit(static_cast<std::size_t>(rv.n), stream, mr);
-    CUDF_CUDA_TRY(cudaMemcpyAsync(limit.data(),
-                                  rv.bound.data(),
-                                  static_cast<std::size_t>(rv.n) * sizeof(float),
-                                  cudaMemcpyDeviceToDevice,
-                                  stream.get()));
-    vss::half_interval_upper(limit.data(),
-                             nullptr,
-                             0,
-                             nullptr,
-                             s.probe_half_error_max,
-                             3 * vss::half_interval_widening(dim),
-                             rv.n,
-                             stream,
-                             nullptr,
-                             rv.error.data());
-    auto const kept = static_cast<std::size_t>(vss::keep_within_row_limit(cand.rows.data(),
-                                                                          cand.ids.data(),
-                                                                          cand.distances.data(),
-                                                                          pending,
-                                                                          limit.data(),
-                                                                          rv.n,
-                                                                          k_join,
-                                                                          nullptr,
-                                                                          stream,
-                                                                          mr));
+    rmm::device_uvector<std::uint8_t> verdict(static_cast<std::size_t>(pending), stream, mr);
+    vss::half_verdicts(cand.distances.data(),
+                       cand.ids.data(),
+                       po_start,
+                       s.probe_half_error->data(),
+                       cand.rows.data(),
+                       rv.error.data(),
+                       static_cast<double>(vss::half_interval_widening(dim)),
+                       vss::half_join_bound::per_row(rv.bound.data(), nullptr),
+                       false,
+                       verdict.data(),
+                       pending,
+                       stream);
+    auto open = vss::take_verdict(cand,
+                                  0,
+                                  pending,
+                                  verdict.data(),
+                                  static_cast<std::uint8_t>(vss::half_tier::verdict::open),
+                                  false,
+                                  stream,
+                                  mr);
+    auto const kept = open.rows.size();
     if (kept == 0) { return; }
     auto const held = po_kept_rows.size();
     po_kept_rows.resize(held + kept);
     po_kept_ids.resize(held + kept);
     po_kept_distances.resize(held + kept);
     CUDF_CUDA_TRY(cudaMemcpyAsync(po_kept_rows.data() + held,
-                                  cand.rows.data(),
+                                  open.rows.data(),
                                   kept * sizeof(std::int32_t),
                                   cudaMemcpyDeviceToHost,
                                   stream.get()));
     CUDF_CUDA_TRY(cudaMemcpyAsync(po_kept_ids.data() + held,
-                                  cand.ids.data(),
+                                  open.ids.data(),
                                   kept * sizeof(std::int64_t),
                                   cudaMemcpyDeviceToHost,
                                   stream.get()));
     CUDF_CUDA_TRY(cudaMemcpyAsync(po_kept_distances.data() + held,
-                                  cand.distances.data(),
+                                  open.distances.data(),
                                   kept * sizeof(float),
                                   cudaMemcpyDeviceToHost,
                                   stream.get()));
@@ -14038,7 +14008,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
 
   /// A radius join's candidates over a corpus of half-rounded rows, re-scored against the half
   /// copies: each pair is in, out or open by its interval against the radius
-  /// (vss::half_radius_verdicts()). The in pairs join the answer, reporting the distance to the
+  /// (vss::half_verdicts()). The in pairs join the answer, reporting the distance to the
   /// half copy, and the open ones are logged for settle_half_radius(). With
   /// SIRIUS_VSS_HALF_EXACT_DISTANCES=1 and the distance read, every pair the rounding touched is
   /// open, so each reported distance is the FP32 one.
@@ -14058,18 +14028,18 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     rmm::device_uvector<std::uint8_t> verdict(static_cast<std::size_t>(piece), stream, mr);
     for (std::int64_t first = 0; first < n; first += piece) {
       auto const count = std::min(piece, n - first);
-      vss::half_radius_verdicts(w.candidates->distances.data() + first,
-                                w.candidates->ids.data() + first,
-                                chunk_error_base,
-                                chunk_error->data(),
-                                s.half_probe ? w.candidates->rows.data() + first : nullptr,
-                                s.half_probe ? s.probe_half_error->data() : nullptr,
-                                static_cast<double>(vss::half_interval_widening(dim)),
-                                s.search_radius,
-                                exact_distances && !count_only && _request.score_read,
-                                verdict.data(),
-                                count,
-                                stream);
+      vss::half_verdicts(w.candidates->distances.data() + first,
+                         w.candidates->ids.data() + first,
+                         chunk_error_base,
+                         chunk_error->data(),
+                         s.half_probe ? w.candidates->rows.data() + first : nullptr,
+                         s.half_probe ? s.probe_half_error->data() : nullptr,
+                         static_cast<double>(vss::half_interval_widening(dim)),
+                         vss::half_join_bound::radius(s.search_radius),
+                         exact_distances && !count_only && _request.score_read,
+                         verdict.data(),
+                         count,
+                         stream);
       auto in = vss::take_verdict(*w.candidates,
                                   first,
                                   count,
