@@ -53,6 +53,24 @@ CUDF_HOST_DEVICE inline interval interval_of(float to_half, float error, double 
   return {lower > 0.0 ? lower : 0.0, (root + error) * (1 + widening)};
 }
 
+/// The square of interval_of()'s upper end, rounded up to a float: an upper bound of the pair's
+/// FP32 squared distance to the row itself. A pair with no rounding error, and a miss, keep
+/// @p to_half.
+CUDF_HOST_DEVICE inline float upper_squared(float to_half, float error, double widening)
+{
+  if (!(to_half < INFINITY) || error == 0.f) { return to_half; }
+  auto const upper = interval_of(to_half, error, widening).upper;
+  if (!(upper < INFINITY)) { return INFINITY; }
+  auto const square = upper * upper;
+#ifdef __CUDA_ARCH__
+  return __double2float_ru(square);
+#else
+  if (!(square <= static_cast<double>(std::numeric_limits<float>::max()))) { return INFINITY; }
+  auto const nearest = static_cast<float>(square);
+  return static_cast<double>(nearest) < square ? std::nextafter(nearest, INFINITY) : nearest;
+#endif
+}
+
 enum class verdict : std::uint8_t { out = 0, in = 1, open = 2 };
 
 /// A pair is in when its interval lies at or below @c accept, out when it lies past @c reject.

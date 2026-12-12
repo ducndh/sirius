@@ -8552,7 +8552,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
 
   /// A pair's interval (vss::half_tier::interval_of()). With half_probe, @p to_half is the
   /// distance between the two rows' half copies and @p error the sum of their rounding errors.
-  /// half_interval_upper() computes the same upper end in FP32.
+  /// half_interval_upper() squares its upper end, rounded up (half_tier::upper_squared()).
   using half_interval = vss::half_tier::interval;
   [[nodiscard]] half_interval interval_of(float to_half, float error) const
   {
@@ -12097,10 +12097,8 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   /// errors sum to @p error.
   [[nodiscard]] float po_upper(float d, float error) const
   {
-    if (!(d < std::numeric_limits<float>::infinity()) || error == 0.f) { return d; }
-    float const reach =
-      (std::sqrt(std::max(d, 0.f)) + error) * (1.f + vss::half_interval_widening(dim));
-    return reach >= 0.f ? reach * reach : std::numeric_limits<float>::infinity();
+    return vss::half_tier::upper_squared(
+      d, error, static_cast<double>(vss::half_interval_widening(dim)));
   }
 
   /// The rounding errors of row @p g and corpus row @p id together, as half_interval_upper() adds

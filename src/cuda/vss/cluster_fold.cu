@@ -695,9 +695,7 @@ __global__ void half_interval_upper_kernel(float* d,
     if (!(b < INFINITY) || (ids != nullptr && ids[i] < 0)) { continue; }
     float e = row_error != nullptr ? row_error[ids[i] - id_base] : error;
     if (probe_error != nullptr) { e += probe_error[rows != nullptr ? rows[i] : i]; }
-    if (e == 0.f) { continue; }
-    auto const upper = half_tier::interval_of(b, e, static_cast<double>(widening)).upper;
-    d[i]             = upper < INFINITY ? __double2float_ru(upper * upper) : INFINITY;
+    d[i] = half_tier::upper_squared(b, e, static_cast<double>(widening));
   }
 }
 
