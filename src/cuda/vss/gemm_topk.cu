@@ -1388,9 +1388,7 @@ bool exact_screen_enabled()
       auto const* v = std::getenv(name);
       return v != nullptr && std::string_view{v} == "0";
     };
-    auto const* kernel = std::getenv("SIRIUS_VSS_KERNEL");
-    return !off("SIRIUS_VSS_EXACT_SCREEN") && !off("SIRIUS_VSS_GEMM_TOPK") &&
-           !(kernel != nullptr && std::string_view{kernel} == "faiss");
+    return !off("SIRIUS_VSS_EXACT_SCREEN") && !off("SIRIUS_VSS_GEMM_TOPK");
   }();
   return enabled;
 }

@@ -191,21 +191,6 @@ knn_result brute_force_knn_untrimmed(raft::device_resources const& res,
                "VSS dataset and query dimensionality must match");
   CUDF_EXPECTS(k >= 1 && k <= n_rows, "VSS k must satisfy 1 <= k <= n_rows");
 
-#ifdef SIRIUS_ENABLE_FAISS_KERNEL
-  // Read once: this is on the per-corpus-chunk path, so a getenv per call would show up.
-  static bool const use_faiss = [] {
-    const char* v = std::getenv("SIRIUS_VSS_KERNEL");
-    return v != nullptr && std::string_view{v} == "faiss";
-  }();
-  // FAISS has no separable build step, so a prebuilt index buys it nothing; it re-reads the
-  // dataset view the index borrowed.
-  if (use_faiss) {
-    auto result = brute_force_knn_faiss(res, idx.dataset, queries, k, idx.metric, mr);
-    mark_missing_neighbors(result, n_rows, raft::resource::get_cuda_stream(res));
-    return result;
-  }
-#endif
-
   // Everything runs on res's stream so the search, the output allocations, and
   // the caller's downstream work all order on that single stream. res is
   // caller-owned and reused across chunks, so its handle setup is paid once.
@@ -262,21 +247,6 @@ knn_result brute_force_knn(raft::device_resources const& res,
                            cuvs::distance::DistanceType metric,
                            rmm::device_async_resource_ref mr)
 {
-#ifdef SIRIUS_ENABLE_FAISS_KERNEL
-  static bool const use_faiss = [] {
-    const char* v = std::getenv("SIRIUS_VSS_KERNEL");
-    return v != nullptr && std::string_view{v} == "faiss";
-  }();
-  // Build the index only to hand it a dataset view FAISS would ignore; skip it.
-  if (use_faiss) {
-    CUDF_EXPECTS(dataset.extent(1) == queries.extent(1),
-                 "VSS dataset and query dimensionality must match");
-    CUDF_EXPECTS(k >= 1 && k <= dataset.extent(0), "VSS k must satisfy 1 <= k <= n_rows");
-    auto result = brute_force_knn_faiss(res, dataset, queries, k, metric, mr);
-    mark_missing_neighbors(result, dataset.extent(0), raft::resource::get_cuda_stream(res));
-    return result;
-  }
-#endif
   // cuVS ranks an inner product largest first and reports it as a similarity; the join folds
   // distances smallest first, so an inner-product search always takes the GEMM form, whose
   // distance is -2 q.x.
