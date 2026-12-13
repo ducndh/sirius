@@ -470,7 +470,4 @@ radius_pairs take_verdict(bound_candidates const& candidates,
                           ::cuda::stream_ref stream,
                           rmm::device_async_resource_ref mr);
 
-/// d[i] = max(d[i], 0).
-void clamp_nonnegative(float* d, int64_t n, rmm::cuda_stream_view stream);
-
 }  // namespace sirius::vss

@@ -2595,18 +2595,6 @@ class account_scope {
   std::optional<nvtx_scoped_range> _range;
 };
 
-/// SIRIUS_VSS_TEST_NO_RESCORE=1 (measurement only): the bounded FP16 search keeps its filter's
-/// distances (FP16 products, FP32 sums, clamped at 0) instead of re-scoring its candidates, so the
-/// top-k and the reported distances are the filter's. The answer is no longer exact.
-bool no_rescore()
-{
-  static bool const on = [] {
-    auto const* v = std::getenv("SIRIUS_VSS_TEST_NO_RESCORE");
-    return v != nullptr && std::string_view{v} == "1";
-  }();
-  return on;
-}
-
 void raise_to(std::atomic<std::size_t>& most, std::size_t value)
 {
   auto seen = most.load();
@@ -2695,18 +2683,6 @@ bool settle_off_walk_enabled()
 {
   auto const* v = std::getenv("SIRIUS_VSS_SETTLE_OFF_WALK");
   return v == nullptr || std::string_view{v} != "0";
-}
-
-/// SIRIUS_VSS_TEST_NO_SETTLE=1 (measurement only), with the general mode: no FP32 corpus row
-/// is read to settle a pair; each row keeps the k pairs nearest by their distance to the
-/// half-rounded rows, and reports those distances. The answer is no longer exact.
-bool no_settle()
-{
-  static bool const on = [] {
-    auto const* v = std::getenv("SIRIUS_VSS_TEST_NO_SETTLE");
-    return v != nullptr && std::string_view{v} == "1";
-  }();
-  return on;
 }
 
 }  // namespace
@@ -6958,7 +6934,6 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       finish();
     }
     phase("finished");
-    if (po != nullptr) { po_test_out_of_memory_after_block(); }
     test_block_out_of_memory();
     phase("search+fold slices");
     // What the answer does not read goes before it is shaped, which can take a good part of the
@@ -7145,11 +7120,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     stage_on = staging_stream ? staging_stream->view() : stream;
     plan_search();
     phase("search planned");
-    bool const test_fallback = [] {
-      auto const* t = std::getenv("SIRIUS_VSS_PAIR_ONCE_TEST_FALLBACK");
-      return t != nullptr && std::string_view{t} == "1";
-    }();
-    if (po != nullptr && (!s.scan_f16 || test_fallback) && po_block == 0) {
+    if (po != nullptr && !s.scan_f16 && po_block == 0) {
       // Nothing was delivered yet: the whole join runs as it does without the switch. The chunks
       // this block added for the reverse direction are read and joined forward only.
       SIRIUS_LOG_WARN(
@@ -7390,54 +7361,6 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
           }
         }
         if (lo >= 0) { span += hi - lo; }
-      }
-      if (auto const* dump = std::getenv("SIRIUS_VSS_DEMAND_DUMP")) {
-        auto const n_edges = static_cast<std::size_t>(edge_begin.back());
-        std::vector<std::int64_t> rows(n_edges);
-        CUDF_CUDA_TRY(cudaMemcpyAsync(rows.data(),
-                                      s.routed->rows.data(),
-                                      n_edges * sizeof(std::int64_t),
-                                      cudaMemcpyDeviceToHost,
-                                      stream.get()));
-        stream.sync();
-        std::int64_t top = 0;
-        for (auto const r : rows) {
-          top = std::max(top, r);
-        }
-        // A row's own cluster is the one it is nearest to: the head of each cluster's edges.
-        std::vector<std::int32_t> own(static_cast<std::size_t>(top) + 1, -1);
-        for (std::size_t c = 0; c + 1 < edge_begin.size(); ++c) {
-          auto const from = static_cast<std::size_t>(edge_begin[c]);
-          for (std::size_t e = from; e < from + static_cast<std::size_t>(nearest_edges[c]); ++e) {
-            own[static_cast<std::size_t>(rows[e])] = static_cast<std::int32_t>(c);
-          }
-        }
-        if (auto* out = std::fopen(dump, "a")) {
-          std::vector<std::int32_t> count(edge_begin.size(), 0);
-          std::vector<std::int32_t> touched;
-          // By own cluster: gather each one's (cluster, n) pairs. Edges are by probed cluster, so
-          // bucket them by own cluster first.
-          std::vector<std::vector<std::int32_t>> by_own(edge_begin.size());
-          for (std::size_t c = 0; c + 1 < edge_begin.size(); ++c) {
-            for (auto e = static_cast<std::size_t>(edge_begin[c]);
-                 e < static_cast<std::size_t>(edge_begin[c + 1]);
-                 ++e) {
-              auto const a = own[static_cast<std::size_t>(rows[e])];
-              if (a >= 0) { by_own[static_cast<std::size_t>(a)].push_back(static_cast<std::int32_t>(c)); }
-            }
-          }
-          for (std::size_t a = 0; a < by_own.size(); ++a) {
-            touched.clear();
-            for (auto const b : by_own[a]) {
-              if (count[static_cast<std::size_t>(b)]++ == 0) { touched.push_back(b); }
-            }
-            for (auto const b : touched) {
-              std::fprintf(out, "%zu %d %d\n", a, b, count[static_cast<std::size_t>(b)]);
-              count[static_cast<std::size_t>(b)] = 0;
-            }
-          }
-          std::fclose(out);
-        }
       }
       {
         // Clusters by the number of this block's rows that probe them, busiest first.
@@ -8845,9 +8768,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     std::optional<account_scope> rescore_stage;
     rescore_stage.emplace(acct, in_sweep(vector_join_account::rescore_trim), true);
     auto const t_rescore = debug_mark();
-    if (s.rescore && !radius_join && no_rescore()) {
-      vss::clamp_nonnegative(w.candidates->distances.data(), w.pending, stream);
-    } else if (s.rescore && (st.probe_rows_on_host || (s.half_probe && !_op._route_column))) {
+    if (s.rescore && (st.probe_rows_on_host || (s.half_probe && !_op._route_column))) {
       rescore_from_host_rows();
     } else if (s.rescore) {
       vss::exact_distances(s.search_queries.data_handle(),
@@ -9485,7 +9406,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
                     std::vector<std::uint32_t>& dropped)
   {
     if (!row_cap_on()) {
-      if (!no_settle()) { read_exact(unread); }
+      read_exact(unread);
       return;
     }
     if (!row_cap_adapts()) {
@@ -9901,7 +9822,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   /// settled then (settle_crowded_tail()); 16 when unset, 0 turns the caps off. Not with pair-once.
   [[nodiscard]] std::size_t row_cap_multiple() const
   {
-    if (po != nullptr || no_settle()) { return 0; }
+    if (po != nullptr) { return 0; }
     auto const* v = vss::switch_value("SIRIUS_VSS_HALF_ROW_CAP");
     return v == nullptr ? 16 : static_cast<std::size_t>(std::strtoull(v, nullptr, 10));
   }
@@ -13009,10 +12930,6 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     auto const max_rows = po_gather_rows();
     std::vector<std::int64_t> distinct;
     std::vector<std::int64_t> slots(ids.size());
-    if (no_rescore()) {
-      vss::clamp_nonnegative(cand.distances.data(), pending, stream);
-      ids.clear();
-    }
     for (std::size_t from = 0; from < ids.size();) {
       distinct.clear();
       auto to = from;
@@ -13337,8 +13254,6 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     po_test_out_of_memory();
   }
 
-  /// SIRIUS_VSS_PAIR_ONCE_TEST_OOM_AFTER=<block> (tests only): that block runs out of memory once
-  /// after its search has ended, as the answer's shaping can, so the same block runs again.
   /// SIRIUS_VSS_TEST_BLOCK_OOM_ROWS=<rows> (tests only): every attempt at a probe block of more
   /// rows runs out of memory once its search is done, as one whose answer does not fit would.
   /// SIRIUS_VSS_TEST_BLOCK_OOM_PARTIAL=1 (tests only): a block's first attempt does, if it holds
@@ -13354,16 +13269,6 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     if (partial != nullptr && std::string_view{partial} == "1" && block != nullptr &&
         !tl_block_whole_device && block->ooms == 0) {
       throw rmm::out_of_memory("probe block test: out of memory short of the whole device");
-    }
-  }
-
-  void po_test_out_of_memory_after_block()
-  {
-    static std::atomic<bool> fired{false};
-    auto const* t = std::getenv("SIRIUS_VSS_PAIR_ONCE_TEST_OOM_AFTER");
-    if (t == nullptr || std::atoll(t) != static_cast<long long>(po_block)) { return; }
-    if (!fired.exchange(true)) {
-      throw rmm::out_of_memory("pair-once test: out of memory after the block's search");
     }
   }
 
@@ -14551,49 +14456,6 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       for (std::size_t i = 0; i < total; ++i) {
         order[at[static_cast<std::size_t>(rows[i])]++] = static_cast<std::uint32_t>(i);
       }
-    }
-    if (no_settle()) {
-      using scored = std::pair<float, std::int64_t>;
-      std::vector<scored> row_pairs;
-      for (std::size_t r = 0; r < n; ++r) {
-        row_pairs.clear();
-        for (auto x = row_begin[r]; x < row_begin[r + 1]; ++x) {
-          row_pairs.emplace_back(dist[order[x]], ids[order[x]]);
-        }
-        auto const take = std::min(k, row_pairs.size());
-        std::partial_sort(row_pairs.begin(),
-                          row_pairs.begin() + static_cast<std::ptrdiff_t>(take),
-                          row_pairs.end());
-        for (std::size_t c = 0; c < k; ++c) {
-          acc_d[r * k + c] =
-            c < take ? row_pairs[c].first : std::numeric_limits<float>::infinity();
-          acc_n[r * k + c] = c < take ? row_pairs[c].second : std::int64_t{-1};
-        }
-      }
-      CUDF_CUDA_TRY(cudaMemcpyAsync(st.acc_distances->mutable_view().data<float>(),
-                                    acc_d.data(),
-                                    acc_d.size() * sizeof(float),
-                                    cudaMemcpyHostToDevice,
-                                    stream.get()));
-      CUDF_CUDA_TRY(cudaMemcpyAsync(st.acc_neighbors->mutable_view().data<std::int64_t>(),
-                                    acc_n.data(),
-                                    acc_n.size() * sizeof(std::int64_t),
-                                    cudaMemcpyHostToDevice,
-                                    stream.get()));
-      stream.sync();
-      if (dbg) {
-        std::fprintf(stderr,
-                     "[vecjoin-phase] half intervals (not settled): %lld pairs logged, %zu held "
-                     "at the end, %lld rows trimmed early; ranked by distance to the half rows\n",
-                     static_cast<long long>(w.half_logged),
-                     total,
-                     static_cast<long long>(w.half_rows_settled_early));
-      }
-      rows = {};
-      ids  = {};
-      dist = {};
-      w.half_exact = {};
-      return;
     }
     enum : std::uint8_t { kOut, kIn, kOpen, kOpenExact };
     std::vector<std::uint8_t> state(total, kOut);

@@ -182,11 +182,8 @@ bool block_host_rows::make_room_ahead(std::int64_t held)
   if (held >= _rows) { return true; }
   auto const& spiller = _ctx.get_downgrade_executor(_host_space.get_id());
   auto const rest     = static_cast<std::size_t>(_rows - held) * _row_bytes;
-  // Room already free, or no disk tier to spill to: nothing to overlap. SIRIUS_VSS_TEST_ROOM_AHEAD=1
-  // (tests only) takes the room ahead even where it is free.
-  auto const* test = std::getenv("SIRIUS_VSS_TEST_ROOM_AHEAD");
-  bool const always = test != nullptr && std::string_view{test} == "1";
-  if (!spiller.has_disk_tier() || (!always && _host_space.get_available_memory() >= rest) ||
+  // Room already free, or no disk tier to spill to: nothing to overlap.
+  if (!spiller.has_disk_tier() || _host_space.get_available_memory() >= rest ||
       rest > _host_space.get_max_memory() || _open || held % _rows_per_part != 0) {
     return false;
   }

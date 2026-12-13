@@ -3238,23 +3238,4 @@ radius_pairs take_verdict(bound_candidates const& candidates,
                  mr);
 }
 
-namespace {
-
-__global__ void clamp_nonnegative_kernel(float* d, int64_t n)
-{
-  for (int64_t i = blockIdx.x * static_cast<int64_t>(blockDim.x) + threadIdx.x; i < n;
-       i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
-    d[i] = fmaxf(d[i], 0.f);
-  }
-}
-
-}  // namespace
-
-void clamp_nonnegative(float* d, int64_t n, rmm::cuda_stream_view stream)
-{
-  if (n <= 0) { return; }
-  clamp_nonnegative_kernel<<<grid_for(n), 256, 0, stream.get()>>>(d, n);
-  CUDF_CUDA_TRY(cudaGetLastError());
-}
-
 }  // namespace sirius::vss

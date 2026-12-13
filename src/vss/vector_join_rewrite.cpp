@@ -1139,9 +1139,6 @@ class rewriter {
   std::size_t run()
   {
     std::size_t rewrites = 0;
-    if (std::getenv("SIRIUS_VSS_REWRITE_DUMP") != nullptr) {
-      SIRIUS_LOG_INFO("[vector_join_rewrite] plan before:\n{}", _root->ToString());
-    }
     inline_vector_ctes(_root);
     lift_distance_residuals(_root);
     // One pattern per pass: a rewrite moves subtrees, so the search restarts from the root.
@@ -1149,9 +1146,6 @@ class rewriter {
       ++rewrites;
     }
     if (rewrites > 0) { resolve_types_bottom_up(*_root); }
-    if (rewrites > 0 && std::getenv("SIRIUS_VSS_REWRITE_DUMP") != nullptr) {
-      SIRIUS_LOG_INFO("[vector_join_rewrite] plan after:\n{}", _root->ToString());
-    }
     return rewrites;
   }
 
