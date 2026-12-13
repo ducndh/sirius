@@ -19,7 +19,7 @@
  * @brief Turning a per-row top-k block into the join mode the query asked for.
  *
  * Every mode starts from the same thing: a row-major `[n_left, k]` block of neighbor ids
- * and distances, which is what both the fused fold and the split path's merge produce.
+ * and distances, which is what the stream operator's fold produces.
  * What differs is which of those `n_left * k` pairs survive, and that is the only thing
  * these helpers decide.
  *

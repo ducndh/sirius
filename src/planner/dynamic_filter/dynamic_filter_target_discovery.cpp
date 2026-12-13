@@ -282,9 +282,7 @@ std::vector<descent_step> descent_steps(sirius::op::sirius_physical_operator con
     case SiriusPhysicalOperatorType::VECTOR_THRESHOLD_JOIN:
     case SiriusPhysicalOperatorType::VECTOR_TOPK_JOIN:
     case SiriusPhysicalOperatorType::VECTOR_TOPK_MERGE:
-    case SiriusPhysicalOperatorType::VECTOR_JOIN_SELECT:
     case SiriusPhysicalOperatorType::VECTOR_JOIN_STREAM:
-    case SiriusPhysicalOperatorType::VECTOR_JOIN_REDUCE_LOCAL:
     case SiriusPhysicalOperatorType::VECTOR_JOIN_MATERIALIZE:
     case SiriusPhysicalOperatorType::VECTOR_CLUSTER_LABEL: return {};
     // Below a hash or range exchange, this worker's build holds only its share of the keys: a

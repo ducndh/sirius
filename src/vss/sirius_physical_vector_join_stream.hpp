@@ -497,25 +497,23 @@ class vector_join_stream_block_output : public partitioned_operator_data {
 /**
  * @brief Streaming exact k-nearest-neighbor vector join: search and merge fused.
  *
- * Replaces the VECTOR_JOIN_SELECT -> VECTOR_JOIN_REDUCE_LOCAL pair. Each task takes
- * one left (query) batch, keeps an `[n_left x k]` top-k accumulator, and folds every
- * right batch into it as it is searched, releasing each right batch's partial
- * immediately. The fold reuses cuVS `knn_merge_parts` with `n_parts = 2` (accumulator
+ * Each task takes one left (query) batch, keeps an `[n_left x k]` top-k accumulator, and folds
+ * every right batch into it as it is searched, releasing each right batch's partial immediately.
+ * The fold reuses cuVS `knn_merge_parts` with `n_parts = 2` (accumulator
  * + the batch just searched), so no new kernel is needed.
  *
- * Why this shape: the split design emitted one `[n_left x k]` partial per
- * (left batch, right batch) pair through the batch repo, so intermediate data was
- * `n_right_batches` times the final answer and the merge stage had to hold all of a
- * partition's partials at once. Folding in place makes device memory independent of
- * the number of right batches, which is what makes the operator out-of-core; see
- * `docs` note in vector_join.hpp and the measured residency/throughput tradeoff.
+ * Why this shape: emitting one `[n_left x k]` partial per (left batch, right batch) pair
+ * would make intermediate data `n_right_batches` times the final answer, and a separate
+ * merge stage would have to hold all of a partition's partials at once. Folding in place
+ * makes device memory independent of the number of right batches, which is what makes the
+ * operator out-of-core.
  *
  * Parallelism is across left batches: each task owns its own accumulator, so there is
  * no shared state and no lock on the hot path.
  *
- * Output matches what the merge stage used to emit -- `[neighbor_id INT64,
- * distance FLOAT32]` flattened `[n_left * k]`, partitioned by left batch index -- so
- * the materialize stage is unchanged.
+ * Output is `[left_row INT32, neighbor_id INT64, distance FLOAT32]` (or one BIGINT pair count
+ * under a pushed-down count), partitioned by left batch index, which is what the materialize
+ * stage reads.
  */
 class sirius_physical_vector_join_stream : public sirius_physical_partition_consumer_operator {
  public:

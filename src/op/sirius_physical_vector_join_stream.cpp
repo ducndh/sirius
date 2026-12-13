@@ -16724,18 +16724,17 @@ std::size_t sirius_physical_vector_join_stream::estimate_for_rows(std::size_t n_
   }
   // Live at once: the accumulator, one batch's partial, and the stacked pair the
   // merge reads (2x), plus the merge output. Six [n_left x k] blocks covers it, with
-  // the same 1 MiB floor the split design used. Notably independent of the right
-  // batch count -- the split design's merge stage scaled with it.
+  // a 1 MiB floor. Independent of the right batch count.
   auto const k     = static_cast<std::size_t>(std::max<std::int64_t>(
     _right_total_rows > 0 ? std::min<std::int64_t>(_request.k, _right_total_rows) : _request.k, 1));
   auto const block = n_left * k * (sizeof(std::int64_t) + sizeof(float));
 
   // cuVS tiles the pairwise distances against a bounded internal workspace, so its
-  // scratch does not scale with the search shape -- the two figures recorded on the
-  // split path (~35 MB L2, ~209 MB cosine, both at 50k x 50k) are workspace sizes, not
-  // a function of n. Modelled as a metric-dependent constant on that basis. Leaving it
-  // out entirely is what let tasks reserve far less than they used; these figures are
-  // observations from one shape, so treat them as a floor to refine, not a derivation.
+  // scratch does not scale with the search shape -- the measured figures (~35 MB L2,
+  // ~209 MB cosine, both at 50k x 50k) are workspace sizes, not a function of n. Modelled as a
+  // metric-dependent constant on that basis. Leaving it out entirely is what let tasks reserve far
+  // less than they used; these figures are observations from one shape, so treat them as a floor to
+  // refine, not a derivation.
   auto const cuvs_scratch =
     (_request.metric == "cosine") ? (std::size_t{220} << 20) : (std::size_t{40} << 20);
 
@@ -17019,7 +17018,7 @@ sirius_physical_vector_join_stream::scanned_block_estimate(std::size_t n_left, s
 std::size_t sirius_physical_vector_join_stream::no_history_peak_memory_estimate(
   const input_stats& stats) const
 {
-  // As in the split design, cuVS's on-demand search scratch is not modelled here.
+  // cuVS's on-demand search scratch is not modelled here.
   return std::max<std::size_t>(stats.bytes, std::size_t{1} << 20);
 }
 

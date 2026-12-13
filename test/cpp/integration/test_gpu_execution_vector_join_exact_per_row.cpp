@@ -292,7 +292,7 @@ TEST_CASE_METHOD(VectorJoinFixture,
 
 // -----------------------------------------------------------------------------
 // Multi-batch right table: under the test's 1 MB block size a ~300k-row corpus
-// spans several pinned batches, so reduce_local merges partials across batches
+// spans several pinned batches, so the stream operator folds partials across batches
 // (n_parts > 1) -- the cross-batch path a single-batch corpus never runs.
 // -----------------------------------------------------------------------------
 TEST_CASE_METHOD(VectorJoinFixture,
@@ -424,14 +424,12 @@ TEST_CASE_METHOD(VectorJoinFixture,
 // Out-of-core: a HOST-tier corpus is streamed chunk-by-chunk through the fused
 // operator's running top-k instead of being GPU-resident, and must produce exactly
 // what the GPU-resident corpus produces. Multiple right batches, so the fold is the
-// thing under test. Streaming-path only -- the split operators require GPU residency.
+// thing under test.
 // -----------------------------------------------------------------------------
 TEST_CASE_METHOD(VectorJoinFixture,
                  "sirius_knn_join - host-tier corpus matches a GPU-tier corpus",
                  "[integration][gpu_execution][array][vss][vector_join]")
 {
-  setenv("SIRIUS_VECTOR_JOIN_STREAMING", "1", 1);
-
   run_ok("CREATE TABLE oc_corpus (id INTEGER, vec FLOAT[3]);");
   run_ok(
     "INSERT INTO oc_corpus SELECT i, "
@@ -459,7 +457,6 @@ TEST_CASE_METHOD(VectorJoinFixture,
 
   run_ok("SELECT * FROM unpin_table('oc_corpus');");
   run_ok("SELECT * FROM unpin_table('oc_probe');");
-  unsetenv("SIRIUS_VECTOR_JOIN_STREAMING");
 }
 
 // -----------------------------------------------------------------------------

@@ -20,17 +20,17 @@
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/catalog/entry_lookup_info.hpp"
 #include "duckdb/common/multi_file/multi_file_states.hpp"
-#include "duckdb/execution/column_binding_resolver.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/execution/column_binding_resolver.hpp"
 #include "duckdb/function/table/table_scan.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/connection.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckdb/optimizer/optimizer.hpp"
-#include "duckdb/planner/binder.hpp"
 #include "duckdb/parser/keyword_helper.hpp"
 #include "duckdb/parser/qualified_name.hpp"
+#include "duckdb/planner/binder.hpp"
 #include "duckdb/planner/expression/bound_conjunction_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/filter/conjunction_filter.hpp"
@@ -76,8 +76,6 @@
 #include "vss/kmeans_functions.hpp"
 #include "vss/run_preset.hpp"
 #include "vss/sirius_physical_vector_join_materialize.hpp"
-#include "vss/sirius_physical_vector_join_reduce_local.hpp"
-#include "vss/sirius_physical_vector_join_select.hpp"
 #include "vss/sirius_physical_vector_join_stream.hpp"
 #include "vss/statement_fit.hpp"
 #include "vss/table_rows.hpp"
@@ -95,9 +93,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <iterator>
 #include <map>
-#include <functional>
 #include <memory>
 #include <mutex>
 #include <numeric>
@@ -1814,18 +1812,8 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
     req.k = right_rows;
   }
 
-  // Three-stage pipeline: select (per-pair top-k) → reduce_local (per-left-batch
-  // reduction) → materialize (gather output columns + score into the TVF rows).
-  // The select/reduce stages carry a [neighbor_id BIGINT, distance FLOAT] schema;
-  // only materialize emits the TVF's declared columns.
-  // Per-pair partials, before any left row is resolved: [neighbor_id, distance].
-  auto partial_types = []() {
-    duckdb::vector<sirius::logical_type> t;
-    t.push_back(sirius::logical_type::make(sirius::type_id::BIGINT));
-    t.push_back(sirius::logical_type::make(sirius::type_id::FLOAT));
-    return t;
-  };
-
+  // Two stages: the streaming join (search and per-row reduction fused) -> materialize (gather
+  // output columns + score into the TVF rows). Only materialize emits the TVF's declared columns.
   // What the join stage hands to materialize: [left_row, neighbor_id, distance].
   //
   // left_row is carried explicitly rather than implied by position. Under per-row top-k the
@@ -1840,19 +1828,6 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
     t.push_back(sirius::logical_type::make(sirius::type_id::FLOAT));
     return t;
   };
-
-  // The fused streaming operator folds each right batch into a running top-k instead
-  // of emitting a partial per (left, right) pair for a separate reduce stage. Both
-  // paths emit the same [neighbor_id, distance] schema partitioned by left batch, so
-  // materialize is shared and the two can be compared directly on the same query.
-  //
-  // Streaming is the default. The split path is kept for A/B comparison only and is
-  // known to be wrong whenever the right table pins to more than one chunk: reduce_local
-  // merges each partial on its own instead of folding the partition, and materialize's
-  // fixed-k slicing then attributes neighbours to the wrong left rows. Select it with
-  // SIRIUS_VECTOR_JOIN_STREAMING=0, and only on a single-chunk right table.
-  const char* streaming_env = std::getenv("SIRIUS_VECTOR_JOIN_STREAMING");
-  bool const use_streaming  = streaming_env == nullptr || std::string_view{streaming_env} != "0";
 
   // Projection pushdown. The declared output is
   // [left_output_columns..., right_output_columns..., score]; column_ids names the subset the
@@ -1903,10 +1878,6 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
         op.returned_types[0] != duckdb::LogicalType::BIGINT) {
       throw duckdb::InternalException(
         "sirius_knn_join: a count-only join emits exactly one BIGINT column");
-    }
-    if (!use_streaming) {
-      throw duckdb::NotImplementedException(
-        "sirius_knn_join: a count-only join needs the streaming operator");
     }
     kept_types[0]  = duckdb::LogicalType::BIGINT;
     emitted_pos[0] = 0;
@@ -2071,12 +2042,6 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
     : req.probe_from_scan  ? std::make_shared<sirius::vss::materialized_side_buffer>()
                            : nullptr;
 
-  if ((build_side || probe_side) && !use_streaming) {
-    throw duckdb::NotImplementedException(
-      "sirius_knn_join: build_source / probe_source => 'scan' need the streaming operator; the "
-      "split path (SIRIUS_VECTOR_JOIN_STREAMING=0) reads both sides from pins only");
-  }
-
   // The relational surface hands us the probe already bound and optimized -- filters pushed
   // into its scan, projections trimmed -- so it is planned as-is and only reordered into the
   // layout the fold expects: vector column first, then the columns the join emits.
@@ -2142,7 +2107,7 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
   duckdb::unique_ptr<sirius::op::sirius_physical_operator> join_stage;
   duckdb::SiriusContext* join_ctx =
     nullptr;  // the materialize stage restores disk-resident pieces through it
-  if (use_streaming) {
+  {
     // Resolved here rather than inside the operator: the operator holds only a scan manager and
     // has no route to the session's index cache, while the planner does. The cache owns the
     // centroids, so the operator borrows them for the life of the query.
@@ -2477,15 +2442,6 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
                                 context, req.right, req.build_cluster_column, probe_only_columns)));
     }
     join_stage = std::move(stream_op);
-  } else {
-    auto selection = duckdb::make_uniq<sirius::op::sirius_physical_vector_join_select>(
-      partial_types(), op.estimated_cardinality, req, &scan_manager);
-
-    auto reduce_local = duckdb::make_uniq<sirius::op::sirius_physical_vector_join_reduce_local>(
-      joined_types(), op.estimated_cardinality, req.k);
-
-    reduce_local->children.push_back(std::move(selection));
-    join_stage = std::move(reduce_local);
   }
 
   duckdb::unique_ptr<sirius::op::sirius_physical_operator> node =
