@@ -1817,8 +1817,8 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
   // What the join stage hands to materialize: [left_row, neighbor_id, distance].
   //
   // left_row is carried explicitly rather than implied by position. Under per-row top-k the
-  // result is exactly k rows per left row and the left index can be recovered as row/k, which
-  // is what materialize used to do. Threshold and global top-k break that: their output is
+  // result is exactly k rows per left row and the left index could be recovered as row/k.
+  // Threshold and global top-k break that: their output is
   // ragged by construction, so position carries no information and the left row has to travel
   // with the pair. Making it explicit for every mode is what keeps one materialize.
   auto joined_types = []() {
@@ -2535,8 +2535,7 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
     }
   }
 
-  // Nothing to do when the emitted layout already is the requested one -- the common case,
-  // and the only one the operator used to handle.
+  // Nothing to do when the emitted layout already is the requested one -- the common case.
   bool is_identity = requested.size() == kept_types.size();
   for (std::size_t i = 0; is_identity && i < requested.size(); ++i) {
     is_identity = emitted_pos[requested[i]] == i;

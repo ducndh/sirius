@@ -42,8 +42,8 @@ enum class vector_join_mode : std::uint8_t {
 ///                 with a coded filter and an FP32 re-score, or (FP32 rows, every cluster probed)
 ///                 from the differences too. The GEMM form |q|^2 + |x|^2 - 2 q.x is never the
 ///                 answer: it cancels for rows far from the origin and close together.
-/// - exact_direct: search_mode => 'exact-direct' (undocumented): the same exhaustive search;
-///                 kept for the harnesses that name it.
+/// - exact_direct: search_mode => 'exact-direct' (undocumented): the same exhaustive search
+///                 under another name.
 /// - approx:       search_mode => 'approx': through the lists of a clustering, n_probes of them.
 /// - index:        search_mode => 'index': an index nested-loop join, every probe row walking one
 ///                 global index over the pinned corpus (index_type => 'cagra'), built inside the
@@ -132,16 +132,13 @@ struct vector_join_request {
   /// needs no column and is the order the cluster lists already keep.
   bool key_is_rowid{false};
   /// Take the corpus from a child scan materialized by the build phase instead of from a
-  /// pinned catalog table. Temporary A/B switch (`build_source => 'scan'`) while the build
-  /// phase is verified against the pin path; the SQL surface that replaces it is the
-  /// LATERAL-rewrite rule, which will set this unconditionally.
+  /// pinned catalog table. Set by `build_source => 'scan'` and by the SQL rewrite.
   bool build_from_scan{false};
   /// On the build path: clusters of the lists the join builds over the corpus it scanned, once the
   /// scan is done, and searches through n_probes of them; 1 is the exact join's single list of
   /// codes. 0 searches the scanned rows as they are. The lists are the statement's own.
   std::int64_t statement_clusters{0};
-  /// Same for the probe side (`probe_source => 'scan'`). Independent of build_from_scan so each
-  /// side can be A/B'd against its pinned path on its own.
+  /// Same for the probe side (`probe_source => 'scan'`), independently of build_from_scan.
   bool probe_from_scan{false};
   /// Set by the plan generator when both sides scan the same table's vector column: the probe
   /// reads the corpus side's batches instead of a scan and a copy of its own.

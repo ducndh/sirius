@@ -53,9 +53,8 @@ struct shaped_join_result {
 /**
  * @brief The left-row index for each element of a row-major `[n_left, k]` block.
  *
- * Element `i` of the flattened block belongs to left row `i / k`. Materialize used to
- * rely on that identity implicitly by repeating each left row k times; making it a column
- * is what lets the row count stop being a multiple of `n_left`.
+ * Element `i` of the flattened block belongs to left row `i / k`. Making that a column is
+ * what lets the row count stop being a multiple of `n_left`.
  */
 std::unique_ptr<cudf::column> make_left_row_index(std::int64_t n_left,
                                                   std::int64_t k,

@@ -1178,7 +1178,7 @@ class rewriter {
     }
     join.conditions = std::move(kept);
     // The filter reads columns the join's maps may have pruned, and passes up the columns the join
-    // used to, in the same positions.
+    // passed up before the maps were cleared, in the same positions.
     auto const before = op->GetColumnBindings();
     join.left_projection_map.clear();
     join.right_projection_map.clear();

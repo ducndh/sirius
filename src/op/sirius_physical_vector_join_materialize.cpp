@@ -825,9 +825,8 @@ std::unique_ptr<cudf::table> sirius_physical_vector_join_materialize::materializ
   cudf::column_view const neighbor_view = pairs.column(1);  // INT64 global right id
   cudf::column_view const distance_view = pairs.column(2);  // FLOAT32 distance
 
-  // Left columns gathered by the left row each pair belongs to. This used to repeat every
-  // left row k times, which assumed a fixed k per row; threshold and global top-k are ragged
-  // by construction, so the join stage now names the left row for each pair instead.
+  // Left columns gathered by the left row each pair belongs to, which the join stage names for
+  // each pair: threshold and global top-k are ragged, so no fixed k per row can be assumed.
   // Either side can contribute no columns once projection pushdown has narrowed the output --
   // `SELECT count(*)`, or a query reading only the score -- and gathering a table of no columns
   // is not something cudf defines, so the gather is skipped rather than fed an empty table.

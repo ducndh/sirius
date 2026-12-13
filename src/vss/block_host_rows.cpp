@@ -116,7 +116,8 @@ block_host_rows::block_host_rows(cucascade::shared_data_repository& repository,
                                 _row_bytes))),
     _stream(stream)
 {
-  // Off, the engine may spill a part between two reads of it; kept for exercising that path.
+  // SIRIUS_VSS_HOLD_BLOCK_ROWS=0: parts are not subscribed, so the engine may spill one between
+  // two reads of it and the next read brings it back.
   auto const* hold = std::getenv("SIRIUS_VSS_HOLD_BLOCK_ROWS");
   _hold_parts      = hold == nullptr || std::string_view{hold} != "0";
   if (auto const* threads = std::getenv("SIRIUS_VSS_GATHER_THREADS")) {

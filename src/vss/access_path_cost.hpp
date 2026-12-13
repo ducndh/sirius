@@ -41,8 +41,8 @@ struct access_path_shape {
   double k{10};                  ///< neighbors per probe row (exact_codes only)
 };
 
-/// Seconds for an exact join, by an analytic model fitted on the A5000 grid (RTX A5000 24 GB,
-/// measured 2026-10-01; within ~15% of the measured cells it was fitted on). On another GPU each
+/// Seconds for an exact join, by an analytic model fitted on an RTX A5000 24 GB (within ~15% of
+/// the measured cells it was fitted on). On another GPU each
 /// rate is scaled by how that device compares on the resource the rate measures (device_scale);
 /// the fixed overheads (statement, slice, chunk) are launch and synchronisation costs and are kept.
 /// Only the comparison between the paths matters, so constants shared by both are dropped.
@@ -148,7 +148,7 @@ struct access_path_cost {
   /// a sample's mean, with no clustering to fit and no rows to assign, sort or move. A statement's
   /// own build reads the rows twice, once to check that every value is a byte (UINT8 codes, else
   /// FLOAT16) and once to code them; cosine lists skip the check but copy their unit rows to the
-  /// host in FP32. Fitted 2026-10-21 on that build: from a pin on the device ~0.05 ns a value
+  /// host in FP32. Fitted on that build: from a pin on the device ~0.05 ns a value
   /// (Deep10M 0.055 s, GIST1M 0.027 s, SIFT1M 0.005 s), the cosine copy ~0.19 s for 10M x 96;
   /// from a pin in host memory a pass is a PCIe copy of the rows (two: SIFT100M 3.99 s, Deep100M
   /// 3.00 s).
@@ -166,7 +166,7 @@ struct access_path_cost {
   /// more candidates pass its filter to be kept and re-scored, in proportion to k. INT8 codes
   /// therefore pay on a probe side of several thousand rows or more with a small k, or where only
   /// they fit on the device. Fitted on MS MARCO 1M x 1,024 (k = 1 to 1,000, 10k and 100k probe
-  /// rows; RTX A5000, 2026-11-19); DBpedia 900k x 3,072 x 100k is within 11%. The candidates per
+  /// rows; RTX A5000); DBpedia 900k x 3,072 x 100k is within 11%. The candidates per
   /// neighbor are those of unit-length text embeddings: rows whose components differ widely in
   /// range pass more. Only the comparison between the two codes is used (choose_exact_codes).
   [[nodiscard]] double exact_codes(access_path_shape const& s) const

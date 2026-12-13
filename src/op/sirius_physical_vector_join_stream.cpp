@@ -2896,11 +2896,10 @@ void sirius_physical_vector_join_stream::initialize_locked()
   _right_pin = right_pin;
   _left_pin  = left_pin;
 
-  // Both sides go behind the same seam. The probe side used to be required GPU-resident on
-  // the argument that it is the small one; that is false for any join where both sides are
-  // large (rec-sys candidate generation is the motivating case). One task already handles one
-  // probe chunk, so streaming the probe is the same change staging the corpus was: stage the
-  // chunk this task owns, search the whole corpus against it, release.
+  // Both sides go behind the same seam. The probe side is not assumed to be the small one: both
+  // sides are large in, for example, recommender candidate generation. One task already handles
+  // one probe chunk, so the probe streams the way the corpus is staged: stage the chunk this task
+  // owns, search the whole corpus against it, release.
   if (_probe_side) {
     // A self-join's probe is the corpus side's own batches, in the snapshot both read.
     auto* port = get_port(_request.probe_shares_build ? "build" : "default");
@@ -3643,9 +3642,8 @@ void sirius_physical_vector_join_stream::plan_probe_blocks_locked()
   // Clustered lists on the device are read in place, so a task's size costs no re-read there; it
   // sets how many probe rows each (task, cluster) slice carries. Both sweeps pay a fixed cost per
   // slice (a GEMM and a selection, or a seed and its stretches), so pin-chunk tasks spread a large
-  // probe side thin: 1M x 1,024-d over 1,024 clusters, sweep 0 ranked on tensor cores took 0.61 s
-  // over 9 pin-chunk tasks and 0.23 s over 2 tasks of 500k rows. A probe side of more
-  // than one chunk is cut into blocks there too, sized to the room beside the lists (below).
+  // probe side thin, and fewer, larger tasks run faster. A probe side of more than one chunk is
+  // cut into blocks there too, sized to the room beside the lists (below).
   // SIRIUS_VSS_DEVICE_BLOCKS=0 keeps one task per probe chunk.
   bool const device_lists = _lists != nullptr && _lists->tier == cucascade::memory::Tier::GPU &&
                             _lists->offsets.size() > 2 && _num_left > 1 && [] {
@@ -3730,8 +3728,8 @@ void sirius_physical_vector_join_stream::plan_probe_blocks_locked()
       // Default 2 when the FP32 re-score reads device rows: one task's host-side steps (routing
       // edges, slice setup, read-backs) overlap the other's kernels. Default 1 when it reads host
       // memory (a host pin, or FP32 rows kept in host blocks): each row it fetches over PCIe then
-      // serves the most probe rows, as host lists' blocks do (10M x 768-d, host pin, 1 thread, p4:
-      // 38.9 s at 1 against 46.7 at 2). Only blocks larger than a chunk are worth cutting.
+      // serves the most probe rows, as host lists' blocks do. Only blocks larger than a chunk are
+      // worth cutting.
       bool const exact_on_host =
         _lists->exact_vectors || (_lists->exact_pin && _lists->pin != nullptr &&
                                   _lists->pin->tier == cucascade::memory::Tier::HOST);
@@ -5790,7 +5788,7 @@ class sirius_physical_vector_join_stream::block_task {
     if (pair_step == nullptr) { vss::column_size(n_left * k_join, "vector join output"); }
     // A top-k task whose estimate exceeds the whole device cannot fit however much memory is
     // released, so it is refused here, once, instead of through every out-of-memory retry of the
-    // executor (k = 32,768 over 10,000 probes used to retry for ~5 s before failing). The routing
+    // executor, which would spend seconds before failing. The routing
     // term of a clustered search only paces admission; it is not exact enough to refuse on. The
     // rest is within ~10% of the peak, and pinned tables hold part of the device, so the bar is 90%
     // of it.
@@ -5831,7 +5829,7 @@ class sirius_physical_vector_join_stream::block_task {
     }
     // Pairs stay on the device while closing them (a concatenate, as much again) and the next
     // search still fit in what this task can allocate; past that they move to host. A fixed share
-    // of the device moved answers that fit (379M pairs on SIFT1M: 0.44 -> 1.24 s).
+    // of the device would move answers that fit, which costs a copy each way.
     if (auto const* env = std::getenv("SIRIUS_VSS_RADIUS_FLUSH_PAIRS")) {
       flush_pairs = std::max<std::int64_t>(1, std::atoll(env));
     }
@@ -7898,10 +7896,9 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     s.bounded_group = s.group_launch ? 256 : 64;
     // Which slices join the grouped launch. Narrow slices (<= 128 probe rows) always do. A wide
     // slice launched alone keeps its corpus tiles in L2 across its probe tiles, which pays when the
-    // slice's GEMM is large and costs a launch when it is small; measured 2026-10-05: SIFT1M 10k x
-    // 16 lists (156 probes x 977 rows per slice) went 15 -> 8 ms grouped, SIFT100M (98k-row lists)
-    // and a 1M-probe self-join over 64 lists (250k probes x 15k rows) lost 3-13 % grouped. So a
-    // wide slice joins the group when probes x rows is at most 4M. SIRIUS_VSS_GROUP_M_MAX and
+    // slice's GEMM is large and costs a launch when it is small: narrow slices (about 150 probes x
+    // 1k rows) run about twice as fast grouped, and wide ones a few percent slower. So a wide slice
+    // joins the group when probes x rows is at most 4M. SIRIUS_VSS_GROUP_M_MAX and
     // SIRIUS_VSS_GROUP_WORK_MAX override. The CUTLASS kernel's grouped launch keeps a slice's rows
     // in L2 itself while they fit, so such a slice joins at any size; past that it reads them again
     // for every probe tile. 1M rows, 256-1,536 wide: slices up to half the L2 ran 0.98-1.03x their
@@ -10542,7 +10539,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   // launches still deferred, which only check_group starts.
   // SIRIUS_VSS_CHECK_EACH_LAUNCH=0 checks only at a group's end. So does a corpus read again from
   // the engine's tiers: the launch runs while the task reads its next chunk, and waiting on the
-  // count gave that up (sweep 1 of a 10.3M-row block over 925 chunks, 159 s to 175 s).
+  // count would give that overlap up.
   static constexpr std::int64_t kCheckedLaunchPairs = std::int64_t{1} << 27;
   bool check_launch(bounded_slice const& sl)
   {
