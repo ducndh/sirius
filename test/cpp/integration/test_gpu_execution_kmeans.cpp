@@ -6344,7 +6344,7 @@ TEST_CASE("a join reads an output column whose pinned chunks were narrowed to di
                    "WHERE c.id IS NULL;") == 0);
 }
 
-TEST_CASE("a pair task retried after finding pairs loses none, doubles none and re-reads one chunk",
+TEST_CASE("a pair task retried after finding pairs loses none, doubles none and re-reads only its own",
           "[vss][kmeans][approx][pair_tasks][isolated_context]")
 {
   sirius::test::scratch_dir scratch{"pair_tasks_retry"};
@@ -6363,9 +6363,13 @@ TEST_CASE("a pair task retried after finding pairs loses none, doubles none and 
   auto const eps    = 1.6;
   auto const select = "SELECT left_id, right_id, distance FROM " +
                       threshold_scan_join("ptr_probe", "ptr_corpus", eps, extra);
+  auto const start = sirius::test::get_vector_join_pair_stats(con);
   ok_rows(con, "CREATE OR REPLACE TABLE ptr_plain AS " + select + ";");
-  auto const plain = sirius::test::get_vector_join_pair_stats(con);
-  REQUIRE(plain.pairs_finished > 0);
+  auto const plain       = sirius::test::get_vector_join_pair_stats(con);
+  auto const plain_reads = plain.corpus_stages - start.corpus_stages;
+  REQUIRE(plain.pairs_finished > start.pairs_finished);
+  // The clustered join's probe is one block, which one pair task walks over every chunk it needs.
+  if (clustered) { REQUIRE(plain.pair_attempts - start.pair_attempts == 1); }
   auto const pairs = scalar_i64(con, "SELECT count(*) FROM ptr_plain;");
   REQUIRE(pairs > 0);
 
@@ -6396,8 +6400,15 @@ TEST_CASE("a pair task retried after finding pairs loses none, doubles none and 
     auto const finished = after.pairs_finished - before.pairs_finished;
     auto const cut      = after.pairs_cut_short - before.pairs_cut_short;
     CHECK(attempts > finished + cut);
-    // One chunk an attempt, so a retry costs what its own chunk costs and no more.
-    CHECK(after.corpus_stages - before.corpus_stages == attempts);
+    // A retry costs what its own attempt read and no more: one chunk an attempt of the exhaustive
+    // search, the block's walk over its chunks for the clustered one.
+    auto const reads = after.corpus_stages - before.corpus_stages;
+    if (clustered) {
+      CHECK(cut == 0);
+      CHECK(reads == attempts * plain_reads);
+    } else {
+      CHECK(reads == attempts);
+    }
   }
 
   SECTION("pairs moved to the host, and tasks stopping early with them")
@@ -6427,7 +6438,7 @@ TEST_CASE("a pair task retried after finding pairs loses none, doubles none and 
     ok_rows(con, "SET sirius_test_inject_gpu_task_oom = 0;");
     ok_rows(con, "SET sirius_test_gpu_task_retry_backoff_ms = 50;");
     same_pairs("ptr_engine");
-    CHECK(after.corpus_stages - before.corpus_stages == plain.corpus_stages);
+    CHECK(after.corpus_stages - before.corpus_stages == plain_reads);
   }
 }
 
@@ -6444,13 +6455,34 @@ TEST_CASE("a threshold answer past the host and half the device finishes over a 
   ok_rows(con, "ATTACH " + scratch.file_literal("pair_tasks_large.db") + " AS ptb;");
   ok_rows(con, "USE ptb;");
   ok_rows(con, "SET scan_task_batch_size = 67108864;");
-  ok_rows(
-    con,
-    "CREATE TABLE ptb_rows AS SELECT i::BIGINT AS id, "
-    "list_transform(range(32), lambda d: 0.5::FLOAT)::FLOAT[32] AS vec FROM range(10000) t(i);");
+  ok_rows(con,
+          "CREATE TABLE ptb_rows AS SELECT i::BIGINT AS id, "
+          "list_transform(range(32), lambda d: 0.5::FLOAT)::FLOAT[32] AS vec, (i // 2500)::INTEGER "
+          "AS cluster_id FROM range(10000) t(i);");
   ok_rows(con, "CHECKPOINT;");
+  // The exhaustive search, a pair task per corpus chunk; or the clustered one, a pair task per
+  // probe block walking its chunks, over four equal centroids that each row probes all of, on
+  // either tier.
+  auto const search = GENERATE(as<std::string>{}, "exhaustive", "clustered", "clustered FP32 tier");
+  INFO(search);
+  std::string extra = ", metric => 'l2'";
+  scoped_env vars;
+  if (search != "exhaustive") {
+    ok_rows(con,
+            "CREATE OR REPLACE TABLE ptb_cents AS SELECT list_transform(range(32), lambda d: "
+            "0.5::FLOAT)::FLOAT[32] AS vec FROM range(4);");
+    ok_rows(con, "CHECKPOINT;");
+    ok_rows(con,
+            "SELECT * FROM pin_table(name => 'ptb_cents', tier => 'gpu', format => 'duckdb');");
+    ok_rows(con,
+            "SELECT * FROM sirius_kmeans_fit('ptb_cents', 'vec', name => 'ptb_c', rows_are_centroids "
+            "=> true);");
+    extra += ", search_mode => 'approx', clustering => 'ptb_c', cluster_column => 'cluster_id', "
+             "n_probes => 4";
+  }
+  if (search == "clustered FP32 tier") { vars.set("SIRIUS_VSS_TIER_HALF", "0"); }
   auto const query = "SELECT count(*), sum(left_id), sum(right_id) FROM " +
-                     threshold_scan_join("ptb_rows", "ptb_rows", 0.001, ", metric => 'l2'") + ";";
+                     threshold_scan_join("ptb_rows", "ptb_rows", 0.001, extra) + ";";
 
   ok_rows(con, "SET vector_join_pair_tasks = false;");
   auto refused = con.Query(query);
@@ -6479,14 +6511,24 @@ TEST_CASE("cancelling a threshold join in pair tasks returns within a pair task"
   ok_rows(con, "USE pty;");
   create_wide_clustered_join(con, "pty", false, false, 16, 40000, 10000);
   ok_rows(con, "SELECT * FROM unpin_table('pty_probe');");
+  // The exhaustive search takes a corpus chunk a pair task; the clustered one a probe block of 500
+  // rows a pair task, which walks every chunk the block needs.
+  auto const clustered = GENERATE(false, true);
+  INFO((clustered ? "clustered" : "exhaustive"));
+  auto const extra =
+    std::string(", metric => 'l2'") +
+    (clustered ? ", search_mode => 'approx', clustering => 'pty_c', cluster_column => "
+                 "'cluster_id', n_probes => 4"
+               : "");
   auto const query = "SELECT count(*), sum(distance) FROM " +
-                     threshold_scan_join("pty_probe", "pty_corpus", 1.5, ", metric => 'l2'") + ";";
+                     threshold_scan_join("pty_probe", "pty_corpus", 1.5, extra) + ";";
 
-  // Slow pair tasks, one at a time, so that what finishes after the interrupt can be counted.
+  // Slow pair tasks, which run one at a time, so that what finishes after the interrupt can be
+  // counted.
   constexpr auto kPairMillis = 150;
   scoped_env vars;
-  vars.set("SIRIUS_VSS_PAIR_TASKS", "1");
   vars.set("SIRIUS_VSS_PAIR_SLOW_MS", std::to_string(kPairMillis));
+  if (clustered) { vars.set("SIRIUS_VSS_PROBE_BLOCK_ROWS", "500"); }
 
   auto const before = sirius::test::get_vector_join_pair_stats(con);
   duckdb::unique_ptr<duckdb::QueryResult> result;
@@ -6514,9 +6556,77 @@ TEST_CASE("cancelling a threshold join in pair tasks returns within a pair task"
   // The connection and the engine go on.
   vars.set("SIRIUS_VSS_PAIR_SLOW_MS", "0");
   CHECK(scalar_i64(con,
-                   "SELECT count(*) FROM " +
-                     threshold_scan_join("pty_probe", "pty_corpus", 1.5, ", metric => 'l2'") +
+                   "SELECT count(*) FROM " + threshold_scan_join("pty_probe", "pty_corpus", 1.5, extra) +
                      ";") > 0);
+}
+
+TEST_CASE("a threshold join's pair task reads a spilled corpus's chunks ahead of its search",
+          "[vss][kmeans][approx][pair_tasks][isolated_context]")
+{
+  sirius::test::scratch_dir scratch{"pair_tasks_ahead"};
+  auto const disk = scratch.path() / "disk";
+  std::filesystem::create_directories(disk);
+  // Idle batches leave the device and the host as soon as they can, so the corpus is read from
+  // disk.
+  sirius::test::shared_test_env env(write_block_rows_yaml(scratch,
+                                                          2000000000,
+                                                          200000000,
+                                                          disk.string(),
+                                                          "      downgrade_trigger_fraction: 0.02\n"
+                                                          "      downgrade_stop_fraction: 0.01\n"));
+  auto con = env.make_connection();
+  attach_with_small_chunks(con, scratch, "pair_tasks_ahead.db", "pta");
+  ok_rows(con, "USE pta;");
+  create_wide_clustered_join(con, "pta", false, false, 16, 40000, 10000);
+  ok_rows(con, "SELECT * FROM unpin_table('pta_probe');");
+  ok_rows(con, "CHECKPOINT;");
+  auto const probe = GENERATE(as<std::string>{}, "pta_probe", "pta_corpus");
+  INFO(probe);
+  auto const eps    = 1.6;
+  auto const select = "SELECT left_id, right_id, distance FROM " +
+                      threshold_scan_join(probe,
+                                          "pta_corpus",
+                                          eps,
+                                          ", metric => 'l2', search_mode => 'approx', clustering "
+                                          "=> 'pta_c', cluster_column => 'cluster_id', n_probes => 4");
+  ok_rows(con, "SET vector_join_pair_tasks = false;");
+  ok_rows(con, "CREATE OR REPLACE TABLE pta_off AS " + select + ";");
+  ok_rows(con, "SET vector_join_pair_tasks = true;");
+  REQUIRE(scalar_i64(con, "SELECT count(*) FROM pta_off;") > 0);
+
+  auto const disk_before = sirius::vss::spilled_read_timers().bytes.load();
+  auto const before      = sirius::test::get_vector_join_pair_stats(con);
+  ok_rows(con, "CREATE OR REPLACE TABLE pta_on AS " + select + ";");
+  auto const after = sirius::test::get_vector_join_pair_stats(con);
+  REQUIRE(after.blocks_built > before.blocks_built);
+  // A pair task stages the first chunk of its walk itself, and each one after it while it searches
+  // the one before. Whether a batch is on disk when it is read is up to the monitor's timing.
+  INFO("chunks staged " << after.corpus_stages - before.corpus_stages << ", ahead "
+                        << after.corpus_staged_ahead - before.corpus_staged_ahead << ", attempts "
+                        << after.pair_attempts - before.pair_attempts << ", blocks "
+                        << after.blocks_built - before.blocks_built);
+  REQUIRE(after.corpus_stages - before.corpus_stages > after.pair_attempts - before.pair_attempts);
+  CHECK(after.corpus_staged_ahead - before.corpus_staged_ahead >=
+        after.corpus_stages - before.corpus_stages -
+          (after.pair_attempts - before.pair_attempts));
+  WARN("corpus bytes read back from disk: "
+       << sirius::vss::spilled_read_timers().bytes.load() - disk_before << ", chunks of them on the "
+       << "read-ahead thread: " << after.corpus_read_ahead - before.corpus_read_ahead);
+  CHECK(pairs_differing(con, "pta_off", "pta_on", eps) == 0);
+  CHECK(pairs_twice(con, "pta_on") == 0);
+
+  // With the reader switched off a read from disk runs on the task's own thread, still ahead of
+  // the chunk's search.
+  scoped_env vars;
+  vars.set("SIRIUS_VSS_READ_AHEAD", "0");
+  auto const before_off = sirius::test::get_vector_join_pair_stats(con);
+  ok_rows(con, "CREATE OR REPLACE TABLE pta_sync AS " + select + ";");
+  auto const after_off = sirius::test::get_vector_join_pair_stats(con);
+  CHECK(after_off.blocks_built > before_off.blocks_built);
+  CHECK(after_off.corpus_staged_ahead > before_off.corpus_staged_ahead);
+  CHECK(after_off.corpus_read_ahead == before_off.corpus_read_ahead);
+  CHECK(pairs_differing(con, "pta_off", "pta_sync", eps) == 0);
+  CHECK(pairs_twice(con, "pta_sync") == 0);
 }
 
 namespace {
@@ -9309,6 +9419,16 @@ half_radius_totals check_half_radius(duckdb::Connection& con,
       blocks.set("SIRIUS_VSS_PROBE_BLOCK_ROWS", std::to_string(2 * std::stol(rows_now) + 1));
       auto const other = run_with_log(con, fingerprint_sql);
       CHECK(pair_fingerprint(other.rows) == pair_fingerprint(half_pairs));
+      // Pair tasks that stop early to let their pairs out, each leaving the open pairs it has not
+      // settled to the block's next one; over lists in host memory too, which take pair tasks
+      // only when asked.
+      scoped_env cut;
+      cut.set("SIRIUS_VSS_RADIUS_FLUSH_PAIRS", "300");
+      cut.set("SIRIUS_VSS_LIST_PAIR_TASKS", "1");
+      auto const before = sirius::test::get_vector_join_pair_stats(con);
+      auto const parts  = run_with_log(con, fingerprint_sql);
+      CHECK(sirius::test::get_vector_join_pair_stats(con).pairs_cut_short > before.pairs_cut_short);
+      CHECK(pair_fingerprint(parts.rows) == pair_fingerprint(half_pairs));
     }
     auto const half_ids = run_with_log(con, ids_sql);
     CHECK(id_pairs(half_ids.rows) == half_pairs);
