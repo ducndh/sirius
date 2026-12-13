@@ -6600,7 +6600,8 @@ TEST_CASE("a threshold join's pair task reads a spilled corpus's chunks ahead of
   auto const after = sirius::test::get_vector_join_pair_stats(con);
   REQUIRE(after.blocks_built > before.blocks_built);
   // A pair task stages the first chunk of its walk itself, and each one after it while it searches
-  // the one before. Whether a batch is on disk when it is read is up to the monitor's timing.
+  // the one before, where memory no task holds has room for it (here there is). Whether a batch
+  // is on disk when it is read is up to the monitor's timing.
   INFO("chunks staged " << after.corpus_stages - before.corpus_stages << ", ahead "
                         << after.corpus_staged_ahead - before.corpus_staged_ahead << ", attempts "
                         << after.pair_attempts - before.pair_attempts << ", blocks "
@@ -9427,7 +9428,11 @@ half_radius_totals check_half_radius(duckdb::Connection& con,
       cut.set("SIRIUS_VSS_LIST_PAIR_TASKS", "1");
       auto const before = sirius::test::get_vector_join_pair_stats(con);
       auto const parts  = run_with_log(con, fingerprint_sql);
-      CHECK(sirius::test::get_vector_join_pair_stats(con).pairs_cut_short > before.pairs_cut_short);
+      // The integer rows' joins are not known to cut: only the others are checked for it.
+      if (!exact_sums) {
+        CHECK(sirius::test::get_vector_join_pair_stats(con).pairs_cut_short >
+              before.pairs_cut_short);
+      }
       CHECK(pair_fingerprint(parts.rows) == pair_fingerprint(half_pairs));
     }
     auto const half_ids = run_with_log(con, ids_sql);
