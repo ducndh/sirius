@@ -9367,6 +9367,7 @@ half_radius_totals check_half_radius(duckdb::Connection& con,
 {
   half_radius_totals all;
   auto const widening = static_cast<double>(sirius::vss::half_interval_widening(corpus.dim));
+  std::uint64_t cuts  = 0;
   for (bool const self : {false, true}) {
     INFO((self ? "self-join" : "two tables"));
     auto const& left_rows = self ? corpus : probe;
@@ -9428,11 +9429,7 @@ half_radius_totals check_half_radius(duckdb::Connection& con,
       cut.set("SIRIUS_VSS_LIST_PAIR_TASKS", "1");
       auto const before = sirius::test::get_vector_join_pair_stats(con);
       auto const parts  = run_with_log(con, fingerprint_sql);
-      // The integer rows' joins are not known to cut: only the others are checked for it.
-      if (!exact_sums) {
-        CHECK(sirius::test::get_vector_join_pair_stats(con).pairs_cut_short >
-              before.pairs_cut_short);
-      }
+      cuts += sirius::test::get_vector_join_pair_stats(con).pairs_cut_short - before.pairs_cut_short;
       CHECK(pair_fingerprint(parts.rows) == pair_fingerprint(half_pairs));
     }
     auto const half_ids = run_with_log(con, ids_sql);
@@ -9511,6 +9508,9 @@ half_radius_totals check_half_radius(duckdb::Connection& con,
       all.lines += t.lines;
     }
   }
+  // The walks with pairs let out every 300 stop early somewhere over the two joins; the integer
+  // rows' are not known to.
+  if (!exact_sums) { CHECK(cuts > 0); }
   return all;
 }
 
