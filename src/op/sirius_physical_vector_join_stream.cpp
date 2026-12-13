@@ -3878,14 +3878,9 @@ std::size_t sirius_physical_vector_join_stream::pair_task_bytes(std::int64_t gat
     : _half_error_column ? (std::size_t{1} << 22) * 16 +
                              static_cast<std::size_t>(kHalfRadiusFlushPiece) * 41 + n * (row + 8)
                          : 0;
-  // A clustered block's pair task walks its chunks as a block task does (estimate_for_rows()): the
-  // next chunk staged behind the one searched, and the reads queued after it.
-  std::size_t ahead = 0;
-  if (_centroids != nullptr && _corpus != nullptr && _corpus->is_streaming()) {
-    auto const depth = chunk_read_ahead_on() ? chunk_read_ahead_depth() : 0;
-    ahead            = _max_chunk_bytes * (1 + (depth >= 2 ? depth : 0));
-  }
-  return _max_chunk_bytes + ahead + (_request.metric == "cosine" ? n * row : 0) + gathered * row +
+  // A clustered block's pair task stages the chunks after the one it searches only into memory no
+  // task holds (room_to_read_ahead()), so its own room is for one chunk.
+  return _max_chunk_bytes + (_request.metric == "cosine" ? n * row : 0) + gathered * row +
          std::max(cuvs, gemm) + edges + waiting;
 }
 
@@ -10379,6 +10374,11 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   [[nodiscard]] bool room_to_read_ahead(vector_chunk_source const& source, std::size_t j)
   {
     if (block != nullptr && block->read_ahead_off) { return false; }
+    // A pair task's own room is for the chunk it searches and its steps (pair_task_bytes()); a
+    // chunk after it goes only where no task's room is.
+    if (pair_step != nullptr) {
+      return mem_space->get_available_memory() >= source.chunk_bytes(j) + kFlushMargin;
+    }
     return device_room() >= source.chunk_bytes(j) + step_room();
   }
 
@@ -10488,7 +10488,20 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       ahead.pop_front();
       return;
     }
-    prefetch((*chunks)[ci + 1]);
+    auto const next = (*chunks)[ci + 1];
+    if (pair_step != nullptr && !room_to_read_ahead(walk_source(), next)) {
+      // Staged in its own turn instead (search_chunk()).
+      prefetch_waits = true;
+      return;
+    }
+    prefetch(next);
+  }
+
+  /// Where a walk's chunks come from, as prefetch() and read_further() read them.
+  [[nodiscard]] vector_chunk_source& walk_source() const
+  {
+    if (s.exact_lists_corpus) { return *s.exact_lists_corpus; }
+    return s.fp32_corpus ? *_op._corpus_exact : *_op._corpus;
   }
 
   [[nodiscard]] staged_vector_chunk take_prefetched()
@@ -11135,7 +11148,11 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     auto const& nearest_edges = s.routed->nearest_edges;
     auto const j              = (*chunks)[ci];
     cnt.chunk                 = j;
-    auto staged               = take_prefetched();
+    if (std::exchange(prefetch_waits, false)) {
+      account_scope const in_stage{acct, vector_join_account::chunk_stage};
+      prefetched = stage_next(j);
+    }
+    auto staged = take_prefetched();
     read_further(ci);
     // Only sweep 1's filter over a scanned corpus reads the rows as stored.
     if (staged.half && !(s.scan_f16 && sweep == 1 && !s.direct_cosine)) {
@@ -14823,6 +14840,8 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   }();
   staged_vector_chunk prefetched;
   std::uint64_t prefetched_ticket{0};
+  /// A pair task's next chunk, left to be staged when its search starts: there was no room.
+  bool prefetch_waits{false};
   /// Searches of a part of a slice's rows (search_slice_of_pair()), each reading its count back.
   std::int64_t radius_calls{0};
   /// The chunks after the prefetched one whose reads are queued, in pass order.
