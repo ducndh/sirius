@@ -1306,27 +1306,6 @@ class materialized_chunk_source : public vector_chunk_source {
     // A batch the engine took all the way to disk is read from its file, the column alone, and
     // stays there; a shape that read does not take comes back to host through the engine.
     if (ro.get_current_tier() == cucascade::memory::Tier::DISK) {
-      // SIRIUS_VSS_ENGINE_RESTORE=1: the whole batch comes back through the engine's own disk to
-      // device converter, to measure it against the column read below.
-      static bool const engine_restore = [] {
-        auto const* v = std::getenv("SIRIUS_VSS_ENGINE_RESTORE");
-        return v != nullptr && std::string_view{v} == "1";
-      }();
-      if (engine_restore) {
-        note_read(ro.get_data()->get_size_in_bytes());
-        auto staged = ro.clone_to<cucascade::gpu_table_representation>(
-          sirius::converter_registry::get(), sirius::get_next_batch_id(), &space, stream);
-        staged->to_mutable().rebind_stream(stream);
-        auto const table = sirius::get_cudf_table_view(*staged);
-        return widened(
-          staged_vector_chunk{table.column(static_cast<cudf::size_type>(_column_index)),
-                              std::move(staged),
-                              nullptr,
-                              std::move(ro)},
-          space,
-          stream,
-          own_reservation);
-      }
       if (auto const layout = spilled_layout(ro, _column_index)) {
         bool const half = static_cast<cudf::type_id>(layout->values->type_id) ==
                             cudf::type_id::INT16 &&

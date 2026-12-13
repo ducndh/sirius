@@ -20,12 +20,11 @@
 #include "config.hpp"
 #include "cucascade/memory/memory_reservation_manager.hpp"
 #include "data/sirius_converter_registry.hpp"
-#include "pipeline/batch_lock_utils.hpp"
 #include "duckdb/common/helper.hpp"
-#include "duckdb/main/attached_database.hpp"
 #include "duckdb/common/string_util.hpp"
-#include "duckdb/main/client_context.hpp"
+#include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/client_config.hpp"
+#include "duckdb/main/client_context.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/settings.hpp"
 #include "duckdb/optimizer/optimizer.hpp"
@@ -45,9 +44,9 @@
 #include "log/spdlog_owning_sink.hpp"
 #include "memory/numa_small_pinned_mr.hpp"
 #include "memory/resource_ref_utils.hpp"
-#include "planner/sirius_physical_plan_generator.hpp"
 #include "memory/sirius_memory_reservation_manager.hpp"
 #include "memory/topology_index.hpp"
+#include "planner/sirius_physical_plan_generator.hpp"
 #include "sirius/exception.hpp"
 #include "sirius_sql_rewrite.hpp"
 #include "transparent/connection_provenance.hpp"
@@ -77,8 +76,8 @@
 #include <duckdb/common/string_util.hpp>
 #include <duckdb/execution/operator/helper/physical_execute.hpp>
 #include <duckdb/execution/operator/helper/physical_prepare.hpp>
-#include <duckdb/execution/operator/persistent/physical_delete.hpp>
 #include <duckdb/execution/operator/persistent/physical_copy_to_file.hpp>
+#include <duckdb/execution/operator/persistent/physical_delete.hpp>
 #include <duckdb/execution/operator/persistent/physical_insert.hpp>
 #include <duckdb/execution/operator/persistent/physical_merge_into.hpp>
 #include <duckdb/execution/operator/persistent/physical_update.hpp>
@@ -1222,11 +1221,6 @@ void SiriusContext::initialize(const sirius::parsed_sirius_config& config)
 
   memory_manager_ = std::make_unique<sirius::memory::sirius_memory_reservation_manager>(
     config_.get_memory_space_configs());
-  if (auto host_spaces =
-        memory_manager_->get_memory_spaces_for_tier(cucascade::memory::Tier::HOST);
-      !host_spaces.empty()) {
-    sirius::pipeline::restore_via_host_space().store(host_spaces.front());
-  }
 
   // Session cache for pinned GPU-resident cuVS ANN indexes. Takes the memory
   // manager so an index build can reserve its GPU footprint through Sirius.
@@ -1515,7 +1509,6 @@ void SiriusContext::release_resources() noexcept
   small_pinned_allocator_view_.reset();
   small_pinned_allocator_.reset();
 
-  sirius::pipeline::restore_via_host_space().store(nullptr);
   memory_manager_.reset();
 
   // Owns only a topology copy (no device resources); drop after the components
