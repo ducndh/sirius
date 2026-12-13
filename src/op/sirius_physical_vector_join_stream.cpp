@@ -9143,7 +9143,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
           cached_slot[static_cast<std::size_t>(cached_probe[p])] = static_cast<std::int32_t>(p);
         }
         cached_rows.reset(new float[ids.size() * row_floats]);
-        nvtx_scoped_range const range{"vj settle read"};
+        nvtx_scoped_range const range{"vj exact read"};
         w.half_read_seconds += read_fp32_rows(ids, cached_rows.get());
         w.half_probe_rows_read += static_cast<std::int64_t>(ids.size());
       } else {
@@ -9153,7 +9153,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     for (std::size_t at = 0; at < pairs.size();) {
       // Off the walk (@p pre), the walk's check for an ended query does not reach this thread.
       if (pre != nullptr) { _op.stop_if_query_ended(); }
-      std::optional<nvtx_scoped_range> settle_range{std::in_place, "vj settle read"};
+      std::optional<nvtx_scoped_range> settle_range{std::in_place, "vj exact read"};
       auto const n = piece_size(at);
       refs.clear();
       table_rowids.clear();
@@ -9286,7 +9286,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       }
       auto const r1 = std::chrono::steady_clock::now();
       if (pre == nullptr) { note_settle_growth(on); }
-      settle_range.emplace("vj settle score");
+      settle_range.emplace("vj exact score");
       auto& device_corpus = buffers.corpus;
       auto& device_rows   = buffers.rows;
       auto& device_ids    = buffers.ids;
