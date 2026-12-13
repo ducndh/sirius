@@ -71,9 +71,9 @@ std::size_t read_threads()
 // Bytes between two wanted ranges that are read through rather than skipped: a read costs about
 // a request's time plus its bytes at the drive's rate, so a gap is cheaper to read than to skip
 // while it is under rate / requests a second: 15-35 KB on NVMe drives (8 KiB random reads at
-// 190k-300k a second against 4.4-6.6 GB/s streaming), ~20 KB from the page cache (a system call
-// of ~2 us against a copy at ~10 GB/s). SIRIUS_VSS_TABLE_READ_GAP_KB overrides (0 merges only
-// touching ranges), read at each call.
+// 190k-300k a second against 4.4-6.6 GB/s streaming). Reads through the page cache use 0 (see
+// read()). SIRIUS_VSS_TABLE_READ_GAP_KB overrides both (0 merges only touching ranges), read at
+// each call.
 std::size_t read_gap_bytes()
 {
   return static_cast<std::size_t>(std::max<long long>(0, env_number("SIRIUS_VSS_TABLE_READ_GAP_KB", 16)))
@@ -416,14 +416,21 @@ double table_rows::read(std::vector<std::int64_t> const& rowids, float* out) con
     if (failed) { throw std::runtime_error(error); }
   };
 
-  // The pieces each row is decoded from, by contiguous runs of rows (an ALPRD segment's layout,
-  // when not cached, is read here).
-  constexpr std::size_t kPlanRows = 4096;
-  auto const runs = (rowids.size() + kPlanRows - 1) / kPlanRows;
+  // The pieces each row is decoded from, by runs of 64 rows taken in turn. A thread for every run
+  // up to read_threads(), so a small call starts few; planning reads only the layouts of ALPRD
+  // segments not cached, and without ALPRD segments takes a thread per 4096 rows. Whether the
+  // file opened for direct reads decides the gap below.
+  constexpr std::size_t kPlanRows = 64;
+  auto const runs    = (rowids.size() + kPlanRows - 1) / kPlanRows;
+  auto const workers = std::min(read_threads(), runs);
+  auto const planners =
+    _layout_segments > 0 ? workers : std::min(workers, (rowids.size() + 4095) / 4096);
   std::vector<std::vector<piece>> planned(runs);
+  std::atomic<bool> buffered{false};
   {
     std::atomic<std::size_t> next{0};
-    run(std::min(read_threads(), runs), [&](reader& r, std::size_t) {
+    run(planners, [&](reader& r, std::size_t) {
+      if (!r.direct) { buffered = true; }
       for (auto i = next.fetch_add(1); i < runs && !failed; i = next.fetch_add(1)) {
         auto const last = std::min(rowids.size(), (i + 1) * kPlanRows);
         for (auto j = i * kPlanRows; j < last; ++j) {
@@ -450,7 +457,10 @@ double table_rows::read(std::vector<std::int64_t> const& rowids, float* out) con
   }
   // Reads in file order: a piece joins the read before it while the bytes between them are under
   // the gap and the read stays within the span (a piece longer than the span is a read alone).
-  auto const gap  = read_gap_bytes();
+  // Without direct reads (the page cache) a request costs little next to copying the bytes
+  // between, on threads that share the memory's bandwidth: only touching ranges merge.
+  auto const gap =
+    buffered && std::getenv("SIRIUS_VSS_TABLE_READ_GAP_KB") == nullptr ? 0 : read_gap_bytes();
   auto const span = read_span_bytes();
   std::vector<std::size_t> read_begin{0};
   {
@@ -472,7 +482,7 @@ double table_rows::read(std::vector<std::int64_t> const& rowids, float* out) con
   auto const reads = read_begin.size() - 1;
   {
     std::atomic<std::size_t> next{0};
-    run(std::min(read_threads(), reads), [&](reader& r, std::size_t) {
+    run(std::min(workers, reads), [&](reader& r, std::size_t) {
       for (auto i = next.fetch_add(1); i < reads && !failed; i = next.fetch_add(1)) {
         auto const first = read_begin[i];
         auto const last  = read_begin[i + 1];
