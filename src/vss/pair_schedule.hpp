@@ -27,10 +27,11 @@ namespace sirius::vss {
 /**
  * @brief Which task a join over probe blocks and corpus chunks runs next.
  *
- * Each block gets one build task, then one pair task per corpus chunk its rows need. Handing a step
- * out and finishing it are separate calls, so a task that is retried keeps its step and nothing is
- * handed out twice. A pair task that stops early reports where, and the rest of its chunk is handed
- * out before the block's next chunk. Blocks start in order, as many at once as the schedule allows,
+ * Each block gets one build task, then the pair tasks its build reports (built()): one per corpus
+ * chunk its rows need, or one for them all when a pair task walks them in turn. Handing a step out
+ * and finishing it are separate calls, so a task that is retried keeps its step and nothing is
+ * handed out twice. A pair task that stops early reports where, and the rest is handed out before
+ * the block's next step. Blocks start in order, as many at once as the schedule allows,
  * and a later block starts only when an earlier one has finished. Holds no lock: the operator does.
  */
 class pair_schedule {

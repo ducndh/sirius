@@ -2209,6 +2209,8 @@ SiriusContext::vector_join_pair_stats SiriusContext::get_vector_join_pair_stats(
     .corpus_stages      = vector_join_corpus_stages_.load(std::memory_order_relaxed),
     .corpus_moved       = vector_join_corpus_moved_.load(std::memory_order_relaxed),
     .corpus_bytes_moved = vector_join_corpus_bytes_moved_.load(std::memory_order_relaxed),
+    .corpus_staged_ahead = vector_join_corpus_staged_ahead_.load(std::memory_order_relaxed),
+    .corpus_read_ahead  = vector_join_corpus_read_ahead_.load(std::memory_order_relaxed),
     .blocks_built       = vector_join_blocks_built_.load(std::memory_order_relaxed),
     .pair_attempts      = vector_join_pair_attempts_.load(std::memory_order_relaxed),
     .pairs_finished     = vector_join_pairs_finished_.load(std::memory_order_relaxed),
@@ -2223,6 +2225,12 @@ void SiriusContext::record_vector_join_corpus_stage(uint64_t bytes_moved) noexce
     vector_join_corpus_moved_.fetch_add(1, std::memory_order_relaxed);
     vector_join_corpus_bytes_moved_.fetch_add(bytes_moved, std::memory_order_relaxed);
   }
+}
+
+void SiriusContext::record_vector_join_corpus_staged_ahead(bool read_from_disk) noexcept
+{
+  vector_join_corpus_staged_ahead_.fetch_add(1, std::memory_order_relaxed);
+  if (read_from_disk) { vector_join_corpus_read_ahead_.fetch_add(1, std::memory_order_relaxed); }
 }
 
 void SiriusContext::record_vector_join_block_built() noexcept

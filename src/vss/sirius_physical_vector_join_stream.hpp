@@ -270,13 +270,6 @@ class vector_chunk_source {
     return stage(i, space, stream);
   }
 
-  /// As stage_for_task(), for a pair task: its chunk is the only one it holds, so nothing but the
-  /// task's own reservation stands behind it.
-  virtual staged_vector_chunk stage_for_pair(std::size_t i,
-                                             ::cucascade::memory::memory_space& space,
-                                             rmm::cuda_stream_view stream)
-  { return stage_for_task(i, space, stream); }
-
   /// This source is the join's corpus, whose reads the session counts.
   virtual void count_reads() {}
 
@@ -361,8 +354,9 @@ struct vector_join_admission {
  *
  * One task per left (query) batch, not per (left, right) pair: the task streams every
  * right batch through a running top-k fold, so the pair grid is walked inside execute()
- * instead of being handed out as separate tasks. A threshold join over a re-read corpus is the
- * exception: its pairs depend on no other chunk's, so each is a task (see set_pair_step()).
+ * instead of being handed out as separate tasks. A threshold join over a re-read corpus runs each
+ * probe block as a build task and a walk over the chunks it needs, which may stop early to let its
+ * pairs out and be resumed where it stopped (see set_pair_step()).
  */
 /// Task input: which left (probe) batch this task searches. The probe batch itself stays idle in
 /// the "default" port until execute() stages it, so the engine can spill it meanwhile.
@@ -708,6 +702,7 @@ class sirius_physical_vector_join_stream : public sirius_physical_partition_cons
   struct block_state;
   class block_task;
   class clustered_search;
+  class task_account;
   struct pair_once_state;
 
   /// Resolve both pinned tables and snapshot per-batch views plus right-batch row
@@ -773,9 +768,9 @@ class sirius_physical_vector_join_stream : public sirius_physical_partition_cons
   /// Whether each task reads the corpus again from outside the device, so a block's size sets how
   /// often it is read.
   [[nodiscard]] bool corpus_reread() const;
-  /// Whether this join runs as a build task per probe block and a task per (block, corpus chunk).
-  /// Decided once the corpus is known, from the query's setting and the join's form. Threshold
-  /// joins that keep every pair: nothing in a pair task then depends on another's result.
+  /// Whether this join runs as a build task per probe block and pair tasks over the block's corpus
+  /// chunks. Decided once the corpus is known, from the query's setting and the join's form.
+  /// Threshold joins that keep every pair: a pair found in one chunk depends on no other's.
   [[nodiscard]] bool pair_tasks_wanted() const;
   /// Rows of a probe block in pair tasks, from what one holds: 0 when no device is known.
   [[nodiscard]] std::int64_t pair_block_rows();
@@ -790,12 +785,15 @@ class sirius_physical_vector_join_stream : public sirius_physical_partition_cons
   [[nodiscard]] std::unique_ptr<operator_data> run_build_step(
     vector_join_stream_input const& input,
     ::cucascade::memory::memory_space& space,
-    rmm::cuda_stream_view stream);
-  /// One (block, corpus chunk): its pairs are the task's output, published only by its sink.
+    rmm::cuda_stream_view stream,
+    task_account& account);
+  /// A pair task: a clustered block's chunks from the step's place on, or one corpus chunk of an
+  /// exhaustive search. Its pairs are the task's output, published only by its sink.
   [[nodiscard]] std::unique_ptr<operator_data> run_pair_step(
     vector_join_stream_input const& input,
     ::cucascade::memory::memory_space& space,
-    rmm::cuda_stream_view stream);
+    rmm::cuda_stream_view stream,
+    task_account& account);
   /// For tests: under SIRIUS_VSS_PAIR_OOM_ONE_IN=n, one call in about n fails as a shortage would,
   /// after the task's work is done, and SIRIUS_VSS_PAIR_SLOW_MS holds each call back that long.
   void inject_pair_oom();
@@ -1041,7 +1039,6 @@ class sirius_physical_vector_join_stream : public sirius_physical_partition_cons
   /// is never written after the build publishes it. Device memory in it stays charged after the
   /// build's task, as a hash table's does, and goes back when the last holder drops it.
   std::vector<std::shared_ptr<block_state>> _pair_states;
-  std::size_t _pair_tasks_at_once{1};
   /// The device every task of the join runs on, once the first build has picked it: a block's state
   /// lives on one.
   std::optional<int> _pair_device;

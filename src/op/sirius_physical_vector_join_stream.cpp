@@ -234,9 +234,6 @@ std::size_t scanned_block_tasks()
   return v != nullptr ? static_cast<std::size_t>(std::max(1.0, std::atof(v))) : 1;
 }
 
-/// Pair tasks at once over one block by default: while one reads its chunk the other's kernels run.
-constexpr std::size_t kPairTasksAtOnce = 2;
-
 /// Probe rows one threshold search of a pair task takes: its prepared copy of them stays within
 /// what a score tile holds, and its pairs leave between searches. SIRIUS_VSS_PAIR_CALL_ROWS sets
 /// it.
@@ -1618,13 +1615,6 @@ class source_chunk_source : public vector_chunk_source {
     if (i >= _splits.size()) { return _parked->stage_for_task(i - _splits.size(), space, stream); }
     return read(i, space, stream);
   }
-  staged_vector_chunk stage_for_pair(std::size_t i,
-                                     cucascade::memory::memory_space& space,
-                                     rmm::cuda_stream_view stream) override
-  {
-    if (i >= _splits.size()) { return _parked->stage_for_pair(i - _splits.size(), space, stream); }
-    return read(i, space, stream);
-  }
 
   /// Seconds spent reading deferred splits, and their count, since the last call.
   std::pair<double, std::size_t> take_read_time()
@@ -2117,9 +2107,9 @@ class cluster_lists_chunk_source : public vector_chunk_source {
                             cucascade::memory::memory_space& space,
                             ::cuda::stream_ref stream) override
   { return staged_chunk(i, space, stream, /*own_reservation=*/true); }
-  staged_vector_chunk stage_for_pair(std::size_t i,
+  staged_vector_chunk stage_for_task(std::size_t i,
                                      cucascade::memory::memory_space& space,
-                                     rmm::cuda_stream_view stream) override
+                                     ::cuda::stream_ref stream) override
   { return staged_chunk(i, space, stream, /*own_reservation=*/false); }
   void count_reads() override { _count_reads = true; }
 
@@ -3065,9 +3055,7 @@ void sirius_physical_vector_join_stream::initialize_locked()
   // in the same task after the search has freed its scratch, so a task needs the search's estimate;
   // the quarter on top is for what that stage stages once for all tasks, outside any of them.
   _admission->pipeline = get_pipeline();
-  if (_pair_schedule) {
-    _admission->limit = _pair_tasks_at_once;
-  } else if (_lists == nullptr && _build_side != nullptr && !_blocks.empty()) {
+  if (_pair_schedule || (_lists == nullptr && _build_side != nullptr && !_blocks.empty())) {
     _admission->limit = scanned_block_tasks();
   }
   if (_lists != nullptr && _lists->tier == cucascade::memory::Tier::GPU && _sirius_ctx != nullptr &&
@@ -3602,7 +3590,8 @@ void sirius_physical_vector_join_stream::plan_probe_blocks_locked()
                               return v == nullptr || std::string_view{v} != "0";
                             }();
   // A threshold join holds no [n x k] answer per block, so blocks go where pair tasks do: its pairs
-  // then leave chunk by chunk, split by probe chunk, instead of being kept to the block's end.
+  // then leave as each pair task ends, split by probe chunk, instead of being kept to the block's
+  // end.
   bool const pair_tasks = pair_tasks_wanted();
   bool const wanted     = (reread || device_lists) &&
                           (_request.mode != vss::vector_join_mode::threshold || pair_tasks) &&
@@ -3611,11 +3600,6 @@ void sirius_physical_vector_join_stream::plan_probe_blocks_locked()
   auto const k_join = std::max<std::int64_t>(
     1, _right_total_rows > 0 ? std::min<std::int64_t>(_request.k, _right_total_rows) : _request.k);
   std::int64_t block_rows = 0;
-  if (pair_tasks) {
-    auto const* v = std::getenv("SIRIUS_VSS_PAIR_TASKS");
-    _pair_tasks_at_once =
-      v != nullptr ? static_cast<std::size_t>(std::max(1, std::atoi(v))) : kPairTasksAtOnce;
-  }
   if (auto const* env = std::getenv("SIRIUS_VSS_PROBE_BLOCK_ROWS")) {
     block_rows = std::max<std::int64_t>(0, std::atoll(env));
   } else if (pair_tasks) {
@@ -3894,7 +3878,14 @@ std::size_t sirius_physical_vector_join_stream::pair_task_bytes(std::int64_t gat
     : _half_error_column ? (std::size_t{1} << 22) * 16 +
                              static_cast<std::size_t>(kHalfRadiusFlushPiece) * 41 + n * (row + 8)
                          : 0;
-  return _max_chunk_bytes + (_request.metric == "cosine" ? n * row : 0) + gathered * row +
+  // A clustered block's pair task walks its chunks as a block task does (estimate_for_rows()): the
+  // next chunk staged behind the one searched, and the reads queued after it.
+  std::size_t ahead = 0;
+  if (_centroids != nullptr && _corpus != nullptr && _corpus->is_streaming()) {
+    auto const depth = chunk_read_ahead_on() ? chunk_read_ahead_depth() : 0;
+    ahead            = _max_chunk_bytes * (1 + (depth >= 2 ? depth : 0));
+  }
+  return _max_chunk_bytes + ahead + (_request.metric == "cosine" ? n * row : 0) + gathered * row +
          std::max(cuvs, gemm) + edges + waiting;
 }
 
@@ -3917,23 +3908,15 @@ std::int64_t sirius_physical_vector_join_stream::pair_block_rows()
   auto const share = kScannedBlockDeviceShare * device / static_cast<double>(scanned_block_tasks());
   auto const scratch = static_cast<double>(pair_task_bytes(
     std::min(static_cast<std::int64_t>(widest_chunk), pair_call_rows(_request.dim))));
-  auto const holding    = pair_block_row_bytes(false);
-  auto const building   = pair_block_row_bytes(true);
-  auto const rows_after = [&](std::size_t tasks_at_once) {
-    auto const fixed = static_cast<double>(tasks_at_once) * scratch + device / 8 +
-                       static_cast<double>(_right_total_rows) * sizeof(std::int64_t) *
-                         static_cast<double>(_request.right.output_columns.size());
-    return share > fixed ? std::min((share - fixed) / holding, share / building) : 0.0;
-  };
-  // A second task at once overlaps one's reads with the other's kernels, but its room comes out of
-  // the block's rows, and each block reads the whole corpus again. So it stays only while it costs
-  // the block at most a quarter of its rows. On 6.7 GiB of a 24 GB card at 1,024-d, two tasks of
-  // 2.6 GB each left a block one probe chunk, so 121 reads of the corpus; one leaves about 31.
-  if (_pair_tasks_at_once > 1 && std::getenv("SIRIUS_VSS_PAIR_TASKS") == nullptr &&
-      rows_after(_pair_tasks_at_once) < 0.75 * rows_after(1)) {
-    _pair_tasks_at_once = 1;
-  }
-  auto rows = rows_after(_pair_tasks_at_once);
+  auto const holding  = pair_block_row_bytes(false);
+  auto const building = pair_block_row_bytes(true);
+  // One pair task of a block at a time: its read-ahead overlaps its reads with its kernels, and
+  // room for a second task would come out of the block's rows, each block reading the whole corpus
+  // again.
+  auto const fixed = scratch + device / 8 +
+                     static_cast<double>(_right_total_rows) * sizeof(std::int64_t) *
+                       static_cast<double>(_request.right.output_columns.size());
+  auto rows = share > fixed ? std::min((share - fixed) / holding, share / building) : 0.0;
   // Never less than a whole probe chunk, unless one does not fit in the share at all.
   if (rows < widest) {
     rows = widest * building + scratch <= share
@@ -4099,11 +4082,13 @@ void sirius_physical_vector_join_stream::on_finalize_operator()
     std::fprintf(
       stderr,
       "[vecjoin-phase] corpus reads this session: %llu chunks staged, %llu of them "
-      "moved to the device, %.3f GiB; pair tasks: %llu blocks built, %llu attempts, %llu "
-      "finished, %llu cut short\n",
+      "moved to the device, %.3f GiB, %llu staged ahead (%llu read from disk); pair tasks: %llu "
+      "blocks built, %llu attempts, %llu finished, %llu cut short\n",
       static_cast<unsigned long long>(stats.corpus_stages),
       static_cast<unsigned long long>(stats.corpus_moved),
       static_cast<double>(stats.corpus_bytes_moved) / 1073741824.0,
+      static_cast<unsigned long long>(stats.corpus_staged_ahead),
+      static_cast<unsigned long long>(stats.corpus_read_ahead),
       static_cast<unsigned long long>(stats.blocks_built),
       static_cast<unsigned long long>(stats.pair_attempts),
       static_cast<unsigned long long>(stats.pairs_finished),
@@ -4986,6 +4971,16 @@ struct sirius_physical_vector_join_stream::block_state {
   /// Rows the exhaustive fold searched; a corpus with none has nothing to join against.
   std::int64_t exhaustive_rows_seen{0};
 
+  /// A radius join's open pairs over half-rounded rows (search_run::half_rows and the rest) that a
+  /// pair task of the block left unsettled when it stopped early, for the next one. Written only
+  /// once the task's output is made, so a retried task finds them as its first attempt did.
+  struct open_pairs {
+    std::vector<std::int32_t> rows;
+    std::vector<std::int64_t> ids;
+    std::vector<float> distances;
+    std::vector<std::uint8_t> exact;
+  } carried_open;
+
   std::optional<search_state> search;
 };
 
@@ -5169,6 +5164,7 @@ class sirius_physical_vector_join_stream::block_task {
   {
     // A pair task finds its block's rows loaded.
     n_left = state.n_left;
+    if (pair_step != nullptr) { pair_at = *pair_step; }
   }
 
   void account_with(block_account* account) { acct = account; }
@@ -6088,8 +6084,8 @@ class sirius_physical_vector_join_stream::block_task {
   /// @return where the next task starts, if this one stopped early.
   [[nodiscard]] std::optional<vss::pair_schedule::step> search_pair()
   {
-    auto const j = pair_step->chunk;
-    auto staged  = _op._corpus->stage_for_pair(j, *mem_space, stream);
+    auto const j = pair_at.chunk;
+    auto staged  = _op._corpus->stage_for_task(j, *mem_space, stream);
     sync_stream_on_exit const quiesce{stream};
     auto const dataset    = vss::list_column_as_dataset_view(staged.view, dim);
     auto const batch_rows = static_cast<std::int64_t>(dataset.extent(0));
@@ -6115,7 +6111,7 @@ class sirius_physical_vector_join_stream::block_task {
     }
     auto const base = _op._corpus_chunk_base[j];
     auto call_rows  = first_call_rows();
-    for (auto row = pair_step->row; row < n_left;) {
+    for (auto row = pair_at.row; row < n_left;) {
       auto const rows = std::min(call_rows, n_left - row);
       auto const queries =
         raft::make_device_matrix_view<const float, std::int64_t, raft::row_major>(
@@ -6226,7 +6222,7 @@ class sirius_physical_vector_join_stream::block_task {
                                                        std::int64_t row,
                                                        std::int64_t call_rows) const
   {
-    auto rest      = *pair_step;
+    auto rest      = pair_at;
     rest.run       = run;
     rest.row       = row;
     rest.call_rows = call_rows;
@@ -6234,7 +6230,7 @@ class sirius_physical_vector_join_stream::block_task {
   }
 
   [[nodiscard]] std::int64_t first_call_rows() const
-  { return pair_step->call_rows > 0 ? pair_step->call_rows : pair_call_rows(dim); }
+  { return pair_at.call_rows > 0 ? pair_at.call_rows : pair_call_rows(dim); }
 
   /// Probe rows for the search after one that found @p pairs over @p rows: a search should leave
   /// about what a task may hold, or the pairs need cutting after the work is done. For this chunk
@@ -6575,11 +6571,16 @@ class sirius_physical_vector_join_stream::block_task {
   // so only the host pool bounds the answer. Past host and device together nothing can hold it,
   // and an out-of-memory retry would only re-fold the corpus to the same point.
   ::cucascade::memory::memory_space const* host_space{nullptr};
+  /// SIRIUS_VSS_RADIUS_FLUSH_PAIRS: the pairs held past which they leave, in place of the budget.
+  /// The filter's candidates are then also decided once that many wait.
   std::optional<std::int64_t> flush_pairs;
   std::size_t next_search_room;
   std::int64_t max_pairs{0};
   // Under pair tasks, this task's place in the schedule.
   vss::pair_schedule::step const* pair_step;
+  /// Where a pair task is: the chunk it searches and, in the chunk it started in, the step's run,
+  /// row and call rows. A walk on to a later chunk starts that one from its first run.
+  vss::pair_schedule::step pair_at{};
   block_account* acct{nullptr};
 };
 
@@ -6626,6 +6627,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       stage_on(stream),
       borrowed{stream}
   {
+    if (acct != nullptr) { read_ahead.report_to(&acct->acc); }
   }
 
   void run()
@@ -6673,8 +6675,12 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     }
   }
 
-  /// One chunk of the sweep against the block, from the step's run and row on. As in the exhaustive
-  /// search, what it holds is its own until it returns.
+  /// The rest of the block's sweep from the step's chunk, run and row on, walked as run() walks a
+  /// pass: the next chunk is staged behind the one searched and the ones after it are read ahead
+  /// (read_further()). Ends after the last chunk, or where holds_enough_to_stop() lets the pairs
+  /// held out. Over half-rounded rows the open pairs are settled at the sweep's end or when their
+  /// log fills; a task that stops early leaves them to the next (block_state::carried_open). As in
+  /// the exhaustive search, what it holds is its own until it returns.
   /// @return where the next task starts, if this one stopped early.
   [[nodiscard]] std::optional<vss::pair_schedule::step> run_pair()
   {
@@ -6682,33 +6688,70 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     keep_from_plan();
     w.running_piece = s.running_bound_rows;
     if (s.any_bounded) { w.candidates.emplace(std::int64_t{1} << 22, stream, mr); }
-    auto const j = (*chunks)[pair_step->chunk];
-    // Only a search that gathers its probe rows needs room for them, and only for this chunk's.
+    if (_op._corpus->is_streaming()) { staging_stream.emplace(); }
+    stage_on         = staging_stream ? staging_stream->view() : stream;
+    auto const first = pair_step->chunk;
+    // Only a search that gathers its probe rows needs room for them: as many as one cluster of the
+    // chunks left routes, at most a call's.
     std::int64_t gathered = 0;
     if (!s.any_bounded) {
       auto const& edge_begin = s.routed->edge_begin;
-      for (auto const& slice : _op._chunk_cluster_runs[j]) {
-        auto const c = static_cast<std::size_t>(slice.cluster);
-        gathered     = std::max(gathered, edge_begin[c + 1] - edge_begin[c]);
+      for (auto ci = first; ci < chunks->size(); ++ci) {
+        for (auto const& slice : _op._chunk_cluster_runs[(*chunks)[ci]]) {
+          auto const c = static_cast<std::size_t>(slice.cluster);
+          gathered     = std::max(gathered, edge_begin[c + 1] - edge_begin[c]);
+        }
       }
       gathered = std::min(gathered, pair_call_rows(dim));
     }
     routed_queries.emplace(static_cast<std::size_t>(gathered * dim), stream, mr);
-    {
-      account_scope const in_stage{acct, vector_join_account::chunk_wait};
-      read_ahead.wait();
-    }
-    {
+    bool const settles = s.half_intervals && radius_join;
+    if (settles) { take_open_pairs(); }
+    if (first < chunks->size()) {
       account_scope const in_stage{acct, vector_join_account::chunk_stage};
-      prefetched = stage_next(j);
+      prefetched = stage_next((*chunks)[first]);
     }
-    search_chunk(pair_step->chunk);
-    if (s.any_bounded) {
-      check_group();
-      flush();
+    try {
+      account_scope const in_stage{acct, vector_join_account::filter};
+      for (auto ci = first; ci < chunks->size() && !stopped_at; ++ci) {
+        pair_at.chunk = ci;
+        search_chunk(ci);
+        pair_at.run       = 0;
+        pair_at.row       = 0;
+        pair_at.call_rows = 0;
+      }
+    } catch (...) {
+      // The kernels may still be reading the chunks this task staged, which go with it.
+      stream.synchronize_no_throw();
+      throw;
     }
-    if (s.half_intervals && radius_join) { settle_half_radius(true); }
-    stream.sync();
+    {
+      account_scope const in_stage{acct, vector_join_account::finish, true};
+      if (s.any_bounded) {
+        check_group();
+        flush();
+      }
+      if (settles && !stopped_at) {
+        settle_half_radius(true);
+      } else if (settles) {
+        report_half_radius();
+      }
+      stream.sync();
+      // A task that stopped early may still be copying in the next chunk it will not search.
+      if (staging_stream) { staging_stream->synchronize(); }
+    }
+    phase("pair task");
+    if (dbg) {
+      std::fprintf(stderr,
+                   "[vecjoin-phase] pair task block %lld: chunks %zu to %zu of %zu, %lld radius "
+                   "calls%s\n",
+                   static_cast<long long>(pair_step->block),
+                   first,
+                   stopped_at ? stopped_at->chunk : chunks->size(),
+                   chunks->size(),
+                   static_cast<long long>(radius_calls),
+                   stopped_at ? ", stopped early" : "");
+    }
     if (_op._sirius_ctx != nullptr) {
       _op._sirius_ctx->record_vector_join_prune(
         static_cast<std::uint64_t>(w.scanned_pairs), 0, 0, 0);
@@ -8115,8 +8158,8 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   }
 
   /// The filter limit this search reads. A scanned chunk's limit allows for that chunk's rounding,
-  /// so pair tasks of one block, which share its search state and run at once over different
-  /// chunks, each keep their own.
+  /// so a pair task keeps its own: the block's search state is the build's, read as it left it by
+  /// every pair task of the block and by a retry.
   [[nodiscard]] float* code_limit_data()
   {
     if (pair_step == nullptr || !s.scan_f16) { return s.code_limit->data(); }
@@ -10141,7 +10184,10 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     }
     w.pending = total;
     group.clear();
-    if (s.pairs_to_host_forced || w.pending > w.candidates->capacity() / 2) { make_room(); }
+    if (s.pairs_to_host_forced || w.pending > w.candidates->capacity() / 2 ||
+        (radius_join && flush_pairs && w.pending > *flush_pairs)) {
+      make_room();
+    }
   }
 
   // A group's launches are checked together, so an overflow re-runs them all. A launch that
@@ -10239,8 +10285,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
                    : s.fp32_corpus      ? *_op._corpus_exact
                                         : *_op._corpus;
     if (direct) { return staged_vector_chunk{}; }
-    return pair_step != nullptr ? source.stage_for_pair(j, *mem_space, stream)
-                                : stage_for_fold(source, j, *mem_space, stage_on, stream);
+    return stage_for_fold(source, j, *mem_space, stage_on, stream);
   }
 
   /// As stage_next(), with the read of a streamed chunk on disk left to the read-ahead thread.
@@ -10249,8 +10294,9 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   {
     account_scope const in_stage{acct, vector_join_account::chunk_stage};
     prefetched_ticket = 0;
-    if (!read_ahead_on || copy_compact || direct || pair_step != nullptr || !staging_stream) {
+    if (!read_ahead_on || copy_compact || direct || !staging_stream) {
       prefetched = stage_next(j);
+      note_staged_ahead(false);
       return;
     }
     vector_chunk_source* source = s.fp32_corpus ? _op._corpus_exact.get() : _op._corpus.get();
@@ -10265,6 +10311,14 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     }
     prefetched        = std::move(next.chunk);
     prefetched_ticket = next.fill ? read_ahead.start(std::move(next.fill)) : 0;
+    note_staged_ahead(prefetched_ticket != 0);
+  }
+
+  void note_staged_ahead(bool read_from_disk)
+  {
+    if (_op._sirius_ctx != nullptr) {
+      _op._sirius_ctx->record_vector_join_corpus_staged_ahead(read_from_disk);
+    }
   }
 
   /// What the block's own steps may still need beside what it holds: the largest per-chunk step of
@@ -10334,8 +10388,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   /// simply stays as short as it is.
   void read_further(std::size_t ci)
   {
-    if (!read_ahead_on || read_ahead_depth < 2 || copy_compact || direct || pair_step != nullptr ||
-        !staging_stream) {
+    if (!read_ahead_on || read_ahead_depth < 2 || copy_compact || direct || !staging_stream) {
       return;
     }
     account_scope const in_stage{acct, vector_join_account::chunk_stage};
@@ -10354,6 +10407,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
         return;
       }
       auto const ticket = next.fill ? read_ahead.start(std::move(next.fill)) : 0;
+      note_staged_ahead(ticket != 0);
       ahead.push_back({std::move(next.chunk), ticket, j});
     }
     // SIRIUS_VSS_TEST_BLOCK_OOM_READ_AHEAD=1 (tests only): a probe block's attempt runs out of
@@ -10376,6 +10430,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
         return;
       }
       auto const ticket = next.fill ? read_ahead.start(std::move(next.fill)) : 0;
+      note_staged_ahead(ticket != 0);
       ahead.push_back({std::move(next.chunk), ticket, j});
       ++carried;
     }
@@ -11087,10 +11142,6 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       staged.half->set_stream(stream);
       staged.half.reset();
     }
-    // A pair task's kernels may still be reading the chunk if it fails, and the reader goes with
-    // it.
-    std::optional<sync_stream_on_exit> quiesce;
-    if (pair_step != nullptr) { quiesce.emplace(stream); }
     auto const chunk_base     = _op._chunk_row_base[j];
     float const* chunk_data   = nullptr;
     std::int64_t chunk_n      = 0;
@@ -11241,11 +11292,13 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
 
     cnt_radius_rows(j, chunk_data, chunk_n);
     auto const& runs     = grouped_sweep0 ? no_runs : runs_of(j);
-    auto const first_run = pair_step != nullptr ? pair_step->run : std::size_t{0};
+    auto const first_run = pair_step != nullptr ? pair_at.run : std::size_t{0};
     for (auto run = first_run; run < runs.size(); ++run) {
       auto const& slice = runs[run];
+      // With a fixed count to let pairs out at, what the filter found so far is decided first.
+      if (pair_step != nullptr && flush_pairs && s.any_bounded && run > first_run) { check_group(); }
       if (pair_step != nullptr && holds_enough_to_stop()) {
-        stopped_at = rest_of_chunk(run, 0, pair_step->call_rows);
+        stopped_at = rest_of_chunk(run, 0, pair_at.call_rows);
         break;
       }
       auto eb          = edge_begin[static_cast<std::size_t>(slice.cluster)];
@@ -11463,7 +11516,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
 
       if (radius_join && pair_step != nullptr) {
         if (!search_slice_of_pair(
-              run, slice_view, rows_c, m, id_base, id_map, run == first_run ? pair_step->row : 0)) {
+              run, slice_view, rows_c, m, id_base, id_map, run == first_run ? pair_at.row : 0)) {
           break;
         }
         continue;
@@ -11644,7 +11697,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     // The searches above are issued, not finished. Staging the next needed chunk now runs its
     // H2D while the GPU works on this one.
     if (s.lists_on_host) { launch_deferred(); }
-    if (pair_step == nullptr && ci + 1 < chunks->size()) {
+    if (!stopped_at && ci + 1 < chunks->size()) {
       prefetch_after(ci);
     } else {
       prefetched = staged_vector_chunk{};
@@ -11722,6 +11775,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
         raft::make_device_matrix_view<const float, std::int64_t, raft::row_major>(
           routed_queries->data(), rows, dim);
       std::optional<vss::threshold_join_result> edges;
+      ++radius_calls;
       try {
         edges.emplace(threshold_search(
           res, slice_view, queries, s.search_radius, s.ranked_metric, mr, 0, count_only));
@@ -14125,8 +14179,8 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   /// Settles a radius join's logged open pairs: each one's FP32 corpus row is read (read_exact()),
   /// its distance computed against the probe row's FP32 row by the kernel every re-score uses,
   /// and the pair kept when the FP32 answer's own test keeps it. Runs whenever the log reaches
-  /// kHalfRadiusLogPairs pairs and, with @p last, at the block's end, while its probe rows are
-  /// held.
+  /// kHalfRadiusLogPairs pairs and, with @p last, at the end of the block's sweep, while its
+  /// probe rows are held.
   void settle_half_radius(bool last)
   {
     nvtx_scoped_range const range{"vj settle"};
@@ -14177,28 +14231,41 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       w.half_radius_seconds += since(from);
     }
     if (!last) { return; }
-    if (dbg) {
-      std::fprintf(stderr,
-                   "[vecjoin-phase] half radius: %lld candidates, %lld in, %lld open, %lld open "
-                   "kept, %lld settles, %lld rows read (%lld from the table) in %.3f s, settle "
-                   "%.3f s\n",
-                   static_cast<long long>(w.half_radius_candidates),
-                   static_cast<long long>(w.half_radius_in),
-                   static_cast<long long>(w.half_logged),
-                   static_cast<long long>(w.half_radius_kept),
-                   static_cast<long long>(w.half_radius_settles),
-                   static_cast<long long>(w.half_rows_read),
-                   static_cast<long long>(w.half_table_rows),
-                   w.half_read_seconds,
-                   w.half_radius_seconds);
-      if (_op._half_table != nullptr) {
-        std::fprintf(stderr, "[vecjoin-phase] table rows so far: %s\n", _op._half_table->stats().c_str());
-      }
-    }
+    report_half_radius();
     w.half_rows      = {};
     w.half_ids       = {};
     w.half_distances = {};
     w.half_exact     = {};
+  }
+
+  /// What this task's radius join over half-rounded rows logged and settled (debug only).
+  void report_half_radius() const
+  {
+    if (!dbg) { return; }
+    std::fprintf(stderr,
+                 "[vecjoin-phase] half radius: %lld candidates, %lld in, %lld open, %lld open "
+                 "kept, %lld settles, %lld rows read (%lld from the table) in %.3f s, settle "
+                 "%.3f s\n",
+                 static_cast<long long>(w.half_radius_candidates),
+                 static_cast<long long>(w.half_radius_in),
+                 static_cast<long long>(w.half_logged),
+                 static_cast<long long>(w.half_radius_kept),
+                 static_cast<long long>(w.half_radius_settles),
+                 static_cast<long long>(w.half_rows_read),
+                 static_cast<long long>(w.half_table_rows),
+                 w.half_read_seconds,
+                 w.half_radius_seconds);
+  }
+
+  /// A pair task starts from the open pairs its block's earlier tasks logged and left unsettled.
+  /// A copy: the block's log stays as it was for a retry of this task.
+  void take_open_pairs()
+  {
+    auto const& open = st.carried_open;
+    w.half_rows      = open.rows;
+    w.half_ids       = open.ids;
+    w.half_distances = open.distances;
+    w.half_exact     = open.exact;
   }
 
   /// Turns the accumulator of upper ends and the logged pairs into each row's k nearest by FP32
@@ -14756,6 +14823,8 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   }();
   staged_vector_chunk prefetched;
   std::uint64_t prefetched_ticket{0};
+  /// Searches of a part of a slice's rows (search_slice_of_pair()), each reading its count back.
+  std::int64_t radius_calls{0};
   /// The chunks after the prefetched one whose reads are queued, in pass order.
   struct chunk_ahead {
     staged_vector_chunk chunk;
@@ -14865,6 +14934,64 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   } cnt;
 };
 
+/// SIRIUS_VSS_JOIN_ACCOUNT=1 over a clustered join: a task's account (block_account), printed as
+/// the task ends, however it ends, and added to the join's.
+class sirius_physical_vector_join_stream::task_account {
+ public:
+  task_account(sirius_physical_vector_join_stream& op, rmm::cuda_stream_view stream, long long block)
+    : _op(op), _block(block)
+  {
+    if ((vector_join_account::enabled() || telemetry::nvtx_capture_requested()) &&
+        op._centroids != nullptr) {
+      _account.emplace(stream);
+    }
+  }
+  ~task_account()
+  {
+    if (!_account) { return; }
+    bool const threw = std::uncaught_exceptions() > _exceptions;
+    cudaStreamSynchronize(_account->stream().value());
+    auto const& a  = _account->close();
+    auto const end = std::chrono::steady_clock::now();
+    try {
+      if (vector_join_account::enabled()) {
+        std::fprintf(stderr,
+                     "[vecjoin-account] block %lld rows %lld%s:%s\n",
+                     _block,
+                     rows,
+                     threw ? " threw" : "",
+                     a.fields().c_str());
+      }
+    } catch (...) {
+    }
+    std::lock_guard<std::mutex> const lock(_op._account.mutex);
+    auto& t = _op._account;
+    if (!t.any || _account->start() < t.first_start) { t.first_start = _account->start(); }
+    if (!t.any || end > t.last_end) { t.last_end = end; }
+    t.any = true;
+    t.sum.add(a);
+    ++t.tasks;
+    if (threw) {
+      ++t.threw;
+      t.threw_seconds += a.wall;
+    }
+  }
+  task_account(task_account const&)            = delete;
+  task_account& operator=(task_account const&) = delete;
+
+  /// Null when the account is off.
+  [[nodiscard]] block_account* get() { return _account ? &*_account : nullptr; }
+
+  /// The task's probe rows, once known.
+  long long rows{-1};
+
+ private:
+  sirius_physical_vector_join_stream& _op;
+  std::optional<block_account> _account;
+  long long _block;
+  int _exceptions{std::uncaught_exceptions()};
+};
+
 std::unique_ptr<operator_data> sirius_physical_vector_join_stream::next_pair_step_locked()
 {
   if (!_pair_schedule->peek()) { return nullptr; }
@@ -14896,23 +15023,24 @@ std::unique_ptr<operator_data> sirius_physical_vector_join_stream::next_pair_ste
 std::unique_ptr<operator_data> sirius_physical_vector_join_stream::run_build_step(
   vector_join_stream_input const& input,
   ::cucascade::memory::memory_space& space,
-  rmm::cuda_stream_view stream)
+  rmm::cuda_stream_view stream,
+  task_account& account)
 {
   auto const b = input.pair_step()->block;
   auto st      = std::make_shared<block_state>();
   found_pairs none;
-  // While NVTX is captured a pair schedule's tasks time their stages as a block task does.
-  std::optional<block_account> account;
-  if (telemetry::nvtx_capture_requested()) { account.emplace(stream); }
   block_task task{*this, *st, none, input, space, stream};
-  if (account) { task.account_with(&*account); }
+  task.account_with(account.get());
   task.load_rows();
+  account.rows = st->n_left;
   task.refuse_what_cannot_run();
+  // The exhaustive search takes a corpus chunk a pair task; a clustered block's pair task walks
+  // every chunk the block needs, so the schedule hands out one.
   auto chunks = _corpus->num_chunks();
   if (_centroids != nullptr) {
     clustered_search search{task};
     search.prepare_for_pairs();
-    chunks = st->search->needed_chunks.size();
+    chunks = st->search->needed_chunks.empty() ? 0 : 1;
   } else {
     task.prepare_rows_for_pairs();
   }
@@ -14930,7 +15058,8 @@ std::unique_ptr<operator_data> sirius_physical_vector_join_stream::run_build_ste
 std::unique_ptr<operator_data> sirius_physical_vector_join_stream::run_pair_step(
   vector_join_stream_input const& input,
   ::cucascade::memory::memory_space& space,
-  rmm::cuda_stream_view stream)
+  rmm::cuda_stream_view stream,
+  task_account& account)
 {
   auto const& step = *input.pair_step();
   std::shared_ptr<block_state> state;
@@ -14938,30 +15067,52 @@ std::unique_ptr<operator_data> sirius_physical_vector_join_stream::run_pair_step
     std::lock_guard<std::mutex> lg(_op_mutex);
     state = _pair_states[step.block];
   }
+  account.rows = state->n_left;
   if (_sirius_ctx != nullptr) { _sirius_ctx->record_vector_join_pair_attempt(); }
   std::optional<vss::pair_schedule::step> rest;
   std::unique_ptr<operator_data> answer;
-  {
+  block_state::open_pairs left_open;
+  try {
     found_pairs found;
-    std::optional<block_account> account;
-    if (telemetry::nvtx_capture_requested()) { account.emplace(stream); }
     block_task task{*this, *state, found, input, space, stream};
-    if (account) { task.account_with(&*account); }
+    task.account_with(account.get());
     task.prepare_answer();
     if (_centroids != nullptr) {
       block_state::search_run run{_host_pair_blocks};
-      clustered_search search{task, run};
-      rest = search.run_pair();
+      {
+        clustered_search search{task, run};
+        rest = search.run_pair();
+      }
+      if (rest) {
+        left_open = {std::move(run.half_rows),
+                     std::move(run.half_ids),
+                     std::move(run.half_distances),
+                     std::move(run.half_exact)};
+      }
     } else {
       rest = task.search_pair();
     }
     inject_pair_oom();
     answer = task.pair_answer();
     stream.sync();
+  } catch (rmm::out_of_memory const&) {
+    // As for a block task (note_block_out_of_memory()): an attempt that held chunks read ahead is
+    // retried without reading ahead.
+    std::lock_guard<std::mutex> lg(_op_mutex);
+    auto& block = _blocks[step.block];
+    if (std::exchange(block.read_ahead_held, false) && !block.read_ahead_off) {
+      block.read_ahead_off = true;
+      if (_sirius_ctx != nullptr) {
+        _sirius_ctx->record_vector_join_block_event(
+          duckdb::SiriusContext::vector_join_block_event::read_ahead_retry);
+      }
+    }
+    throw;
   }
   // From here on the pairs are this task's output: a retry resumes after this operator, so the
   // schedule moves on exactly once for them. Nothing below can run out of memory.
   std::lock_guard<std::mutex> lg(_op_mutex);
+  state->carried_open = std::move(left_open);
   if (rest) {
     _pair_schedule->cut_short(*rest);
     if (_sirius_ctx != nullptr) { _sirius_ctx->record_vector_join_pair_cut_short(); }
@@ -15361,63 +15512,22 @@ std::unique_ptr<operator_data> sirius_physical_vector_join_stream::execute_task(
         : "sirius vector join: the scalar subquery giving the query vector returned no rows");
   }
 
+  // Before the task's state, so a block's account includes that state's release.
+  task_account account{
+    *this, stream, join_in->block() ? static_cast<long long>(*join_in->block()) : -1};
   if (auto const& step = join_in->pair_step()) {
     return step->kind == vss::pair_schedule::step_kind::build
-             ? run_build_step(*join_in, *mem_space, stream)
-             : run_pair_step(*join_in, *mem_space, stream);
+             ? run_build_step(*join_in, *mem_space, stream, account)
+             : run_pair_step(*join_in, *mem_space, stream, account);
   }
-
-  // Before the task's state, so a block's account includes that state's release.
-  std::optional<block_account> account;
-  if ((vector_join_account::enabled() || telemetry::nvtx_capture_requested()) &&
-      _centroids != nullptr) {
-    account.emplace(stream);
-  }
-  struct report_on_exit {
-    sirius_physical_vector_join_stream& op;
-    std::optional<block_account>& account;
-    long long block;
-    long long rows{-1};
-    int exceptions{std::uncaught_exceptions()};
-    ~report_on_exit()
-    {
-      if (!account) { return; }
-      bool const threw = std::uncaught_exceptions() > exceptions;
-      cudaStreamSynchronize(account->stream().value());
-      auto const& a  = account->close();
-      auto const end = std::chrono::steady_clock::now();
-      try {
-        if (vector_join_account::enabled()) {
-          std::fprintf(stderr,
-                       "[vecjoin-account] block %lld rows %lld%s:%s\n",
-                       block,
-                       rows,
-                       threw ? " threw" : "",
-                       a.fields().c_str());
-        }
-      } catch (...) {
-      }
-      std::lock_guard<std::mutex> const lock(op._account.mutex);
-      auto& t = op._account;
-      if (!t.any || account->start() < t.first_start) { t.first_start = account->start(); }
-      if (!t.any || end > t.last_end) { t.last_end = end; }
-      t.any = true;
-      t.sum.add(a);
-      ++t.tasks;
-      if (threw) {
-        ++t.threw;
-        t.threw_seconds += a.wall;
-      }
-    }
-  } report{*this, account, join_in->block() ? static_cast<long long>(*join_in->block()) : -1};
   auto const audit_block = join_in->block() ? static_cast<long long>(*join_in->block()) : -1;
   block_state st;
   found_pairs found;
   block_task task{*this, st, found, *join_in, *mem_space, stream};
-  if (account) { task.account_with(&*account); }
+  task.account_with(account.get());
   task.load_rows();
   if (join_in->block()) { start_probe_prefetch(*join_in->block() + 1, *mem_space); }
-  report.rows = st.n_left;
+  account.rows = st.n_left;
   // An empty probe batch joins to nothing; the search libraries refuse a zero-row query matrix.
   if (st.n_left == 0) { return task.empty_answer(); }
   task.refuse_what_cannot_run();

@@ -591,7 +591,11 @@ class SiriusContext : public ClientContextState {
     uint64_t corpus_stages      = 0;
     uint64_t corpus_moved       = 0;
     uint64_t corpus_bytes_moved = 0;
-    uint64_t blocks_built       = 0;
+    /// Chunks staged while a task searched the chunk before them, and of those, the ones read from
+    /// disk on the task's read-ahead thread.
+    uint64_t corpus_staged_ahead = 0;
+    uint64_t corpus_read_ahead   = 0;
+    uint64_t blocks_built        = 0;
     /// Attempts at a pair task, retries included, and the ones that finished all they were given or
     /// stopped early to let their pairs out.
     uint64_t pair_attempts   = 0;
@@ -1165,6 +1169,7 @@ class SiriusContext : public ClientContextState {
 
   [[nodiscard]] vector_join_pair_stats get_vector_join_pair_stats() const noexcept;
   void record_vector_join_corpus_stage(uint64_t bytes_moved) noexcept;
+  void record_vector_join_corpus_staged_ahead(bool read_from_disk) noexcept;
   void record_vector_join_block_built() noexcept;
   void record_vector_join_pair_attempt() noexcept;
   void record_vector_join_pair_finished() noexcept;
@@ -1343,6 +1348,8 @@ class SiriusContext : public ClientContextState {
   std::atomic<uint64_t> vector_join_corpus_stages_{0};
   std::atomic<uint64_t> vector_join_corpus_moved_{0};
   std::atomic<uint64_t> vector_join_corpus_bytes_moved_{0};
+  std::atomic<uint64_t> vector_join_corpus_staged_ahead_{0};
+  std::atomic<uint64_t> vector_join_corpus_read_ahead_{0};
   std::atomic<uint64_t> vector_join_blocks_built_{0};
   std::atomic<uint64_t> vector_join_pair_attempts_{0};
   std::atomic<uint64_t> vector_join_pairs_finished_{0};
