@@ -7443,6 +7443,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
           "outside half precision's range. SIRIUS_VSS_HALF_SIDE=0 keeps the FP32 rows in the "
           "corpus batches, which any search can read");
       }
+      if (!s.scan_f16 && _op._route_column && radius_join) { search_fp32_rows(); }
       // Every corpus row equal to its half copy (each chunk's largest rounding error zero): the
       // half rows are the rows, and the block searches them as a corpus stored in half precision
       // without the intervals, their log or a settle.
@@ -7868,6 +7869,28 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
           s.search_queries.data_handle(), n_left * dim, s.probe_i8->data(), stream);
       }
       vss::int8_row_sq_norms(s.probe_i8->data(), n_left, dim, s.probe_sq->data(), stream);
+    }
+  }
+
+  /// A block of half copies (carried_routes()) that the FP32 search takes reads its FP32 rows in
+  /// their place: the copies are not the rows, and are infinite or NaN where a row is past half's
+  /// range.
+  void search_fp32_rows()
+  {
+    if (!st.block_probe) {
+      throw std::logic_error(
+        "[sirius_physical_vector_join_stream] a probe chunk of half copies searched in FP32");
+    }
+    std::vector<float> rows(static_cast<std::size_t>(n_left * dim));
+    w.half_read_seconds += read_fp32_rows(block_corpus_rows(), rows.data());
+    // From a pageable vector, so the copy has completed when the call returns.
+    CUDF_CUDA_TRY(cudaMemcpyAsync(st.block_probe->data(),
+                                  rows.data(),
+                                  rows.size() * sizeof(float),
+                                  cudaMemcpyHostToDevice,
+                                  stream.get()));
+    if (s.unit_probe) {
+      vss::normalize_rows(st.queries.data_handle(), n_left, dim, s.unit_probe->data(), stream);
     }
   }
 

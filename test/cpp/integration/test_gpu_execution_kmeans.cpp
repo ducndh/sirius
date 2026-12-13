@@ -9406,6 +9406,19 @@ half_radius_totals check_half_radius(duckdb::Connection& con,
         ? half_pairs_against_fixed_evaluation(half_pairs, pairs, left_rows, corpus, eps)
         : pairs_differing_past_band(half_pairs, pairs, left_rows, corpus, eps, band);
     if (differing > 0) { WARN(differing << " pairs differ from the FP32 tier's"); }
+    if (self && !fixed_evaluation) {
+      // Probe blocks of the corpus scan's half copies, carrying their routing: a block with a row
+      // past half's range searches the rows' FP32 copies, not the half ones, and answers as the
+      // FP32 tier does. (Elsewhere routing ranked at labelling may probe other clusters.)
+      scoped_env routes;
+      routes.set("SIRIUS_VSS_SELF_JOIN_SHARE", "1");
+      routes.set("SIRIUS_VSS_HALF_ROUTES", "1");
+      auto const routed = run_with_log(con, rows_sql);
+      CHECK(routed.tier().find("rows carry their routing") != std::string::npos);
+      auto const routed_differing =
+        pairs_differing_past_band(id_pairs(routed.rows), pairs, left_rows, corpus, eps, band);
+      if (routed_differing > 0) { WARN(routed_differing << " routed pairs differ from the FP32 tier's"); }
+    }
     {
       // Every pair the rounding leaves open is settled by one evaluation of its FP32 distance,
       // whatever the probe blocks: other blocks give the same pairs, those at the radius too. The
