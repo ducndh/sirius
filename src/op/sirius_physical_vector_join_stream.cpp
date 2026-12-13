@@ -4781,7 +4781,7 @@ struct sirius_physical_vector_join_stream::block_state {
     std::int64_t prefix_chunks_one_stage{0};
     // SIRIUS_VSS_HALF_TIMES=1 (measurement only): where the contender log and the settle spend.
     double ht_merge{0}, ht_log_select{0}, ht_log_copy{0}, ht_log_prune{0}, ht_log_crowded{0};
-    double ht_read_probe{0}, ht_read_kernel{0}, ht_classify{0}, ht_final{0};
+    double ht_read_probe{0}, ht_read_kernel{0}, ht_classify{0}, ht_final{0}, ht_sort{0};
     std::int64_t ht_flushes{0}, ht_log_kept{0}, ht_read_pieces{0}, ht_probe_rows_moved{0};
 
     // What the search did.
@@ -8666,9 +8666,43 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       return beside && _op._half_table != nullptr &&
              vss::table_rows::is_table_locator(place(i));
     };
-    std::sort(pairs.begin(), pairs.end(), [&](std::uint32_t a, std::uint32_t b) {
-      return place(a) != place(b) ? place(a) < place(b) : rows[a] < rows[b];
-    });
+    auto const sort_start = std::chrono::steady_clock::now();
+    {
+      // Sorted by keys laid out together: a comparison through the log's arrays and the row
+      // sources is a few cache misses, and logs run to millions of pairs.
+      struct keyed {
+        std::int64_t place;
+        std::int32_t row;
+        std::uint32_t pair;
+      };
+      std::vector<keyed> keys(pairs.size());
+      for (std::size_t i = 0; i < pairs.size(); ++i) {
+        keys[i] = {place(pairs[i]), rows[pairs[i]], pairs[i]};
+      }
+      auto const less = [](keyed const& a, keyed const& b) {
+        return a.place != b.place ? a.place < b.place : a.row < b.row;
+      };
+      // In ranges on the log's lanes, then merged in pairs.
+      auto const lanes = half_log_parallel() ? log_lanes(keys.size()) : 1;
+      std::vector<std::size_t> cut(lanes + 1);
+      for (std::size_t t = 0; t <= lanes; ++t) {
+        cut[t] = keys.size() * t / lanes;
+      }
+      auto const at = [&](std::size_t t) { return keys.begin() + static_cast<std::ptrdiff_t>(cut[t]); };
+      vss::run_lanes(lanes, [&](std::size_t t) { std::sort(at(t), at(t + 1), less); });
+      for (std::size_t width = 1; width < lanes; width *= 2) {
+        vss::run_lanes((lanes + 2 * width - 1) / (2 * width), [&](std::size_t m) {
+          auto const lo = m * 2 * width;
+          auto const mid = std::min(lo + width, lanes);
+          auto const hi  = std::min(lo + 2 * width, lanes);
+          if (mid < hi) { std::inplace_merge(at(lo), at(mid), at(hi), less); }
+        });
+      }
+      for (std::size_t i = 0; i < pairs.size(); ++i) {
+        pairs[i] = keys[i].pair;
+      }
+    }
+    if (half_times()) { w.ht_sort += since(sort_start); }
     auto const row_floats = static_cast<std::size_t>(dim);
     // A piece holds up to piece_rows distinct corpus rows and as many distinct probe rows (128 MiB
     // of each), and up to piece_pairs pairs: rows near duplicates of each other give many pairs
@@ -14272,6 +14306,16 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
                  static_cast<long long>(w.half_table_rows),
                  w.half_read_seconds,
                  w.half_radius_seconds);
+    if (half_times()) {
+      std::fprintf(stderr,
+                   "[vecjoin-phase] half radius settle times: sort %.3f s, corpus rows %.3f s, "
+                   "probe rows %.3f s, score %.3f s over %lld pieces\n",
+                   w.ht_sort,
+                   w.half_read_seconds,
+                   w.ht_read_probe,
+                   w.ht_read_kernel,
+                   static_cast<long long>(w.ht_read_pieces));
+    }
   }
 
   /// A pair task starts from the open pairs its block's earlier tasks logged and left unsettled.
