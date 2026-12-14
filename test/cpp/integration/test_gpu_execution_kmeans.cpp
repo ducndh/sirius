@@ -47,10 +47,11 @@
 #include <utils/transparent_execution_test_utils.hpp>
 #include <vss/bound_gemm.hpp>
 #include <vss/cluster_lists.hpp>
-#include <vss/pinned_column.hpp>
 #include <vss/half_tier.hpp>
-#include <vss/spilled_read.hpp>
+#include <vss/pinned_column.hpp>
+#include <vss/run_preset.hpp>
 #include <vss/sirius_physical_vector_join_materialize.hpp>
+#include <vss/spilled_read.hpp>
 #include <vss/statement_fit.hpp>
 #include <vss/vector_clustering.hpp>
 
@@ -9641,35 +9642,60 @@ void check_half_radius_data_sets(duckdb::Connection& con, sirius::test::scratch_
   // with components past half's largest value has an infinite rounding error and a NaN row a NaN
   // one, either of which sends the corpus to FP32 by itself; a row whose components half holds
   // and whose norm it does not is caught only by its mark, so it is checked without the others.
-  auto const past_range = [&](std::string const& p, std::uint32_t seed, auto const& change) {
-    auto const clean = with_duplicates(rotated_rows(12000, dim, seed));
-    auto const probe = rotated_rows(3000, dim, seed + 1, 1000000, &clean);
-    auto corpus      = clean;
-    change(corpus.values, static_cast<std::size_t>(dim));
-    write_rows_table(con, scratch, p + "_corpus", corpus);
-    write_rows_table(con, scratch, p + "_probe", probe);
-    fit_clustering(con, scratch, p, spaced_rows(clean, 16));
-    check_half_radius(con, p, corpus, probe, median_kth(clean, probe), false, false, false);
-  };
+  auto const past_range =
+    [&](std::string const& p, std::uint32_t seed, bool finite, auto const& change) {
+      auto const clean = with_duplicates(rotated_rows(12000, dim, seed));
+      auto const probe = rotated_rows(3000, dim, seed + 1, 1000000, &clean);
+      auto corpus      = clean;
+      change(corpus.values, static_cast<std::size_t>(dim));
+      write_rows_table(con, scratch, p + "_corpus", corpus);
+      write_rows_table(con, scratch, p + "_probe", probe);
+      fit_clustering(con, scratch, p, spaced_rows(clean, 16));
+      check_half_radius(con, p, corpus, probe, median_kth(clean, probe), false, false, false);
+      if (!finite) { return; }
+      // A k-NN self-join over probe blocks of the corpus scan's half copies, carrying their
+      // routing, through every cluster, with the corpus kept in half precision whatever its rows
+      // (the general+routes preset): a block with a row past half's range searches the rows' FP32
+      // copies, and each row gets its k nearest.
+      scoped_env routes;
+      auto const preset = sirius::vss::preset_switches("general+routes");
+      REQUIRE(preset.has_value());
+      for (auto const& [name, value] : *preset) {
+        routes.set(name.data(), std::string(value));
+      }
+      auto const knn = run_with_log(
+        con,
+        "SELECT left_id, right_id FROM sirius_knn_join('" + p + "_corpus','vec','" + p +
+          "_corpus','vec', probe_source => 'scan', build_source => 'scan', k => 10, "
+          "left_output_columns => ['id'], right_output_columns => ['id'], metric => 'l2', "
+          "search_mode => 'approx', clustering => '" +
+          p + "_c', n_probes => 16);");
+      CHECK(knn.tier().find("rows carry their routing") != std::string::npos);
+      CHECK(rows_not_nearest(knn.rows, corpus, corpus, reference_kth(corpus, corpus, 10), 10) == 0);
+    };
   SECTION("rows past half precision's range")
   {
-    past_range("hro", 555, [](std::vector<float>& v, std::size_t d) {
+    past_range("hro", 555, true, [](std::vector<float>& v, std::size_t d) {
       for (std::size_t i = 3001; i < 3101; ++i) {
-        for (std::size_t c = 0; c < d; ++c) { v[i * d + c] += 70000.f; }
+        for (std::size_t c = 0; c < d; ++c) {
+          v[i * d + c] += 70000.f;
+        }
       }
     });
   }
   SECTION("rows whose components half precision holds and whose norm it does not")
   {
-    past_range("hrn", 565, [](std::vector<float>& v, std::size_t d) {
+    past_range("hrn", 565, true, [](std::vector<float>& v, std::size_t d) {
       for (std::size_t i = 7001; i < 7101; ++i) {
-        for (std::size_t c = 0; c < d; ++c) { v[i * d + c] += 9000.f; }
+        for (std::size_t c = 0; c < d; ++c) {
+          v[i * d + c] += 9000.f;
+        }
       }
     });
   }
   SECTION("rows with a NaN component")
   {
-    past_range("hrq", 575, [](std::vector<float>& v, std::size_t d) {
+    past_range("hrq", 575, false, [](std::vector<float>& v, std::size_t d) {
       for (std::size_t const i : {std::size_t{5}, std::size_t{6001}, std::size_t{9001}}) {
         v[i * d + 3] = std::numeric_limits<float>::quiet_NaN();
       }

@@ -7392,20 +7392,19 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     // it.
     // A radius join takes it only over a corpus stored in half precision, whose rows it allows
     // for (half_radius_flush()); over FP32 rows it keeps the exact radius search.
-    // A corpus row past half's range (an infinite rounding error on record) leaves a radius join
-    // over half-rounded rows nothing to filter it with: the block searches the FP32 rows, as for
-    // a probe row past that range below.
+    // A corpus row past half's range (an infinite rounding error on record) leaves a search over
+    // half-rounded rows nothing to filter or rank it with: the block searches the FP32 rows, as
+    // for a probe row past that range below.
     bool const corpus_in_f16_range =
       std::all_of(_op._half_chunk_error.begin(), _op._half_chunk_error.end(), [](float e) {
         return e < std::numeric_limits<float>::infinity();
       });
     bool const half_radius =
       radius_join && _op._half_error_column.has_value() && !keyed && !best_only;
-    bool const scan_f16_shape = _lists == nullptr && !s.int8_search && gemm_search_enabled() &&
-                                bound_gemm_enabled && l2 &&
-                                (!radius_join || (half_radius && corpus_in_f16_range)) &&
-                                st.earlier_cut == nullptr && s.n_probes > 1 &&
-                                vss::bound_filter_f16_supports(dim) && scan_bounded_enabled();
+    bool const scan_f16_shape =
+      _lists == nullptr && !s.int8_search && gemm_search_enabled() && bound_gemm_enabled && l2 &&
+      corpus_in_f16_range && (!radius_join || half_radius) && st.earlier_cut == nullptr &&
+      s.n_probes > 1 && vss::bound_filter_f16_supports(dim) && scan_bounded_enabled();
     bool const f16_lists_shape =
       !s.int8_search && gemm_search_enabled() && _lists != nullptr &&
       _lists->encoding == vss::list_encoding::float16 && _lists->has_exact_rows() &&
@@ -7440,11 +7439,11 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
         throw std::runtime_error(
           "[sirius_physical_vector_join_stream] the corpus was stored in half precision with its "
           "FP32 rows in arrival order beside it (the general mode), which the bounded "
-          "half-precision search reads, and this block cannot take that search: a probe row lies "
-          "outside half precision's range. SIRIUS_VSS_HALF_SIDE=0 keeps the FP32 rows in the "
-          "corpus batches, which any search can read");
+          "half-precision search reads, and this block cannot take that search: a probe or corpus "
+          "row lies outside half precision's range. SIRIUS_VSS_HALF_SIDE=0 keeps the FP32 rows in "
+          "the corpus batches, which any search can read");
       }
-      if (!s.scan_f16 && _op._route_column && radius_join) { search_fp32_rows(); }
+      if (!s.scan_f16 && _op._route_column) { search_fp32_rows(); }
       // Every corpus row equal to its half copy (each chunk's largest rounding error zero): the
       // half rows are the rows, and the block searches them as a corpus stored in half precision
       // without the intervals, their log or a settle.
