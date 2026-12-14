@@ -9688,6 +9688,67 @@ TEST_CASE("a threshold join over a general half-tier corpus spilled to disk retu
        << sirius::vss::spilled_read_timers().bytes.load() - disk_before);
 }
 
+TEST_CASE(
+  "a half-tier pair task retried after the one before it stopped early keeps the open pairs it was "
+  "left",
+  "[vss][kmeans][approx][scan_bounded][pair_tasks][isolated_context]")
+{
+  // A pair task that stops early leaves the open pairs it has not settled to the block's next
+  // one. A shortage injected after a task's walk retries the task from the log it was left, which
+  // must be as it was: not emptied by the failed attempt, nor holding that attempt's own leftovers.
+  // A self-join over rows far from the origin, where most pairs near the radius are open, and a
+  // two-table join over rows with duplicates, where enough are in for its tasks to stop early.
+  constexpr int dim = 64;
+  scoped_env vars;
+  vars.set("SIRIUS_VECTOR_JOIN_PHASE_DEBUG", "1");
+  vars.set("SIRIUS_VSS_PROBE_BLOCK_ROWS", "1500");
+  sirius::test::scratch_dir scratch{"half_radius_retry"};
+  sirius::test::shared_test_env env(write_block_rows_yaml(scratch, 4000000000, 4000000000, ""));
+  auto con = env.make_connection();
+  ok_rows(con, "ATTACH " + scratch.file_literal("half_radius_retry.db") + " AS hrr;");
+  ok_rows(con, "USE hrr;");
+  auto const median_kth = [](row_set const& corpus, row_set const& probe) {
+    std::vector<double> kths;
+    for (auto const& row : reference_kth(corpus, probe, 10)) {
+      kths.push_back(row.kth);
+    }
+    std::nth_element(kths.begin(), kths.begin() + kths.size() / 2, kths.end());
+    return kths[kths.size() / 2];
+  };
+  auto const far   = offset_rows(with_duplicates(rotated_rows(12000, dim, 525)), 1000.f);
+  auto const dups  = with_duplicates(rotated_rows(12000, dim, 515));
+  auto const probe = rotated_rows(3000, dim, 516, 1000000, &dups);
+  write_rows_table(con, scratch, "hrrf_corpus", far);
+  fit_clustering(con, scratch, "hrrf", spaced_rows(far, 16));
+  write_rows_table(con, scratch, "hrrd_corpus", dups);
+  write_rows_table(con, scratch, "hrrd_probe", probe);
+  fit_clustering(con, scratch, "hrrd", spaced_rows(dups, 16));
+  for (bool const self : {true, false}) {
+    INFO((self ? "self-join" : "two tables"));
+    auto const p    = std::string(self ? "hrrf" : "hrrd");
+    auto const join = threshold_scan_join(
+      self ? p + "_corpus" : p + "_probe",
+      p + "_corpus",
+      self ? median_kth(far, far) : median_kth(dups, probe),
+      ", metric => 'l2', search_mode => 'approx', clustering => '" + p + "_c', n_probes => 8");
+    auto const fingerprint_sql = pair_fingerprint_sql(join);
+    auto const whole           = run_with_log(con, fingerprint_sql);
+    CHECK(whole.tier() == "half precision with rounding errors, FP32 rows read from the table");
+    REQUIRE(half_radius_lines(whole.log).open > 0);
+    scoped_env cut;
+    cut.set("SIRIUS_VSS_RADIUS_FLUSH_PAIRS", "300");
+    cut.set("SIRIUS_VSS_PAIR_OOM_ONE_IN", "3");
+    auto const before  = sirius::test::get_vector_join_pair_stats(con);
+    auto const retried = run_with_log(con, fingerprint_sql);
+    auto const after   = sirius::test::get_vector_join_pair_stats(con);
+    auto const cuts    = after.pairs_cut_short - before.pairs_cut_short;
+    CHECK(cuts > 0);
+    CHECK(after.pair_attempts - before.pair_attempts >
+          after.pairs_finished - before.pairs_finished + cuts);
+    CHECK(pair_fingerprint(retried.rows) == pair_fingerprint(whole.rows));
+  }
+}
+
 TEST_CASE("a half-tier threshold join settles the pairs its rounding only just decides",
           "[vss][kmeans][approx][scan_bounded][isolated_context]")
 {
