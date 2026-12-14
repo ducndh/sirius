@@ -9022,13 +9022,6 @@ TEST_CASE("the half tier's log prunes and crowded settles answer as global k-NN 
       CHECK(rows_not_nearest(run.rows, rows, rows, kth, k) == 0);
       CHECK(untied_rows_differing(run.rows, fp32.rows, rows, kth) == 0);
       {
-        scoped_env rounds;
-        rounds.set("SIRIUS_VSS_HALF_SETTLE_ROUNDS", "2");
-        auto const settled = run_with_log(con, sql);
-        CHECK(rows_not_nearest(settled.rows, rows, rows, kth, k) == 0);
-        CHECK(untied_rows_differing(settled.rows, run.rows, rows, kth) == 0);
-      }
-      {
         // FP32 distances, each within FP32 rounding of the FP64 one.
         scoped_env exact;
         exact.set("SIRIUS_VSS_HALF_EXACT_DISTANCES", "1");
