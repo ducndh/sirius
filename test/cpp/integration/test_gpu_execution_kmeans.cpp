@@ -10295,3 +10295,49 @@ TEST_CASE("a pair-once half-tier self-join counts the later rows' rounding error
   CHECK(answer.rows.size() == rows.size() * k);
   CHECK(rows_not_nearest(answer.rows, rows, rows, reference_kth(rows, rows, k), k) == 0);
 }
+
+TEST_CASE("a threshold self-join's probe blocks read several splits at once to the same pairs",
+          "[vss][kmeans][approx][scan_bounded][isolated_context]")
+{
+  // A scanned threshold block keeps its FP32 rows on the device; SIRIUS_VSS_PROBE_LOAD_READS=3
+  // reads three of its splits at a time into them. Row groups of 2,048 rows give each 10,000-row
+  // block several splits, and the pairs must not change.
+  sirius::test::scratch_dir scratch{"probe_load_reads"};
+  sirius::test::shared_test_env env(write_block_rows_yaml(scratch, 4000000000, 4000000000, ""));
+  auto con = env.make_connection();
+  ok_rows(con,
+          "ATTACH " + scratch.file_literal("probe_load_reads.db") +
+            " AS plr (ROW_GROUP_SIZE 2048);");
+  ok_rows(con, "USE plr;");
+  create_scanned_join_tables(con, "plr", 40000, 64);
+  struct unset_on_exit {
+    ~unset_on_exit()
+    {
+      ::unsetenv("SIRIUS_VSS_PROBE_BLOCK_ROWS");
+      ::unsetenv("SIRIUS_VSS_PROBE_LOAD_READS");
+    }
+  } unset_env;
+  ::setenv("SIRIUS_VSS_PROBE_BLOCK_ROWS", "10000", 1);
+  auto const join = [](std::string const& mode, std::string const& columns) {
+    return "SELECT " + columns +
+           " FROM sirius_knn_join('plr_corpus','vec','plr_corpus','vec', search_mode => "
+           "'approx', metric => 'l2', clustering => 'plr_c', n_probes => 8, " +
+           mode +
+           ", left_output_columns => ['id'], right_output_columns => ['id'], probe_source => "
+           "'scan', build_source => 'scan')";
+  };
+  auto const near = ok_rows(con, join("k => 5", "distance") + ";");
+  REQUIRE(near.size() == 40000u * 5u);
+  std::vector<double> d;
+  for (auto const& r : near) {
+    d.push_back(std::stod(r.at(0)));
+  }
+  std::nth_element(d.begin(), d.begin() + static_cast<std::ptrdiff_t>(d.size() / 2), d.end());
+  auto const eps = "join_mode => 'threshold', eps => " + std::to_string(d[d.size() / 2]);
+  ::setenv("SIRIUS_VSS_PROBE_LOAD_READS", "1", 1);
+  auto const one = ok_rows(con, join(eps, "left_id, right_id") + ";");
+  ::setenv("SIRIUS_VSS_PROBE_LOAD_READS", "3", 1);
+  auto const three = ok_rows(con, join(eps, "left_id, right_id") + ";");
+  REQUIRE(one.size() > 40000u);
+  CHECK(three == one);
+}

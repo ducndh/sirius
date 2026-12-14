@@ -5247,7 +5247,10 @@ class sirius_physical_vector_join_stream::block_task {
       auto const reads = _op._probe_splits != nullptr ? probe_load_reads() : std::size_t{1};
       try {
         if (reads > 1 && st.probe_rows_on_host && block->pieces.size() > first_piece + 1) {
-          load_pieces_concurrently(first_piece, reads, reading, read_s, append_s);
+          st.probe_rows_on_host = load_pieces_concurrently(
+            first_piece, reads, reading, read_s, append_s, [&](float const* rows, std::int64_t n) {
+              return st.host_rows->append(rows, n);
+            });
         } else {
           for (auto piece = block->pieces.begin() + static_cast<std::ptrdiff_t>(first_piece);
                st.probe_rows_on_host && piece != block->pieces.end();
@@ -5310,18 +5313,29 @@ class sirius_physical_vector_join_stream::block_task {
     } else if (!st.probe_rows_on_host) {
       if (_op._probe_splits != nullptr && _op.block_rows_on_host()) { room_for_rows_on_device(); }
       st.block_probe.emplace(static_cast<std::size_t>(block->rows * dim), stream, mr);
-      std::size_t at = 0;
-      for (auto const& piece : block->pieces) {
-        auto const chunk  = _op._probe->stage_for_task(piece.chunk, *mem_space, stream);
-        auto const rows   = vss::list_column_as_dataset_view(chunk.view, dim);
-        auto const values = static_cast<std::size_t>((piece.end - piece.begin) * dim);
+      std::size_t at   = 0;
+      auto to_device = [&](float const* rows, std::int64_t n) {
+        auto const values = static_cast<std::size_t>(n * dim);
         CUDF_CUDA_TRY(cudaMemcpyAsync(st.block_probe->data() + at,
-                                      rows.data_handle() + piece.begin * dim,
+                                      rows,
                                       values * sizeof(float),
                                       cudaMemcpyDeviceToDevice,
                                       stream.get()));
         stream.sync();
         at += values;
+        return true;
+      };
+      auto const reads = _op._probe_splits != nullptr ? probe_load_reads() : std::size_t{1};
+      std::size_t reading = 0;
+      double read_s = 0.0, append_s = 0.0;
+      if (reads > 1 && block->pieces.size() > 1) {
+        load_pieces_concurrently(0, reads, reading, read_s, append_s, to_device);
+      } else {
+        for (auto const& piece : block->pieces) {
+          auto const chunk = _op._probe->stage_for_task(piece.chunk, *mem_space, stream);
+          auto const rows  = vss::list_column_as_dataset_view(chunk.view, dim);
+          to_device(rows.data_handle() + piece.begin * dim, piece.end - piece.begin);
+        }
       }
     }
     if (block != nullptr && _op._probe_splits != nullptr) { record_load_peak(); }
@@ -5333,18 +5347,21 @@ class sirius_physical_vector_join_stream::block_task {
     st.n_left  = n_left;
   }
 
-  /// The block's pieces read by up to @p reads threads at once, and appended to the host rows in
-  /// order on this thread as each comes in. A thread's read is charged to no reservation where the
+  /// The block's pieces read by up to @p reads threads at once, and handed to @p append in order
+  /// on this thread as each comes in; false from it stops the load, and the call returns false. A thread's read is charged to no reservation where the
   /// engine tracks reservations per thread, so a thread starts one only while the device has room
   /// for it, and those in flight, outside every reservation; a piece no thread has taken when this
   /// thread needs it is read here, under the block's reservation, as without the switch. A read's
   /// error is rethrown here, @p reading naming its chunk.
-  void load_pieces_concurrently(std::size_t first_piece,
+  template <typename Append>
+  bool load_pieces_concurrently(std::size_t first_piece,
                                 std::size_t reads,
                                 std::size_t& reading,
                                 double& read_s,
-                                double& append_s)
+                                double& append_s,
+                                Append&& append)
   {
+    bool appended = true;
     auto const& pieces = block->pieces;
     int device         = 0;
     CUDF_CUDA_TRY(cudaGetDevice(&device));
@@ -5411,7 +5428,7 @@ class sirius_physical_vector_join_stream::block_task {
     };
     try {
       for (std::size_t t = 0; t < n_threads; ++t) { pool.emplace_back(work); }
-      for (std::size_t i = first_piece; i < pieces.size() && st.probe_rows_on_host; ++i) {
+      for (std::size_t i = first_piece; i < pieces.size() && appended; ++i) {
         staged_vector_chunk chunk;
         bool here = false;
         {
@@ -5437,8 +5454,8 @@ class sirius_physical_vector_join_stream::block_task {
         }
         auto const t1   = std::chrono::steady_clock::now();
         auto const rows = vss::list_column_as_dataset_view(chunk.view, dim);
-        st.probe_rows_on_host =
-          st.host_rows->append(rows.data_handle() + pieces[i].begin * dim, pieces[i].end - pieces[i].begin);
+        appended =
+          append(rows.data_handle() + pieces[i].begin * dim, pieces[i].end - pieces[i].begin);
         append_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count();
         chunk = staged_vector_chunk{};
         {
@@ -5454,6 +5471,7 @@ class sirius_physical_vector_join_stream::block_task {
     finish();
     read_s += busy;
     if (error) { std::rethrow_exception(error); }
+    return appended;
   }
 
   /// A block planned with its rows on the host that keeps them on the device after all holds them
