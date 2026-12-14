@@ -29,12 +29,19 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <deque>
+#include <exception>
+#include <functional>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
+#include <vector>
 
 namespace sirius::vss {
 
@@ -105,7 +112,8 @@ inline void copy_file_to_device_impl(int fd,
                                      void* dst,
                                      ::cuda::stream_ref stream,
                                      std::string const& what,
-                                     bool allow_direct)
+                                     bool allow_direct,
+                                     spilled_read_times& sink = spilled_read_timers())
 {
   constexpr std::size_t kPiece = std::size_t{8} << 20;
   constexpr std::size_t kAlign = 4096;  // covers 512 B and 4 KiB logical blocks
@@ -145,7 +153,7 @@ inline void copy_file_to_device_impl(int fd,
     auto const wait_from = std::chrono::steady_clock::now();
     if (pending[slot]) { CUDF_CUDA_TRY(cudaEventSynchronize(buffers.landed[slot])); }
     auto const read_from = std::chrono::steady_clock::now();
-    spilled_read_timers().copy_ns += static_cast<std::uint64_t>(
+    sink.copy_ns += static_cast<std::uint64_t>(
       std::chrono::duration_cast<std::chrono::nanoseconds>(read_from - wait_from).count());
     auto* host = static_cast<std::byte*>(buffers.host[slot]);
     // Bytes of this piece that are needed, and how much to ask the file for.
@@ -158,7 +166,7 @@ inline void copy_file_to_device_impl(int fd,
       if (r < 0 && errno == EINTR) { continue; }
       if (r < 0 && errno == EINVAL && use_direct && got == 0 && piece == 0) {
         // The filesystem accepted O_DIRECT at open but not this request: read buffered instead.
-        copy_file_to_device_impl(fd, offset, size, dst, stream, what, false);
+        copy_file_to_device_impl(fd, offset, size, dst, stream, what, false, sink);
         return;
       }
       if (r <= 0) {
@@ -168,7 +176,7 @@ inline void copy_file_to_device_impl(int fd,
       }
       got += static_cast<std::size_t>(r);
     }
-    spilled_read_timers().file_ns += static_cast<std::uint64_t>(
+    sink.file_ns += static_cast<std::uint64_t>(
       std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() -
                                                            read_from)
         .count());
@@ -185,7 +193,7 @@ inline void copy_file_to_device_impl(int fd,
   }
   auto const last_from = std::chrono::steady_clock::now();
   stream.sync();
-  auto& times = spilled_read_timers();
+  auto& times = sink;
   times.copy_ns += static_cast<std::uint64_t>(
     std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() -
                                                          last_from)
@@ -194,11 +202,186 @@ inline void copy_file_to_device_impl(int fd,
   ++times.calls;
 }
 
+/// Reads of one range in flight at once: SIRIUS_VSS_SPILL_READS, by default one per 8 hardware
+/// threads, from 2 to 8. One 8 MiB pread at a time leaves an NVMe drive below its rate; a few in
+/// flight reach it.
+inline std::size_t spill_reads_in_flight()
+{
+  static std::size_t const n = [] {
+    auto const* v = std::getenv("SIRIUS_VSS_SPILL_READS");
+    long const r  = v != nullptr ? std::strtol(v, nullptr, 10)
+                                 : static_cast<long>(std::thread::hardware_concurrency() / 8);
+    return static_cast<std::size_t>(v != nullptr ? std::clamp(r, 1L, 16L) : std::clamp(r, 2L, 8L));
+  }();
+  return n;
+}
+
+/// The threads that read the stripes of a range past the caller's own; each keeps its staging
+/// pieces (copy_file_to_device_impl) and a stream of its own.
+class spill_reader_pool {
+ public:
+  explicit spill_reader_pool(std::size_t n)
+  {
+    for (std::size_t i = 0; i < n; ++i) {
+      _threads.emplace_back([this] { run(); });
+    }
+  }
+  ~spill_reader_pool()
+  {
+    {
+      std::lock_guard<std::mutex> const lock(_mutex);
+      _stop = true;
+    }
+    _wake.notify_all();
+    for (auto& t : _threads) {
+      t.join();
+    }
+  }
+  spill_reader_pool(spill_reader_pool const&)            = delete;
+  spill_reader_pool& operator=(spill_reader_pool const&) = delete;
+
+  void submit(std::function<void()> job)
+  {
+    {
+      std::lock_guard<std::mutex> const lock(_mutex);
+      _jobs.push_back(std::move(job));
+    }
+    _wake.notify_one();
+  }
+
+ private:
+  void run()
+  {
+    for (;;) {
+      std::function<void()> job;
+      {
+        std::unique_lock<std::mutex> lock(_mutex);
+        _wake.wait(lock, [&] { return _stop || !_jobs.empty(); });
+        if (_jobs.empty()) { return; }
+        job = std::move(_jobs.front());
+        _jobs.pop_front();
+      }
+      job();
+    }
+  }
+  std::mutex _mutex;
+  std::condition_variable _wake;
+  std::deque<std::function<void()>> _jobs;
+  std::vector<std::thread> _threads;
+  bool _stop{false};
+};
+
+inline spill_reader_pool& spill_readers()
+{
+  static spill_reader_pool pool(spill_reads_in_flight() - 1);
+  return pool;
+}
+
+/// copy_file_to_device_impl() over up to spill_reads_in_flight() contiguous stripes of the range
+/// at once: the caller reads the first, pool threads the others, each on its own stream after the
+/// work already queued on @p stream. Returns once every stripe has landed, or rethrows the first
+/// error once every stripe has stopped.
+inline void copy_file_to_device_striped(int fd,
+                                        std::size_t offset,
+                                        std::size_t size,
+                                        void* dst,
+                                        ::cuda::stream_ref stream,
+                                        std::string const& what)
+{
+  constexpr std::size_t kPiece = std::size_t{8} << 20;
+  auto const pieces            = (size + kPiece - 1) / kPiece;
+  auto const stripes           = std::min(spill_reads_in_flight(), pieces);
+  if (stripes <= 1) {
+    copy_file_to_device_impl(fd, offset, size, dst, stream, what, true);
+    return;
+  }
+  auto const stride = (pieces + stripes - 1) / stripes * kPiece;
+  auto const from   = std::chrono::steady_clock::now();
+  int device        = 0;
+  CUDF_CUDA_TRY(cudaGetDevice(&device));
+  cudaEvent_t ready = nullptr;
+  CUDF_CUDA_TRY(cudaEventCreateWithFlags(&ready, cudaEventDisableTiming));
+  struct destroy_on_exit {
+    cudaEvent_t e;
+    ~destroy_on_exit() { cudaEventDestroy(e); }
+  } destroy_ready{ready};
+  CUDF_CUDA_TRY(cudaEventRecord(ready, stream.get()));
+  struct shared_state {
+    std::mutex mutex;
+    std::condition_variable done;
+    std::size_t left{0};
+    std::exception_ptr error;
+    spilled_read_times helpers;  // not reported: the range's wall time stands for them
+  } state;
+  for (std::size_t at = stride; at < size; at += stride) {
+    auto const len = std::min(stride, size - at);
+    {
+      std::lock_guard<std::mutex> const lock(state.mutex);
+      ++state.left;
+    }
+    auto job = [&state, &what, fd, offset, at, len, dst, device, ready] {
+      try {
+        thread_local cudaStream_t own = nullptr;
+        CUDF_CUDA_TRY(cudaSetDevice(device));
+        if (own == nullptr) {
+          CUDF_CUDA_TRY(cudaStreamCreateWithFlags(&own, cudaStreamNonBlocking));
+        }
+        CUDF_CUDA_TRY(cudaStreamWaitEvent(own, ready, 0));
+        copy_file_to_device_impl(fd,
+                                 offset + at,
+                                 len,
+                                 static_cast<std::byte*>(dst) + at,
+                                 ::cuda::stream_ref{own},
+                                 what,
+                                 true,
+                                 state.helpers);
+      } catch (...) {
+        std::lock_guard<std::mutex> const lock(state.mutex);
+        if (!state.error) { state.error = std::current_exception(); }
+      }
+      std::lock_guard<std::mutex> const lock(state.mutex);
+      if (--state.left == 0) { state.done.notify_all(); }
+    };
+    try {
+      spill_readers().submit(std::move(job));
+    } catch (...) {
+      // Stripes not handed out are not read: the call fails once those handed out have stopped.
+      std::lock_guard<std::mutex> const lock(state.mutex);
+      --state.left;
+      if (!state.error) { state.error = std::current_exception(); }
+      break;
+    }
+  }
+  std::exception_ptr first;
+  spilled_read_times mine;
+  try {
+    copy_file_to_device_impl(fd, offset, stride, dst, stream, what, true, mine);
+  } catch (...) {
+    first = std::current_exception();
+  }
+  {
+    std::unique_lock<std::mutex> lock(state.mutex);
+    state.done.wait(lock, [&] { return state.left == 0; });
+    if (!first) { first = state.error; }
+  }
+  if (first) { std::rethrow_exception(first); }
+  // As for one reader, file and copy wait add up to the caller's time on the range.
+  auto const wall = static_cast<std::uint64_t>(
+    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - from)
+      .count());
+  auto& times = spilled_read_timers();
+  times.copy_ns += std::min(wall, mine.copy_ns.load());
+  times.file_ns += wall - std::min(wall, mine.copy_ns.load());
+  times.bytes += size;
+  ++times.calls;
+}
+
 }  // namespace detail
 
 /**
  * @brief Copies @p size bytes at @p offset of the open file @p fd to device memory @p dst (see
- * detail::copy_file_to_device_impl: pinned double-buffered, O_DIRECT where the filesystem allows).
+ * detail::copy_file_to_device_impl: pinned double-buffered, O_DIRECT where the filesystem allows),
+ * with up to detail::spill_reads_in_flight() stripes of the range read at once.
  */
 inline void copy_file_to_device(int fd,
                                 std::size_t offset,
@@ -207,7 +390,7 @@ inline void copy_file_to_device(int fd,
                                 ::cuda::stream_ref stream,
                                 std::string const& what)
 {
-  detail::copy_file_to_device_impl(fd, offset, size, dst, stream, what, true);
+  detail::copy_file_to_device_striped(fd, offset, size, dst, stream, what);
 }
 
 }  // namespace sirius::vss

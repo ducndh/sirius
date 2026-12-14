@@ -29,6 +29,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -68,8 +69,9 @@ std::vector<std::uint8_t> read_back(int fd, std::size_t offset, std::size_t size
 
 void check_ranges(std::filesystem::path const& dir)
 {
-  // Larger than two 8 MiB pieces and not a multiple of 4 KiB, so the last direct read runs short.
-  constexpr std::size_t n = (std::size_t{8} << 20) * 2 + 3 * 4096 + 123;
+  // Five 8 MiB pieces and more, so a range is read in several stripes at once, and not a multiple
+  // of 4 KiB, so the last direct read runs short.
+  constexpr std::size_t n = (std::size_t{8} << 20) * 5 + 3 * 4096 + 123;
   temp_file const f{dir, n};
   auto const fd = ::open(f.path.c_str(), O_RDONLY);
   REQUIRE(fd >= 0);
@@ -86,13 +88,42 @@ void check_ranges(std::filesystem::path const& dir)
                        range{(std::size_t{8} << 20) - 3, 6},
                        range{n - 1, 1},
                        range{n - 5000, 5000},
-                       range{777, n - 777}}) {
+                       range{777, n - 777},
+                       range{(std::size_t{8} << 20) * 2 + 1, (std::size_t{8} << 20) * 2 + 99}}) {
     INFO("dir " << dir << " offset " << r.offset << " size " << r.size);
     auto const got = read_back(fd, r.offset, r.size);
     REQUIRE(got.size() == r.size);
     CHECK(
       std::equal(got.begin(), got.end(), f.bytes.begin() + static_cast<std::ptrdiff_t>(r.offset)));
   }
+  ::close(fd);
+}
+
+// A range past the end of the file and a descriptor that cannot be read must throw, whichever
+// stripe fails, and leave the reader able to read the next range.
+void check_failures(std::filesystem::path const& dir)
+{
+  constexpr std::size_t n = (std::size_t{8} << 20) * 4 + 777;
+  temp_file const f{dir, n};
+  void* d = nullptr;
+  REQUIRE(cudaMalloc(&d, n + (std::size_t{8} << 20)) == cudaSuccess);
+  auto const stream = rmm::cuda_stream_view{};
+  auto const fd     = ::open(f.path.c_str(), O_RDONLY);
+  REQUIRE(fd >= 0);
+  INFO("dir " << dir);
+  CHECK_THROWS_AS(
+    sirius::vss::copy_file_to_device(fd, 0, n + (std::size_t{8} << 20), d, stream, "test"),
+    std::runtime_error);
+  CHECK_THROWS_AS(sirius::vss::copy_file_to_device(fd, 4096, n, d, stream, "test"),
+                  std::runtime_error);
+  auto const unreadable = ::open(dir.c_str(), O_RDONLY);
+  REQUIRE(unreadable >= 0);
+  CHECK_THROWS_AS(sirius::vss::copy_file_to_device(unreadable, 0, n, d, stream, "test"),
+                  std::runtime_error);
+  ::close(unreadable);
+  cudaFree(d);
+  auto const got = read_back(fd, 0, n);
+  CHECK(std::equal(got.begin(), got.end(), f.bytes.begin()));
   ::close(fd);
 }
 
@@ -107,4 +138,13 @@ TEST_CASE("copy_file_to_device returns the requested bytes, direct or buffered",
   check_ranges(tmp != nullptr ? std::filesystem::path{tmp}
                               : std::filesystem::temp_directory_path());
   if (std::filesystem::exists("/dev/shm")) { check_ranges("/dev/shm"); }
+}
+
+TEST_CASE("copy_file_to_device fails a short or unreadable range and reads the next",
+          "[vss][spilled_read][downgrade_disk]")
+{
+  auto const* tmp = std::getenv("TMPDIR");
+  check_failures(tmp != nullptr ? std::filesystem::path{tmp}
+                                : std::filesystem::temp_directory_path());
+  if (std::filesystem::exists("/dev/shm")) { check_failures("/dev/shm"); }
 }
