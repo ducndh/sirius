@@ -269,6 +269,22 @@ class sync_stream_on_exit {
   rmm::cuda_stream_view _stream;
 };
 
+/// Waits for the stream as a scope ends by a throw, before the buffers declared ahead of it go.
+class sync_stream_on_throw {
+ public:
+  explicit sync_stream_on_throw(rmm::cuda_stream_view stream) : _stream(stream) {}
+  sync_stream_on_throw(sync_stream_on_throw const&)            = delete;
+  sync_stream_on_throw& operator=(sync_stream_on_throw const&) = delete;
+  ~sync_stream_on_throw()
+  {
+    if (std::uncaught_exceptions() > _exceptions_at_start) { _stream.synchronize_no_throw(); }
+  }
+
+ private:
+  rmm::cuda_stream_view _stream;
+  int const _exceptions_at_start{std::uncaught_exceptions()};
+};
+
 /// A task's place under vector_join_admission: released, it makes room and asks the task creator
 /// for this join's next tasks, as a streaming source does when data arrives (schedule() only
 /// enqueues, so any thread may call it).
@@ -11211,6 +11227,9 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       prefetched = stage_next(j);
     }
     auto staged = take_prefetched();
+    // A throw frees the staged chunk on the stream it was read on: the kernels reading it on this
+    // one end first.
+    sync_stream_on_throw const staged_in_use{stream};
     read_further(ci);
     // Only sweep 1's filter over a scanned corpus reads the rows as stored.
     if (staged.half && !(s.scan_f16 && sweep == 1 && !s.direct_cosine)) {
