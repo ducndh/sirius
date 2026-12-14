@@ -51,25 +51,19 @@ namespace {
 // k=65 than k=64. So ask for one neighbour past the boundary and trim, which costs a gather
 // over n_queries*k elements and buys the better kernel.
 //
-// The trade is memory: the intermediate is n_queries*65 rather than n_queries*k. Set
-// SIRIUS_VSS_CUVS_OVERSEARCH=0 to disable, which is also how the two are A/B'd.
+// The trade is memory: the intermediate is n_queries*65 rather than n_queries*k.
 //
 // Gate on the metric too: cuVS's dispatch lists only the four L2 variants, so cosine never
 // took the fused path and over-searching it is 6.5x the selection work for nothing. Measured
 // as a 7.7% regression on deep-image (cosine) before this check existed.
 int64_t search_k(int64_t k, int64_t n_rows, cuvs::distance::DistanceType metric)
 {
-  static bool const oversearch_enabled = [] {
-    const char* v = std::getenv("SIRIUS_VSS_CUVS_OVERSEARCH");
-    return v == nullptr || std::string_view{v} != "0";
-  }();
   constexpr int64_t kFusedDispatchMaxK = 64;
   bool const metric_takes_fused_path   = metric == cuvs::distance::DistanceType::L2Unexpanded ||
                                        metric == cuvs::distance::DistanceType::L2SqrtUnexpanded ||
                                        metric == cuvs::distance::DistanceType::L2Expanded ||
                                        metric == cuvs::distance::DistanceType::L2SqrtExpanded;
-  return (oversearch_enabled && metric_takes_fused_path && k <= kFusedDispatchMaxK &&
-          n_rows > kFusedDispatchMaxK)
+  return (metric_takes_fused_path && k <= kFusedDispatchMaxK && n_rows > kFusedDispatchMaxK)
            ? kFusedDispatchMaxK + 1
            : k;
 }

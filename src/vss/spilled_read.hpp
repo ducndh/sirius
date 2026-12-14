@@ -63,23 +63,13 @@ inline spilled_read_times& spilled_read_timers()
 
 namespace detail {
 
-/// O_DIRECT on by default; SIRIUS_VSS_SPILL_DIRECT=0 reads through the page cache as before.
-inline bool spill_direct_enabled()
-{
-  static bool const on = [] {
-    auto const* v = std::getenv("SIRIUS_VSS_SPILL_DIRECT");
-    return v == nullptr || std::string_view{v} != "0";
-  }();
-  return on;
-}
-
 /// A second descriptor for the same open file with O_DIRECT, or -1 where the filesystem refuses it
 /// (tmpfs, some network filesystems): those keep the buffered path.
 struct direct_fd {
   int fd{-1};
   explicit direct_fd(int buffered_fd)
   {
-    if (buffered_fd < 0 || !spill_direct_enabled()) { return; }
+    if (buffered_fd < 0) { return; }
     auto const path = "/proc/self/fd/" + std::to_string(buffered_fd);
     fd              = ::open(path.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);
   }

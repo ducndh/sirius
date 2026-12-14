@@ -743,8 +743,7 @@ class corpus_lists_chooser {
   /// or every cluster of its lists searched (the same answer, from fewer bytes and on tensor
   /// cores), by access_path_cost on the estimated probe rows. With no lists it builds them first
   /// (kept for later queries, like an index) when building and searching beats brute force,
-  /// unless SIRIUS_VSS_BUILD_IN_QUERY=0. SIRIUS_VSS_ACCESS_PATH=lists|brute forces the choice;
-  /// SIRIUS_VSS_REWRITE_LISTS=0 is brute.
+  /// unless SIRIUS_VSS_BUILD_IN_QUERY=0. SIRIUS_VSS_ACCESS_PATH=lists|brute forces the choice.
   bool use_lists(vector_join_request& req,
                  duckdb::TableCatalogEntry& table,
                  const std::string& column,
@@ -785,8 +784,6 @@ class corpus_lists_chooser {
                  bool approximate = true)
   {
     bool const scanned = pinned_table == nullptr;
-    auto const* env    = std::getenv("SIRIUS_VSS_REWRITE_LISTS");
-    if (env != nullptr && std::strcmp(env, "0") == 0) { return false; }
     auto const* forced = std::getenv("SIRIUS_VSS_ACCESS_PATH");
     std::string_view const force{forced != nullptr ? forced : "cost"};
     if (force == "brute") { return false; }

@@ -682,13 +682,11 @@ __global__ void accumulator_layout_kernel(int* mismatches)
 }
 
 /// Whether the current device lays out accumulators as the register epilogue reads them; checked
-/// once per process (SIRIUS_VSS_REGISTER_EPILOGUE=0 turns the register epilogue off).
+/// once per process.
 template <class A>
 bool accumulator_layout_is_m16n8()
 {
   static bool const ok = [] {
-    auto const* v = std::getenv("SIRIUS_VSS_REGISTER_EPILOGUE");
-    if (v != nullptr && std::strcmp(v, "0") == 0) { return false; }
     int* mismatches = nullptr;
     CUDF_CUDA_TRY(cudaMalloc(&mismatches, sizeof(int)));
     CUDF_CUDA_TRY(cudaMemset(mismatches, 0, sizeof(int)));

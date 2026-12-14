@@ -1097,8 +1097,8 @@ class materialized_chunk_source : public vector_chunk_source {
         if (!list_of_floats(meta)) { refuse(chunk); }
         // Direct where the filesystem allows, as the chunk reads are: the rows' pages are read
         // once and would only crowd the page cache.
-        bool direct = vss::detail::spill_direct_enabled();
-        int fd      = direct ? ::open(table.file_path.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC) : -1;
+        bool direct = true;
+        int fd      = ::open(table.file_path.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);
         if (fd < 0) {
           direct = false;
           fd     = ::open(table.file_path.c_str(), O_RDONLY | O_CLOEXEC);
@@ -5367,12 +5367,7 @@ class sirius_physical_vector_join_stream::block_task {
                             _op._layout_key ? _op._layout_key->data() : _lists->row_ids->data()),
                           _request.key_differs};
       }
-      // SIRIUS_VSS_EARLIER_CUT=0 searches the whole lists, the A/B for the cut.
-      bool const cut_enabled = [] {
-        auto const* v = std::getenv("SIRIUS_VSS_EARLIER_CUT");
-        return v == nullptr || std::string_view{v} != "0";
-      }();
-      if (cut_enabled && !_request.key_differs && !_op._layout_key_host.empty()) {
+      if (!_request.key_differs && !_op._layout_key_host.empty()) {
         if (!_request.key_is_rowid) {
           std::vector<std::int64_t> host(static_cast<std::size_t>(n_left));
           CUDF_CUDA_TRY(cudaMemcpyAsync(host.data(),
@@ -7145,17 +7140,13 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       // The candidates' re-score would bring FP32 probe rows over from the host, a gather and a
       // copy per chunk. It reads the half copies the device already holds instead, as it does
       // for rows that equal them (probe_exact_in_half), and the intervals allow for what those
-      // lost as they do for the corpus rows'. SIRIUS_VSS_RESCORE_FROM_HALF=0 keeps the host rows.
+      // lost as they do for the corpus rows'.
       // A k-NN block whose rows found no host room re-scores the same half copies: a pair the
       // settle does not read then reports the distance it would on the host, zero for a row and
       // itself. A radius join's pair tasks hold their rows on the device and keep the FP32 rows.
-      static bool const from_half_on = [] {
-        auto const* v = std::getenv("SIRIUS_VSS_RESCORE_FROM_HALF");
-        return v == nullptr || std::string_view{v} != "0";
-      }();
       // Probe rows that are half copies (carried_routes()) are re-scored as such wherever they are.
       if (s.half_intervals && !s.probe_exact_in_half && s.probe_f16.has_value() &&
-          ((from_half_on && (st.probe_rows_on_host || !radius_join)) || _op._route_column)) {
+          (st.probe_rows_on_host || !radius_join || _op._route_column)) {
         s.half_probe = true;
         w.half_probe_error.resize(static_cast<std::size_t>(n_left));
         CUDF_CUDA_TRY(cudaMemcpyAsync(w.half_probe_error.data(),
@@ -7342,18 +7333,13 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     // tile at most are launched together, a few grouped launches in place of one per slice. A
     // Host-tier lists are staged a chunk at a time and released as the sweep moves on, so there
     // each slice launches at once.
-    // SIRIUS_VSS_GROUP=0 launches each slice on its own.
     // A scanned chunk stays staged until its group is checked, so its slices group too.
     // With the CUTLASS tile kernel, lists staged from the host group as well: a chunk's slices are
     // launched together before the next chunk's copy starts, and checked before the chunk goes.
     bool const cutlass_tiles = s.f16_bounded && vss::bound_filter_f16_uses_cutlass(dim);
     s.group_launch =
-      (s.scan_f16 ||
-       (_lists != nullptr && (_lists->tier == cucascade::memory::Tier::GPU || cutlass_tiles))) &&
-      [] {
-        auto const* v = std::getenv("SIRIUS_VSS_GROUP");
-        return v == nullptr || std::string_view{v} != "0";
-      }();
+      s.scan_f16 ||
+      (_lists != nullptr && (_lists->tier == cucascade::memory::Tier::GPU || cutlass_tiles));
     s.bounded_group = s.group_launch ? 256 : 64;
     // Which slices join the grouped launch. Narrow slices (<= 128 probe rows) always do. A wide
     // slice launched alone keeps its corpus tiles in L2 across its probe tiles, which pays when the
@@ -7464,11 +7450,8 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     bool const small_lone_block = block != nullptr && _op._planned_blocks == 1 &&
                                   _op.estimate_for_rows(static_cast<std::size_t>(block->rows)) <=
                                     mem_space->get_max_memory() / 8;
-    s.keep_chunks               = s.lists_on_host && s.any_bounded && !radius_join &&
-                                  (block == nullptr || small_lone_block) && [] {
-                      auto const* v = std::getenv("SIRIUS_VSS_KEEP_LIST_CHUNKS");
-                      return v == nullptr || std::strcmp(v, "0") != 0;
-                    }();
+    s.keep_chunks =
+      s.lists_on_host && s.any_bounded && !radius_join && (block == nullptr || small_lone_block);
 
     // A seeded sweep 0 over lists on the device is each row's exact join with its nearest cluster,
     // run as the exact join runs: the sample's seed bounds the first stretch of the cluster (the
@@ -7687,10 +7670,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     // The same holds for the probe rows: a block with a component below 2^-63 is searched in FP32.
     bool const in_range = probe_norm_max < 65504.f && tiny == 0;
     // The largest rounding error's bits: zero only when every row's error is exactly zero.
-    s.probe_exact_in_half = in_range && error_bits == 0 && [] {
-      auto const* v = std::getenv("SIRIUS_VSS_RESCORE_FROM_HALF");
-      return v == nullptr || std::string_view{v} != "0";
-    }();
+    s.probe_exact_in_half = in_range && error_bits == 0;
     if (!in_range) {
       SIRIUS_LOG_INFO(
         "[sirius_physical_vector_join_stream] a probe row norm of {} is outside float16's "
@@ -8485,19 +8465,14 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     // A piece holds up to piece_rows distinct corpus rows and as many distinct probe rows (128 MiB
     // of each), and up to piece_pairs pairs: rows near duplicates of each other give many pairs
     // over few rows, which would otherwise take a piece each few rows.
-    bool const by_rows = [] {
-      auto const* v = std::getenv("SIRIUS_VSS_HALF_PIECE_BY_ROWS");
-      return v == nullptr || std::string_view{v} != "0";
-    }();
     auto const piece_rows  = settle_piece_rows();
-    auto const piece_pairs = by_rows ? settle_piece_pairs() : piece_rows;
+    auto const piece_pairs = settle_piece_pairs();
     std::vector<std::uint32_t> probe_stamp(
-      by_rows && (st.probe_rows_on_host || _op._route_column) ? static_cast<std::size_t>(n_left) : 0, 0);
+      st.probe_rows_on_host || _op._route_column ? static_cast<std::size_t>(n_left) : 0, 0);
     std::vector<std::int32_t> piece_probe, slot_of(probe_stamp.size());
     std::uint32_t piece_number = 0;
     auto const piece_size      = [&](std::size_t at) {
       auto const most = std::min(piece_pairs, pairs.size() - at);
-      if (!by_rows) { return most; }
       ++piece_number;
       piece_probe.clear();
       std::size_t corpus = 0, probe = 0, p = 0;
@@ -8519,34 +8494,28 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     std::vector<vector_chunk_source::chunk_row> refs;
     std::vector<std::int64_t> table_rowids;
     // Pinned buffers of piece_rows rows each for the corpus and the probe rows, from the
-    // operator's spares (SIRIUS_VSS_HALF_PINNED_STAGING=0: pageable vectors).
-    bool const pinned_on = [] {
-      auto const* v = std::getenv("SIRIUS_VSS_HALF_PINNED_STAGING");
-      return v == nullptr || std::string_view{v} != "0";
-    }();
+    // operator's spares; pageable vectors where pinned memory cannot be had.
     auto const pinned_floats = piece_rows * row_floats;
     std::shared_ptr<void> pinned;
-    if (pinned_on) {
-      {
-        std::lock_guard<std::mutex> const lock(_op._half_log_mutex);
-        if (!_op._settle_pinned_spare.empty()) {
-          pinned = std::move(_op._settle_pinned_spare.back());
-          _op._settle_pinned_spare.pop_back();
-        }
+    {
+      std::lock_guard<std::mutex> const lock(_op._half_log_mutex);
+      if (!_op._settle_pinned_spare.empty()) {
+        pinned = std::move(_op._settle_pinned_spare.back());
+        _op._settle_pinned_spare.pop_back();
       }
-      if (!pinned) {
-        void* raw = nullptr;
-        if (cudaMallocHost(&raw, 2 * pinned_floats * sizeof(float)) == cudaSuccess) {
-          auto& host = _op._half_host;
-          pinned     = std::shared_ptr<void>(raw, [live = &host.pinned_live](void* p) {
-            cudaFreeHost(p);
-            --*live;
-          });
-          host.pinned_each = 2 * pinned_floats * sizeof(float);
-          raise_to(host.pinned_peak, ++host.pinned_live);
-        } else {
-          cudaGetLastError();
-        }
+    }
+    if (!pinned) {
+      void* raw = nullptr;
+      if (cudaMallocHost(&raw, 2 * pinned_floats * sizeof(float)) == cudaSuccess) {
+        auto& host       = _op._half_host;
+        pinned           = std::shared_ptr<void>(raw, [live = &host.pinned_live](void* p) {
+          cudaFreeHost(p);
+          --*live;
+        });
+        host.pinned_each = 2 * pinned_floats * sizeof(float);
+        raise_to(host.pinned_peak, ++host.pinned_live);
+      } else {
+        cudaGetLastError();
       }
     }
     // Every piece ends in a on sync, so no copy reads the buffers once they go back.
@@ -9073,12 +9042,6 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     compact_half_log(keep);
   }
 
-  static bool half_log_reuse()
-  {
-    auto const* v = std::getenv("SIRIUS_VSS_HALF_LOG_REUSE");
-    return v == nullptr || std::string_view{v} != "0";
-  }
-
   /// Finished blocks' logs kept for later blocks: SIRIUS_VSS_HALF_LOG_SPARES, by default as many
   /// as probe blocks run at once, at most 4.
   static std::size_t half_log_spares()
@@ -9100,11 +9063,9 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
 
   /// Makes room in the log for @p need pairs before it grows: a finished block's log when there
   /// is one, and room for at least @p limit_pairs (what the log is held to) or twice what it has,
-  /// so its pairs are not moved again and again as it grows. SIRIUS_VSS_HALF_LOG_REUSE=0 lets the
-  /// log grow as a vector does and frees it at the block's end.
+  /// so its pairs are not moved again and again as it grows.
   void grow_half_log(std::size_t need, std::size_t limit_pairs)
   {
-    if (!half_log_reuse()) { return; }
     if (w.half_rows.capacity() == 0) {
       std::lock_guard<std::mutex> const lock(_op._half_log_mutex);
       if (!_op._half_log_spare.empty()) {
@@ -9129,7 +9090,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   void release_half_log()
   {
     raise_to(_op._half_host.log_largest, half_log_bytes());
-    if (!half_log_reuse() || w.half_rows.capacity() == 0) {
+    if (w.half_rows.capacity() == 0) {
       w.half_rows      = {};
       w.half_ids       = {};
       w.half_distances = {};
@@ -9993,14 +9954,12 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   // screens 2^27 pairs or more takes far longer than reading the count back, so it is checked
   // as soon as it is queued: an overflow then re-runs that launch alone. Not with grouped
   // launches still deferred, which only check_group starts.
-  // SIRIUS_VSS_CHECK_EACH_LAUNCH=0 checks only at a group's end. So does a corpus read again from
-  // the engine's tiers: the launch runs while the task reads its next chunk, and waiting on the
-  // count would give that overlap up.
+  // A corpus read again from the engine's tiers checks only at a group's end: the launch runs
+  // while the task reads its next chunk, and waiting on the count would give that overlap up.
   static constexpr std::int64_t kCheckedLaunchPairs = std::int64_t{1} << 27;
   bool check_launch(bounded_slice const& sl)
   {
-    if (!check_each_launch || !deferred.empty() || sl.n * sl.m < kCheckedLaunchPairs ||
-        _op.corpus_reread()) {
+    if (!deferred.empty() || sl.n * sl.m < kCheckedLaunchPairs || _op.corpus_reread()) {
       return false;
     }
     check_group();
@@ -12572,10 +12531,6 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   std::optional<rmm::device_uvector<float>> routed_sqf;
   vss::exact_rows exact_source{};
   std::vector<bounded_slice> group, deferred;
-  bool const check_each_launch = [] {
-    auto const* v = std::getenv("SIRIUS_VSS_CHECK_EACH_LAUNCH");
-    return v == nullptr || std::string_view{v} != "0";
-  }();
   staged_vector_chunk prefetched;
   std::uint64_t prefetched_ticket{0};
   /// A pair task's next chunk, left to be staged when its search starts: there was no room.

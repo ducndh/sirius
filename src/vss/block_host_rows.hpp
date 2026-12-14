@@ -42,7 +42,6 @@ namespace sirius::vss {
 /// stream no reservation tracks. A reservation taken for it beside that is never drawn on, and
 /// counts it twice. So this only checks that the room is there, as the task's room plus what is
 /// free, asking the downgrade executor to spill for it if it is not; false if it never is.
-/// SIRIUS_VSS_STAGE_OWN_RESERVATION=1 takes the reservation instead, in @p reservation.
 bool make_staging_room(duckdb::SiriusContext* ctx,
                        cucascade::memory::memory_space& space,
                        rmm::cuda_stream_view stream,

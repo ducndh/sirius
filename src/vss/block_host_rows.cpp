@@ -80,15 +80,7 @@ bool make_staging_room(duckdb::SiriusContext* ctx,
                        std::size_t bytes,
                        std::shared_ptr<cucascade::memory::reservation>& reservation)
 {
-  static bool const own = [] {
-    auto const* v = std::getenv("SIRIUS_VSS_STAGE_OWN_RESERVATION");
-    return v != nullptr && std::string_view{v} == "1";
-  }();
   auto const room = ctx != nullptr ? ctx->get_memory_room() : parallel::memory_room{};
-  if (own) {
-    reservation = room.try_reserve(space, bytes);
-    return reservation != nullptr;
-  }
   auto* gpu = space.get_memory_resource_as<cucascade::memory::reservation_aware_resource_adaptor>();
   if (gpu == nullptr) { return true; }
   // The tracked room is read here: a per-thread tracker answers for the thread that asks.

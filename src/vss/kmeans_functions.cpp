@@ -2073,7 +2073,7 @@ cluster_lists_result run_kmeans_build_lists(duckdb::SiriusContext& ctx,
   // instead, which keeps them on the device: lists in host memory cross PCIe on every statement.
   // The check is the one build_lists applies, made here because INT8 codes need their range taken
   // in its first pass. Not for inner product, which searches FLOAT16 or FP32 lists only.
-  // SIRIUS_VSS_AUTO_INT8=0 keeps FLOAT16. A statement's own lists ('exact') follow the same
+  // A statement's own lists ('exact') follow the same
   // rule under int8_codes::to_fit, and are INT8 without it under int8_codes::preferred.
   bool int8_if_float16 = false;
   bool const own_lists = storage == list_storage::exact && int8 != int8_codes::never && !unit_rows;
@@ -2081,10 +2081,9 @@ cluster_lists_result run_kmeans_build_lists(duckdb::SiriusContext& ctx,
       entry->meta.metric != cuvs::distance::DistanceType::InnerProduct &&
       bound_filter_f16_supports(req.dim) &&
       bound_filter_int8_supports(req.dim, /*rescored=*/true)) {
-    auto const* env = std::getenv("SIRIUS_VSS_AUTO_INT8");
     if (own_lists && int8 == int8_codes::preferred) {
       int8_if_float16 = true;
-    } else if (env == nullptr || std::string_view{env} != "0") {
+    } else {
       auto const values = static_cast<std::size_t>(c.n_rows()) * static_cast<std::size_t>(req.dim);
       bool const f16_fits = reserve_device_lists(index_cache, c, values * 2, c.n_rows()) != nullptr;
       int8_if_float16 =

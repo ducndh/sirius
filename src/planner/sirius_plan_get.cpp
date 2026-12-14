@@ -59,7 +59,6 @@
 #include "op/scan/parquet_scan_types.hpp"
 #include "op/sirius_physical_filter.hpp"
 #include "op/sirius_physical_merge_sort.hpp"
-#include "op/sirius_physical_order.hpp"
 #include "op/sirius_physical_sort_partition.hpp"
 #include "op/sirius_physical_table_scan.hpp"
 #include "op/sirius_physical_top_n.hpp"
@@ -1956,10 +1955,6 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
         beside != nullptr && std::string_view{beside} == "0") {
       return "SIRIUS_VSS_HALF_SIDE=0";
     }
-    if (auto const* sort = std::getenv("SIRIUS_VSS_INGEST_SORT");
-        sort != nullptr && std::string_view{sort} == "1") {
-      return "SIRIUS_VSS_INGEST_SORT=1";
-    }
     if (probe_shares_build) { return "the probe reads the corpus scan's batches"; }
     return {};
   };
@@ -2258,9 +2253,8 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
           // The FP32 rows are read a row at a time and only for a few pairs, so they need not be
           // sorted with the corpus: they stay in arrival order beside it and each row carries
           // where its own is (store_half_beside()), unless the probe reads the corpus scan's own
-          // batches (a shared self-join), the corpus goes through the general sort, which takes
-          // the label operator's batches as they are, or the join will not run the search that
-          // reads half rows (one probe, a width or a switch that rules it out): that one reads
+          // batches (a shared self-join) or the join will not run the search that reads half
+          // rows (one probe, a width or a switch that rules it out): that one reads
           // the FP32 rows as the corpus, from its batches. SIRIUS_VSS_HALF_SIDE=0 keeps them in
           // the corpus batches.
           if (prune_stats != nullptr && (general_half_beside(req.probe_shares_build) || carry_routes)) {
@@ -2353,73 +2347,64 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
       for (std::size_t i = 0; i < types.size(); ++i) {
         all_columns.push_back(i);
       }
-      auto const* general_sort = std::getenv("SIRIUS_VSS_INGEST_SORT");
-      if (general_sort != nullptr && std::string_view{general_sort} == "1") {
-        // The engine's sampled range sort, as any ORDER BY: one more pass over the parked corpus.
-        auto order = duckdb::make_uniq<sirius::op::sirius_physical_order>(
-          std::move(types), by_label(), std::move(all_columns), cardinality);
-        order->children.push_back(std::move(label));
-        stream_op->children.push_back(std::move(order));
-      } else {
-        // The key's values are known before a row is read: cluster ids, with a k-means' roughly
-        // even counts. So the ranges need no sample, and each batch is cut into them as soon as it
-        // is labelled and sorted, in the scan's own pipeline. Ranges are sized under what one
-        // list column can hold (2^31 child values), with room: they are even in cluster ids and
-        // only roughly so in rows.
-        label_ptr->sort_by_label(true);
-        auto const n_clusters  = static_cast<std::uint64_t>(centroids->size());
-        auto const row_bytes   = static_cast<std::uint64_t>(req.dim) * sizeof(float) + 16;
-        auto const corpus      = static_cast<std::uint64_t>(cardinality) * row_bytes;
-        auto const configured  = duckdb::session_operator_params(context).max_sort_partition_bytes;
-        auto const range_bytes = std::min<std::uint64_t>(
-          configured > 0 ? configured : std::uint64_t{2} << 30, std::uint64_t{4} << 30);
-        auto const n_ranges =
-          std::clamp<std::uint64_t>((corpus + range_bytes - 1) / range_bytes, 1, n_clusters);
-        auto const dim          = static_cast<std::uint64_t>(req.dim);
-        std::uint64_t device    = 0;
-        if (sirius_ctx) {
-          auto const gpus = sirius_ctx->get_memory_manager().get_memory_spaces_for_tier(
-            cucascade::memory::Tier::GPU);
-          if (!gpus.empty()) { device = gpus.front()->get_max_memory(); }
-        }
-        auto& corpus_table =
-          duckdb::Catalog::GetEntry(context,
-                                    duckdb::CatalogType::TABLE_ENTRY,
-                                    duckdb::QualifiedName(duckdb::Identifier(req.right.catalog),
-                                                          duckdb::Identifier(req.right.schema),
-                                                          duckdb::Identifier(req.right.table)))
-            .Cast<duckdb::DuckTableEntry>();
-        // A task holds the scanned batch and its labelled, sorted copy: half the bytes again in
-        // half precision, the same again with the FP32 rows in the corpus batches or in FP32.
-        corpus_scan.batch_bytes = ingest_scan_batch_bytes(
-          ingest_slice_bytes(),
-          n_ranges,
-          dim * stored_value_bytes + 32,
-          row_bytes,
-          dim,
-          static_cast<std::uint64_t>(corpus_table.GetStorage().GetRowGroupSize()),
-          stored_value_bytes == 2 ? 2 : 3,
-          duckdb::session_operator_params(context).scan_task_batch_size,
-          device);
-        std::vector<std::int32_t> upper;
-        for (std::uint64_t i = 1; i < n_ranges; ++i) {
-          upper.push_back(static_cast<std::int32_t>((i * n_clusters + n_ranges - 1) / n_ranges));
-        }
-        auto partition = duckdb::make_uniq<sirius::op::sirius_physical_sort_partition>(
-          types, by_label(), all_columns, cardinality);
-        partition->set_fixed_boundaries(std::move(upper));
-        partition->children.push_back(std::move(label));
-        // A merge per range leaves the corpus in cluster order, a cluster in one place. The
-        // merged range goes on in batches of the usual size: the join sizes its probe blocks
-        // around the corpus chunks it holds, and a whole range as one chunk made them smaller.
-        auto merge = duckdb::make_uniq<sirius::op::sirius_physical_merge_sort>(
-          std::move(types), by_label(), std::move(all_columns), cardinality, false);
-        merge->child_op = partition.get();
-        merge->set_max_output_batch_bytes(
-          duckdb::session_operator_params(context).concat_batch_bytes);
-        merge->children.push_back(std::move(partition));
-        stream_op->children.push_back(std::move(merge));
+      // The key's values are known before a row is read: cluster ids, with a k-means' roughly
+      // even counts. So the ranges need no sample, and each batch is cut into them as soon as it
+      // is labelled and sorted, in the scan's own pipeline. Ranges are sized under what one
+      // list column can hold (2^31 child values), with room: they are even in cluster ids and
+      // only roughly so in rows.
+      label_ptr->sort_by_label(true);
+      auto const n_clusters  = static_cast<std::uint64_t>(centroids->size());
+      auto const row_bytes   = static_cast<std::uint64_t>(req.dim) * sizeof(float) + 16;
+      auto const corpus      = static_cast<std::uint64_t>(cardinality) * row_bytes;
+      auto const configured  = duckdb::session_operator_params(context).max_sort_partition_bytes;
+      auto const range_bytes = std::min<std::uint64_t>(
+        configured > 0 ? configured : std::uint64_t{2} << 30, std::uint64_t{4} << 30);
+      auto const n_ranges =
+        std::clamp<std::uint64_t>((corpus + range_bytes - 1) / range_bytes, 1, n_clusters);
+      auto const dim       = static_cast<std::uint64_t>(req.dim);
+      std::uint64_t device = 0;
+      if (sirius_ctx) {
+        auto const gpus =
+          sirius_ctx->get_memory_manager().get_memory_spaces_for_tier(cucascade::memory::Tier::GPU);
+        if (!gpus.empty()) { device = gpus.front()->get_max_memory(); }
       }
+      auto& corpus_table =
+        duckdb::Catalog::GetEntry(context,
+                                  duckdb::CatalogType::TABLE_ENTRY,
+                                  duckdb::QualifiedName(duckdb::Identifier(req.right.catalog),
+                                                        duckdb::Identifier(req.right.schema),
+                                                        duckdb::Identifier(req.right.table)))
+          .Cast<duckdb::DuckTableEntry>();
+      // A task holds the scanned batch and its labelled, sorted copy: half the bytes again in
+      // half precision, the same again with the FP32 rows in the corpus batches or in FP32.
+      corpus_scan.batch_bytes = ingest_scan_batch_bytes(
+        ingest_slice_bytes(),
+        n_ranges,
+        dim * stored_value_bytes + 32,
+        row_bytes,
+        dim,
+        static_cast<std::uint64_t>(corpus_table.GetStorage().GetRowGroupSize()),
+        stored_value_bytes == 2 ? 2 : 3,
+        duckdb::session_operator_params(context).scan_task_batch_size,
+        device);
+      std::vector<std::int32_t> upper;
+      for (std::uint64_t i = 1; i < n_ranges; ++i) {
+        upper.push_back(static_cast<std::int32_t>((i * n_clusters + n_ranges - 1) / n_ranges));
+      }
+      auto partition = duckdb::make_uniq<sirius::op::sirius_physical_sort_partition>(
+        types, by_label(), all_columns, cardinality);
+      partition->set_fixed_boundaries(std::move(upper));
+      partition->children.push_back(std::move(label));
+      // A merge per range leaves the corpus in cluster order, a cluster in one place. The
+      // merged range goes on in batches of the usual size: the join sizes its probe blocks
+      // around the corpus chunks it holds, and a whole range as one chunk made them smaller.
+      auto merge = duckdb::make_uniq<sirius::op::sirius_physical_merge_sort>(
+        std::move(types), by_label(), std::move(all_columns), cardinality, false);
+      merge->child_op = partition.get();
+      merge->set_max_output_batch_bytes(
+        duckdb::session_operator_params(context).concat_batch_bytes);
+      merge->children.push_back(std::move(partition));
+      stream_op->children.push_back(std::move(merge));
     } else if (req.build_from_scan) {
       // The cluster ids ride along with the corpus so the fold can read them from the same
       // batches it searches. Anything else -- a second scan, a pin behind the scan -- would be
