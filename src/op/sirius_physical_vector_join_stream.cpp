@@ -23,14 +23,15 @@
 #include "cuda/vss/knn_merge.hpp"
 #include "data/data_batch_utils.hpp"
 #include "data/sirius_converter_registry.hpp"
+#include "duckdb/common/exception.hpp"
+#include "op/scan/duckdb_native_gpu_ingestible.hpp"
+#include "op/scan/sirius_gpu_scan_operator.hpp"
 #include "op/sirius_physical_concat.hpp"
 #include "op/sirius_physical_partition_consumer_operator.hpp"
 #include "op/sirius_physical_passthrough_sink.hpp"
 #include "pipeline/batch_lock_utils.hpp"
 #include "pipeline/sirius_meta_pipeline.hpp"
 #include "pipeline/sirius_pipeline.hpp"
-#include "op/scan/duckdb_native_gpu_ingestible.hpp"
-#include "op/scan/sirius_gpu_scan_operator.hpp"
 #include "scan_manager/sirius_scan_manager.hpp"
 #include "sirius_context.hpp"
 #include "telemetry/nvtx.hpp"
@@ -11205,6 +11206,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     auto const& nearest_edges = s.routed->nearest_edges;
     auto const j              = (*chunks)[ci];
     cnt.chunk                 = j;
+    _op.stop_if_query_ended();
     if (std::exchange(prefetch_waits, false)) {
       account_scope const in_stage{acct, vector_join_account::chunk_stage};
       prefetched = stage_next(j);
@@ -15227,6 +15229,21 @@ void sirius_physical_vector_join_stream::inject_pair_oom()
   x      = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
   x ^= x >> 31;
   if (x % one_in == 0) { throw rmm::out_of_memory("injected vector join pair task shortage"); }
+}
+
+void sirius_physical_vector_join_stream::stop_if_query_ended() const
+{
+  if (auto const* slow = std::getenv("SIRIUS_VSS_CHUNK_SLOW_MS"); slow != nullptr) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(std::atoi(slow)));
+  }
+  if (_sirius_ctx == nullptr) { return; }
+  auto const pipeline = get_pipeline();
+  if (!pipeline) { return; }
+  // A query the registry does not hold is not stopped by it.
+  auto const state = _sirius_ctx->get_query_lifecycle_registry().state(pipeline->get_query_id());
+  if (state && *state != sirius::exec::query_lifecycle_state::open) {
+    throw duckdb::InterruptException();
+  }
 }
 
 std::unique_ptr<operator_data> sirius_physical_vector_join_stream::execute(

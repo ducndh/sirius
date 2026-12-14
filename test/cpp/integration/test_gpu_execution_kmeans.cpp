@@ -6560,6 +6560,68 @@ TEST_CASE("cancelling a threshold join in pair tasks returns within a pair task"
                      ";") > 0);
 }
 
+TEST_CASE("cancelling a join whose task walks many corpus chunks returns within a chunk",
+          "[vss][kmeans][approx][pair_tasks][isolated_context]")
+{
+  sirius::test::scratch_dir scratch{"walk_cancel"};
+  sirius::test::shared_test_env env(write_block_rows_yaml(scratch, 2000000000, 2000000000, ""));
+  auto con = env.make_connection();
+  attach_with_small_chunks(con, scratch, "walk_cancel.db", "wkc");
+  ok_rows(con, "USE wkc;");
+  create_wide_clustered_join(con, "wkc", false, false, 16, 40000, 10000);
+  ok_rows(con, "SELECT * FROM unpin_table('wkc_probe');");
+  // One probe block through every cluster, so one task walks every chunk: a pair task for the
+  // threshold join, the block's task for the k-NN join.
+  auto const threshold = GENERATE(true, false);
+  INFO((threshold ? "threshold" : "k-NN"));
+  auto const extra = std::string(
+    ", metric => 'l2', search_mode => 'approx', clustering => 'wkc_c', cluster_column => "
+    "'cluster_id', n_probes => 16");
+  auto const join =
+    threshold ? threshold_scan_join("wkc_probe", "wkc_corpus", 1.5, extra)
+              : "sirius_knn_join('wkc_probe','vec','wkc_corpus','vec', probe_source => 'scan', "
+                "build_source => 'scan', k => 10, left_output_columns => ['id'], "
+                "right_output_columns => ['id']" +
+                  extra + ")";
+  auto const query = "SELECT count(*), sum(distance) FROM " + join + ";";
+  scoped_env vars;
+  vars.set("SIRIUS_VSS_PROBE_BLOCK_ROWS", "100000");
+  auto const start = sirius::test::get_vector_join_pair_stats(con);
+  REQUIRE(scalar_i64(con, "SELECT count(*) FROM " + join + ";") > 0);
+  auto const chunks =
+    sirius::test::get_vector_join_pair_stats(con).corpus_stages - start.corpus_stages;
+  REQUIRE(chunks >= 8);
+
+  // Each chunk's search slowed, so the walk outlasts the interrupt by far.
+  constexpr auto kChunkMillis = 200;
+  vars.set("SIRIUS_VSS_CHUNK_SLOW_MS", std::to_string(kChunkMillis));
+  auto const before = sirius::test::get_vector_join_pair_stats(con);
+  duckdb::unique_ptr<duckdb::QueryResult> result;
+  std::atomic<bool> returned{false};
+  std::thread runner([&] {
+    result = con.Query(query);
+    returned.store(true);
+  });
+  std::uint64_t at_interrupt = 0;
+  while (!returned.load()) {
+    at_interrupt = sirius::test::get_vector_join_pair_stats(con).corpus_stages;
+    if (at_interrupt >= before.corpus_stages + 2) { break; }
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  auto const interrupted = std::chrono::steady_clock::now();
+  con.Interrupt();
+  runner.join();
+  auto const waited = std::chrono::steady_clock::now() - interrupted;
+  REQUIRE(result);
+  CHECK(result->HasError());
+  // The chunk under way and those read ahead of it, not the rest of the walk.
+  CHECK(sirius::test::get_vector_join_pair_stats(con).corpus_stages - at_interrupt <= 3);
+  CHECK(std::chrono::duration<double>(waited).count() < 3.0 * kChunkMillis / 1000.0 + 1.0);
+
+  vars.set("SIRIUS_VSS_CHUNK_SLOW_MS", "0");
+  CHECK(scalar_i64(con, "SELECT count(*) FROM " + join + ";") > 0);
+}
+
 TEST_CASE("a threshold join's pair task reads a spilled corpus's chunks ahead of its search",
           "[vss][kmeans][approx][pair_tasks][isolated_context]")
 {

@@ -797,6 +797,10 @@ class sirius_physical_vector_join_stream : public sirius_physical_partition_cons
   /// For tests: under SIRIUS_VSS_PAIR_OOM_ONE_IN=n, one call in about n fails as a shortage would,
   /// after the task's work is done, and SIRIUS_VSS_PAIR_SLOW_MS holds each call back that long.
   void inject_pair_oom();
+  /// Throws duckdb::InterruptException once this join's query stopped taking work (interrupted, or
+  /// failed elsewhere), so that a task walking many corpus chunks ends within one. Under
+  /// SIRIUS_VSS_CHUNK_SLOW_MS (tests) each call is held back that long first.
+  void stop_if_query_ended() const;
 
   /// Whether a probe block over this join keeps its FP32 rows on the host (see the block's load).
   [[nodiscard]] bool block_rows_on_host() const;
