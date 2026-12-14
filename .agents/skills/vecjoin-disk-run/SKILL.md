@@ -13,8 +13,8 @@ through the engine's tiers (GPU, host pool, NVMe disk tier), so it can be far la
 set, the join runs the general mode: it stores the corpus on the tier in half precision with each row's rounding
 error and settles the few pairs half precision cannot order by reading their FP32 rows back from the table: same
 neighbours, about half the tier. That is the supported configuration; joins it does not cover (threshold, cosine,
-inner product, one probe) keep the FP32 tier on their own. The `fp32-tier` preset is the reference for answers
-(`default` is its old name); the other presets (`general+routes`, `general+routes+paironce`, `general+prefix`)
+inner product, one probe) keep the FP32 tier on their own. The `fp32-tier` preset is the reference for answers;
+the other presets (`general+routes`, `general+routes+paironce`, `general+prefix`)
 are measurements of optional pieces, kept so their trade-off can be checked on a new machine, not
 configurations to run in production.
 Everything you need is in this branch: `docs/vector_join_disk_tier.md` (switches, measured numbers, known issues)

@@ -139,8 +139,6 @@ std::unique_ptr<operator_data> sirius_physical_vector_cluster_label::execute(
       }
       rmm::device_uvector<std::int16_t> half(n, task_stream, mr);
       rmm::device_uvector<float> norms(rows, task_stream, mr);
-      rmm::device_uvector<unsigned int> worst(1, task_stream, mr);
-      CUDF_CUDA_TRY(cudaMemsetAsync(worst.data(), 0, sizeof(unsigned int), task_stream.get()));
       if (_rotation && _keep_exact) {
         // The basis only lets the join screen on fewer components; without it the join filters
         // in one stage, so a fit that fails does not fail the query.
@@ -179,7 +177,7 @@ std::unique_ptr<operator_data> sirius_physical_vector_cluster_label::execute(
                            _dim,
                            norms.data(),
                            _keep_exact ? errors.data() : nullptr,
-                           worst.data(),
+                           nullptr,
                            nullptr,
                            task_stream);
       if (_keep_exact) {
@@ -189,19 +187,6 @@ std::unique_ptr<operator_data> sirius_physical_vector_cluster_label::execute(
           norms.data(), errors.data(), static_cast<std::int64_t>(rows), task_stream);
         half_errors = std::make_shared<cudf::column>(
           std::move(errors), rmm::device_buffer{0, task_stream, mr}, 0);
-      } else {
-        unsigned int worst_bits = 0;
-        CUDF_CUDA_TRY(cudaMemcpyAsync(
-          &worst_bits, worst.data(), sizeof(worst_bits), cudaMemcpyDeviceToHost, task_stream.get()));
-        task_stream.sync();
-        float worst_error = 0.f;
-        std::memcpy(&worst_error, &worst_bits, sizeof(float));
-        if (!(worst_error == 0.f)) {
-          throw invalid_input_exception(
-            "[sirius_physical_vector_cluster_label] a row is " + std::to_string(worst_error) +
-            " from its half-precision rounding; half-precision storage is only for values that "
-            "survive it.");
-        }
       }
       half_values = std::make_shared<cudf::column>(
         std::move(half), rmm::device_buffer{0, task_stream, mr}, 0);

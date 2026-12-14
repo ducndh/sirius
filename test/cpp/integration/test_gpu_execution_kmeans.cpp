@@ -5764,7 +5764,7 @@ TEST_CASE("a scanned probe block's device peak stays within its modeled peak",
   } unset_env;
   ::setenv("SIRIUS_VSS_PROBE_BLOCK_ROWS", "150000", 1);
   ::setenv("SIRIUS_VSS_READ_AHEAD_DEPTH", "1", 1);
-  for (char const* half : {"1", "2"}) {
+  for (char const* half : {"0", "2"}) {
     for (auto const& [label, probe, pair_once] :
          {std::tuple<std::string, std::string, bool>{"self", "bpk_corpus", false},
           std::tuple<std::string, std::string, bool>{"two-table", "bpk_probe", false},
@@ -5895,7 +5895,7 @@ TEST_CASE("a general half-tier join over rows half precision holds settles nothi
           "[vss][kmeans][approx][scan_bounded][isolated_context]")
 {
   // Every row equals its half copy: SIRIUS_VSS_TIER_HALF=2 keeps no interval, log or settle, and
-  // answers as SIRIUS_VSS_TIER_HALF=1 does.
+  // answers as the FP32 tier does.
   struct unset_on_exit {
     ~unset_on_exit()
     {
@@ -5912,10 +5912,9 @@ TEST_CASE("a general half-tier join over rows half precision holds settles nothi
   ok_rows(con, "USE hxd;");
   create_scanned_join_tables(con, "hxd", 120000, 64);
   ::setenv("SIRIUS_VSS_PROBE_BLOCK_ROWS", "40000", 1);
-  ::setenv("SIRIUS_VSS_TIER_HALF", "1", 1);
   for (auto const* probe : {"hxd_corpus", "hxd_probe"}) {
     INFO("probe " << probe);
-    ::setenv("SIRIUS_VSS_TIER_HALF", "1", 1);
+    ::setenv("SIRIUS_VSS_TIER_HALF", "0", 1);
     auto const reference = distance_multiset(con, scanned_join_sql("hxd", probe));
     ::setenv("SIRIUS_VSS_TIER_HALF", "2", 1);
     ::setenv("SIRIUS_VECTOR_JOIN_PHASE_DEBUG", "1", 1);
@@ -5946,7 +5945,7 @@ TEST_CASE("a scanned probe block stays within its model where the data and read-
       }
     }
   } unset_env;
-  ::setenv("SIRIUS_VSS_TIER_HALF", "1", 1);
+  ::setenv("SIRIUS_VSS_TIER_HALF", "2", 1);
   SECTION("one cluster holding most of a block, ranked by the nearest-cluster sweep")
   {
     // Three clusters: sweep 0 ranks a cluster's nearest rows, most of the block, against each of
@@ -5965,7 +5964,7 @@ TEST_CASE("a scanned probe block stays within its model where the data and read-
     ::setenv("SIRIUS_VSS_SCAN_BOUNDED", "0", 1);
     auto const reference = distance_multiset(con, scanned_join_sql("phb", "phb_corpus"));
     ::unsetenv("SIRIUS_VSS_SCAN_BOUNDED");
-    ::setenv("SIRIUS_VSS_TIER_HALF", "1", 1);
+    ::setenv("SIRIUS_VSS_TIER_HALF", "2", 1);
     REQUIRE(reference.size() == 300000u * 10u);
     CHECK(distance_mismatches(distance_multiset(con, scanned_join_sql("phb", "phb_corpus")),
                               reference) == 0);

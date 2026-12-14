@@ -85,11 +85,7 @@ class sirius_physical_vector_cluster_label : public sirius_physical_operator {
 
   /// Emit the vector column in half precision: each value's IEEE half bits in an INT16 child, which
   /// the join's chunk source widens as it stages a chunk. The join then reads half the bytes on
-  /// every pass. Only for values that all survive the rounding (the join would otherwise score
-  /// rounded rows): a batch with one that does not fails the query.
-  void store_half(bool on) { _store_half = on; }
-
-  /// As store_half(), for any values: the batch also carries, after its other columns, the
+  /// every pass. The batch also carries, after its other columns, the
   /// vector column as it came (FP32) and a FLOAT column of each row's rounding error
   /// |x - half(x)|. The join filters and scores against the half rows, turns the error into an
   /// interval around each distance, and reads single FP32 rows for the pairs the intervals leave

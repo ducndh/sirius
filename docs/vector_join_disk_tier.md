@@ -277,7 +277,7 @@ statement prints one `[vecjoin-preset]` line on stderr
 
 | Preset | Switches it sets | What it is |
 |---|---|---|
-| `fp32-tier` | `TIER_HALF=0` | FP32 corpus on the tier. The reference for answers. `default` is an old name of it (accepted, with a deprecation line). |
+| `fp32-tier` | `TIER_HALF=0` | FP32 corpus on the tier. The reference for answers. |
 | `general` | `TIER_HALF=2 HALF_FROM_TABLE=1` | What no preset runs, with the general mode forced (`TIER_HALF=2`): the same for every join the default takes it for; a join the beside form does not take keeps its FP32 rows inside the half-precision corpus batches instead of staying FP32. The configuration of the measured runs below. |
 | `general+routes` | `general` + `SELF_JOIN_SHARE=1 HALF_ROUTES=1 PAIR_ONCE=0` | Self-join only: one shared scan; each row carries its routing (ranked from its FP32 row) and probe blocks hold half rows. |
 | `general+routes+paironce` | `general` + `PAIR_ONCE=1` | Self-join only: pair-once (each pair compared once) over the general mode, with carried routing. |
@@ -373,8 +373,8 @@ CPUs the process may use (its affinity mask and cgroup CPU quota), not the machi
 
 ## Measured results (one machine, one dataset)
 
-In these runs `default` is the FP32 tier (now the `fp32-tier` preset) and `general` is the
-`general` preset, the same as no preset for these joins.
+In these runs `fp32-tier` is the FP32 tier and `general` is the `general` preset, the same as no
+preset for these joins.
 
 Machine: GH200 (96 GB HBM, 480 GB host, aarch64, sm_90a); GPU limit 0.563 (54 GB), host pool
 80 GB, DuckDB `memory_limit` 30 GB, the process in a 166 GB cgroup; source table on one drive,
@@ -392,13 +392,13 @@ build is the time before the join's first block task, join span the block tasks.
 
 | Configuration | Whole run | Build | Join span | Tier peak | Tier written / read | Pairs |
 |---|---|---|---|---|---|---|
-| `default` (FP32 tier) | 2,683 s | 1,040 s | ~1,640 s | 476 GB | ~835 GB / ~5.7 TB (inferred) | 1,135,207,500 |
+| `fp32-tier` | 2,683 s | 1,040 s | ~1,640 s | 476 GB | ~835 GB / ~5.7 TB (inferred) | 1,135,207,500 |
 | `general` | 1,811 s (repeat 1,812 s) | 365 s | 1,446 s | 245 GB | 396 GB / 2,345 GB | 1,135,207,500 |
 | `general`, with the layout cache sized to the table (`6b090baa`) | 1,781 s | 471 s (inferred) | 1,310 s | | | 1,135,207,500 |
 | `general`, two-table (same table, `SELF_JOIN_SHARE=0`) | 2,015 s | 525 s | 1,489 s | 244 GB | 395 GB / 2,353 GB | 1,135,207,500 |
 | `general+routes+paironce` | 1,929 s | 461 s | 1,459 s | 260 GB | | 1,135,207,500 |
 
-- Neighbours, 1% probe-id sample (1,137,419 probe rows) against `default`: `general` 1,785 rows
+- Neighbours, 1% probe-id sample (1,137,419 probe rows) against `fp32-tier`: `general` 1,785 rows
   differ, `general+routes+paironce` 1,780; every one a tie at the k-th distance.
 - In the `general` join span (1,446 s): FP16 filter 432 s, probe block load 231 s, first bound
   152 s, settle 388 s (241 s with the layout cache), merge into top-k 106 s. 16.1M rows were left
@@ -408,13 +408,13 @@ build is the time before the join's first block task, join span the block tasks.
   repeats.
 - OOM retries: 2 (`general`) to 8 (two-table) throws at `MERGE_SORT` in the build, all retried;
   no probe block was cut. Each block's modeled device peak was 0.81-1.02x the peak it reached.
-- Quarter scale (28.4M rows, same machine): `default` 612.8 s, `general` 431-436 s.
+- Quarter scale (28.4M rows, same machine): `fp32-tier` 612.8 s, `general` 431-436 s.
 
 Sizing rules from these runs (scale by your corpus's FP32 bytes; the 465 GB corpus is the only
 size measured):
 
 - Tier: peak about 0.53x the FP32 corpus bytes in `general` (self-join or two-table, the probe read
-  from its table), about 1.02x in `default`. Give `capacity_bytes` 15-20% above that and keep the
+  from its table), about 1.02x in `fp32-tier`. Give `capacity_bytes` 15-20% above that and keep the
   drive's free space above `capacity_bytes`.
 - Device: probe blocks follow the GPU limit (10 blocks of up to 11.44M rows at 54 GB, modeled
   37.3 GiB a block); each block reads the corpus about once, so a larger limit means fewer passes.
@@ -437,7 +437,7 @@ process limit 56 GB, DuckDB 8 GB, page cache dropped before each run, `max_sort_
 
 | Configuration | Whole run | Build | Join span | Wait for corpus chunk | Settle | Tier peak |
 |---|---|---|---|---|---|---|
-| `default` | 5,138 s | 1,309 s | 3,829 s | 3,131 s | - | 135 GB |
+| `fp32-tier` | 5,138 s | 1,309 s | 3,829 s | 3,131 s | - | 135 GB |
 | `general` (5 runs) | 2,948-3,016 s | 702-755 s | 2,235-2,260 s | 1,265-1,291 s | 231-241 s | 70.5 GB |
 | `general`, two-table shape | 2,932 s | 698 s | 2,235 s | 1,266 s | 242 s | 70.0 GB |
 | `general+routes` (2 runs) | 3,096-3,133 s | 770-795 s | 2,326-2,338 s | 1,506-1,515 s | 326 s | 74 GB |
@@ -448,12 +448,12 @@ process limit 56 GB, DuckDB 8 GB, page cache dropped before each run, `max_sort_
   `general` join span (15 s of 1,446 s on the GH200). Pair-once, which reads the corpus about half
   as often, is 12% faster here and 7% slower on the GH200; it stays off. The settle reads ~37-39k
   FP32 rows/s, the drive's random-read rate (268k on the GH200's NVMe).
-- Neighbours against `default`, 1% probe sample (322,965 rows): `general` 479 rows differ, each a
+- Neighbours against `fp32-tier`, 1% probe sample (322,965 rows): `general` 479 rows differ, each a
   tie. Every preset gives 322,341,080 pairs and a distance sum within 0.06 of `general`'s; on a
-  5.38M-row sample every preset differs from `default` in the same 4,753 rows, all ties.
+  5.38M-row sample every preset differs from `fp32-tier` in the same 4,753 rows, all ties.
 
 Earlier runs on the original FP16-exact values with an exact-only half tier (`SIRIUS_VSS_TIER_HALF=1`,
-lossless there, not for general data; now deprecated) took 1,333-1,757 s at full size; they do not
+lossless there, not for general data; since removed) took 1,333-1,757 s at full size; they do not
 carry over to FP32 data. On such data the general mode detects that every row equals its half copy
 and keeps no intervals, log or settle: 367 s against 366 s for the exact-only tier, one run each in
 the same shape.
@@ -557,14 +557,14 @@ memory records and a watchdog), `summarize.py` (the results table), `check_neigh
 - **A merge range larger than the GPU limit holds never finishes.** The engine retries a task that
   runs out of device memory up to 100 times, with the same input and the same limit; the join's
   block admission does not apply to the build. With `max_sort_partition_bytes` 4e9 and a 14.2 GiB
-  limit, FP32 rows (`default`), every MERGE_SORT range (3.9e9 B, needing ~4x on the device) failed
+  limit, FP32 rows (`fp32-tier`), every MERGE_SORT range (3.9e9 B, needing ~4x on the device) failed
   53-54 times over 7 h, re-reading its inputs from the tier each time, until stopped. Size ranges
   as in Config; the skill's `run_join.sh` stops a run whose task is rescheduled 5 times.
 
 ## Tested and not tested
 
 Tested:
-- 113.5M x 1,024-d FP32 (465 GB), generic FP32 values: `default` and `general` self-joins,
+- 113.5M x 1,024-d FP32 (465 GB), generic FP32 values: `fp32-tier` and `general` self-joins,
   `general` two-table (one table read as two sides), `general+routes+paironce`, on one GH200
   96 GB / 480 GB host (aarch64, sm_90a, one NVMe tier drive), all with the same answer up to ties
   on a 1% probe sample.
@@ -572,15 +572,15 @@ Tested:
   all on one build).
 - 1-5M-row samples, row by row against the FP32 tier, on the GH200 and on x86 (A100, RTX A5000).
   At this branch's tip on an RTX A5000 (2M synthetic 1,024-d FP32 rows, 1,024 clusters, 5 blocks,
-  tier in memory so no timings): every preset gives 20,000,000 pairs; against `default`, 6 rows
+  tier in memory so no timings): every preset gives 20,000,000 pairs; against `fp32-tier`, 6 rows
   differ in `general`, `general+prefix` and `general` two-table, all ties; 7 in
   `general+routes` and `general+routes+paironce`, one of them the centroid tie above. A true
   two-table join (200k probe rows against the 2M) under `general`: 0 rows differ. A threshold
-  join under `general` (it runs on the FP32 tier) gives `default`'s pairs and sum.
+  join under `general` (it runs on the FP32 tier) gives `fp32-tier`'s pairs and sum.
 - 32.2M x 1,024-d FP32 (132 GB) on an A100 40 GB with table and tier on one SATA SSD: every preset
-  at full size, `general` five times, same pairs; `general` against `default` row by row on a 1%
+  at full size, `general` five times, same pairs; `general` against `fp32-tier` row by row on a 1%
   probe sample, every preset on a 5.38M-row sample (Measured results).
-- Earlier: the exact-only half tier (`TIER_HALF=1`, deprecated) and pair-once on FP16-exact data at
+- Earlier: the exact-only half tier (`TIER_HALF=1`, since removed) and pair-once on FP16-exact data at
   full size; quarter scale on an A100.
 
 Never run:

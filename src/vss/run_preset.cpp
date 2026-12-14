@@ -30,8 +30,7 @@ struct preset {
   std::vector<switch_setting> switches;
 };
 
-constexpr std::string_view kOldDefaultName = "default";
-constexpr std::string_view kFp32Name       = "fp32-tier";
+constexpr std::string_view kFp32Name = "fp32-tier";
 
 // "general": the corpus on the tier in half precision with its rounding error, the FP32 rows read
 // back from the stored table for the pairs half precision leaves open. The others change one thing
@@ -82,7 +81,6 @@ applied_state& applied()
 
 std::optional<std::vector<switch_setting>> preset_switches(std::string_view name)
 {
-  if (name == kOldDefaultName) { name = kFp32Name; }
   for (auto const& p : presets()) {
     if (p.name == name) { return p.switches; }
   }
@@ -110,7 +108,6 @@ tier_half_setting tier_half()
   auto const* v = switch_value("SIRIUS_VSS_TIER_HALF");
   if (v == nullptr) { return tier_half_setting::automatic; }
   std::string_view const value{v};
-  if (value == "1") { return tier_half_setting::exact_only; }
   if (value == "2") { return tier_half_setting::general; }
   return tier_half_setting::fp32;
 }
@@ -123,17 +120,13 @@ bool half_from_table()
 
 std::string deprecation_notice()
 {
-  std::string out;
-  if (auto const* name = switch_value("SIRIUS_VSS_PRESET"); name != nullptr && name == kOldDefaultName) {
-    out += "SIRIUS_VSS_PRESET=default is an old name of SIRIUS_VSS_PRESET=fp32-tier";
+  auto const* v = switch_value("SIRIUS_VSS_TIER_HALF");
+  if (v != nullptr && std::string_view{v} == "1") {
+    return "SIRIUS_VSS_TIER_HALF=1 (half precision only) was removed and reads as 0, the FP32 "
+           "tier; "
+           "with the switch unset the general mode detects a corpus half precision holds exactly";
   }
-  if (tier_half() == tier_half_setting::exact_only) {
-    out += out.empty() ? "" : "; ";
-    out +=
-      "SIRIUS_VSS_TIER_HALF=1 is deprecated: with the switch unset the general mode detects a "
-      "corpus half precision holds exactly and searches it without rounding intervals";
-  }
-  return out;
+  return {};
 }
 
 void apply_preset_from_env()
@@ -177,12 +170,8 @@ std::string preset_summary()
     if (entry.rfind("SIRIUS_VSS_", 0) == 0) { in_effect.emplace_back(entry); }
   }
   std::sort(in_effect.begin(), in_effect.end());
-  auto const alias = std::string_view{name} == kOldDefaultName
-                      ? std::string{" (old name of "} + std::string{kFp32Name} + ")"
-                      : std::string{};
-  return "preset " + std::string{name} + alias + (state.name == name ? "" : " (not applied)") +
-         ": set " + join(state.set) + "; set before it " + join(state.kept) + "; in effect " +
-         join(in_effect);
+  return "preset " + std::string{name} + (state.name == name ? "" : " (not applied)") + ": set " +
+         join(state.set) + "; set before it " + join(state.kept) + "; in effect " + join(in_effect);
 }
 
 }  // namespace sirius::vss

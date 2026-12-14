@@ -63,8 +63,7 @@ TEST_CASE("run presets name their switches, and an unknown name is refused",
   REQUIRE(fp32->size() == 1);
   CHECK(fp32->front().first == "SIRIUS_VSS_TIER_HALF");
   CHECK(fp32->front().second == "0");
-  REQUIRE(preset_switches("default").has_value());
-  CHECK(*preset_switches("default") == *fp32);
+  CHECK_FALSE(preset_switches("default").has_value());
   auto const general = preset_switches("general");
   REQUIRE(general.has_value());
   CHECK(general->size() == 2);
@@ -127,18 +126,15 @@ TEST_CASE("the corpus's tier form defaults to the general mode; 0 is the FP32 ti
   ::setenv("SIRIUS_VSS_TIER_HALF", "2", 1);
   CHECK(tier_half() == tier_half_setting::general);
   ::setenv("SIRIUS_VSS_TIER_HALF", "1", 1);
-  CHECK(tier_half() == tier_half_setting::exact_only);
-  CHECK(deprecation_notice().find("SIRIUS_VSS_TIER_HALF=1 is deprecated") != std::string::npos);
+  CHECK(tier_half() == tier_half_setting::fp32);
+  CHECK(deprecation_notice().find("SIRIUS_VSS_TIER_HALF=1 (half precision only) was removed") !=
+        std::string::npos);
   ::setenv("SIRIUS_VSS_HALF_FROM_TABLE", "0", 1);
   CHECK_FALSE(half_from_table());
 
   clear_switches();
   ::setenv("SIRIUS_VSS_PRESET", "default", 1);
-  apply_preset_from_env();
-  CHECK(tier_half() == tier_half_setting::fp32);
-  CHECK(deprecation_notice().find("old name of SIRIUS_VSS_PRESET=fp32-tier") != std::string::npos);
-  CHECK(preset_summary().find("preset default (old name of fp32-tier): set SIRIUS_VSS_TIER_HALF=0") ==
-        0);
+  CHECK_THROWS_AS(apply_preset_from_env(), std::invalid_argument);
   clear_switches();
   ::setenv("SIRIUS_VSS_PRESET", "fp32-tier", 1);
   ::setenv("SIRIUS_VSS_TIER_HALF", "2", 1);

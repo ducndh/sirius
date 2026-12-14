@@ -2237,17 +2237,16 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
         cardinality);
       label->fit_in_statement(statement_clustering);
       auto* label_ptr = label.get();
-      // SIRIUS_VSS_TIER_HALF=1: the corpus goes to the tiers in half precision (see store_half()),
-      // for values that survive it. =2: for any values, each batch also carrying its FP32 rows and
-      // their rounding errors after its other columns (store_half_with_exact()), which the join
-      // reads a row at a time. The join bounds a distance from the error by the triangle
-      // inequality, so that form is for a top-k join by L2 distance; any other keeps the corpus in
-      // full precision. It returns the neighbours a full-precision corpus would give; the
-      // distances it reports are within each row's rounding error of the FP32 ones (see
-      // sirius_physical_vector_join_stream::half_corpus_columns()). Neither form when the join's
-      // output reads the vectors back from these batches.
-      // SIRIUS_VSS_TIER_HALF unset takes the general mode only where it keeps the FP32 rows beside
-      // the corpus; everywhere else the corpus stays in FP32, as with SIRIUS_VSS_TIER_HALF=0.
+      // SIRIUS_VSS_TIER_HALF=2: the corpus goes to the tiers in half precision, each batch also
+      // carrying its FP32 rows and their rounding errors after its other columns
+      // (store_half_with_exact()), which the join reads a row at a time. The join bounds a distance
+      // from the error by the triangle inequality, so that form is for a top-k join by L2 distance;
+      // any other keeps the corpus in full precision. It returns the neighbours a full-precision
+      // corpus would give; the distances it reports are within each row's rounding error of the
+      // FP32 ones (see sirius_physical_vector_join_stream::half_corpus_columns()). Neither form
+      // when the join's output reads the vectors back from these batches. SIRIUS_VSS_TIER_HALF
+      // unset takes the general mode only where it keeps the FP32 rows beside the corpus;
+      // everywhere else the corpus stays in FP32, as with SIRIUS_VSS_TIER_HALF=0.
       std::string tier_line;
       if (tier_half == sirius::vss::tier_half_setting::fp32) {
         tier_line = "FP32: SIRIUS_VSS_TIER_HALF=0";
@@ -2259,11 +2258,7 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
                                   : general_half_refusal(req.probe_shares_build));
       }
       if (tier_line.empty()) {
-        if (tier_half == sirius::vss::tier_half_setting::exact_only) {
-          tier_line = "half precision only (SIRIUS_VSS_TIER_HALF=1)";
-          label_ptr->store_half(true);
-          stored_value_bytes = 2;
-        } else if (auto const why = half_join_refusal(); !why.empty()) {
+        if (auto const why = half_join_refusal(); !why.empty()) {
           tier_line = "FP32: " + why;
         } else {
           // The FP32 rows are read a row at a time and only for a few pairs, so they need not be
