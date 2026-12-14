@@ -341,6 +341,8 @@ struct vector_join_admission {
   std::mutex mutex;
   std::size_t limit{std::numeric_limits<std::size_t>::max()};
   std::size_t in_flight{0};
+  /// Tasks that gave up their place to settle beside the next task's walk, at most one.
+  std::size_t settling{0};
   std::weak_ptr<pipeline::sirius_pipeline> pipeline;
 
   [[nodiscard]] bool capped() const noexcept
@@ -802,6 +804,25 @@ class sirius_physical_vector_join_stream : public sirius_physical_partition_cons
   /// failed elsewhere), so that a task walking many corpus chunks ends within one. Under
   /// SIRIUS_VSS_CHUNK_SLOW_MS (tests) each call is held back that long first.
   void stop_if_query_ended() const;
+
+  /// Whether a k-NN block over this join may settle beside the next block's walk: a clustered
+  /// search over a scanned corpus stored in half precision beside its FP32 rows
+  /// (SIRIUS_VSS_TOPK_SETTLE_OVERLAP=0 never).
+  [[nodiscard]] bool topk_settle_overlap_planned() const;
+  /// Device bytes a k-NN block of @p rows holds or allocates from its settle on: the settle's
+  /// pieces, the accumulators, the answer and the materialize stage's gather, and the block's rows
+  /// where @p rows_on_device.
+  [[nodiscard]] std::size_t topk_settle_bytes(std::size_t rows, bool rows_on_device) const;
+  /// At a k-NN block's settle, its walk's buffers gone: when no other block is settling, replaces
+  /// the task's reservation by one of topk_settle_bytes() and gives the block's admission place to
+  /// the next block, keeping the settle place until the task's ticket goes. Sets @p walk_peak to
+  /// the walk's device peak. False, with the task's place kept, when it does not.
+  bool settle_beside_next_walk(vector_join_stream_input const& input,
+                               ::cucascade::memory::memory_space& space,
+                               rmm::cuda_stream_view stream,
+                               std::int64_t rows,
+                               bool rows_on_device,
+                               std::size_t& walk_peak);
 
   /// Whether a probe block over this join keeps its FP32 rows on the host (see the block's load).
   [[nodiscard]] bool block_rows_on_host() const;
