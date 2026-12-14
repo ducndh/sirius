@@ -2567,11 +2567,8 @@ void raise_to(std::atomic<std::size_t>& most, std::size_t value)
 /// own thread, inside the walk, instead of on a thread beside it.
 bool settle_off_walk_enabled()
 {
-  static bool const on = [] {
-    auto const* v = std::getenv("SIRIUS_VSS_SETTLE_OFF_WALK");
-    return v == nullptr || std::string_view{v} != "0";
-  }();
-  return on;
+  auto const* v = std::getenv("SIRIUS_VSS_SETTLE_OFF_WALK");
+  return v == nullptr || std::string_view{v} != "0";
 }
 
 /// SIRIUS_VSS_TEST_NO_SETTLE=1 (measurement only), with the general mode: no FP32 corpus row
@@ -8959,6 +8956,8 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       }
     }
     for (std::size_t at = 0; at < pairs.size();) {
+      // Off the walk (@p pre), the walk's check for an ended query does not reach this thread.
+      if (pre != nullptr) { _op.stop_if_query_ended(); }
       std::optional<nvtx_scoped_range> settle_range{std::in_place, "vj settle read"};
       auto const n = piece_size(at);
       refs.clear();
@@ -14293,11 +14292,9 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   /// kHalfRadiusLogPairs, or SIRIUS_VSS_HALF_RADIUS_LOG_PAIRS (tests: a small log settles often).
   [[nodiscard]] static std::size_t half_radius_log_pairs()
   {
-    static std::size_t const pairs = [] {
-      auto const* v = std::getenv("SIRIUS_VSS_HALF_RADIUS_LOG_PAIRS");
-      return v != nullptr ? std::max<std::size_t>(2, std::strtoull(v, nullptr, 10)) : kHalfRadiusLogPairs;
-    }();
-    return pairs;
+    auto const* v = std::getenv("SIRIUS_VSS_HALF_RADIUS_LOG_PAIRS");
+    return v != nullptr ? std::max<std::size_t>(2, std::strtoull(v, nullptr, 10))
+                        : kHalfRadiusLogPairs;
   }
 
   /// A radius join's candidates over a corpus of half-rounded rows, re-scored against the half

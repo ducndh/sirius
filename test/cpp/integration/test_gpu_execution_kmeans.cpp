@@ -9837,6 +9837,110 @@ TEST_CASE(
   }
 }
 
+/// The off-the-walk settles over the [vecjoin-phase] half radius lines of @p log.
+long long off_walk_settles(std::string const& log)
+{
+  long long total     = 0;
+  std::string const key = " settles (";
+  for (auto at = log.find(key); at != std::string::npos; at = log.find(key, at + 1)) {
+    long long n = 0;
+    if (std::sscanf(log.c_str() + at + key.size(), "%lld off the walk)", &n) == 1) { total += n; }
+  }
+  return total;
+}
+
+TEST_CASE("a half-tier threshold join's logs settled beside its walk give the pairs settled in it",
+          "[vss][kmeans][approx][scan_bounded][pair_tasks][isolated_context]")
+{
+  // A pair task hands each full log of open pairs to a thread beside its walk and fills the next
+  // one while that settles. With logs of 16 pairs every task does it many times, retried or not:
+  // each join's pairs must be those the task settles on its own thread.
+  constexpr int dim = 64;
+  scoped_env vars;
+  vars.set("SIRIUS_VECTOR_JOIN_PHASE_DEBUG", "1");
+  vars.set("SIRIUS_VSS_PROBE_BLOCK_ROWS", "1500");
+  vars.set("SIRIUS_VSS_HALF_RADIUS_LOG_PAIRS", "16");
+  sirius::test::scratch_dir scratch{"half_radius_off_walk"};
+  sirius::test::shared_test_env env(write_block_rows_yaml(scratch, 4000000000, 4000000000, ""));
+  auto con = env.make_connection();
+  ok_rows(con, "ATTACH " + scratch.file_literal("half_radius_off_walk.db") + " AS how;");
+  ok_rows(con, "USE how;");
+  auto const median_kth = [](row_set const& corpus, row_set const& probe) {
+    std::vector<double> kths;
+    for (auto const& row : reference_kth(corpus, probe, 10)) {
+      kths.push_back(row.kth);
+    }
+    std::nth_element(kths.begin(), kths.begin() + kths.size() / 2, kths.end());
+    return kths[kths.size() / 2];
+  };
+  // The data sets of the half-tier threshold checks that half precision holds.
+  struct data_set {
+    std::string name;
+    row_set corpus, probe;
+    double eps;
+  };
+  std::vector<data_set> sets;
+  {
+    auto dups  = with_duplicates(rotated_rows(12000, dim, 515));
+    auto probe = rotated_rows(3000, dim, 516, 1000000, &dups);
+    auto eps   = median_kth(dups, probe);
+    sets.push_back({"howd", std::move(dups), std::move(probe), eps});
+  }
+  {
+    auto far   = offset_rows(with_duplicates(rotated_rows(12000, dim, 525)), 1000.f);
+    auto probe = offset_rows(rotated_rows(3000, dim, 526, 1000000), 1000.f);
+    auto eps   = median_kth(far, probe);
+    sets.push_back({"howf", std::move(far), std::move(probe), eps});
+  }
+  sets.push_back({"howi",
+                  integer_rows(6000, dim, 16, 3000.f, 535),
+                  integer_rows(1500, dim, 16, 3000.f, 535, 1000000),
+                  4.0});
+  for (auto const& d : sets) {
+    write_rows_table(con, scratch, d.name + "_corpus", d.corpus);
+    write_rows_table(con, scratch, d.name + "_probe", d.probe);
+    fit_clustering(con, scratch, d.name, spaced_rows(d.corpus, 16));
+  }
+  for (auto const& d : sets) {
+    for (bool const self : {false, true}) {
+      INFO(d.name << (self ? " self-join" : " two tables"));
+      auto const eps  = self ? median_kth(d.corpus, d.corpus) : d.eps;
+      auto const join = threshold_scan_join(
+        (self ? d.name + "_corpus" : d.name + "_probe"),
+        d.name + "_corpus",
+        d.name == "howi" ? 4.0 : eps,
+        ", metric => 'l2', search_mode => 'approx', clustering => '" + d.name +
+          "_c', n_probes => 8");
+      auto const fingerprint_sql = pair_fingerprint_sql(join);
+      tier_answer inline_settled;
+      {
+        scoped_env off;
+        off.set("SIRIUS_VSS_SETTLE_OFF_WALK", "0");
+        inline_settled = run_with_log(con, fingerprint_sql);
+      }
+      CHECK(inline_settled.tier() ==
+            "half precision with rounding errors, FP32 rows read from the table");
+      CHECK(off_walk_settles(inline_settled.log) == 0);
+      REQUIRE(half_radius_lines(inline_settled.log).settles > 0);
+      auto const beside = run_with_log(con, fingerprint_sql);
+      CHECK(off_walk_settles(beside.log) > 0);
+      CHECK(pair_fingerprint(beside.rows) == pair_fingerprint(inline_settled.rows));
+      {
+        // Tasks that stop early, each leaving its open pairs to the next, and fail one in three.
+        scoped_env oom;
+        oom.set("SIRIUS_VSS_RADIUS_FLUSH_PAIRS", "300");
+        oom.set("SIRIUS_VSS_PAIR_OOM_ONE_IN", "3");
+        auto const before  = sirius::test::get_vector_join_pair_stats(con);
+        auto const retried = run_with_log(con, fingerprint_sql);
+        auto const after   = sirius::test::get_vector_join_pair_stats(con);
+        CHECK(after.pair_attempts - before.pair_attempts > after.pairs_finished - before.pairs_finished);
+        CHECK(off_walk_settles(retried.log) > 0);
+        CHECK(pair_fingerprint(retried.rows) == pair_fingerprint(inline_settled.rows));
+      }
+    }
+  }
+}
+
 TEST_CASE("a half-tier threshold join settles the pairs its rounding only just decides",
           "[vss][kmeans][approx][scan_bounded][isolated_context]")
 {
