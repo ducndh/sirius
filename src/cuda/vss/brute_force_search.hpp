@@ -23,6 +23,7 @@
 
 #include <raft/core/device_resources.hpp>
 
+#include <rmm/device_uvector.hpp>
 #include <rmm/resource_ref.hpp>
 
 #include <cuvs/distance/distance.hpp>
@@ -195,6 +196,27 @@ knn_result gemm_topk(raft::device_resources const& res,
                      int64_t k,
                      cuvs::distance::DistanceType metric,
                      rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref());
+
+/**
+ * @brief Each query's @p k nearest rows of @p dataset, row-major [queries x k]: the nearest,
+ *        then the other k - 1 in ascending id, by a distance that depends on the two rows alone.
+ *
+ * Under L2 (either expanded variant) the distance is the FP32 sum of squared differences in
+ * component order (direct_sq_distance), under InnerProduct -2 times the FP32 dot product summed
+ * in component order; equal distances go to the lower row id. The answer is therefore the same
+ * for a row whichever rows are ranked with it, whatever GEMM shape or device ranks them. A GEMM
+ * over rows centred on the dataset's mean screens the candidates; its rounding bound decides
+ * where it cannot order them, and only those are scored directly. A row the bound cannot settle
+ * among its first k + max(16, k / 2) scores is screened again over max(8k, 256), and a row it
+ * still cannot settle is ranked over every row of @p dataset directly.
+ */
+rmm::device_uvector<int32_t> gemm_nearest_ids(
+  raft::device_resources const& res,
+  dataset_matrix_view dataset,
+  dataset_matrix_view queries,
+  int64_t k,
+  cuvs::distance::DistanceType metric,
+  rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref());
 
 /**
  * @brief Expanded-L2 top-k over byte-valued vectors held as int8 (value - 128), on the int8 tensor

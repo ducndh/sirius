@@ -16,6 +16,7 @@
 
 #include "cuda/vss/brute_force_search.hpp"
 #include "cuda/vss/cudf_raft_interop.hpp"
+#include "cuda/vss/direct_distance.cuh"
 #include "vss/bound_gemm.hpp"
 #include "vss/cluster_fold.hpp"
 #include "vss/cluster_lists.hpp"
@@ -279,6 +280,78 @@ knn_result nearest_centroids(raft::device_resources const& res,
                   : brute_force_knn(res, centers, queries, depth, metric, mr);
 }
 
+/// Whether @ref settled_nearest_ids ranks @p metric: L2 and inner product by their direct
+/// distance, cosine as L2 between unit rows. SIRIUS_VSS_GEMM_TOPK=0 keeps cuVS's ranking.
+bool settles_nearest(cuvs::distance::DistanceType metric)
+{
+  auto const* v = std::getenv("SIRIUS_VSS_GEMM_TOPK");
+  if (v != nullptr && std::string_view{v} == "0") { return false; }
+  return metric == cuvs::distance::DistanceType::L2Expanded ||
+         metric == cuvs::distance::DistanceType::L2SqrtExpanded ||
+         metric == cuvs::distance::DistanceType::InnerProduct ||
+         metric == cuvs::distance::DistanceType::CosineExpanded;
+}
+
+// A zero row has no direction: under cosine every centroid is as near, and it takes the first
+// k, the lowest-numbered.
+__global__ void zero_rows_take_first_kernel(float const* rows,
+                                            std::int64_t m,
+                                            std::int64_t d,
+                                            std::int64_t k,
+                                            std::int32_t* ids)
+{
+  for (std::int64_t r = blockIdx.x * static_cast<std::int64_t>(blockDim.x) + threadIdx.x; r < m;
+       r += static_cast<std::int64_t>(gridDim.x) * blockDim.x) {
+    bool zero = true;
+    for (std::int64_t j = 0; zero && j < d; ++j) {
+      zero = rows[r * d + j] == 0.f;
+    }
+    if (zero) {
+      for (std::int64_t i = 0; i < k; ++i) {
+        ids[r * k + i] = static_cast<std::int32_t>(i);
+      }
+    }
+  }
+}
+
+/// The @p k nearest centroids of each row by the distance vss::gemm_nearest_ids ranks with,
+/// which is the one the centroid labeler decides a row's own cluster by. Cosine ranks unit rows
+/// against unit centroids by L2, which orders them as cosine does.
+rmm::device_uvector<std::int32_t> settled_nearest_ids(raft::device_resources const& res,
+                                                      dataset_matrix_view centers,
+                                                      dataset_matrix_view queries,
+                                                      std::int64_t k,
+                                                      cuvs::distance::DistanceType metric,
+                                                      rmm::cuda_stream_view stream,
+                                                      rmm::device_async_resource_ref mr)
+{
+  if (metric != cuvs::distance::DistanceType::CosineExpanded) {
+    auto out = gemm_nearest_ids(res, centers, queries, k, metric, mr);
+    stream.sync();
+    return out;
+  }
+  auto const m = static_cast<std::int64_t>(queries.extent(0));
+  auto const n = static_cast<std::int64_t>(centers.extent(0));
+  auto const d = static_cast<std::int64_t>(centers.extent(1));
+  rmm::device_uvector<float> unit_centers(static_cast<std::size_t>(n * d), stream, mr);
+  rmm::device_uvector<float> unit_rows(static_cast<std::size_t>(m * d), stream, mr);
+  normalize_rows(centers.data_handle(), n, d, unit_centers.data(), stream, false);
+  normalize_rows(queries.data_handle(), m, d, unit_rows.data(), stream, false);
+  auto out = gemm_nearest_ids(
+    res,
+    raft::make_device_matrix_view<float const, std::int64_t>(unit_centers.data(), n, d),
+    raft::make_device_matrix_view<float const, std::int64_t>(unit_rows.data(), m, d),
+    k,
+    cuvs::distance::DistanceType::L2Expanded,
+    mr);
+  constexpr std::int64_t block = 256;
+  auto const grid = static_cast<int>(std::clamp<std::int64_t>((m + block - 1) / block, 1, 65535));
+  zero_rows_take_first_kernel<<<grid, block, 0, stream.get()>>>(unit_rows.data(), m, d, k, out.data());
+  CUDF_CHECK_CUDA(stream.get());
+  stream.sync();
+  return out;
+}
+
 __global__ void narrow_ids_kernel(std::int64_t const* in, std::int64_t n, std::int32_t* out)
 {
   auto const i = blockIdx.x * static_cast<std::int64_t>(blockDim.x) + threadIdx.x;
@@ -299,6 +372,7 @@ rmm::device_uvector<std::int32_t> nearest_centroid_ids(raft::device_resources co
   auto const centers = list_column_as_dataset_view(centroids, dim);
   auto const edges   = static_cast<std::int64_t>(queries.extent(0)) * n_probes;
   column_size(edges, "vector join routing");
+  if (settles_nearest(metric)) { return settled_nearest_ids(res, centers, queries, n_probes, metric, stream, mr); }
   auto const knn = nearest_centroids(res, centers, queries, n_probes, metric, mr);
   rmm::device_uvector<std::int32_t> out(static_cast<std::size_t>(edges), stream, mr);
   constexpr std::int64_t block = 256;
@@ -444,25 +518,13 @@ constexpr std::int64_t kLabelBatch = std::int64_t{1} << 17;
 constexpr std::int64_t kSeedStride = 16;
 /// Candidates the buffer holds per row: four times what the seed leaves on average.
 constexpr std::int64_t kCandidatesPerRow = 4 * kSeedStride + 16;
-/// Below this cuVS's fused FP32 nearest is cheaper: its cost a row is nearly flat in centroids at
-/// first, and the filtered path pays it anyway to reach the seeds, then adds the bound, the FP16
-/// rows and the re-score. They cross at 700-900 centroids, from 96 to 1,536 dimensions on sm_86.
+/// Below this the FP32 ranking over every centroid is cheaper: the filtered path ranks the seeds
+/// first, then adds the bound, the FP16 rows and the re-score.
 constexpr std::int64_t kMinFilteredCentroids = 1000;
 
 int label_grid(std::int64_t n)
 {
   return static_cast<int>(std::clamp<std::int64_t>((n + kLabelBlock - 1) / kLabelBlock, 1, 65535));
-}
-
-// One fixed summation order for every FP32 distance the labels are decided by.
-__device__ inline float direct_sq_distance(float const* a, float const* b, int64_t d)
-{
-  float acc = 0.f;
-  for (int64_t j = 0; j < d; ++j) {
-    float const e = a[j] - b[j];
-    acc           = fmaf(e, e, acc);
-  }
-  return acc;
 }
 
 // bound[r] = row r's FP32 distance to its seed centroid, raised by the sum's rounding so it is
@@ -599,6 +661,7 @@ struct centroid_labeler::impl {
   std::optional<rmm::device_uvector<std::int64_t>> identity;
   std::int64_t n_seeds{0};
   float half_error{0}, half_norm{0};
+  bool settled{false};
 
   void predict(float const* x, std::int64_t m, float const* to, std::int64_t n_to, int* labels)
   {
@@ -612,6 +675,32 @@ struct centroid_labeler::impl {
       raft::make_device_matrix_view<float const, std::int64_t>(x, m, dim),
       raft::make_device_matrix_view<float const, std::int64_t>(to, n_to, dim),
       raft::make_device_vector_view<int, std::int64_t>(labels, m));
+  }
+
+  /// Each row's nearest centroid by the distance the filtered path re-scores with; @p unit when
+  /// @p x and the centroids are unit rows already.
+  void nearest(float const* x, std::int64_t m, int* labels, bool unit)
+  {
+    auto const stream = raft::resource::get_cuda_stream(res);
+    if (!settled) {
+      predict(x, m, centers, n_centers, labels);
+      stream.sync();
+      return;
+    }
+    auto const ids = settled_nearest_ids(
+      res,
+      raft::make_device_matrix_view<float const, std::int64_t>(centers, n_centers, dim),
+      raft::make_device_matrix_view<float const, std::int64_t>(x, m, dim),
+      1,
+      unit ? cuvs::distance::DistanceType::L2Expanded : metric,
+      stream,
+      mr);
+    CUDF_CUDA_TRY(cudaMemcpyAsync(labels,
+                                  ids.data(),
+                                  static_cast<std::size_t>(m) * sizeof(std::int32_t),
+                                  cudaMemcpyDeviceToDevice,
+                                  stream.get()));
+    stream.sync();
   }
 };
 
@@ -627,7 +716,8 @@ centroid_labeler::centroid_labeler(raft::device_resources const& res,
   s.n_centers        = centers.extent(0);
   s.centers          = centers.data_handle();
   if (s.n_centers == 0) { throw std::invalid_argument("centroid_labeler: no centroids"); }
-  auto const* off = std::getenv("SIRIUS_VSS_BOUND_GEMM");
+  s.settled         = settles_nearest(metric);
+  auto const* off   = std::getenv("SIRIUS_VSS_BOUND_GEMM");
   bool const cosine = metric == cuvs::distance::DistanceType::CosineExpanded;
   if ((off != nullptr && std::strcmp(off, "0") == 0) || !(is_l2(metric) || cosine) ||
       !bound_filter_f16_supports(dim) || s.n_centers < kMinFilteredCentroids) {
@@ -694,8 +784,12 @@ void centroid_labeler::label(cudf::column_view const& vectors, std::int32_t* lab
   auto const stream = raft::resource::get_cuda_stream(s.res);
   auto const dim    = s.dim;
   if (!s.seeds) {
-    s.predict(queries.data_handle(), total, s.centers, s.n_centers, labels);
-    stream.sync();
+    for (std::int64_t at = 0; at < total; at += kLabelBatch) {
+      s.nearest(queries.data_handle() + at * dim,
+                std::min(kLabelBatch, total - at),
+                labels + at,
+                false);
+    }
     return;
   }
   auto const mr    = s.mr;
@@ -807,8 +901,13 @@ void centroid_labeler::label(cudf::column_view const& vectors, std::int32_t* lab
     // More candidates than the buffer holds, a value past half's range, or a device without
     // the tensor-core kernel: this batch is ranked in FP32.
     if (passed > capacity || bad != 0) {
-      s.predict(x, m, s.centers, s.n_centers, labels + at);
-      stream.sync();
+      s.nearest(x, m, labels + at, unit_rows.has_value());
+      if (unit_rows) {
+        zero_rows_to_first_kernel<<<label_grid(m), kLabelBlock, 0, stream.get()>>>(
+          x_sq.data(), m, labels + at);
+        CUDF_CHECK_CUDA(stream.get());
+        stream.sync();
+      }
     }
   }
 }

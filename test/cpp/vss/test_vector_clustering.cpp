@@ -23,6 +23,7 @@
 #include <vss/vector_clustering.hpp>
 
 // raft
+#include <raft/core/device_mdspan.hpp>
 #include <raft/core/device_resources.hpp>
 
 // cudf
@@ -51,6 +52,7 @@
 #include <random>
 #include <stdexcept>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -736,4 +738,231 @@ TEST_CASE("key_routed_edges reports the first row it refuses", "[vss]")
   auto keyed = sirius::vss::key_routed_edges(
     routing_on_device({1, 2}, stream, mr), 1, 2, all_empty, 0, stream, mr);
   CHECK(keyed.refused_row == 0);
+}
+
+namespace {
+
+// The ranking nearest_centroid_ids promises: by the FP32 distance summed in component order with
+// fused multiply-adds (-2 q.c for inner product), the lower id among equals; the nearest first,
+// the other k - 1 by id.
+std::vector<std::int32_t> ranked_by_hand(std::vector<float> const& rows,
+                                         std::vector<float> const& centers,
+                                         std::int64_t dim,
+                                         std::int64_t k,
+                                         bool inner_product = false)
+{
+  auto const n = static_cast<std::int64_t>(rows.size()) / dim;
+  auto const c = static_cast<std::int64_t>(centers.size()) / dim;
+  std::vector<std::int32_t> out(static_cast<std::size_t>(n * k));
+  std::vector<std::pair<float, std::int32_t>> keyed(static_cast<std::size_t>(c));
+  for (std::int64_t r = 0; r < n; ++r) {
+    for (std::int64_t j = 0; j < c; ++j) {
+      float acc = 0.f;
+      for (std::int64_t t = 0; t < dim; ++t) {
+        auto const a = rows[static_cast<std::size_t>(r * dim + t)];
+        auto const b = centers[static_cast<std::size_t>(j * dim + t)];
+        if (inner_product) {
+          acc = std::fmaf(a, b, acc);
+        } else {
+          float const e = a - b;
+          acc           = std::fmaf(e, e, acc);
+        }
+      }
+      keyed[static_cast<std::size_t>(j)] = {inner_product ? -2.f * acc : acc,
+                                            static_cast<std::int32_t>(j)};
+    }
+    std::partial_sort(keyed.begin(), keyed.begin() + k, keyed.end());
+    for (std::int64_t i = 0; i < k; ++i) {
+      out[static_cast<std::size_t>(r * k + i)] = keyed[static_cast<std::size_t>(i)].second;
+    }
+    std::sort(out.begin() + r * k + 1, out.begin() + (r + 1) * k);
+  }
+  return out;
+}
+
+// nearest_centroid_ids over rows [at, at + count) of @p rows, already on the device.
+std::vector<std::int32_t> routed(raft::device_resources const& res,
+                                 rmm::device_uvector<float> const& rows,
+                                 cudf::column_view const& centroids,
+                                 std::int64_t dim,
+                                 std::int64_t at,
+                                 std::int64_t count,
+                                 std::int64_t k,
+                                 Metric metric)
+{
+  auto const stream = cudf::get_default_stream();
+  auto const ids    = sirius::vss::nearest_centroid_ids(
+    res,
+    raft::make_device_matrix_view<float const, std::int64_t>(rows.data() + at * dim, count, dim),
+    centroids,
+    dim,
+    k,
+    metric,
+    stream,
+    cudf::get_current_device_resource_ref());
+  std::vector<std::int32_t> host(ids.size());
+  CUDF_CUDA_TRY(cudaMemcpyAsync(
+    host.data(), ids.data(), host.size() * sizeof(std::int32_t), cudaMemcpyDeviceToHost, stream.get()));
+  stream.sync();
+  return host;
+}
+
+// Centroids and rows in a cloud of spread 2 a thousand from the origin, where |q|^2 + |c|^2 - 2 q.c
+// in FP32 rounds by more than the gaps between neighbouring centroids. Some rows are a centroid
+// or halfway between two, and one centroid is repeated, so equal distances occur.
+std::pair<std::vector<float>, std::vector<float>> off_centre_set(std::int64_t dim,
+                                                                 std::int64_t n_cents,
+                                                                 std::int64_t n_rows)
+{
+  std::mt19937 gen(11);
+  std::normal_distribution<float> spread(0.f, 2.f);
+  std::vector<float> centers(static_cast<std::size_t>(n_cents * dim));
+  for (auto& v : centers) {
+    v = 1000.f + spread(gen);
+  }
+  std::copy_n(centers.begin() + 3 * dim, dim, centers.begin() + 200 * dim);
+  std::vector<float> rows(static_cast<std::size_t>(n_rows * dim));
+  for (std::int64_t r = 0; r < n_rows; ++r) {
+    for (std::int64_t j = 0; j < dim; ++j) {
+      auto const a = centers[static_cast<std::size_t>((r % n_cents) * dim + j)];
+      auto const b = centers[static_cast<std::size_t>(((r * 7 + 1) % n_cents) * dim + j)];
+      rows[static_cast<std::size_t>(r * dim + j)] = r % 97 == 0   ? a
+                                                    : r % 89 == 0 ? 0.5f * (a + b)
+                                                                  : 1000.f + spread(gen);
+    }
+  }
+  return {std::move(centers), std::move(rows)};
+}
+
+}  // namespace
+
+// Routing in pieces of any size, as probe blocks and GEMM tiles of any shape do, must give every
+// row the same clusters: the row's own nearest by the direct FP32 distance, and those of an FP64
+// ranking but where two centroids are within that distance's rounding of each other.
+TEST_CASE("nearest_centroid_ids ranks a row the same whichever rows are routed with it",
+          "[vss][kmeans]")
+{
+  constexpr std::int64_t dim = 128, n_cents = 512, n_rows = 2000, k = 32;
+  auto const [centers, rows] = off_centre_set(dim, n_cents, n_rows);
+  auto const stream          = cudf::get_default_stream();
+  raft::device_resources res{stream};
+  auto const centroids = make_vectors(centers, dim);
+  rmm::device_uvector<float> d_rows(rows.size(), stream);
+  CUDF_CUDA_TRY(cudaMemcpyAsync(
+    d_rows.data(), rows.data(), rows.size() * sizeof(float), cudaMemcpyHostToDevice, stream.get()));
+  auto const expected = ranked_by_hand(rows, centers, dim, k);
+  auto const whole    = routed(res, d_rows, centroids->view(), dim, 0, n_rows, k, Metric::L2Expanded);
+  CHECK(whole == expected);
+  for (std::int64_t piece : {1, 64, 256, 1000, 1999}) {
+    std::vector<std::int32_t> joined;
+    for (std::int64_t at = 0; at < n_rows; at += piece) {
+      auto const part = routed(res,
+                               d_rows,
+                               centroids->view(),
+                               dim,
+                               at,
+                               std::min(piece, n_rows - at),
+                               k,
+                               Metric::L2SqrtExpanded);
+      joined.insert(joined.end(), part.begin(), part.end());
+    }
+    INFO("piece rows " << piece);
+    CHECK(joined == whole);
+  }
+  // The routed set against FP64: a centroid in one set and not the other must be within the FP32
+  // distance's rounding, (d + 2) 2^-24 of the distance on either side, of the k-th FP64 distance.
+  std::int64_t off = 0;
+  std::vector<std::pair<double, std::int32_t>> exact(static_cast<std::size_t>(n_cents));
+  for (std::int64_t r = 0; r < n_rows; ++r) {
+    for (std::int64_t c = 0; c < n_cents; ++c) {
+      double acc = 0;
+      for (std::int64_t j = 0; j < dim; ++j) {
+        auto const e = static_cast<double>(rows[static_cast<std::size_t>(r * dim + j)]) -
+                       static_cast<double>(centers[static_cast<std::size_t>(c * dim + j)]);
+        acc += e * e;
+      }
+      exact[static_cast<std::size_t>(c)] = {acc, static_cast<std::int32_t>(c)};
+    }
+    std::vector<double> by_id(static_cast<std::size_t>(n_cents));
+    for (auto const& [v, c] : exact) {
+      by_id[static_cast<std::size_t>(c)] = v;
+    }
+    std::nth_element(exact.begin(), exact.begin() + (k - 1), exact.end());
+    auto const kth   = exact[static_cast<std::size_t>(k - 1)].first;
+    auto const slack = 2.0 * static_cast<double>(dim + 2) * std::ldexp(1.0, -24) * kth;
+    for (std::int64_t i = 0; i < k; ++i) {
+      auto const v = by_id[static_cast<std::size_t>(whole[static_cast<std::size_t>(r * k + i)])];
+      off += v > kth + slack;
+    }
+  }
+  CHECK(off == 0);
+}
+
+// Many centroids at one distance leave the screen nothing to order them by: those rows are ranked
+// over every centroid, with the same answer. Inner product and cosine rank the same way.
+TEST_CASE("nearest_centroid_ids ranks rows of many equal distances and every metric alike",
+          "[vss][kmeans]")
+{
+  constexpr std::int64_t dim = 16, n_cents = 600, n_rows = 3000, k = 8;
+  std::mt19937 gen(5);
+  std::uniform_real_distribution<float> uniform(-1.f, 1.f);
+  std::vector<float> centers(static_cast<std::size_t>(n_cents * dim));
+  for (auto& v : centers) {
+    v = uniform(gen);
+  }
+  // 100 copies of centroid 0, nearest to the rows that sit on it.
+  for (std::int64_t c = 1; c <= 100; ++c) {
+    std::copy_n(centers.begin(), dim, centers.begin() + (c * 5) * dim);
+  }
+  std::vector<float> rows(static_cast<std::size_t>(n_rows * dim));
+  for (std::int64_t r = 0; r < n_rows; ++r) {
+    for (std::int64_t j = 0; j < dim; ++j) {
+      rows[static_cast<std::size_t>(r * dim + j)] =
+        r % 3 == 0 ? centers[static_cast<std::size_t>(j)] : uniform(gen);
+    }
+  }
+  auto const stream = cudf::get_default_stream();
+  raft::device_resources res{stream};
+  auto const centroids = make_vectors(centers, dim);
+  rmm::device_uvector<float> d_rows(rows.size(), stream);
+  CUDF_CUDA_TRY(cudaMemcpyAsync(
+    d_rows.data(), rows.data(), rows.size() * sizeof(float), cudaMemcpyHostToDevice, stream.get()));
+  CHECK(routed(res, d_rows, centroids->view(), dim, 0, n_rows, k, Metric::L2Expanded) ==
+        ranked_by_hand(rows, centers, dim, k));
+  CHECK(routed(res, d_rows, centroids->view(), dim, 0, n_rows, k, Metric::InnerProduct) ==
+        ranked_by_hand(rows, centers, dim, k, true));
+  auto const unit = [&](std::vector<float> v) {
+    for (std::size_t r = 0; r < v.size() / dim; ++r) {
+      double s = 0;
+      for (std::int64_t j = 0; j < dim; ++j) {
+        s += static_cast<double>(v[r * dim + j]) * v[r * dim + j];
+      }
+      for (std::int64_t j = 0; j < dim; ++j) {
+        v[r * dim + j] = static_cast<float>(v[r * dim + j] / std::sqrt(s));
+      }
+    }
+    return v;
+  };
+  // Cosine ranks unit rows by L2: compare with the order of the FP64 cosine but at near-equals.
+  auto const cos_ids = routed(res, d_rows, centroids->view(), dim, 0, n_rows, k, Metric::CosineExpanded);
+  auto const ur = unit(rows), uc = unit(centers);
+  std::int64_t off = 0;
+  for (std::int64_t r = 0; r < n_rows; ++r) {
+    std::vector<double> cosd(static_cast<std::size_t>(n_cents));
+    for (std::int64_t c = 0; c < n_cents; ++c) {
+      double s = 0;
+      for (std::int64_t j = 0; j < dim; ++j) {
+        s += static_cast<double>(ur[static_cast<std::size_t>(r * dim + j)]) *
+             uc[static_cast<std::size_t>(c * dim + j)];
+      }
+      cosd[static_cast<std::size_t>(c)] = 1.0 - s;
+    }
+    auto sorted = cosd;
+    std::nth_element(sorted.begin(), sorted.begin() + (k - 1), sorted.end());
+    for (std::int64_t i = 0; i < k; ++i) {
+      off += cosd[static_cast<std::size_t>(cos_ids[static_cast<std::size_t>(r * k + i)])] >
+             sorted[static_cast<std::size_t>(k - 1)] + 1e-5;
+    }
+  }
+  CHECK(off == 0);
 }

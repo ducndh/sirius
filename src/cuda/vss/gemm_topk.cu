@@ -16,6 +16,7 @@
 
 #include "cuda/vss/brute_force_search.hpp"
 #include "cuda/vss/brute_force_threshold.hpp"
+#include "cuda/vss/direct_distance.cuh"
 #include "vss/bound_gemm.hpp"
 #include "vss/cluster_fold.hpp"
 #include "vss/exact_rows.hpp"
@@ -38,10 +39,12 @@
 
 #include <cub/block/block_scan.cuh>
 #include <cub/device/device_radix_sort.cuh>
+#include <cub/device/device_segmented_radix_sort.cuh>
 #include <thrust/copy.h>
 #include <thrust/for_each.h>
 #include <thrust/functional.h>
 #include <thrust/iterator/counting_iterator.h>
+#include <thrust/iterator/transform_iterator.h>
 #include <thrust/iterator/zip_iterator.h>
 #include <thrust/remove.h>
 #include <thrust/transform.h>
@@ -91,9 +94,16 @@ std::optional<score_kind> score_kind_of(cuvs::distance::DistanceType metric)
 }
 
 // Corpus rows, one warp per row: [-2x, |x|^2, 0...] for L2, [x/|x|, 0...] for cosine. A zero
-// row stays zero under cosine, i.e. similarity 0 to everything.
-__global__ void prepare_dataset_kernel(
-  float const* x, int64_t n, int64_t d, int64_t dp, int kind, float* out, float* root_norms)
+// row stays zero under cosine, i.e. similarity 0 to everything. A non-null @p centre is
+// subtracted from every row first (L2 only, which it leaves unchanged).
+__global__ void prepare_dataset_kernel(float const* x,
+                                       int64_t n,
+                                       int64_t d,
+                                       int64_t dp,
+                                       int kind,
+                                       float const* centre,
+                                       float* out,
+                                       float* root_norms)
 {
   bool const cosine = kind == static_cast<int>(score_kind::cosine) ||
                       kind == static_cast<int>(score_kind::cosine_raw);
@@ -103,7 +113,7 @@ __global__ void prepare_dataset_kernel(
   for (int64_t r = blockIdx.x * (blockDim.x / kWarp) + threadIdx.x / kWarp; r < n; r += warps) {
     float acc = 0.f;
     for (int64_t j = lane; j < d; j += kWarp) {
-      auto const v = x[r * d + j];
+      auto const v = centre != nullptr ? x[r * d + j] - centre[j] : x[r * d + j];
       acc += v * v;
     }
     for (int offset = kWarp / 2; offset > 0; offset /= 2) {
@@ -113,7 +123,7 @@ __global__ void prepare_dataset_kernel(
                          ? 1.f
                          : (cosine ? (acc > 0.f ? rsqrtf(acc) : 0.f) : -2.f);
     for (int64_t j = lane; j < d; j += kWarp) {
-      out[r * dp + j] = scale * x[r * d + j];
+      out[r * dp + j] = scale * (centre != nullptr ? x[r * d + j] - centre[j] : x[r * d + j]);
     }
     auto const extra = cosine || ip ? d : d + 1;
     for (int64_t j = extra + lane; j < dp; j += kWarp) {
@@ -127,9 +137,15 @@ __global__ void prepare_dataset_kernel(
 }
 
 // Query rows: [q, 1, 0...] and |q|^2 for L2, [-q/|q|, 0...] for cosine (negated so that the
-// smallest score is the most similar, as for L2).
-__global__ void prepare_queries_kernel(
-  float const* q, int64_t m, int64_t d, int64_t dp, int kind, float* out, float* norms)
+// smallest score is the most similar, as for L2), less @p centre as above.
+__global__ void prepare_queries_kernel(float const* q,
+                                       int64_t m,
+                                       int64_t d,
+                                       int64_t dp,
+                                       int kind,
+                                       float const* centre,
+                                       float* out,
+                                       float* norms)
 {
   bool const cosine = kind == static_cast<int>(score_kind::cosine) ||
                       kind == static_cast<int>(score_kind::cosine_raw);
@@ -139,7 +155,7 @@ __global__ void prepare_queries_kernel(
   for (int64_t r = blockIdx.x * (blockDim.x / kWarp) + threadIdx.x / kWarp; r < m; r += warps) {
     float acc = 0.f;
     for (int64_t j = lane; j < d; j += kWarp) {
-      auto const v = q[r * d + j];
+      auto const v = centre != nullptr ? q[r * d + j] - centre[j] : q[r * d + j];
       acc += v * v;
     }
     for (int offset = kWarp / 2; offset > 0; offset /= 2) {
@@ -149,7 +165,7 @@ __global__ void prepare_queries_kernel(
                          ? 1.f
                          : (cosine ? (acc > 0.f ? -rsqrtf(acc) : 0.f) : 1.f);
     for (int64_t j = lane; j < d; j += kWarp) {
-      out[r * dp + j] = scale * q[r * d + j];
+      out[r * dp + j] = scale * (centre != nullptr ? q[r * d + j] - centre[j] : q[r * d + j]);
     }
     auto const extra = cosine || ip ? d : d + 1;
     for (int64_t j = extra + lane; j < dp; j += kWarp) {
@@ -296,7 +312,8 @@ struct gemm_search {
               dataset_matrix_view dataset,
               dataset_matrix_view queries,
               score_kind kind_,
-              rmm::device_async_resource_ref mr)
+              rmm::device_async_resource_ref mr,
+              float const* centre = nullptr)
     : n(dataset.extent(0)),
       m(queries.extent(0)),
       d(dataset.extent(1)),
@@ -327,9 +344,9 @@ struct gemm_search {
     CUDF_EXPECTS(n <= std::numeric_limits<int>::max(), "GEMM search: corpus chunk too large");
     auto const stream = raft::resource::get_cuda_stream(res);
     prepare_dataset_kernel<<<grid_for_warps(n), kBlock, 0, stream.get()>>>(
-      dataset.data_handle(), n, d, dp, static_cast<int>(kind), xa.data(), x_root_norms.data());
+      dataset.data_handle(), n, d, dp, static_cast<int>(kind), centre, xa.data(), x_root_norms.data());
     prepare_queries_kernel<<<grid_for_warps(m), kBlock, 0, stream.get()>>>(
-      queries.data_handle(), m, d, dp, static_cast<int>(kind), qa.data(), qn.data());
+      queries.data_handle(), m, d, dp, static_cast<int>(kind), centre, qa.data(), qn.data());
     CUDF_CHECK_CUDA(stream.get());
     scores.resize(static_cast<std::size_t>(tile_rows * n), stream);
   }
@@ -499,6 +516,453 @@ knn_result gemm_topk(raft::device_resources const& res,
   knn_result result{std::move(neighbors), std::move(distances), m, k};
   mark_missing_neighbors(result, n, stream);
   return result;
+}
+
+namespace {
+
+// A row's screen keeps its k smallest scores and this many more, so that the break the bound
+// needs past the k-th usually falls inside what was selected.
+int64_t settle_depth(int64_t k, int64_t n)
+{
+  return std::min<int64_t>(n, k + std::max<int64_t>(16, k / 2));
+}
+
+/// Scores the bound cannot tell apart that one row may rank directly before it is sent to the
+/// all-centroid ranking instead.
+constexpr int kMaxTiedRun = 64;
+
+/// Rows of selected scores held at once, whatever the GEMM tile.
+constexpr int64_t kSettleBytes = int64_t{64} << 20;
+
+// sum[j] += column j over one slice of rows per blockIdx.y. The order of the additions is not
+// fixed, and need not be: the centre only moves both sides of a difference.
+__global__ void column_sums_kernel(float const* x, int64_t n, int64_t d, int64_t slice, double* sum)
+{
+  auto const j = blockIdx.x * static_cast<int64_t>(blockDim.x) + threadIdx.x;
+  if (j >= d) { return; }
+  auto const end = (blockIdx.y + 1) * slice;
+  auto const r1  = end < n ? end : n;
+  double s      = 0;
+  for (int64_t r = blockIdx.y * slice; r < r1; ++r) {
+    s += x[r * d + j];
+  }
+  atomicAdd(sum + j, s);
+}
+
+__global__ void column_mean_kernel(double const* sum, int64_t n, int64_t d, float* mean)
+{
+  for (int64_t j = blockIdx.x * static_cast<int64_t>(blockDim.x) + threadIdx.x; j < d;
+       j += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+    mean[j] = static_cast<float>(sum[j] / static_cast<double>(n));
+  }
+}
+
+__device__ inline float settled_distance(float const* q, float const* x, int64_t d, bool ip)
+{
+  return ip ? direct_neg_dot2(q, x, d) : direct_sq_distance(q, x, d);
+}
+
+struct finite_or_inf {
+  __device__ float operator()(float v) const { return isfinite(v) ? v : INFINITY; }
+};
+
+// a[0, n) in ascending order, in place.
+__device__ inline void heap_sort(int32_t* a, int64_t n)
+{
+  auto const sift = [&](int64_t i, int64_t end) {
+    for (int64_t c = 2 * i + 1; c < end; i = c, c = 2 * i + 1) {
+      if (c + 1 < end && a[c + 1] > a[c]) { ++c; }
+      if (a[i] >= a[c]) { return; }
+      auto const t = a[i];
+      a[i]         = a[c];
+      a[c]         = t;
+    }
+  };
+  for (int64_t i = n / 2 - 1; i >= 0; --i) {
+    sift(i, n);
+  }
+  for (int64_t end = n - 1; end > 0; --end) {
+    auto const t = a[0];
+    a[0]         = a[end];
+    a[end]       = t;
+    sift(0, end);
+  }
+}
+
+// The smallest (direct distance, id) among the screen's entries [a, b) of one row.
+__device__ inline unsigned long long run_best(
+  int64_t const* id, int64_t a, int64_t b, float const* q, float const* x, int64_t d, bool ip)
+{
+  auto best = ~0ull;
+  for (int64_t t = a; t < b; ++t) {
+    auto const kv = distance_id_key(settled_distance(q, x + id[t] * d, d, ip),
+                                    static_cast<int32_t>(id[t]));
+    best          = kv < best ? kv : best;
+  }
+  return best;
+}
+
+// vals/ids hold each row's L smallest screen scores, ascending. A screen score is within e of
+// the row's direct distance plus a constant of the row (see gemm_nearest_ids), so two scores
+// more than 2e apart are ordered as their distances are; a run of scores with no gap over 2e
+// between neighbours is ordered by direct distance, then id, which is computed only where the
+// answer needs it: in the run holding position k (which of its members make up the k) and in
+// the first run (which is nearest). The first gap at or past position k proves every centroid
+// after it, selected or not, farther than the k-th. A row is written as its nearest, then the
+// other k - 1 by id; a row without such a gap, with a non-finite score or bound, or with a run
+// to rank longer than kMaxTiedRun goes to @p unsettled.
+__global__ void settle_nearest_kernel(float const* vals,
+                                      int64_t const* ids,
+                                      int64_t const* rows_of,
+                                      int64_t rows,
+                                      int64_t L,
+                                      int64_t k,
+                                      int64_t n,
+                                      float const* q,
+                                      float const* x,
+                                      int64_t d,
+                                      float const* q_sq,
+                                      float x_reach,
+                                      float inflate,
+                                      float coef,
+                                      float floor_term,
+                                      bool ip,
+                                      int64_t row0,
+                                      int32_t* out,
+                                      int64_t* unsettled,
+                                      unsigned long long* n_unsettled)
+{
+  for (int64_t i = blockIdx.x * static_cast<int64_t>(blockDim.x) + threadIdx.x; i < rows;
+       i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+    auto const r        = rows_of != nullptr ? rows_of[i] : row0 + i;
+    float const* v      = vals + i * L;
+    int64_t const* id   = ids + i * L;
+    float const* qr     = q + r * d;
+    int32_t* o          = out + r * k;
+    float const q_reach = sqrtf(q_sq[r]) * inflate;
+    float const reach   = ip ? q_reach * x_reach : (q_reach + x_reach) * (q_reach + x_reach);
+    float const gap     = 2.f * (coef * reach + floor_term);
+    bool ok             = gap < INFINITY;
+    int64_t j = -1, first_end = -1, run_start = 0;
+    for (int64_t t = 0; ok && t < L; ++t) {
+      if (!isfinite(v[t])) {
+        ok = false;
+        break;
+      }
+      bool const split = t + 1 < L && v[t + 1] - v[t] > gap;
+      if (split && first_end < 0) { first_end = t + 1; }
+      if (split && t + 1 >= k) {
+        j = t + 1;
+        break;
+      }
+      if (split) { run_start = t + 1; }
+    }
+    if (ok && j < 0 && L == n) {
+      j = L;
+      if (first_end < 0) { first_end = L; }
+    }
+    ok = ok && j >= 0 && j - run_start <= kMaxTiedRun && (first_end <= kMaxTiedRun || run_start == 0);
+    if (!ok) {
+      unsettled[atomicAdd(n_unsettled, 1ull)] = r;
+      continue;
+    }
+    for (int64_t t = 0; t < run_start; ++t) {
+      o[t] = static_cast<int32_t>(id[t]);
+    }
+    unsigned long long nearest =
+      run_start == 0 ? 0 : (first_end == 1 ? static_cast<unsigned long long>(id[0]) : run_best(id, 0, first_end, qr, x, d, ip));
+    if (j - run_start == k - run_start) {
+      for (int64_t t = run_start; t < j; ++t) {
+        o[t] = static_cast<int32_t>(id[t]);
+      }
+      if (run_start == 0) {
+        nearest = j == 1 ? static_cast<unsigned long long>(id[0]) : run_best(id, 0, j, qr, x, d, ip);
+      }
+    } else {
+      unsigned long long key[kMaxTiedRun];
+      int c = 0;
+      for (int64_t t = run_start; t < j; ++t) {
+        auto const kv = distance_id_key(settled_distance(qr, x + id[t] * d, d, ip),
+                                        static_cast<int32_t>(id[t]));
+        int p         = c++;
+        while (p > 0 && key[p - 1] > kv) {
+          key[p] = key[p - 1];
+          --p;
+        }
+        key[p] = kv;
+      }
+      for (int64_t t = run_start; t < k; ++t) {
+        o[t] = static_cast<int32_t>(key[t - run_start] & 0xffffffffull);
+      }
+      if (run_start == 0) { nearest = key[0]; }
+    }
+    auto const first = static_cast<int32_t>(nearest & 0xffffffffull);
+    for (int64_t t = 0; t < k; ++t) {
+      if (o[t] == first) {
+        o[t] = o[0];
+        o[0] = first;
+        break;
+      }
+    }
+    heap_sort(o + 1, k - 1);
+  }
+}
+
+__global__ void append_rows_kernel(int64_t const* rows,
+                                   int64_t nr,
+                                   int64_t* to,
+                                   unsigned long long* count)
+{
+  for (int64_t i = blockIdx.x * static_cast<int64_t>(blockDim.x) + threadIdx.x; i < nr;
+       i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+    to[atomicAdd(count, 1ull)] = rows[i];
+  }
+}
+
+// The score rows of @p rows (global row ids, tile from @p q0) gathered for a deeper screen.
+__global__ void gather_score_rows_kernel(
+  float const* scores, int64_t n, int64_t const* rows, int64_t nr, int64_t q0, float* out)
+{
+  for (int64_t p = blockIdx.x * static_cast<int64_t>(blockDim.x) + threadIdx.x; p < nr * n;
+       p += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+    out[p] = scores[(rows[p / n] - q0) * n + p % n];
+  }
+}
+
+__global__ void all_keys_kernel(int64_t const* rows,
+                                int64_t nr,
+                                float const* q,
+                                float const* x,
+                                int64_t n,
+                                int64_t d,
+                                bool ip,
+                                unsigned long long* keys)
+{
+  for (int64_t p = blockIdx.x * static_cast<int64_t>(blockDim.x) + threadIdx.x; p < nr * n;
+       p += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+    auto const c = p % n;
+    keys[p] = distance_id_key(settled_distance(q + rows[p / n] * d, x + c * d, d, ip),
+                              static_cast<int32_t>(c));
+  }
+}
+
+__global__ void take_first_kernel(unsigned long long const* keys,
+                                  int64_t const* rows,
+                                  int64_t nr,
+                                  int64_t n,
+                                  int64_t k,
+                                  int32_t* out)
+{
+  for (int64_t r = blockIdx.x * static_cast<int64_t>(blockDim.x) + threadIdx.x; r < nr;
+       r += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+    auto* o = out + rows[r] * k;
+    for (int64_t t = 0; t < k; ++t) {
+      o[t] = static_cast<int32_t>(keys[r * n + t] & 0xffffffffull);
+    }
+    heap_sort(o + 1, k - 1);
+  }
+}
+
+struct segment_start {
+  int64_t n;
+  __host__ __device__ int64_t operator()(int64_t i) const { return i * n; }
+};
+
+}  // namespace
+
+// The rank is decided by the direct distance alone; the GEMM only screens. Under L2 both sides
+// are centred on the centroids' mean c0 first (L2 does not change), which keeps the expanded
+// form's cancellation, about 2^-24 (|q|^2 + |x|^2), small against off-centre data. With
+// q' = fl(q - c0), x' = fl(x - c0), u = 2^-24 and R = |q'| + max |x'|, the screen score of x is
+// within e = (4d + 32) u R^2 of D(q, x) - |q'|^2: (d + 1) u (2|q'||x'| + 2|x'|^2) for the GEMM
+// over [q', 1] . [-2x', |x'|^2] and |x'|^2's own sum, 2u R^2 for the centring's rounding of
+// q - x, and (d + 2) u R^2 for the direct sum's; the norms' FP32 sums are covered by inflating
+// R by (1 + (d + 8) u). Inner product has no centring: e = (4d + 32) u |q| max |x|.
+rmm::device_uvector<int32_t> gemm_nearest_ids(raft::device_resources const& res,
+                                              dataset_matrix_view dataset,
+                                              dataset_matrix_view queries,
+                                              int64_t k,
+                                              cuvs::distance::DistanceType metric,
+                                              rmm::device_async_resource_ref mr)
+{
+  auto const kind = score_kind_of(metric);
+  bool const ip   = kind == score_kind::inner_product;
+  CUDF_EXPECTS(kind == score_kind::l2_squared || kind == score_kind::l2 || ip,
+               "gemm_nearest_ids: L2 or inner product only");
+  auto const stream = raft::resource::get_cuda_stream(res);
+  auto const n      = static_cast<int64_t>(dataset.extent(0));
+  auto const m      = static_cast<int64_t>(queries.extent(0));
+  auto const d      = static_cast<int64_t>(dataset.extent(1));
+  CUDF_EXPECTS(k >= 1 && k <= n, "gemm_nearest_ids: k must satisfy 1 <= k <= n_rows");
+  rmm::device_uvector<int32_t> out(static_cast<std::size_t>(m * k), stream, mr);
+  if (m == 0) { return out; }
+
+  std::optional<rmm::device_uvector<float>> centre;
+  if (!ip) {
+    centre.emplace(static_cast<std::size_t>(d), stream, mr);
+    rmm::device_uvector<double> sum(static_cast<std::size_t>(d), stream, mr);
+    CUDF_CUDA_TRY(cudaMemsetAsync(sum.data(), 0, sum.size() * sizeof(double), stream.get()));
+    constexpr int64_t slice = 64;
+    dim3 const grid(static_cast<unsigned>((d + kWarp - 1) / kWarp),
+                    static_cast<unsigned>(std::min<int64_t>((n + slice - 1) / slice, 65535)));
+    auto const rows_per = (n + grid.y - 1) / grid.y;
+    column_sums_kernel<<<grid, kWarp, 0, stream.get()>>>(
+      dataset.data_handle(), n, d, rows_per, sum.data());
+    column_mean_kernel<<<grid_for(d), kBlock, 0, stream.get()>>>(sum.data(), n, d, centre->data());
+    CUDF_CHECK_CUDA(stream.get());
+  }
+  gemm_search search(res,
+                     dataset,
+                     queries,
+                     ip ? score_kind::inner_product : score_kind::l2_squared,
+                     mr,
+                     centre ? centre->data() : nullptr);
+  auto const policy   = raft::resource::get_thrust_policy(res);
+  float const x_norm  = thrust::transform_reduce(policy,
+                                                search.x_root_norms.begin(),
+                                                search.x_root_norms.end(),
+                                                finite_or_inf{},
+                                                0.f,
+                                                thrust::maximum<float>());
+  auto const u        = std::ldexp(1.0, -24);
+  auto const inflate  = static_cast<float>(1.0 + static_cast<double>(d + 8) * u);
+  auto const coef     = static_cast<float>(static_cast<double>(4 * d + 32) * u * (1.0 + 1e-5));
+  auto const floor_t  = static_cast<float>(static_cast<double>(4 * d + 32) * 1.2e-38);
+  auto const L        = settle_depth(k, n);
+  auto const sel_rows = std::clamp<int64_t>(
+    kSettleBytes / (L * static_cast<int64_t>(sizeof(float) + sizeof(int64_t))), 1, search.tile_rows);
+  rmm::device_uvector<float> vals(static_cast<std::size_t>(sel_rows * L), stream, mr);
+  rmm::device_uvector<int64_t> ids(static_cast<std::size_t>(sel_rows * L), stream, mr);
+  // Rows the first screen leaves are screened again, deeper, while their scores are at hand.
+  auto const L2         = std::min<int64_t>(n, std::max<int64_t>(8 * k, 256));
+  auto const deep_rows  = std::clamp<int64_t>(
+    kSettleBytes / (n * static_cast<int64_t>(sizeof(float)) +
+                    L2 * static_cast<int64_t>(sizeof(float) + sizeof(int64_t))),
+    1,
+    sel_rows);
+  rmm::device_uvector<int64_t> retry(static_cast<std::size_t>(sel_rows), stream, mr);
+  rmm::device_uvector<int64_t> unsettled(static_cast<std::size_t>(m), stream, mr);
+  rmm::device_uvector<unsigned long long> counts(2, stream, mr);  // retry, unsettled
+  CUDF_CUDA_TRY(cudaMemsetAsync(counts.data(), 0, 2 * sizeof(unsigned long long), stream.get()));
+  std::optional<rmm::device_uvector<float>> deep_scores, deep_vals;
+  std::optional<rmm::device_uvector<int64_t>> deep_ids;
+  auto const settle = [&](float const* v, int64_t const* id, int64_t const* rows_of, int64_t nr,
+                          int64_t depth, int64_t row0, int64_t* left, unsigned long long* count) {
+    settle_nearest_kernel<<<grid_for(nr), kBlock, 0, stream.get()>>>(v,
+                                                                    id,
+                                                                    rows_of,
+                                                                    nr,
+                                                                    depth,
+                                                                    k,
+                                                                    n,
+                                                                    queries.data_handle(),
+                                                                    dataset.data_handle(),
+                                                                    d,
+                                                                    search.qn.data(),
+                                                                    x_norm * inflate,
+                                                                    inflate,
+                                                                    coef,
+                                                                    floor_t,
+                                                                    ip,
+                                                                    row0,
+                                                                    out.data(),
+                                                                    left,
+                                                                    count);
+    CUDF_CHECK_CUDA(stream.get());
+  };
+  auto const select = [&](float const* scores, int64_t nr, int64_t depth, float* v, int64_t* id) {
+    cuvs::selection::select_k(
+      res,
+      raft::make_device_matrix_view<const float, int64_t, raft::row_major>(scores, nr, n),
+      std::nullopt,
+      raft::make_device_matrix_view<float, int64_t, raft::row_major>(v, nr, depth),
+      raft::make_device_matrix_view<int64_t, int64_t, raft::row_major>(id, nr, depth),
+      /*select_min=*/true,
+      /*sorted=*/true);
+  };
+
+  search.for_each_tile(res, [&](int64_t q0, int64_t t) {
+    for (int64_t s0 = 0; s0 < t; s0 += sel_rows) {
+      auto const s = std::min(sel_rows, t - s0);
+      select(search.scores.data() + s0 * n, s, L, vals.data(), ids.data());
+      CUDF_CUDA_TRY(cudaMemsetAsync(counts.data(), 0, sizeof(unsigned long long), stream.get()));
+      settle(vals.data(), ids.data(), nullptr, s, L, q0 + s0, retry.data(), counts.data());
+      unsigned long long again = 0;
+      CUDF_CUDA_TRY(cudaMemcpyAsync(
+        &again, counts.data(), sizeof(again), cudaMemcpyDeviceToHost, stream.get()));
+      stream.sync();
+      if (again == 0) { continue; }
+      if (L == n) {  // no deeper screen: straight to the ranking over every centroid
+        append_rows_kernel<<<grid_for(static_cast<int64_t>(again)), kBlock, 0, stream.get()>>>(
+          retry.data(), static_cast<int64_t>(again), unsettled.data(), counts.data() + 1);
+        CUDF_CHECK_CUDA(stream.get());
+        continue;
+      }
+      if (!deep_scores) {
+        deep_scores.emplace(static_cast<std::size_t>(deep_rows * n), stream, mr);
+        deep_vals.emplace(static_cast<std::size_t>(deep_rows * L2), stream, mr);
+        deep_ids.emplace(static_cast<std::size_t>(deep_rows * L2), stream, mr);
+      }
+      for (int64_t at = 0; at < static_cast<int64_t>(again); at += deep_rows) {
+        auto const nr = std::min<int64_t>(deep_rows, static_cast<int64_t>(again) - at);
+        gather_score_rows_kernel<<<grid_for(nr * n), kBlock, 0, stream.get()>>>(
+          search.scores.data(), n, retry.data() + at, nr, q0, deep_scores->data());
+        CUDF_CHECK_CUDA(stream.get());
+        select(deep_scores->data(), nr, L2, deep_vals->data(), deep_ids->data());
+        settle(deep_vals->data(), deep_ids->data(), retry.data() + at, nr, L2, 0, unsettled.data(),
+               counts.data() + 1);
+      }
+    }
+  });
+
+  unsigned long long left = 0;
+  CUDF_CUDA_TRY(cudaMemcpyAsync(
+    &left, counts.data() + 1, sizeof(left), cudaMemcpyDeviceToHost, stream.get()));
+  stream.sync();
+  if (left == 0) { return out; }
+  // What the bound could not settle is ranked over every centroid by the same direct distance.
+  auto const total = static_cast<int64_t>(left);
+  auto const batch = std::clamp<int64_t>((int64_t{8} << 20) / n, 1, total);
+  rmm::device_uvector<unsigned long long> keys(static_cast<std::size_t>(batch * n), stream, mr);
+  rmm::device_uvector<unsigned long long> sorted(keys.size(), stream, mr);
+  auto const starts = thrust::make_transform_iterator(thrust::counting_iterator<int64_t>(0),
+                                                      segment_start{n});
+  for (int64_t at = 0; at < total; at += batch) {
+    auto const nr    = std::min(batch, total - at);
+    auto const* rows = unsettled.data() + at;
+    all_keys_kernel<<<grid_for(nr * n), kBlock, 0, stream.get()>>>(
+      rows, nr, queries.data_handle(), dataset.data_handle(), n, d, ip, keys.data());
+    CUDF_CHECK_CUDA(stream.get());
+    std::size_t temp_bytes = 0;
+    CUDF_CUDA_TRY(cub::DeviceSegmentedRadixSort::SortKeys(nullptr,
+                                                          temp_bytes,
+                                                          keys.data(),
+                                                          sorted.data(),
+                                                          static_cast<int>(nr * n),
+                                                          static_cast<int>(nr),
+                                                          starts,
+                                                          starts + 1,
+                                                          0,
+                                                          64,
+                                                          stream.get()));
+    rmm::device_buffer temp(temp_bytes, stream, mr);
+    CUDF_CUDA_TRY(cub::DeviceSegmentedRadixSort::SortKeys(temp.data(),
+                                                          temp_bytes,
+                                                          keys.data(),
+                                                          sorted.data(),
+                                                          static_cast<int>(nr * n),
+                                                          static_cast<int>(nr),
+                                                          starts,
+                                                          starts + 1,
+                                                          0,
+                                                          64,
+                                                          stream.get()));
+    take_first_kernel<<<grid_for(nr), kBlock, 0, stream.get()>>>(
+      sorted.data(), rows, nr, n, k, out.data());
+    CUDF_CHECK_CUDA(stream.get());
+  }
+  stream.sync();
+  return out;
 }
 
 knn_result gemm_l2_topk(raft::device_resources const& res,

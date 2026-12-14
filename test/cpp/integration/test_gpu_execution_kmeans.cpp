@@ -2242,6 +2242,69 @@ TEST_CASE_METHOD(KMeansFixture,
   }
 }
 
+TEST_CASE_METHOD(KMeansFixture,
+                 "probe blocks of any size reach the same clusters over off-centre data",
+                 "[integration][gpu_execution][array][vss][kmeans][approx]")
+{
+  // A thousand from the origin, |q|^2 + |c|^2 - 2 q.c rounds by more than the gaps between a
+  // row's nearest centroids. The clusters a probe row reaches must not follow the block it is
+  // routed in, so threshold and top-k, self and two-table, answer alike at every block size.
+  auto const gen = [](const std::string& seed) {
+    return "list_transform(range(32), lambda d: 1000.0 + ((hash(i * 1000 + d + " + seed +
+           ") % 4000)::FLOAT / 1000.0))::FLOAT[32]";
+  };
+  run_ok("CREATE TABLE kmoc_corpus AS SELECT i::INTEGER AS id, " + gen("0") +
+         " AS vec FROM range(8000) t(i);");
+  run_ok("CREATE TABLE kmoc_probe AS SELECT i::INTEGER AS id, " + gen("500000000") +
+         " AS vec FROM range(3000) t(i);");
+  run_ok("CREATE TABLE kmoc_cents AS SELECT i::INTEGER AS id, " + gen("900000000") +
+         " AS vec FROM range(256) t(i);");
+  run_ok("CHECKPOINT;");
+  run_ok("SELECT * FROM pin_table(name => 'kmoc_cents', tier => 'gpu', format => 'duckdb');");
+  run_ok(
+    "SELECT * FROM sirius_kmeans_fit('kmoc_cents','vec', name => 'kmoc_c', rows_are_centroids => "
+    "true);");
+  struct unset_on_exit {
+    ~unset_on_exit() { ::unsetenv("SIRIUS_VSS_PROBE_BLOCK_ROWS"); }
+  } unset_env;
+  auto const count = [&](const std::string& sql) {
+    return std::stoll(ok_rows(*con, sql).at(0).at(0));
+  };
+  // Rows at exactly the k-th distance may swap, so top-k compares (row, distance).
+  for (auto const& [mode, columns] :
+       {std::pair<std::string, std::string>{"join_mode => 'threshold', k => 1, eps => 6.5",
+                                            "left_id, right_id"},
+        std::pair<std::string, std::string>{"k => 10", "left_id, distance"}}) {
+    for (auto const& probe : {std::string("kmoc_probe"), std::string("kmoc_corpus")}) {
+      auto const join = "SELECT " + columns + " FROM sirius_knn_join('" + probe +
+                        "','vec','kmoc_corpus','vec', metric => 'l2', search_mode => 'approx', "
+                        "clustering => 'kmoc_c', n_probes => 16, left_output_columns => ['id'], "
+                        "right_output_columns => ['id'], probe_source => 'scan', build_source => "
+                        "'scan', " +
+                        mode + ")";
+      std::vector<std::string> const block_rows{"", "64", "256", "1000"};
+      for (std::size_t r = 0; r < block_rows.size(); ++r) {
+        if (block_rows[r].empty()) {
+          ::unsetenv("SIRIUS_VSS_PROBE_BLOCK_ROWS");
+        } else {
+          ::setenv("SIRIUS_VSS_PROBE_BLOCK_ROWS", block_rows[r].c_str(), 1);
+        }
+        run_ok("CREATE OR REPLACE TABLE kmoc_" + std::to_string(r) + " AS " + join + ";");
+      }
+      INFO(probe << ": " << mode);
+      REQUIRE(count("SELECT count(*) FROM kmoc_0") > 0);
+      for (std::size_t r = 1; r < block_rows.size(); ++r) {
+        auto const other = "kmoc_" + std::to_string(r);
+        INFO("block rows " << block_rows[r]);
+        CHECK(count("SELECT count(*) FROM (SELECT * FROM kmoc_0 EXCEPT ALL SELECT * FROM " + other +
+                    ")") == 0);
+        CHECK(count("SELECT count(*) FROM (SELECT * FROM " + other +
+                    " EXCEPT ALL SELECT * FROM kmoc_0)") == 0);
+      }
+    }
+  }
+}
+
 TEST_CASE_METHOD(
   KMeansFixture,
   "a few probe rows over UINT8 and float16 cluster lists give the exact join's answer",

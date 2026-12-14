@@ -221,9 +221,12 @@ struct strided_rows {
                                                      rmm::cuda_stream_view stream,
                                                      rmm::device_async_resource_ref mr);
 
-/// The @p n_probes nearest centroids of each row, row-major and nearest first: what
-/// @ref assign_to_centroids puts in @c cluster_ids, without the row ids and distances it makes
-/// beside them. @p n_probes must be in [1, the number of centroids].
+/// The @p n_probes nearest centroids of each row, row-major: the nearest first (others by id
+/// under L2, cosine and inner product, by distance otherwise). Under L2, cosine
+/// and inner product they are ranked as vss::gemm_nearest_ids ranks them (cosine as L2 between
+/// unit rows), so a row's centroids depend on the row and the centroids alone, not on the rows
+/// routed with it, and the nearest is the one @ref centroid_labeler labels the row with.
+/// @p n_probes must be in [1, the number of centroids].
 [[nodiscard]] rmm::device_uvector<std::int32_t> nearest_centroid_ids(
   raft::device_resources const& res,
   dataset_matrix_view queries,
@@ -244,9 +247,9 @@ struct strided_rows {
  * The label is the centroid at the smallest FP32 squared distance, the lowest-numbered of equals:
  * the rounding only decides which pairs are scored, as in the bounded search over FLOAT16 lists.
  * Cosine takes the same path on unit rows and unit centroids, where L2 orders centroids alike.
- * Everything else, and a batch whose candidates do not fit, goes to cuVS's k-means predict, which
- * fuses an FP32 distance and the argmin into one pass. SIRIUS_VSS_BOUND_GEMM=0 sends every batch
- * there.
+ * Fewer centroids, a batch whose candidates do not fit, and SIRIUS_VSS_BOUND_GEMM=0 rank by the
+ * same FP32 distance through vss::gemm_nearest_ids, so a label is a function of the row and the
+ * centroids alone. Other metrics, or SIRIUS_VSS_GEMM_TOPK=0, go to cuVS's k-means predict.
  */
 class centroid_labeler {
  public:
