@@ -2563,6 +2563,17 @@ void raise_to(std::atomic<std::size_t>& most, std::size_t value)
   while (seen < value && !most.compare_exchange_weak(seen, value)) {}
 }
 
+/// SIRIUS_VSS_SETTLE_OFF_WALK=0: a threshold pair task settles each full log of open pairs on its
+/// own thread, inside the walk, instead of on a thread beside it.
+bool settle_off_walk_enabled()
+{
+  static bool const on = [] {
+    auto const* v = std::getenv("SIRIUS_VSS_SETTLE_OFF_WALK");
+    return v == nullptr || std::string_view{v} != "0";
+  }();
+  return on;
+}
+
 /// SIRIUS_VSS_TEST_NO_SETTLE=1 (measurement only), with the general mode: no FP32 corpus row
 /// is read to settle a pair; each row keeps the k pairs nearest by their distance to the
 /// half-rounded rows, and reports those distances. The answer is no longer exact.
@@ -3895,10 +3906,20 @@ std::size_t sirius_physical_vector_join_stream::pair_task_bytes(std::int64_t gat
     : _half_error_column ? (std::size_t{1} << 22) * 16 +
                              static_cast<std::size_t>(kHalfRadiusFlushPiece) * 41 + n * (row + 8)
                          : 0;
+  // A threshold pair task over half-rounded rows settles its full logs beside the walk
+  // (settle_off_walk_enabled()), in buffers of its own: a piece's corpus rows, under carried
+  // routing its probe rows too, and its pairs' arrays.
+  std::size_t settle = 0;
+  if (_half_error_column && _request.mode == vss::vector_join_mode::threshold && settle_off_walk_enabled()) {
+    auto const piece_rows  = std::max<std::size_t>(1, (std::size_t{128} << 20) / row);
+    auto const piece_pairs = std::max(piece_rows, std::size_t{1} << 20);
+    settle = piece_rows * row * (_route_column ? 2 : 1) +
+             piece_pairs * (sizeof(std::int32_t) + sizeof(std::int64_t) + sizeof(float));
+  }
   // A clustered block's pair task stages the chunks after the one it searches only into memory no
   // task holds (room_to_read_ahead()), so its own room is for one chunk.
   return _max_chunk_bytes + (_request.metric == "cosine" ? n * row : 0) + gathered * row +
-         std::max(cuvs, gemm) + edges + waiting;
+         std::max(cuvs, gemm) + edges + waiting + settle;
 }
 
 std::int64_t sirius_physical_vector_join_stream::pair_block_rows()
@@ -4755,6 +4776,7 @@ struct sirius_physical_vector_join_stream::block_state {
     /// Per logged pair: 1 when its distance is already the FP32 one to the corpus row itself, 2
     /// when an earlier pair-once block met it in reverse (logged_interval()), else 0.
     std::vector<std::uint8_t> half_exact;
+    std::int64_t half_radius_off_walk{0};
     /// With search_state::half_probe, each probe row's rounding error |q - half(q)|.
     std::vector<float> half_probe_error;
     std::int64_t half_logged{0};
@@ -6746,6 +6768,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       if (settles && !stopped_at) {
         settle_half_radius(true);
       } else if (settles) {
+        finish_settle_off_walk();
         report_half_radius();
       }
       stream.sync();
@@ -8699,11 +8722,67 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   /// to the rows themselves: each distinct corpus row is read once, from wherever its batch is
   /// (vector_chunk_source::read_rows), and scored against the pair's probe row by the kernel every
   /// re-score uses. Reorders @p pairs.
+  /// The device buffers of one settle piece (read_exact_on()): exact sizes per piece on the
+  /// settling thread, or a task's buffers sized for its largest piece, allocated once on the pair
+  /// thread for a settle that runs off it.
+  struct settle_buffers {
+    settle_buffers(std::size_t corpus_floats,
+                   std::size_t pairs,
+                   std::size_t probe_floats,
+                   rmm::cuda_stream_view on,
+                   rmm::device_async_resource_ref mr)
+      : corpus(corpus_floats, on, mr),
+        probe(probe_floats, on, mr),
+        rows(pairs, on, mr),
+        ids(pairs, on, mr),
+        exact(pairs, on, mr),
+        base(1, on, mr)
+    {
+    }
+    rmm::device_uvector<float> corpus, probe;
+    rmm::device_uvector<std::int32_t> rows;
+    rmm::device_uvector<std::int64_t> ids;
+    rmm::device_uvector<float> exact;
+    rmm::device_uvector<float const*> base;
+  };
+
+  /// A settle piece holds up to this many distinct corpus rows and as many distinct probe rows
+  /// (128 MiB of each), and up to settle_piece_pairs() pairs: rows near duplicates of each other
+  /// give many pairs over few rows, which would otherwise take a piece each few rows.
+  [[nodiscard]] std::size_t settle_piece_rows() const
+  {
+    return std::max<std::size_t>(1, (std::size_t{128} << 20) / (static_cast<std::size_t>(dim) * sizeof(float)));
+  }
+
+  /// The pairs' own device arrays (16 bytes a pair) stay at 16 MiB.
+  [[nodiscard]] std::size_t settle_piece_pairs() const
+  {
+    return std::max(settle_piece_rows(), std::size_t{1} << 20);
+  }
+
+  /// A log of open pairs: the task's own (w.half_*) or one being settled off the walk.
+  struct half_log_ref {
+    std::vector<std::int32_t>& rows;
+    std::vector<std::int64_t>& ids;
+    std::vector<float>& distances;
+    std::vector<std::uint8_t>& exact;
+  };
+
   void read_exact(std::vector<std::uint32_t>& pairs)
   {
-    auto& rows = w.half_rows;
-    auto& ids  = w.half_ids;
-    auto& dist = w.half_distances;
+    read_exact_on(pairs, {w.half_rows, w.half_ids, w.half_distances, w.half_exact}, stream, nullptr);
+  }
+
+  /// read_exact() over @p log, on stream @p on; with @p pre, in those buffers instead of buffers
+  /// allocated per piece.
+  void read_exact_on(std::vector<std::uint32_t>& pairs,
+                     half_log_ref log,
+                     rmm::cuda_stream_view on,
+                     settle_buffers* pre)
+  {
+    auto& rows = log.rows;
+    auto& ids  = log.ids;
+    auto& dist = log.distances;
     // By where the corpus row's FP32 copy is (its corpus row, or its place in the side batches):
     // a row several probe rows ask for is read once, and a batch's rows together.
     bool const beside = _op._half_position_column.has_value();
@@ -8761,10 +8840,8 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       auto const* v = std::getenv("SIRIUS_VSS_HALF_PIECE_BY_ROWS");
       return v == nullptr || std::string_view{v} != "0";
     }();
-    auto const piece_rows =
-      std::max<std::size_t>(1, (std::size_t{128} << 20) / (row_floats * sizeof(float)));
-    // The pairs' own device arrays (16 bytes a pair) stay at 16 MiB.
-    auto const piece_pairs = by_rows ? std::max(piece_rows, std::size_t{1} << 20) : piece_rows;
+    auto const piece_rows  = settle_piece_rows();
+    auto const piece_pairs = by_rows ? settle_piece_pairs() : piece_rows;
     std::vector<std::uint32_t> probe_stamp(
       by_rows && (st.probe_rows_on_host || _op._route_column) ? static_cast<std::size_t>(n_left) : 0, 0);
     std::vector<std::int32_t> piece_probe, slot_of(probe_stamp.size());
@@ -8823,7 +8900,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
         }
       }
     }
-    // Every piece ends in a stream sync, so no copy reads the buffers once they go back.
+    // Every piece ends in a on sync, so no copy reads the buffers once they go back.
     struct pinned_return {
       sirius_physical_vector_join_stream& op;
       std::shared_ptr<void>& buffer;
@@ -8929,8 +9006,8 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       if (!refs.empty()) {
         auto* const to = corpus_rows.data() + table_rowids.size() * row_floats;
         w.half_read_seconds +=
-          beside ? _op._exact_rows->read_rows(0, refs, to, stream, mr)
-                 : _op._corpus->read_rows(*_op._half_exact_column, refs, to, stream, mr);
+          beside ? _op._exact_rows->read_rows(0, refs, to, on, mr)
+                 : _op._corpus->read_rows(*_op._half_exact_column, refs, to, on, mr);
       }
       w.half_rows_read += static_cast<std::int64_t>(table_rowids.size() + refs.size());
       w.half_pairs_read += static_cast<std::int64_t>(n);
@@ -8938,7 +9015,14 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       auto const r0 = std::chrono::steady_clock::now();
       probe_slot.resize(n);
       float const* probe = nullptr;
-      rmm::device_uvector<float> device_probe(0, stream, mr);
+      std::optional<settle_buffers> own;
+      if (pre == nullptr) { own.emplace(corpus_rows.size(), n, 0, on, mr); }
+      auto& buffers = pre != nullptr ? *pre : *own;
+      if (buffers.corpus.size() < corpus_rows.size() || buffers.rows.size() < n) {
+        throw std::logic_error(
+          "[sirius_physical_vector_join_stream] a settle piece larger than its buffers");
+      }
+      auto& device_probe = buffers.probe;
       if ((st.probe_rows_on_host || _op._route_column) && !probe_stamp.empty()) {
         distinct_probe = piece_probe;
         std::sort(distinct_probe.begin(), distinct_probe.end());
@@ -8980,13 +9064,19 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
         } else {
           st.host_rows->gather(distinct_probe.data(), distinct_probe.size(), probe_rows.data());
         }
-        device_probe.resize(probe_rows.size(), stream);
-        // The rows' buffers are written again only after the piece's stream sync below.
+        if (pre == nullptr) {
+          device_probe.resize(probe_rows.size(), on);
+        } else if (device_probe.size() < probe_rows.size()) {
+          throw std::logic_error(
+            "[sirius_physical_vector_join_stream] a settle piece's probe rows larger than its "
+            "buffer");
+        }
+        // The rows' buffers are written again only after the piece's on sync below.
         CUDF_CUDA_TRY(cudaMemcpyAsync(device_probe.data(),
                                       probe_rows.data(),
                                       probe_rows.size() * sizeof(float),
                                       cudaMemcpyHostToDevice,
-                                      stream.get()));
+                                      on.get()));
         probe = device_probe.data();
       } else {
         for (std::size_t p = 0; p < n; ++p) {
@@ -8995,36 +9085,36 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
         probe = s.search_queries.data_handle();
       }
       if (half_times()) {
-        stream.sync();
+        on.sync();
         w.ht_read_probe += since(r0);
         ++w.ht_read_pieces;
         w.ht_probe_rows_moved += st.probe_rows_on_host ? static_cast<std::int64_t>(distinct_probe.size()) : 0;
       }
       auto const r1 = std::chrono::steady_clock::now();
       settle_range.emplace("vj settle score");
-      rmm::device_uvector<float> device_corpus(corpus_rows.size(), stream, mr);
-      rmm::device_uvector<std::int32_t> device_rows(n, stream, mr);
-      rmm::device_uvector<std::int64_t> device_ids(n, stream, mr);
-      rmm::device_uvector<float> device_exact(n, stream, mr);
-      rmm::device_uvector<float const*> device_base(1, stream, mr);
+      auto& device_corpus = buffers.corpus;
+      auto& device_rows   = buffers.rows;
+      auto& device_ids    = buffers.ids;
+      auto& device_exact  = buffers.exact;
+      auto& device_base   = buffers.base;
       float const* const base = device_corpus.data();
       CUDF_CUDA_TRY(cudaMemcpyAsync(device_corpus.data(),
                                     corpus_rows.data(),
                                     corpus_rows.size() * sizeof(float),
                                     cudaMemcpyHostToDevice,
-                                    stream.get()));
+                                    on.get()));
       CUDF_CUDA_TRY(cudaMemcpyAsync(device_rows.data(),
                                     probe_slot.data(),
                                     n * sizeof(std::int32_t),
                                     cudaMemcpyHostToDevice,
-                                    stream.get()));
+                                    on.get()));
       CUDF_CUDA_TRY(cudaMemcpyAsync(device_ids.data(),
                                     corpus_slot.data(),
                                     n * sizeof(std::int64_t),
                                     cudaMemcpyHostToDevice,
-                                    stream.get()));
+                                    on.get()));
       CUDF_CUDA_TRY(cudaMemcpyAsync(
-        device_base.data(), &base, sizeof(base), cudaMemcpyHostToDevice, stream.get()));
+        device_base.data(), &base, sizeof(base), cudaMemcpyHostToDevice, on.get()));
       vss::exact_rows fetched;
       fetched.copy_blocks    = device_base.data();
       fetched.rows_per_block = std::numeric_limits<std::int64_t>::max();
@@ -9036,19 +9126,19 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
                            static_cast<std::int64_t>(n),
                            fetched,
                            dim,
-                           stream,
+                           on,
                            mr);
       exact.resize(n);
       CUDF_CUDA_TRY(cudaMemcpyAsync(exact.data(),
                                     device_exact.data(),
                                     n * sizeof(float),
                                     cudaMemcpyDeviceToHost,
-                                    stream.get()));
-      stream.sync();
+                                    on.get()));
+      on.sync();
       if (half_times()) { w.ht_read_kernel += since(r1); }
       for (std::size_t p = 0; p < n; ++p) {
         dist[pairs[at + p]]         = exact[p];
-        w.half_exact[pairs[at + p]] = 1;
+        log.exact[pairs[at + p]] = 1;
       }
       at += n;
     }
@@ -14200,6 +14290,16 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   /// on the host, whatever share of the pairs straddles the radius.
   static constexpr std::size_t kHalfRadiusLogPairs = std::size_t{1} << 22;
 
+  /// kHalfRadiusLogPairs, or SIRIUS_VSS_HALF_RADIUS_LOG_PAIRS (tests: a small log settles often).
+  [[nodiscard]] static std::size_t half_radius_log_pairs()
+  {
+    static std::size_t const pairs = [] {
+      auto const* v = std::getenv("SIRIUS_VSS_HALF_RADIUS_LOG_PAIRS");
+      return v != nullptr ? std::max<std::size_t>(2, std::strtoull(v, nullptr, 10)) : kHalfRadiusLogPairs;
+    }();
+    return pairs;
+  }
+
   /// A radius join's candidates over a corpus of half-rounded rows, re-scored against the half
   /// copies: each pair is in, out or open by its interval against the radius
   /// (vss::half_verdicts()). The in pairs join the answer, reporting the distance to the
@@ -14276,7 +14376,11 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
                                     stream.get()));
       stream.sync();
       w.half_logged += static_cast<std::int64_t>(m);
-      if (w.half_rows.size() >= kHalfRadiusLogPairs) { settle_half_radius(false); }
+      if (settle_off_walk()) {
+        if (w.half_rows.size() >= half_radius_log_pairs() / 2) { start_settle_off_walk(); }
+      } else if (w.half_rows.size() >= half_radius_log_pairs()) {
+        settle_half_radius(false);
+      }
     }
     w.half_radius_candidates += n;
   }
@@ -14289,6 +14393,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   void settle_half_radius(bool last)
   {
     nvtx_scoped_range const range{"vj settle"};
+    finish_settle_off_walk();
     auto const total = w.half_rows.size();
     if (total > 0) {
       auto const from = std::chrono::steady_clock::now();
@@ -14298,41 +14403,12 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       std::vector<std::int32_t> rows;
       std::vector<std::int64_t> ids;
       std::vector<float> dist;
-      for (std::size_t i = 0; i < total; ++i) {
-        auto const d = w.half_distances[i];
-        if (!vss::half_tier::within_radius(d, s.search_radius)) { continue; }
-        rows.push_back(w.half_rows[i]);
-        ids.push_back(w.half_ids[i]);
-        dist.push_back(s.sqrt_at_end ? std::sqrt(std::max(d, 0.f)) : d);
-      }
+      select_settled({w.half_rows, w.half_ids, w.half_distances, w.half_exact}, rows, ids, dist);
       w.half_rows.clear();
       w.half_ids.clear();
       w.half_distances.clear();
       w.half_exact.clear();
-      ++w.half_radius_settles;
-      w.half_radius_kept += static_cast<std::int64_t>(rows.size());
-      if (!rows.empty()) {
-        vss::radius_pairs kept{rmm::device_uvector<std::int32_t>(rows.size(), stream, mr),
-                               rmm::device_uvector<std::int64_t>(ids.size(), stream, mr),
-                               rmm::device_uvector<float>(dist.size(), stream, mr)};
-        CUDF_CUDA_TRY(cudaMemcpyAsync(kept.rows.data(),
-                                      rows.data(),
-                                      rows.size() * sizeof(std::int32_t),
-                                      cudaMemcpyHostToDevice,
-                                      stream.get()));
-        CUDF_CUDA_TRY(cudaMemcpyAsync(kept.ids.data(),
-                                      ids.data(),
-                                      ids.size() * sizeof(std::int64_t),
-                                      cudaMemcpyHostToDevice,
-                                      stream.get()));
-        CUDF_CUDA_TRY(cudaMemcpyAsync(kept.distances.data(),
-                                      dist.data(),
-                                      dist.size() * sizeof(float),
-                                      cudaMemcpyHostToDevice,
-                                      stream.get()));
-        stream.sync();
-        append_radius_pairs(kept);
-      }
+      append_settled(rows, ids, dist);
       w.half_radius_seconds += since(from);
     }
     if (!last) { return; }
@@ -14343,19 +14419,160 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     w.half_exact     = {};
   }
 
+  /// The settled pairs of @p log within the radius, with the distances the answer reports.
+  void select_settled(half_log_ref log,
+                      std::vector<std::int32_t>& rows,
+                      std::vector<std::int64_t>& ids,
+                      std::vector<float>& dist) const
+  {
+    for (std::size_t i = 0; i < log.rows.size(); ++i) {
+      auto const d = log.distances[i];
+      if (!vss::half_tier::within_radius(d, s.search_radius)) { continue; }
+      rows.push_back(log.rows[i]);
+      ids.push_back(log.ids[i]);
+      dist.push_back(s.sqrt_at_end ? std::sqrt(std::max(d, 0.f)) : d);
+    }
+  }
+
+  /// Adds one settle's kept pairs to the task's answer, on the task's stream.
+  void append_settled(std::vector<std::int32_t> const& rows,
+                      std::vector<std::int64_t> const& ids,
+                      std::vector<float> const& dist)
+  {
+    ++w.half_radius_settles;
+    w.half_radius_kept += static_cast<std::int64_t>(rows.size());
+    if (!rows.empty()) {
+      vss::radius_pairs kept{rmm::device_uvector<std::int32_t>(rows.size(), stream, mr),
+                             rmm::device_uvector<std::int64_t>(ids.size(), stream, mr),
+                             rmm::device_uvector<float>(dist.size(), stream, mr)};
+      CUDF_CUDA_TRY(cudaMemcpyAsync(kept.rows.data(),
+                                    rows.data(),
+                                    rows.size() * sizeof(std::int32_t),
+                                    cudaMemcpyHostToDevice,
+                                    stream.get()));
+      CUDF_CUDA_TRY(cudaMemcpyAsync(kept.ids.data(),
+                                    ids.data(),
+                                    ids.size() * sizeof(std::int64_t),
+                                    cudaMemcpyHostToDevice,
+                                    stream.get()));
+      CUDF_CUDA_TRY(cudaMemcpyAsync(kept.distances.data(),
+                                    dist.data(),
+                                    dist.size() * sizeof(float),
+                                    cudaMemcpyHostToDevice,
+                                    stream.get()));
+      stream.sync();
+      append_radius_pairs(kept);
+    }
+  }
+
+  /// A pair task's full logs are settled off its thread while its walk goes on when their FP32
+  /// rows come from the stored table and its probe rows are on the device: the settle then reads
+  /// and scores without allocating, and nothing it touches is the walk's.
+  [[nodiscard]] bool settle_off_walk() const
+  {
+    return settle_off_walk_enabled() && radius_join && pair_step != nullptr &&
+           !st.probe_rows_on_host && _op._half_table != nullptr &&
+           _op._half_position_column.has_value();
+  }
+
+  /// Hands the full log to the settling thread and goes on with an empty one, after the settle
+  /// before it has finished and its pairs have joined the answer. Each log is half the inline
+  /// settle's, so the two together hold what one held.
+  void start_settle_off_walk()
+  {
+    finish_settle_off_walk();
+    if (!settle_device) {
+      auto const row_floats = static_cast<std::size_t>(dim);
+      settle_device.emplace(settle_piece_rows() * row_floats,
+                            settle_piece_pairs(),
+                            _op._route_column ? settle_piece_rows() * row_floats : 0,
+                            stream,
+                            mr);
+      stream.sync();
+      settle_stream.emplace();
+    }
+    if (_op._route_column && settle_probe_rows.empty()) { settle_probe_rows = block_corpus_rows(); }
+    auto& job = settle_job;
+    std::swap(job.rows, w.half_rows);
+    std::swap(job.ids, w.half_ids);
+    std::swap(job.distances, w.half_distances);
+    std::swap(job.exact, w.half_exact);
+    job.read_inline = false;
+    settle_running  = true;
+    job.ticket      = settler.start([this] { run_settle_off_walk(); });
+  }
+
+  /// On the settling thread: the job's log settled into its kept pairs, unless a row of it is not
+  /// in the stored table (then the pair thread settles it at the join).
+  void run_settle_off_walk()
+  {
+    nvtx_scoped_range const range{"vj settle off walk"};
+    auto& job        = settle_job;
+    auto const from  = std::chrono::steady_clock::now();
+    auto const table = [&](std::int64_t id) {
+      return vss::table_rows::is_table_locator(_op._half_row_source[static_cast<std::size_t>(id)]);
+    };
+    for (std::size_t i = 0; i < job.rows.size(); ++i) {
+      if (!table(job.ids[i]) ||
+          (_op._route_column &&
+           !table(settle_probe_rows[static_cast<std::size_t>(job.rows[i])]))) {
+        job.read_inline = true;
+        return;
+      }
+    }
+    std::vector<std::uint32_t> pairs(job.rows.size());
+    std::iota(pairs.begin(), pairs.end(), 0u);
+    half_log_ref const log{job.rows, job.ids, job.distances, job.exact};
+    read_exact_on(pairs, log, settle_stream->view(), &*settle_device);
+    select_settled(log, job.kept_rows, job.kept_ids, job.kept_distances);
+    job.seconds = since(from);
+  }
+
+  /// On the pair thread: waits for the settle in flight, rethrowing its error, and adds its pairs
+  /// to the answer.
+  void finish_settle_off_walk()
+  {
+    if (!settle_running) { return; }
+    settle_running = false;
+    settler.wait(settle_job.ticket);
+    auto& job = settle_job;
+    if (job.read_inline) {
+      auto const from = std::chrono::steady_clock::now();
+      std::vector<std::uint32_t> pairs(job.rows.size());
+      std::iota(pairs.begin(), pairs.end(), 0u);
+      half_log_ref const log{job.rows, job.ids, job.distances, job.exact};
+      read_exact_on(pairs, log, stream, nullptr);
+      select_settled(log, job.kept_rows, job.kept_ids, job.kept_distances);
+      job.seconds = since(from);
+    }
+    append_settled(job.kept_rows, job.kept_ids, job.kept_distances);
+    w.half_radius_seconds += job.seconds;
+    ++w.half_radius_off_walk;
+    job.rows.clear();
+    job.ids.clear();
+    job.distances.clear();
+    job.exact.clear();
+    job.kept_rows.clear();
+    job.kept_ids.clear();
+    job.kept_distances.clear();
+    job.seconds = 0;
+  }
+
   /// What this task's radius join over half-rounded rows logged and settled (debug only).
   void report_half_radius() const
   {
     if (!dbg) { return; }
     std::fprintf(stderr,
                  "[vecjoin-phase] half radius: %lld candidates, %lld in, %lld open, %lld open "
-                 "kept, %lld settles, %lld rows read (%lld from the table) in %.3f s, settle "
+                 "kept, %lld settles (%lld off the walk), %lld rows read (%lld from the table) in %.3f "
+                 "s, settle "
                  "%.3f s\n",
                  static_cast<long long>(w.half_radius_candidates),
                  static_cast<long long>(w.half_radius_in),
                  static_cast<long long>(w.half_logged),
                  static_cast<long long>(w.half_radius_kept),
                  static_cast<long long>(w.half_radius_settles),
+                 static_cast<long long>(w.half_radius_off_walk),
                  static_cast<long long>(w.half_rows_read),
                  static_cast<long long>(w.half_table_rows),
                  w.half_read_seconds,
@@ -15052,6 +15269,26 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     std::vector<std::int64_t> dense;
     long long ov_fwd{0}, ov_rev{0}, ov_both{0}, in_fwd{0}, in_both{0}, ov_chunks{0};
   } cnt;
+
+  /// A full log being settled off the walk (start_settle_off_walk()), and what it kept.
+  struct off_walk_settle {
+    std::vector<std::int32_t> rows;
+    std::vector<std::int64_t> ids;
+    std::vector<float> distances;
+    std::vector<std::uint8_t> exact;
+    std::vector<std::int32_t> kept_rows;
+    std::vector<std::int64_t> kept_ids;
+    std::vector<float> kept_distances;
+    bool read_inline{false};
+    double seconds{0};
+    std::uint64_t ticket{0};
+  } settle_job;
+  bool settle_running{false};
+  std::optional<rmm::cuda_stream> settle_stream;
+  std::optional<settle_buffers> settle_device;
+  // Declared last: it goes first, and its destructor waits for a settle still running, which
+  // reads the members above.
+  chunk_read_ahead settler;
 };
 
 /// SIRIUS_VSS_JOIN_ACCOUNT=1 over a clustered join: a task's account (block_account), printed as
