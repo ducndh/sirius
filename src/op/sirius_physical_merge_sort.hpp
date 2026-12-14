@@ -70,6 +70,10 @@ class sirius_physical_merge_sort : public sirius_physical_operator {
   std::unique_ptr<operator_data> execute(const operator_data& input_data,
                                          ::cuda::stream_ref stream) override;
 
+  //! What cudf::merge holds at its peak: three times a nested input of 3+ batches, else twice.
+  [[nodiscard]] std::size_t no_history_peak_memory_estimate(
+    input_stats const& stats) const override;
+
   //! Set the final output projection (applied after merge, to remove sort-key-only columns)
   void set_final_projections(duckdb::vector<std::size_t> proj,
                              duckdb::vector<sirius::logical_type> output_types)

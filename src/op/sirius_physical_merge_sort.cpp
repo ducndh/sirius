@@ -184,5 +184,23 @@ std::unique_ptr<operator_data> sirius_physical_merge_sort::execute(const operato
   return std::make_unique<pipelineable_operator_data>(outputs, input.get_position());
 }
 
+std::size_t sirius_physical_merge_sort::no_history_peak_memory_estimate(
+  input_stats const& stats) const
+{
+  // cudf::merge of more than two tables merges pairwise, so the last merge holds both halves and
+  // its output; a nested column's merger also concatenates both sides before it gathers. Measured
+  // peak above the input for a LIST payload over 3+ batches: 2.98-3.00x, past the default of 2x.
+  // Every other input keeps the default factor of 2.
+  bool const nested = std::any_of(types.begin(), types.end(), [](auto const& t) {
+    return t.id() == type_id::LIST || t.id() == type_id::ARRAY || t.id() == type_id::STRUCT;
+  });
+  std::size_t const factor = nested && stats.num_batches > 2 ? 3 : 2;
+  // The margin covers the merge's row order (8 bytes a row) and small buffers.
+  auto const estimate =
+    memory::saturating_add(memory::saturating_mul(stats.bytes, factor), stats.bytes / 32);
+  // Never 0, which the task would read as "no estimate".
+  return std::max<std::size_t>(estimate, 1);
+}
+
 }  // namespace op
 }  // namespace sirius
