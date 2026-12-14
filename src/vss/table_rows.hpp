@@ -96,8 +96,7 @@ class table_rows {
   /// seconds it took. Throws on a row outside the recorded row groups or a failed read.
   double read(std::vector<std::int64_t> const& rowids, float* out) const;
 
-  /// Rows read, file reads issued and bytes they read so far, over every call.
-  [[nodiscard]] std::uint64_t rows_read() const { return _rows_read; }
+  /// File reads issued and bytes they read so far, over every call.
   [[nodiscard]] std::uint64_t file_reads() const { return _file_reads; }
   [[nodiscard]] std::uint64_t bytes_read() const { return _bytes_read; }
   /// The read and ALPRD layout cache counters so far, as one log line.

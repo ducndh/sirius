@@ -74,9 +74,8 @@ class block_host_rows {
   block_host_rows(block_host_rows const&)            = delete;
   block_host_rows& operator=(block_host_rows const&) = delete;
 
-  /// Whether the pool has room for the whole block, spilling for it if a disk tier allows.
-  [[nodiscard]] bool make_room_for_block();
-  /// The same for the block's rows past the first @p held, which this object already holds.
+  /// Whether the pool has room for the block's rows past the first @p held, which this object
+  /// already holds, spilling for them if a disk tier allows.
   [[nodiscard]] bool make_room_for_rest(std::int64_t held);
   /// The same, made on a thread of its own one part at a time while append() fills the parts made
   /// room for, so that what the engine spills for the block overlaps the block's reads. Each part's

@@ -544,9 +544,6 @@ class sirius_physical_vector_join_stream : public sirius_physical_partition_cons
 
   [[nodiscard]] const sirius::vss::vector_join_request& request() const { return _request; }
 
-  /// True when the corpus is fed by a child scan rather than resolved from a pin.
-  [[nodiscard]] bool has_build_phase() const { return _build_side != nullptr; }
-
   /// The probe's scan defers its plain splits to @p splits (op::scan::deferred_splits): each task
   /// reads the probe rows it searches from the table when it starts, through the scan, instead of
   /// from batches the scan parked. Splits the scan did not defer arrive parked, as without this.
@@ -554,8 +551,6 @@ class sirius_physical_vector_join_stream : public sirius_physical_partition_cons
   {
     _probe_splits = std::move(splits);
   }
-  /// Whether the probe is read from its source (read_probe_from_source()).
-  [[nodiscard]] bool probe_read_from_source() const { return _probe_splits != nullptr; }
 
   void build_pipelines(pipeline::sirius_pipeline& current,
                        pipeline::sirius_meta_pipeline& meta_pipeline) override;

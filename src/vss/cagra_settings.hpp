@@ -70,15 +70,6 @@ struct cagra_join_settings {
   bool build_settings_given{false};
 };
 
-[[nodiscard]] inline char const* cagra_builder_name(cagra_graph_builder builder)
-{
-  switch (builder) {
-    case cagra_graph_builder::ivf_pq: return "ivf_pq";
-    case cagra_graph_builder::iterative_search: return "iterative_search";
-    default: return "nn_descent";
-  }
-}
-
 [[nodiscard]] inline char const* cagra_row_type_name(cagra_row_type type)
 { return type == cagra_row_type::float16 ? "float16" : "float32"; }
 

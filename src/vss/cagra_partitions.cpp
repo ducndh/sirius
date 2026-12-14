@@ -172,15 +172,6 @@ std::vector<float> tune_partition_offsets(std::vector<float> const& distances,
   return offsets;
 }
 
-std::size_t cagra_partition_peak_bytes(std::int64_t n_rows,
-                                       std::int64_t dim,
-                                       cagra_build_settings const& settings)
-{
-  auto const largest = n_rows / settings.partitions + n_rows / settings.partitions / 10 + 1;
-  return cagra_resident_bytes(largest, dim, settings) +
-         cagra_build_scratch_bytes(largest, dim, settings);
-}
-
 std::size_t cagra_partition_host_bytes(std::int64_t n_rows,
                                        std::int64_t dim,
                                        cagra_build_settings const& settings)

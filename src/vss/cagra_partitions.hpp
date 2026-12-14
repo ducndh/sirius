@@ -88,12 +88,8 @@ class cagra_partitioned_index final : public cagra_index {
                                                         std::int64_t m,
                                                         std::int64_t partitions);
 
-/// Everything a build of @p settings.partitions partitions over @p pin needs on the device at the
-/// peak of its largest partition, and in the host pool overall. The partition is taken 10 % over
-/// its even share, the offsets' worst case plus what the sample leaves.
-[[nodiscard]] std::size_t cagra_partition_peak_bytes(std::int64_t n_rows,
-                                                     std::int64_t dim,
-                                                     cagra_build_settings const& settings);
+/// What a build of @p settings.partitions partitions over @p n_rows rows needs in the host pool
+/// overall: the rows, graph and ids of every partition.
 [[nodiscard]] std::size_t cagra_partition_host_bytes(std::int64_t n_rows,
                                                      std::int64_t dim,
                                                      cagra_build_settings const& settings);

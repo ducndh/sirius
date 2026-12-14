@@ -166,11 +166,6 @@ bool block_host_rows::make_room(std::size_t bytes)
   return _ctx.get_memory_room().try_reserve(_host_space, bytes) != nullptr;
 }
 
-bool block_host_rows::make_room_for_block()
-{
-  return make_room(static_cast<std::size_t>(_rows) * _row_bytes);
-}
-
 bool block_host_rows::make_room_for_rest(std::int64_t held)
 {
   if (held >= _rows) { return true; }
