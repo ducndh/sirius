@@ -105,6 +105,9 @@ class table_rows {
   /// Bytes the ALPRD layout cache holds now, and its cap.
   [[nodiscard]] std::size_t layout_bytes() const;
   [[nodiscard]] std::size_t layout_cap() const;
+  /// Sets the ALPRD layout cache's cap to @p bytes in place of its own; 0 drops every layout as
+  /// the next is cached, so a call's own layouts go while it decodes with them (tests).
+  void set_layout_cap(std::size_t bytes) { _layout_cap_set = bytes; }
 
  private:
   struct row_group {
@@ -167,11 +170,14 @@ class table_rows {
   mutable std::atomic<std::uint64_t> _layout_hits{0};
   mutable std::atomic<std::uint64_t> _layout_misses{0};
   mutable std::atomic<std::uint64_t> _layout_clears{0};
-  mutable std::once_flag _pool_once;
-  mutable std::unique_ptr<read_pool> _pool;
+  static constexpr std::size_t kNoLayoutCap = std::numeric_limits<std::size_t>::max();
+  std::atomic<std::size_t> _layout_cap_set{kNoLayoutCap};
   mutable std::atomic<std::uint64_t> _rows_read{0};
   mutable std::atomic<std::uint64_t> _file_reads{0};
   mutable std::atomic<std::uint64_t> _bytes_read{0};
+  // Last, so a call still running when the table goes finds every member above.
+  mutable std::once_flag _pool_once;
+  mutable std::unique_ptr<read_pool> _pool;
 };
 
 }  // namespace sirius::vss

@@ -174,10 +174,12 @@ struct table_rows::reader {
 class table_rows::read_pool {
  public:
   explicit read_pool(std::string path) : _path(std::move(path)) {}
+  /// Waits for the calls in run() to return: their jobs need the threads it stops.
   ~read_pool()
   {
     {
-      std::lock_guard<std::mutex> lg(_mutex);
+      std::unique_lock<std::mutex> lk(_mutex);
+      _idle.wait(lk, [&] { return _callers == 0; });
       _stop = true;
     }
     _wake.notify_all();
@@ -195,12 +197,14 @@ class table_rows::read_pool {
   {
     job j{&body, std::max<std::size_t>(1, workers)};
     std::unique_lock<std::mutex> lk(_mutex);
+    ++_callers;
     while (_threads.size() < j.wanted) {
       _threads.emplace_back([this] { work(); });
     }
     _jobs.push_back(&j);
     _wake.notify_all();
     _done.wait(lk, [&] { return j.closed && j.active == 0; });
+    if (--_callers == 0) { _idle.notify_all(); }
     lk.unlock();
     if (j.error) { std::rethrow_exception(j.error); }
   }
@@ -249,6 +253,8 @@ class table_rows::read_pool {
   std::mutex _mutex;
   std::condition_variable _wake;
   std::condition_variable _done;
+  std::condition_variable _idle;
+  std::size_t _callers{0};
   std::deque<job*> _jobs;
   std::vector<std::thread> _threads;
   bool _stop{false};
@@ -345,7 +351,7 @@ std::shared_ptr<table_rows::alprd_layout const> table_rows::layout_of(reader& r,
   std::memcpy(layout->offsets.data(), r.at(key + layout->offsets_start, 4 * vectors), 4 * vectors);
   std::lock_guard<std::mutex> lg(_layout_mutex);
   auto const bytes = kLayoutEntryBytes + 4 * vectors;
-  if (_layout_bytes + bytes > layout_cache_cap(_layout_need)) {
+  if (_layout_bytes + bytes > layout_cap()) {
     _layouts.clear();
     _layout_bytes = 0;
     ++_layout_clears;
@@ -611,7 +617,11 @@ std::size_t table_rows::layout_bytes() const
   return _layout_bytes;
 }
 
-std::size_t table_rows::layout_cap() const { return layout_cache_cap(_layout_need); }
+std::size_t table_rows::layout_cap() const
+{
+  auto const set = _layout_cap_set.load();
+  return set != kNoLayoutCap ? set : layout_cache_cap(_layout_need);
+}
 
 std::string table_rows::stats() const
 {
@@ -635,7 +645,7 @@ std::string table_rows::stats() const
                 static_cast<unsigned long long>(_layout_hits.load()),
                 static_cast<unsigned long long>(_layout_misses.load()),
                 static_cast<unsigned long long>(_layout_clears.load()), held / 1048576.0,
-                layout_cache_cap(_layout_need) / 1048576.0, _layout_need / 1048576.0,
+                layout_cap() / 1048576.0, _layout_need / 1048576.0,
                 static_cast<unsigned long long>(_layout_segments.load()), read_threads());
   return line;
 }

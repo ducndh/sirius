@@ -248,6 +248,20 @@ TEST_CASE("table rows read by several threads at once come back as stored", "[vs
   CHECK(t.wrong(ids, got) == 0);
 }
 
+TEST_CASE("a table read that cannot open its file throws, and a later one reads",
+          "[vss][table_rows]")
+{
+  stored_rows t;
+  auto const away = t.path.string() + ".away";
+  std::vector<std::int64_t> ids{0, 4321, t.total - 1, 17};
+  std::vector<float> got(ids.size() * stored_rows::kDim, -1.f);
+  std::filesystem::rename(t.path, away);
+  CHECK_THROWS(t.rows->read(ids, got.data()));
+  std::filesystem::rename(away, t.path);
+  t.rows->read(ids, got.data());
+  CHECK(t.wrong(ids, got) == 0);
+}
+
 TEST_CASE("table rows of an ALPRD column come back as DuckDB returns them", "[vss][table_rows]")
 {
   constexpr std::int64_t kDim  = 48;
@@ -341,6 +355,31 @@ TEST_CASE("table rows of an ALPRD column come back as DuckDB returns them", "[vs
       }
       CHECK(wrong == 0);
     }
+  }
+  // Every layout cached drops the ones before it, which a call's earlier pieces still decode with.
+  table_rows capped(1, kDim, path.string(), 262144, 8, 3 * 4096);
+  first = 0;
+  for (auto const& [group, n] : group_rows) {
+    capped.add_row_group(first, n, group_segments[group]);
+    first += n;
+  }
+  capped.set_layout_cap(0);
+  for (auto const want : {std::int64_t{300}, std::int64_t{40000}}) {
+    std::vector<std::int64_t> ids(static_cast<std::size_t>(want));
+    for (auto& id : ids) {
+      id = static_cast<std::int64_t>(rng() % static_cast<std::uint64_t>(kRows));
+    }
+    INFO("layout cache cap 0, rows " << ids.size());
+    std::vector<float> got(ids.size() * kDim, -1.f);
+    capped.read(ids, got.data());
+    std::int64_t wrong = 0;
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+      wrong += std::memcmp(got.data() + i * kDim,
+                           truth.data() + static_cast<std::size_t>(ids[i]) * kDim,
+                           kDim * sizeof(float)) != 0;
+    }
+    CHECK(wrong == 0);
+    CHECK(capped.stats().find(" 0 clears") == std::string::npos);
   }
   std::filesystem::remove(path);
 }
