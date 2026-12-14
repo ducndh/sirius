@@ -22,11 +22,16 @@
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
-#include <cstdlib>
+#include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <exception>
+#include <functional>
 #include <iterator>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <thread>
 
@@ -163,6 +168,93 @@ struct table_rows::reader {
     return buffer + (offset - base);
   }
 };
+
+/// Threads that read one table's rows, kept from call to call with their open files and buffers:
+/// starting a thread costs more than a call's share of the reads of a small call.
+class table_rows::read_pool {
+ public:
+  explicit read_pool(std::string path) : _path(std::move(path)) {}
+  ~read_pool()
+  {
+    {
+      std::lock_guard<std::mutex> lg(_mutex);
+      _stop = true;
+    }
+    _wake.notify_all();
+    for (auto& t : _threads) {
+      t.join();
+    }
+  }
+  read_pool(read_pool const&)            = delete;
+  read_pool& operator=(read_pool const&) = delete;
+
+  /// Runs @p body on up to @p workers of the pool's threads, started as first needed, and returns
+  /// when every one that took it has returned; rethrows the first exception one threw. A body
+  /// returns only once its call's work is all taken, so no thread takes the call after one returns.
+  void run(std::size_t workers, std::function<void(reader&)> const& body)
+  {
+    job j{&body, std::max<std::size_t>(1, workers)};
+    std::unique_lock<std::mutex> lk(_mutex);
+    while (_threads.size() < j.wanted) {
+      _threads.emplace_back([this] { work(); });
+    }
+    _jobs.push_back(&j);
+    _wake.notify_all();
+    _done.wait(lk, [&] { return j.closed && j.active == 0; });
+    lk.unlock();
+    if (j.error) { std::rethrow_exception(j.error); }
+  }
+
+ private:
+  struct job {
+    std::function<void(reader&)> const* body;
+    std::size_t wanted;
+    std::size_t joined{0};
+    std::size_t active{0};
+    bool closed{false};
+    std::exception_ptr error;
+  };
+
+  void work()
+  {
+    std::optional<reader> r;
+    std::unique_lock<std::mutex> lk(_mutex);
+    for (;;) {
+      _wake.wait(lk, [&] { return _stop || !_jobs.empty(); });
+      if (_stop) { return; }
+      auto& j = *_jobs.front();
+      ++j.active;
+      if (++j.joined == j.wanted) { _jobs.pop_front(); }
+      lk.unlock();
+      std::exception_ptr error;
+      try {
+        if (!r) { r.emplace(_path); }
+        (*j.body)(*r);
+      } catch (...) {
+        error = std::current_exception();
+      }
+      lk.lock();
+      if (error && !j.error) { j.error = error; }
+      if (!j.closed) {
+        j.closed = true;
+        if (auto it = std::find(_jobs.begin(), _jobs.end(), &j); it != _jobs.end()) {
+          _jobs.erase(it);
+        }
+      }
+      if (--j.active == 0) { _done.notify_all(); }
+    }
+  }
+
+  std::string _path;
+  std::mutex _mutex;
+  std::condition_variable _wake;
+  std::condition_variable _done;
+  std::deque<job*> _jobs;
+  std::vector<std::thread> _threads;
+  bool _stop{false};
+};
+
+table_rows::~table_rows() = default;
 
 table_rows::table_rows(std::uint64_t vector_column,
                        std::int64_t dim,
@@ -393,31 +485,25 @@ double table_rows::read(std::vector<std::int64_t> const& rowids, float* out) con
   std::atomic<bool> failed{false};
   std::string error;
   std::mutex error_mutex;
+  std::call_once(_pool_once, [&] { _pool = std::make_unique<read_pool>(_path); });
   auto const run = [&](std::size_t workers, auto const& body) {
-    auto const work = [&](std::size_t t) {
+    _pool->run(workers, [&](reader& r) {
+      auto const reads = r.reads;
+      auto const bytes = r.bytes;
       try {
-        reader r(_path);
-        body(r, t);
-        _file_reads += r.reads;
-        _bytes_read += r.bytes;
+        body(r);
       } catch (std::exception const& e) {
         std::lock_guard<std::mutex> lg(error_mutex);
         if (!failed.exchange(true)) { error = e.what(); }
       }
-    };
-    std::vector<std::thread> threads;
-    for (std::size_t t = 1; t < workers; ++t) {
-      threads.emplace_back(work, t);
-    }
-    work(0);
-    for (auto& t : threads) {
-      t.join();
-    }
+      _file_reads += r.reads - reads;
+      _bytes_read += r.bytes - bytes;
+    });
     if (failed) { throw std::runtime_error(error); }
   };
 
   // The pieces each row is decoded from, by runs of 64 rows taken in turn. A thread for every run
-  // up to read_threads(), so a small call starts few; planning reads only the layouts of ALPRD
+  // up to read_threads(), so a small call takes few; planning reads only the layouts of ALPRD
   // segments not cached, and without ALPRD segments takes a thread per 4096 rows. Whether the
   // file opened for direct reads decides the gap below.
   constexpr std::size_t kPlanRows = 64;
@@ -429,7 +515,7 @@ double table_rows::read(std::vector<std::int64_t> const& rowids, float* out) con
   std::atomic<bool> buffered{false};
   {
     std::atomic<std::size_t> next{0};
-    run(planners, [&](reader& r, std::size_t) {
+    run(planners, [&](reader& r) {
       if (!r.direct) { buffered = true; }
       for (auto i = next.fetch_add(1); i < runs && !failed; i = next.fetch_add(1)) {
         auto const last = std::min(rowids.size(), (i + 1) * kPlanRows);
@@ -482,7 +568,7 @@ double table_rows::read(std::vector<std::int64_t> const& rowids, float* out) con
   auto const reads = read_begin.size() - 1;
   {
     std::atomic<std::size_t> next{0};
-    run(std::min(workers, reads), [&](reader& r, std::size_t) {
+    run(std::min(workers, reads), [&](reader& r) {
       for (auto i = next.fetch_add(1); i < reads && !failed; i = next.fetch_add(1)) {
         auto const first = read_begin[i];
         auto const last  = read_begin[i + 1];

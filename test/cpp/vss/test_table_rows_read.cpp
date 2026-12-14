@@ -33,6 +33,7 @@
 #include <optional>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -196,6 +197,55 @@ TEST_CASE("table rows read in merged spans come back as stored, in the order ask
     std::vector<float> got(ids.size() * stored_rows::kDim);
     CHECK_THROWS(t.rows->read(ids, got.data()));
   }
+}
+
+TEST_CASE("table rows read by several threads at once come back as stored", "[vss][table_rows]")
+{
+  stored_rows t;
+  constexpr int kCallers = 6;
+  constexpr int kCalls   = 25;
+  std::vector<std::int64_t> wrong(kCallers, 0), rows(kCallers, 0), failed(kCallers, 0);
+  std::vector<std::thread> callers;
+  for (int c = 0; c < kCallers; ++c) {
+    callers.emplace_back([&, c] {
+      std::mt19937_64 rng{static_cast<std::uint64_t>(100 + c)};
+      for (int i = 0; i < kCalls; ++i) {
+        // Calls of one row to thousands, and now and then one that fails.
+        auto const want = std::size_t{1} << (rng() % 13);
+        std::vector<std::int64_t> ids(want);
+        for (auto& id : ids) {
+          id = static_cast<std::int64_t>(rng() % static_cast<std::uint64_t>(t.total));
+        }
+        std::vector<float> got(ids.size() * stored_rows::kDim, -1.f);
+        if (i % 7 == 3) {
+          ids.back() = t.total;
+          try {
+            t.rows->read(ids, got.data());
+          } catch (std::exception const&) {
+            ++failed[static_cast<std::size_t>(c)];
+          }
+          continue;
+        }
+        t.rows->read(ids, got.data());
+        wrong[static_cast<std::size_t>(c)] += t.wrong(ids, got);
+        rows[static_cast<std::size_t>(c)] += static_cast<std::int64_t>(ids.size());
+      }
+    });
+  }
+  for (auto& c : callers) {
+    c.join();
+  }
+  for (int c = 0; c < kCallers; ++c) {
+    INFO("caller " << c);
+    CHECK(wrong[static_cast<std::size_t>(c)] == 0);
+    CHECK(rows[static_cast<std::size_t>(c)] > 0);
+    CHECK(failed[static_cast<std::size_t>(c)] == (kCalls + 3) / 7);
+  }
+  // The table still reads after the failed calls.
+  std::vector<std::int64_t> ids{0, t.total - 1, 7};
+  std::vector<float> got(ids.size() * stored_rows::kDim, -1.f);
+  t.rows->read(ids, got.data());
+  CHECK(t.wrong(ids, got) == 0);
 }
 
 TEST_CASE("table rows of an ALPRD column come back as DuckDB returns them", "[vss][table_rows]")

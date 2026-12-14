@@ -78,6 +78,7 @@ class table_rows {
              std::size_t block_alloc_size,
              std::size_t block_header_size,
              std::size_t file_header_bytes);
+  ~table_rows();
 
   [[nodiscard]] std::int64_t dim() const { return _dim; }
   [[nodiscard]] std::uint64_t vector_column() const { return _vector_column; }
@@ -119,6 +120,7 @@ class table_rows {
     std::vector<std::uint32_t> offsets;  ///< as stored: the last vector's first
   };
   struct reader;
+  class read_pool;
   /// The bytes of the file one row's values [done, done + take) are decoded from: as they are, or
   /// one ALPRD vector of n values, of which the row takes values [from, from + take).
   struct piece {
@@ -156,6 +158,8 @@ class table_rows {
   mutable std::atomic<std::uint64_t> _layout_hits{0};
   mutable std::atomic<std::uint64_t> _layout_misses{0};
   mutable std::atomic<std::uint64_t> _layout_clears{0};
+  mutable std::once_flag _pool_once;
+  mutable std::unique_ptr<read_pool> _pool;
   mutable std::atomic<std::uint64_t> _rows_read{0};
   mutable std::atomic<std::uint64_t> _file_reads{0};
   mutable std::atomic<std::uint64_t> _bytes_read{0};
