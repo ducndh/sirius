@@ -6630,6 +6630,8 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       s(st.search.emplace(_op._host_pair_blocks)),
       w(s.run),
       dbg(std::getenv("SIRIUS_VECTOR_JOIN_PHASE_DEBUG") != nullptr),
+      off_walk_switch(settle_off_walk_enabled()),
+      log_pairs(read_half_radius_log_pairs()),
       phase_t0(std::chrono::steady_clock::now()),
       stage_on(stream),
       borrowed{stream},
@@ -6654,6 +6656,8 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       s(*st.search),
       w(own),
       dbg(std::getenv("SIRIUS_VECTOR_JOIN_PHASE_DEBUG") != nullptr),
+      off_walk_switch(settle_off_walk_enabled()),
+      log_pairs(read_half_radius_log_pairs()),
       phase_t0(std::chrono::steady_clock::now()),
       stage_on(stream),
       borrowed{stream}
@@ -14290,7 +14294,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   static constexpr std::size_t kHalfRadiusLogPairs = std::size_t{1} << 22;
 
   /// kHalfRadiusLogPairs, or SIRIUS_VSS_HALF_RADIUS_LOG_PAIRS (tests: a small log settles often).
-  [[nodiscard]] static std::size_t half_radius_log_pairs()
+  [[nodiscard]] static std::size_t read_half_radius_log_pairs()
   {
     auto const* v = std::getenv("SIRIUS_VSS_HALF_RADIUS_LOG_PAIRS");
     return v != nullptr ? std::max<std::size_t>(2, std::strtoull(v, nullptr, 10))
@@ -14374,8 +14378,8 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       stream.sync();
       w.half_logged += static_cast<std::int64_t>(m);
       if (settle_off_walk()) {
-        if (w.half_rows.size() >= half_radius_log_pairs() / 2) { start_settle_off_walk(); }
-      } else if (w.half_rows.size() >= half_radius_log_pairs()) {
+        if (w.half_rows.size() >= log_pairs / 2) { start_settle_off_walk(); }
+      } else if (w.half_rows.size() >= log_pairs) {
         settle_half_radius(false);
       }
     }
@@ -14467,7 +14471,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   /// and scores without allocating, and nothing it touches is the walk's.
   [[nodiscard]] bool settle_off_walk() const
   {
-    return settle_off_walk_enabled() && radius_join && pair_step != nullptr &&
+    return off_walk_switch && radius_join && pair_step != nullptr &&
            !st.probe_rows_on_host && _op._half_table != nullptr &&
            _op._half_position_column.has_value();
   }
@@ -15127,6 +15131,9 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   block_state::search_state& s;
   block_state::search_run& w;
   bool dbg;
+  // Read once a task, so a test may set them per statement: the log's checks run at every append.
+  bool off_walk_switch;
+  std::size_t log_pairs;
   std::chrono::steady_clock::time_point phase_t0;
   // The gather buffers: a slice's probe rows as its search reads them.
   std::optional<rmm::device_uvector<float>> routed_queries;
