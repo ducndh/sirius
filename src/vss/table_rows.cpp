@@ -355,22 +355,22 @@ std::shared_ptr<table_rows::alprd_layout const> table_rows::layout_of(reader& r,
   return it->second;
 }
 
-void table_rows::plan_row(reader& r,
-                          std::int64_t rowid,
-                          std::uint32_t row,
-                          std::vector<piece>& out) const
+void table_rows::plan_row(
+  reader& r, planner& pl, std::int64_t rowid, std::uint32_t row, std::vector<piece>& out) const
 {
   row_group const* group = nullptr;
   std::uint64_t first    = 0;
-  {
-    std::lock_guard<std::mutex> lg(_mutex);
-    auto it = _row_groups.upper_bound(static_cast<std::uint64_t>(rowid));
-    if (it != _row_groups.begin()) {
-      --it;
-      if (static_cast<std::uint64_t>(rowid) < it->first + it->second.rows) {
-        group = &it->second;
-        first = it->first;
-      }
+  auto const at_row      = static_cast<std::uint64_t>(rowid);
+  auto const& groups     = *pl.groups;
+  auto g =
+    std::upper_bound(groups.begin(), groups.end(), at_row, [](std::uint64_t v, auto const& e) {
+      return v < e.first;
+    });
+  if (g != groups.begin()) {
+    --g;
+    if (at_row < g->first + g->second->rows) {
+      group = g->second;
+      first = g->first;
     }
   }
   if (group == nullptr) {
@@ -402,16 +402,22 @@ void table_rows::plan_row(reader& r,
       done += take;
       continue;
     }
-    auto layout        = layout_of(r, s);
-    auto const vectors = layout->offsets.size();
+    if (auto const key = file_offset(s); key != pl.layout_key) {
+      auto held     = layout_of(r, s);
+      pl.layout     = held.get();
+      pl.layout_key = key;
+      pl.held->push_back(std::move(held));
+    }
+    auto const& layout = *pl.layout;
+    auto const vectors = layout.offsets.size();
     auto const v       = within / kAlprdVector;
     auto const first_v = v * kAlprdVector;
     auto const n       = std::min<std::uint64_t>(kAlprdVector, s.count - first_v);
     take               = std::min(take, first_v + n - within);
     // The offsets are stored last vector first; a vector ends where the next one starts, the last
     // where the offsets do.
-    auto const begin = layout->offsets[vectors - 1 - v];
-    auto const end   = v + 1 < vectors ? layout->offsets[vectors - 2 - v] : layout->offsets_start;
+    auto const begin = layout.offsets[vectors - 1 - v];
+    auto const end   = v + 1 < vectors ? layout.offsets[vectors - 2 - v] : layout.offsets_start;
     if (end <= begin || end - begin < 2) {
       throw std::runtime_error("[table_rows] an ALPRD vector's offsets are out of order");
     }
@@ -420,7 +426,7 @@ void table_rows::plan_row(reader& r,
     p.take   = static_cast<std::uint32_t>(take);
     p.from   = static_cast<std::uint32_t>(within - first_v);
     p.n      = static_cast<std::uint32_t>(n);
-    p.layout = std::move(layout);
+    p.layout = pl.layout;
     out.push_back(std::move(p));
     done += take;
   }
@@ -512,15 +518,26 @@ double table_rows::read(std::vector<std::int64_t> const& rowids, float* out) con
   auto const planners =
     _layout_segments > 0 ? workers : std::min(workers, (rowids.size() + 4095) / 4096);
   std::vector<std::vector<piece>> planned(runs);
+  std::vector<std::vector<std::shared_ptr<alprd_layout const>>> held(runs);
+  std::vector<std::pair<std::uint64_t, row_group const*>> groups;
+  {
+    std::lock_guard<std::mutex> lg(_mutex);
+    groups.reserve(_row_groups.size());
+    for (auto const& [first_row, group] : _row_groups) {
+      groups.emplace_back(first_row, &group);
+    }
+  }
   std::atomic<bool> buffered{false};
   {
     std::atomic<std::size_t> next{0};
     run(planners, [&](reader& r) {
       if (!r.direct) { buffered = true; }
+      planner pl{&groups};
       for (auto i = next.fetch_add(1); i < runs && !failed; i = next.fetch_add(1)) {
+        pl.held         = &held[i];
         auto const last = std::min(rowids.size(), (i + 1) * kPlanRows);
         for (auto j = i * kPlanRows; j < last; ++j) {
-          plan_row(r, rowids[j], static_cast<std::uint32_t>(j), planned[i]);
+          plan_row(r, pl, rowids[j], static_cast<std::uint32_t>(j), planned[i]);
         }
       }
     });

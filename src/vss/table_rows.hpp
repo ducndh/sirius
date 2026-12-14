@@ -131,13 +131,22 @@ class table_rows {
     std::uint32_t take{0};
     std::uint32_t from{0};
     std::uint32_t n{0};
-    std::shared_ptr<alprd_layout const> layout;  ///< null for uncompressed values
+    alprd_layout const* layout{nullptr};  ///< null for uncompressed values; held by the call
   };
 
   [[nodiscard]] std::uint64_t file_offset(segment const& s) const;
   [[nodiscard]] std::shared_ptr<alprd_layout const> layout_of(reader& r, segment const& s) const;
+  /// What one planning thread of a call works from: the row groups as the call found them, and
+  /// the ALPRD layout it took last, kept with every one it took in @c held until the call ends.
+  struct planner {
+    std::vector<std::pair<std::uint64_t, row_group const*>> const* groups{nullptr};
+    std::vector<std::shared_ptr<alprd_layout const>>* held{nullptr};
+    std::uint64_t layout_key{std::numeric_limits<std::uint64_t>::max()};
+    alprd_layout const* layout{nullptr};
+  };
   /// Appends the pieces row @p row (table position @p rowid) is decoded from to @p out.
-  void plan_row(reader& r, std::int64_t rowid, std::uint32_t row, std::vector<piece>& out) const;
+  void plan_row(
+    reader& r, planner& pl, std::int64_t rowid, std::uint32_t row, std::vector<piece>& out) const;
   /// Decodes piece @p p from @p bytes, its first byte, into @p out (the rows' output).
   void decode(piece const& p, std::uint8_t const* bytes, float* out) const;
 
