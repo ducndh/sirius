@@ -7075,6 +7075,50 @@ TEST_CASE("a probe block read from the table with its rows on the device stays w
   }
 }
 
+TEST_CASE("a general half-tier self-join whose probe block finds no host room scores its FP32 rows",
+          "[vss][kmeans][approx][scan_bounded][probe_direct][isolated_context]")
+{
+  // SIRIUS_VSS_TIER_HALF=2 over rows half precision rounds: the self-join reads its probe from the
+  // table, and a block whose FP32 rows find no room in the host pool (SIRIUS_VSS_TEST_NO_HOST_ROOM)
+  // keeps them on the device. Its pairs are settled against those rows, as a block on the host
+  // is: each row is its own nearest at distance 0, and the answer is the parked probe's.
+  scoped_env vars;
+  vars.set("SIRIUS_VSS_PROBE_BLOCK_ROWS", "20000");
+  vars.set("SIRIUS_VSS_TIER_HALF", "2");
+  sirius::test::scratch_dir scratch{"half_self_device"};
+  sirius::test::shared_test_env env(write_block_rows_yaml(scratch, 4000000000, 4000000000, ""));
+  auto con = env.make_connection();
+  ok_rows(con, "ATTACH " + scratch.file_literal("half_self_device.db") + " AS hsd;");
+  ok_rows(con, "USE hsd;");
+  create_scanned_join_tables(con, "hsd", 60000, 256, false);
+  auto const sql = scanned_join_sql("hsd", "hsd_corpus", "left_id, right_id, distance");
+  std::string parked_phases, host_phases, device_phases;
+  auto const parked = rows_probe_direct(con, sql, false, parked_phases);
+  REQUIRE(parked.size() == 60000u * 10u);
+  auto const self_not_zero = [](std::vector<std::vector<std::string>> const& rows) {
+    std::size_t n = 0, self = 0;
+    for (auto const& r : rows) {
+      if (r.at(0) != r.at(1)) { continue; }
+      ++self;
+      n += std::stod(r.at(2)) != 0.0 ? 1 : 0;
+    }
+    return std::pair{self, n};
+  };
+  auto const on_host = rows_probe_direct(con, sql, true, host_phases);
+  CHECK(host_phases.find("probe read from its source") != std::string::npos);
+  CHECK(probe_rows_differing(parked, on_host) == 0);
+  CHECK(self_not_zero(on_host).second == 0);
+  vars.set("SIRIUS_VSS_TEST_NO_HOST_ROOM", "1");
+  auto const a         = sirius::test::get_vector_join_host_rows_stats(con);
+  auto const on_device = rows_probe_direct(con, sql, true, device_phases);
+  auto const b         = sirius::test::get_vector_join_host_rows_stats(con);
+  CHECK(b.blocks_on_device > a.blocks_on_device);
+  auto const [self, not_zero] = self_not_zero(on_device);
+  CHECK(self == 60000u);
+  CHECK(not_zero == 0);
+  CHECK(probe_rows_differing(parked, on_device) == 0);
+}
+
 TEST_CASE("a probe block that runs out of memory reading a split is not cut",
           "[vss][kmeans][approx][scan_bounded][probe_direct][isolated_context]")
 {

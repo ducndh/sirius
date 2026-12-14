@@ -7589,13 +7589,16 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       // copy per chunk. It reads the half copies the device already holds instead, as it does
       // for rows that equal them (probe_exact_in_half), and the intervals allow for what those
       // lost as they do for the corpus rows'. SIRIUS_VSS_RESCORE_FROM_HALF=0 keeps the host rows.
+      // A k-NN block whose rows found no host room re-scores the same half copies: a pair the
+      // settle does not read then reports the distance it would on the host, zero for a row and
+      // itself. A radius join's pair tasks hold their rows on the device and keep the FP32 rows.
       static bool const from_half_on = [] {
         auto const* v = std::getenv("SIRIUS_VSS_RESCORE_FROM_HALF");
         return v == nullptr || std::string_view{v} != "0";
       }();
       // Probe rows that are half copies (carried_routes()) are re-scored as such wherever they are.
       if (s.half_intervals && !s.probe_exact_in_half && s.probe_f16.has_value() &&
-          ((st.probe_rows_on_host && from_half_on) || _op._route_column)) {
+          ((from_half_on && (st.probe_rows_on_host || !radius_join)) || _op._route_column)) {
         s.half_probe = true;
         w.half_probe_error.resize(static_cast<std::size_t>(n_left));
         CUDF_CUDA_TRY(cudaMemcpyAsync(w.half_probe_error.data(),
@@ -8414,7 +8417,8 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
 
   // The candidates' FP32 distances, over host probe rows: their rows are brought over a slice of
   // the candidates at a time, each distinct row once, up to kRows of them. The rows and their
-  // slots are read on the host, where each slice's copy starts from.
+  // slots are read on the host, where each slice's copy starts from. Rows re-scored from their
+  // half copies are widened from those on the device, wherever the FP32 rows are.
   void rescore_from_host_rows()
   {
     constexpr std::size_t kRescoreBytes = std::size_t{256} << 20;
@@ -8429,7 +8433,8 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
                                   stream.get()));
     stream.sync();
     std::vector<std::int32_t> distinct;
-    if (w.rescore_rows.data == nullptr) {
+    bool const from_half = (s.probe_exact_in_half || s.half_probe) && s.probe_f16.has_value();
+    if (!from_half && w.rescore_rows.data == nullptr) {
       void* pinned = nullptr;
       CUDF_CUDA_TRY(cudaMallocHost(&pinned, kRows * row_bytes));
       w.rescore_rows.data = static_cast<float*>(pinned);
@@ -8448,8 +8453,6 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
         rows[to] = slot;
       }
       auto const staged_floats = distinct.size() * static_cast<std::size_t>(dim);
-      bool const from_half =
-        (s.probe_exact_in_half || s.half_probe) && s.probe_f16.has_value();
       if (!from_half) { st.host_rows->gather(distinct.data(), distinct.size(), staged); }
       for (auto const row : distinct) {
         w.host_row_slot[static_cast<std::size_t>(row)] = -1;
@@ -8668,7 +8671,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     auto const t_rescore = debug_mark();
     if (s.rescore && !radius_join && no_rescore()) {
       vss::clamp_nonnegative(w.candidates->distances.data(), w.pending, stream);
-    } else if (s.rescore && st.probe_rows_on_host) {
+    } else if (s.rescore && (st.probe_rows_on_host || (s.half_probe && !_op._route_column))) {
       rescore_from_host_rows();
     } else if (s.rescore) {
       vss::exact_distances(s.search_queries.data_handle(),

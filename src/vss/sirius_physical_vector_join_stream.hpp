@@ -618,8 +618,9 @@ class sirius_physical_vector_join_stream : public sirius_physical_partition_cons
   /// to which of several pairs tied at the k-th distance it keeps), having read the half rows on
   /// every pass and single FP32 rows only for the pairs the rounding leaves open. A reported
   /// distance is the FP32 one for a pair whose row was read and otherwise the distance to the
-  /// half-rounded row (from the probe row's half copy when the block's probe rows are held on the
-  /// host), within the rounding errors of the rows it was computed from: distances, and the order
+  /// half-rounded row (from the probe row's half copy, except in a radius join whose probe rows
+  /// are on the device), within the rounding errors of the rows it was computed from: distances,
+  /// and the order
   /// of a row's neighbours by them, are not those of a join over the FP32 rows unless
   /// SIRIUS_VSS_HALF_EXACT_DISTANCES=1 has every reported pair's row read.
   void half_corpus_columns(std::size_t exact_column, std::size_t error_column)
