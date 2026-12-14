@@ -89,13 +89,6 @@ class block_host_rows {
     return _appended;
   }
 
-  /// Copies from here on run on @p stream, after those already issued on the old one end.
-  void rebind_stream(rmm::cuda_stream_view stream)
-  {
-    _stream.synchronize();
-    _stream = stream;
-  }
-
   /// Appends @p rows device rows in order, complete when the call returns. False, with no error,
   /// when the pool has no room for them. A host shortage is not reported as rmm::out_of_memory,
   /// which the engine answers by raising a device reservation that cannot help.
