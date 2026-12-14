@@ -7897,14 +7897,25 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       throw std::logic_error(
         "[sirius_physical_vector_join_stream] a probe chunk of half copies searched in FP32");
     }
-    std::vector<float> rows(static_cast<std::size_t>(n_left * dim));
-    w.half_read_seconds += read_fp32_rows(block_corpus_rows(), rows.data());
-    // From a pageable vector, so the copy has completed when the call returns.
-    CUDF_CUDA_TRY(cudaMemcpyAsync(st.block_probe->data(),
-                                  rows.data(),
-                                  rows.size() * sizeof(float),
-                                  cudaMemcpyHostToDevice,
-                                  stream.get()));
+    // A piece at a time, so the host holds a bounded buffer outside its pool, not the block.
+    auto const ids        = block_corpus_rows();
+    auto const row_floats = static_cast<std::size_t>(dim);
+    auto const piece =
+      std::max<std::size_t>(1, (std::size_t{64} << 20) / (row_floats * sizeof(float)));
+    std::vector<float> rows(std::min(piece, ids.size()) * row_floats);
+    std::vector<std::int64_t> part;
+    for (std::size_t at = 0; at < ids.size(); at += piece) {
+      auto const n = std::min(piece, ids.size() - at);
+      part.assign(ids.begin() + static_cast<std::ptrdiff_t>(at),
+                  ids.begin() + static_cast<std::ptrdiff_t>(at + n));
+      w.half_read_seconds += read_fp32_rows(part, rows.data());
+      // From a pageable buffer: the call returns once the piece is copied out of it.
+      CUDF_CUDA_TRY(cudaMemcpyAsync(st.block_probe->data() + at * row_floats,
+                                    rows.data(),
+                                    n * row_floats * sizeof(float),
+                                    cudaMemcpyHostToDevice,
+                                    stream.get()));
+    }
     if (s.unit_probe) {
       vss::normalize_rows(st.queries.data_handle(), n_left, dim, s.unit_probe->data(), stream);
     }
