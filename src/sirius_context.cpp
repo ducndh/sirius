@@ -2251,15 +2251,17 @@ SiriusContext::vector_join_block_stats SiriusContext::get_vector_join_block_stat
     return vector_join_block_events_[static_cast<std::size_t>(e)].load(std::memory_order_relaxed);
   };
   return vector_join_block_stats{
-    .attempts              = at(vector_join_block_event::attempt),
-    .admission_cuts        = at(vector_join_block_event::admission_cut),
-    .ordinary_retries      = at(vector_join_block_event::ordinary_retry),
-    .read_ahead_retries    = at(vector_join_block_event::read_ahead_retry),
-    .whole_device_failures = at(vector_join_block_event::whole_device_failure),
-    .identical_retries     = at(vector_join_block_event::identical_retry),
-    .failure_cuts          = at(vector_join_block_event::failure_cut),
-    .failures              = at(vector_join_block_event::failure),
-    .chunks_read_across    = at(vector_join_block_event::chunk_read_across),
+    .attempts                = at(vector_join_block_event::attempt),
+    .admission_cuts          = at(vector_join_block_event::admission_cut),
+    .ordinary_retries        = at(vector_join_block_event::ordinary_retry),
+    .read_ahead_retries      = at(vector_join_block_event::read_ahead_retry),
+    .whole_device_failures   = at(vector_join_block_event::whole_device_failure),
+    .identical_retries       = at(vector_join_block_event::identical_retry),
+    .failure_cuts            = at(vector_join_block_event::failure_cut),
+    .failures                = at(vector_join_block_event::failure),
+    .chunks_read_across      = at(vector_join_block_event::chunk_read_across),
+    .probe_reads_beside      = at(vector_join_block_event::probe_read_beside),
+    .probe_reads_handed_back = at(vector_join_block_event::probe_read_handed_back),
     .observed_over_model_permille =
       vector_join_observed_over_model_.load(std::memory_order_relaxed),
     .model_over_observed_permille =

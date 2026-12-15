@@ -623,6 +623,10 @@ class SiriusContext : public ClientContextState {
     uint64_t failures              = 0;
     /// Corpus chunks a pass's read-ahead read for the pass after it, and that pass took.
     uint64_t chunks_read_across = 0;
+    /// Splits of a probe block's load read on a thread beside the task's, and the reads of those
+    /// that ran out of device memory and went back to the task's thread.
+    uint64_t probe_reads_beside      = 0;
+    uint64_t probe_reads_handed_back = 0;
     /// Over the blocks whose estimate is the scanned search's model, the largest ratios of the
     /// task's observed device peak to its modeled peak and of modeled to observed, in thousandths.
     uint64_t observed_over_model_permille = 0;
@@ -638,6 +642,8 @@ class SiriusContext : public ClientContextState {
     failure,
     chunk_read_across,
     read_ahead_retry,
+    probe_read_beside,
+    probe_read_handed_back,
   };
 
   SiriusContext();
@@ -1355,7 +1361,7 @@ class SiriusContext : public ClientContextState {
   std::atomic<uint64_t> vector_join_pairs_finished_{0};
   std::atomic<uint64_t> vector_join_pairs_cut_short_{0};
   std::atomic<uint64_t> vector_join_blocks_on_device_{0};
-  std::array<std::atomic<uint64_t>, 9> vector_join_block_events_{};
+  std::array<std::atomic<uint64_t>, 11> vector_join_block_events_{};
   std::atomic<uint64_t> vector_join_observed_over_model_{0};
   std::atomic<uint64_t> vector_join_model_over_observed_{0};
   std::atomic<uint64_t> transparent_fallback_replan_count_{0};

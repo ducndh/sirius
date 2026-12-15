@@ -10341,3 +10341,74 @@ TEST_CASE("a threshold self-join's probe blocks read several splits at once to t
   REQUIRE(one.size() > 40000u);
   CHECK(three == one);
 }
+
+TEST_CASE("a threshold join's probe splits read on threads go into the block in split order",
+          "[vss][kmeans][approx][scan_bounded][isolated_context]")
+{
+  // A two-table threshold join reads its probe from the table in splits of about 8,192 rows
+  // (row groups of 2,048, scan tasks of 4 MiB), and a block of 30,000 rows spans four or five of
+  // them. With SIRIUS_VSS_PROBE_LOAD_READS=3 threads read a block's splits beside the task, each
+  // odd one held back so the one after it comes in first: the rows must still go into the block
+  // in split order, to the pairs and distances of one read at a time. A read on a thread that runs
+  // out of memory goes back to the task, which reads it without failing the block.
+  sirius::test::scratch_dir scratch{"probe_load_order"};
+  auto const yaml = write_block_rows_yaml(scratch, 4000000000, 4000000000, "");
+  {
+    std::ofstream more(yaml, std::ios::app);
+    more << "  operator_params:\n"
+            "    scan_task_batch_size: 4MiB\n";
+  }
+  sirius::test::shared_test_env env(yaml);
+  auto con = env.make_connection();
+  ok_rows(
+    con,
+    "ATTACH " + scratch.file_literal("probe_load_order.db") + " AS plo (ROW_GROUP_SIZE 2048);");
+  ok_rows(con, "USE plo;");
+  create_scanned_join_tables(con, "plo", 120000, 64);
+  scoped_env vars;
+  vars.set("SIRIUS_VSS_PROBE_BLOCK_ROWS", "30000");
+  vars.set("SIRIUS_VSS_PROBE_LOAD_READS", "1");
+  vars.set("SIRIUS_VECTOR_JOIN_PHASE_DEBUG", "1");
+  auto const join = [](std::string const& mode) {
+    return "SELECT left_id, right_id, distance FROM sirius_knn_join('plo_probe','vec','plo_corpus',"
+           "'vec', search_mode => 'approx', metric => 'l2', clustering => 'plo_c', n_probes => "
+           "8, " +
+           mode +
+           ", left_output_columns => ['id'], right_output_columns => ['id'], probe_source => "
+           "'scan', build_source => 'scan');";
+  };
+  auto const near = ok_rows(con, join("k => 2"));
+  REQUIRE(near.size() == 60000u * 2u);
+  std::vector<double> d;
+  for (auto const& r : near) {
+    d.push_back(std::stod(r.at(2)));
+  }
+  std::nth_element(d.begin(), d.begin() + static_cast<std::ptrdiff_t>(d.size() / 2), d.end());
+  auto const eps = "join_mode => 'threshold', eps => " + std::to_string(d[d.size() / 2]);
+
+  auto const one = run_with_log(con, join(eps));
+  INFO(one.log.substr(0, 4000));
+  REQUIRE(deferred_and_parked(one.log).first >= 4);
+  REQUIRE(one.rows.size() > 60000u);
+
+  vars.set("SIRIUS_VSS_PROBE_LOAD_READS", "3");
+  vars.set("SIRIUS_VSS_TEST_PROBE_READER_DELAY_MS", "300");
+  auto const a     = sirius::test::get_vector_join_block_stats(con);
+  auto const three = ok_rows(con, join(eps));
+  auto const b     = sirius::test::get_vector_join_block_stats(con);
+  CHECK(b.probe_reads_beside - a.probe_reads_beside >= 4);
+  CHECK(b.probe_reads_handed_back == a.probe_reads_handed_back);
+  CHECK(three == one.rows);
+
+  vars.set("SIRIUS_VSS_TEST_PROBE_READER_DELAY_MS", "0");
+  vars.set("SIRIUS_VSS_TEST_PROBE_READER_OOM", "1");
+  auto const c        = sirius::test::get_vector_join_block_stats(con);
+  auto const returned = ok_rows(con, join(eps));
+  auto const e        = sirius::test::get_vector_join_block_stats(con);
+  CHECK(e.probe_reads_handed_back - c.probe_reads_handed_back > 0);
+  CHECK(e.probe_reads_beside == c.probe_reads_beside);
+  CHECK(e.ordinary_retries == c.ordinary_retries);
+  CHECK(e.whole_device_failures == c.whole_device_failures);
+  CHECK(e.failures == c.failures);
+  CHECK(returned == one.rows);
+}

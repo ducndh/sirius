@@ -24,6 +24,7 @@
 #include "data/data_batch_utils.hpp"
 #include "data/sirius_converter_registry.hpp"
 #include "duckdb/common/exception.hpp"
+#include "memory/sirius_memory_reservation_manager.hpp"
 #include "op/scan/duckdb_native_gpu_ingestible.hpp"
 #include "op/scan/sirius_gpu_scan_operator.hpp"
 #include "op/sirius_physical_concat.hpp"
@@ -5348,11 +5349,13 @@ class sirius_physical_vector_join_stream::block_task {
   }
 
   /// The block's pieces read by up to @p reads threads at once, and handed to @p append in order
-  /// on this thread as each comes in; false from it stops the load, and the call returns false. A thread's read is charged to no reservation where the
-  /// engine tracks reservations per thread, so a thread starts one only while the device has room
-  /// for it, and those in flight, outside every reservation; a piece no thread has taken when this
-  /// thread needs it is read here, under the block's reservation, as without the switch. A read's
-  /// error is rethrown here, @p reading naming its chunk.
+  /// on this thread as each comes in; false from it stops the load, and the call returns false. A
+  /// thread starts a read only while the device has room for it beside every reservation, and
+  /// takes a reservation of one read for it; where the engine tracks reservations per thread, the
+  /// read's allocations are charged to it. A piece no thread has taken when this thread needs it is
+  /// read here, under the block's reservation, as without the switch; so is one whose read ran out
+  /// of memory on a thread, and no thread starts another read for the block after that. Any other
+  /// error of a read is rethrown here, @p reading naming its chunk.
   template <typename Append>
   bool load_pieces_concurrently(std::size_t first_piece,
                                 std::size_t reads,
@@ -5375,36 +5378,93 @@ class sirius_physical_vector_join_stream::block_task {
     std::exception_ptr error;
     std::size_t error_piece = 0;
     double busy             = 0.0;
+    std::set<std::size_t> handed_back;
+    // Reads in flight whose allocations no reservation of their own holds.
+    std::size_t bare = 0;
+    using manager    = memory::sirius_memory_reservation_manager;
+    auto* const gpu =
+      mem_space->get_memory_resource_as<cucascade::memory::reservation_aware_resource_adaptor>();
+    bool const per_thread = manager::gpu_allocation_tracking_scope(*mem_space) !=
+                            manager::allocation_tracking_scope::PER_STREAM;
+    auto* const ctx       = _op._sirius_ctx;
     // Called under m.
     auto room = [&] {
       auto const dev = vss::read_device_accounting(*mem_space, ::cuda::stream_ref{stream.value()});
-      return dev.max >= dev.reserved + dev.outside + (in_flight + 2) * one_read;
+      return dev.max >= dev.reserved + dev.outside + (bare + 2) * one_read;
     };
     auto work = [&] {
       cudaSetDevice(device);
       for (;;) {
         std::size_t i = 0;
+        bool charged  = false;
         {
           std::unique_lock<std::mutex> lock(m);
+          std::unique_ptr<cucascade::memory::reservation> own;
           for (;;) {
             if (stop || next_read >= pieces.size()) { return; }
-            if (next_read < next_append + reads && room()) { break; }
+            if (next_read < next_append + reads && room() &&
+                (own = mem_space->make_reservation_or_null(one_read)) != nullptr) {
+              break;
+            }
             cv.wait_for(lock, std::chrono::milliseconds(20));
           }
           i = next_read++;
           ++in_flight;
+          // Per stream, the read's allocations are the stream's: the block's.
+          charged =
+            per_thread && gpu != nullptr &&
+            gpu->attach_reservation_to_tracker(::cuda::stream_ref{stream.value()}, std::move(own));
+          if (!charged) { ++bare; }
         }
+        struct detach_on_exit {
+          cucascade::memory::reservation_aware_resource_adaptor* gpu;
+          ::cuda::stream_ref stream;
+          bool charged;
+          ~detach_on_exit()
+          {
+            if (charged) { gpu->reset_stream_reservation(stream); }
+          }
+        } const detach{gpu, ::cuda::stream_ref{stream.value()}, charged};
         auto const t0 = std::chrono::steady_clock::now();
         try {
+          // SIRIUS_VSS_TEST_PROBE_READER_DELAY_MS (tests only): a thread waits this long before it
+          // reads an odd piece of the block, so the piece after it comes in first.
+          if (auto const* delay = std::getenv("SIRIUS_VSS_TEST_PROBE_READER_DELAY_MS");
+              delay != nullptr && (i - first_piece) % 2 == 1) {
+            std::this_thread::sleep_for(
+              std::chrono::milliseconds(std::strtoll(delay, nullptr, 10)));
+          }
+          // SIRIUS_VSS_TEST_PROBE_READER_OOM=1 (tests only): every read on a thread runs out of
+          // device memory.
+          if (auto const* oom = std::getenv("SIRIUS_VSS_TEST_PROBE_READER_OOM");
+              oom != nullptr && std::string_view{oom} == "1") {
+            throw rmm::out_of_memory("injected out of memory reading a probe split on a thread");
+          }
           auto chunk = _op._probe->stage_for_task(pieces[i].chunk, *mem_space, stream);
           stream.synchronize();
           std::lock_guard<std::mutex> lock(m);
           busy += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
           done.emplace(i, std::move(chunk));
           --in_flight;
+          if (!charged) { --bare; }
+          if (ctx != nullptr) {
+            ctx->record_vector_join_block_event(
+              duckdb::SiriusContext::vector_join_block_event::probe_read_beside);
+          }
+        } catch (rmm::out_of_memory const&) {
+          std::lock_guard<std::mutex> lock(m);
+          --in_flight;
+          if (!charged) { --bare; }
+          handed_back.insert(i);
+          stop = true;
+          if (ctx != nullptr) {
+            ctx->record_vector_join_block_event(
+              duckdb::SiriusContext::vector_join_block_event::probe_read_handed_back);
+          }
         } catch (...) {
           std::lock_guard<std::mutex> lock(m);
           --in_flight;
+          if (!charged) { --bare; }
           if (!error) {
             error       = std::current_exception();
             error_piece = i;
@@ -5433,7 +5493,10 @@ class sirius_physical_vector_join_stream::block_task {
         bool here = false;
         {
           std::unique_lock<std::mutex> lock(m);
-          cv.wait(lock, [&] { return error != nullptr || done.count(i) > 0 || next_read == i; });
+          cv.wait(lock, [&] {
+            return error != nullptr || done.count(i) > 0 || handed_back.count(i) > 0 ||
+                   next_read == i;
+          });
           if (error) {
             reading = pieces[error_piece].chunk;
             break;
@@ -5442,7 +5505,7 @@ class sirius_physical_vector_join_stream::block_task {
             chunk = std::move(done.at(i));
             done.erase(i);
           } else {
-            ++next_read;
+            if (handed_back.erase(i) == 0) { ++next_read; }
             here = true;
           }
         }
