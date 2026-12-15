@@ -24,6 +24,7 @@
 #include <vss/spilled_read.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -31,6 +32,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -127,6 +129,35 @@ void check_failures(std::filesystem::path const& dir)
   ::close(fd);
 }
 
+// Work queued on the caller's stream before the call: a host function holds the stream 100 ms,
+// then a memset fills the destination. Every stripe must land after that memset, and with three
+// pieces or more a stripe refills a staging piece while its first copy still waits on the stream.
+void check_queued_work(std::filesystem::path const& dir)
+{
+  auto const stripes  = sirius::vss::detail::spill_reads_in_flight();
+  std::size_t const n = (3 * stripes + 1) * (std::size_t{8} << 20) + 777;
+  temp_file const f{dir, n};
+  auto const fd = ::open(f.path.c_str(), O_RDONLY);
+  REQUIRE(fd >= 0);
+  cudaStream_t stream = nullptr;
+  REQUIRE(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) == cudaSuccess);
+  void* d = nullptr;
+  REQUIRE(cudaMalloc(&d, n) == cudaSuccess);
+  INFO("dir " << dir << ", " << stripes << " reads at once");
+  REQUIRE(cudaLaunchHostFunc(
+            stream,
+            [](void*) { std::this_thread::sleep_for(std::chrono::milliseconds(100)); },
+            nullptr) == cudaSuccess);
+  REQUIRE(cudaMemsetAsync(d, 0xAB, n, stream) == cudaSuccess);
+  sirius::vss::copy_file_to_device(fd, 0, n, d, rmm::cuda_stream_view{stream}, "test");
+  std::vector<std::uint8_t> got(n);
+  REQUIRE(cudaMemcpy(got.data(), d, n, cudaMemcpyDeviceToHost) == cudaSuccess);
+  CHECK(std::equal(got.begin(), got.end(), f.bytes.begin()));
+  cudaFree(d);
+  cudaStreamDestroy(stream);
+  ::close(fd);
+}
+
 }  // namespace
 
 // The direct path (a regular filesystem) and the buffered fallback (tmpfs refuses O_DIRECT) must
@@ -147,4 +178,13 @@ TEST_CASE("copy_file_to_device fails a short or unreadable range and reads the n
   check_failures(tmp != nullptr ? std::filesystem::path{tmp}
                                 : std::filesystem::temp_directory_path());
   if (std::filesystem::exists("/dev/shm")) { check_failures("/dev/shm"); }
+}
+
+TEST_CASE("copy_file_to_device lands after the work queued on its stream",
+          "[vss][spilled_read][downgrade_disk]")
+{
+  auto const* tmp = std::getenv("TMPDIR");
+  check_queued_work(tmp != nullptr ? std::filesystem::path{tmp}
+                                   : std::filesystem::temp_directory_path());
+  if (std::filesystem::exists("/dev/shm")) { check_queued_work("/dev/shm"); }
 }

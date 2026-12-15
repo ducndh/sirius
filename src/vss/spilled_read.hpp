@@ -16,6 +16,8 @@
 
 #pragma once
 
+#include "vss/host_lanes.hpp"
+
 #include <cudf/utilities/error.hpp>
 
 #include <cuda/stream>
@@ -146,6 +148,16 @@ inline void copy_file_to_device_impl(int fd,
   auto const end         = offset + size;
   std::size_t const base = use_direct ? offset / kAlign * kAlign : offset;
 
+  // A copy already queued may still be reading a staging piece into @p dst when a read or a CUDA
+  // call throws: it must land before the caller frees dst or the next call refills the piece.
+  struct sync_on_throw {
+    cudaStream_t s;
+    int const unwinding = std::uncaught_exceptions();
+    ~sync_on_throw()
+    {
+      if (std::uncaught_exceptions() > unwinding) { cudaStreamSynchronize(s); }
+    }
+  } const settle{stream.get()};
   std::array<bool, 2> pending{false, false};
   std::size_t piece = 0;
   for (std::size_t at = base; at < end; at += kPiece, ++piece) {
@@ -169,11 +181,7 @@ inline void copy_file_to_device_impl(int fd,
         copy_file_to_device_impl(fd, offset, size, dst, stream, what, false, sink);
         return;
       }
-      if (r <= 0) {
-        // The other piece's copy may still be queued; the next call must not refill it under it.
-        stream.sync();
-        throw std::runtime_error("reading spilled batch " + what + " failed");
-      }
+      if (r <= 0) { throw std::runtime_error("reading spilled batch " + what + " failed"); }
       got += static_cast<std::size_t>(r);
     }
     sink.file_ns += static_cast<std::uint64_t>(
@@ -202,28 +210,35 @@ inline void copy_file_to_device_impl(int fd,
   ++times.calls;
 }
 
-/// Reads of one range in flight at once: SIRIUS_VSS_SPILL_READS, by default one per 8 hardware
-/// threads, from 2 to 8. One 8 MiB pread at a time leaves an NVMe drive below its rate; a few in
-/// flight reach it.
+/// Reads of one range in flight at once: SIRIUS_VSS_SPILL_READS, by default one per 8 CPUs the
+/// process may run on (usable_cpus()), from 2 to 8. One 8 MiB pread at a time leaves an NVMe drive
+/// below its rate; a few in flight reach it.
 inline std::size_t spill_reads_in_flight()
 {
   static std::size_t const n = [] {
     auto const* v = std::getenv("SIRIUS_VSS_SPILL_READS");
-    long const r  = v != nullptr ? std::strtol(v, nullptr, 10)
-                                 : static_cast<long>(std::thread::hardware_concurrency() / 8);
+    long const r =
+      v != nullptr ? std::strtol(v, nullptr, 10) : static_cast<long>(usable_cpus() / 8);
     return static_cast<std::size_t>(v != nullptr ? std::clamp(r, 1L, 16L) : std::clamp(r, 2L, 8L));
   }();
   return n;
 }
 
 /// The threads that read the stripes of a range past the caller's own; each keeps its staging
-/// pieces (copy_file_to_device_impl) and a stream of its own.
+/// pieces (copy_file_to_device_impl) and a stream of its own. Every caller shares them, so a
+/// thread takes only a stripe whose caller's queued work has finished: one that waited on a busy
+/// stream would hold the thread while another caller's stripes queue behind it.
 class spill_reader_pool {
  public:
+  /// Up to @p n threads: as many as start.
   explicit spill_reader_pool(std::size_t n)
   {
     for (std::size_t i = 0; i < n; ++i) {
-      _threads.emplace_back([this] { run(); });
+      try {
+        _threads.emplace_back([this] { run(); });
+      } catch (...) {
+        break;
+      }
     }
   }
   ~spill_reader_pool()
@@ -240,33 +255,52 @@ class spill_reader_pool {
   spill_reader_pool(spill_reader_pool const&)            = delete;
   spill_reader_pool& operator=(spill_reader_pool const&) = delete;
 
-  void submit(std::function<void()> job)
+  [[nodiscard]] std::size_t size() const noexcept { return _threads.size(); }
+
+  /// Runs @p work once @p ready has completed, with cudaSuccess, or with the error querying
+  /// @p ready returned.
+  void submit(cudaEvent_t ready, std::function<void(cudaError_t)> work)
   {
     {
       std::lock_guard<std::mutex> const lock(_mutex);
-      _jobs.push_back(std::move(job));
+      _jobs.push_back(job{ready, std::move(work)});
     }
     _wake.notify_one();
   }
 
  private:
+  struct job {
+    cudaEvent_t ready{nullptr};
+    std::function<void(cudaError_t)> work;
+  };
   void run()
   {
     for (;;) {
-      std::function<void()> job;
+      job taken;
+      cudaError_t state = cudaSuccess;
       {
         std::unique_lock<std::mutex> lock(_mutex);
-        _wake.wait(lock, [&] { return _stop || !_jobs.empty(); });
-        if (_jobs.empty()) { return; }
-        job = std::move(_jobs.front());
-        _jobs.pop_front();
+        for (;;) {
+          _wake.wait(lock, [&] { return _stop || !_jobs.empty(); });
+          if (_jobs.empty()) { return; }
+          auto const it = std::find_if(_jobs.begin(), _jobs.end(), [&](job const& j) {
+            state = cudaEventQuery(j.ready);
+            return state != cudaErrorNotReady;
+          });
+          if (it != _jobs.end()) {
+            taken = std::move(*it);
+            _jobs.erase(it);
+            break;
+          }
+          _wake.wait_for(lock, std::chrono::milliseconds(1));
+        }
       }
-      job();
+      taken.work(state);
     }
   }
   std::mutex _mutex;
   std::condition_variable _wake;
-  std::deque<std::function<void()>> _jobs;
+  std::deque<job> _jobs;
   std::vector<std::thread> _threads;
   bool _stop{false};
 };
@@ -278,9 +312,9 @@ inline spill_reader_pool& spill_readers()
 }
 
 /// copy_file_to_device_impl() over up to spill_reads_in_flight() contiguous stripes of the range
-/// at once: the caller reads the first, pool threads the others, each on its own stream after the
-/// work already queued on @p stream. Returns once every stripe has landed, or rethrows the first
-/// error once every stripe has stopped.
+/// at once: the caller reads the first, pool threads the others, each on its own stream once the
+/// work already queued on @p stream has finished. Returns once every stripe has landed, or
+/// rethrows the first error once every stripe has stopped.
 inline void copy_file_to_device_striped(int fd,
                                         std::size_t offset,
                                         std::size_t size,
@@ -290,7 +324,8 @@ inline void copy_file_to_device_striped(int fd,
 {
   constexpr std::size_t kPiece = std::size_t{8} << 20;
   auto const pieces            = (size + kPiece - 1) / kPiece;
-  auto const stripes           = std::min(spill_reads_in_flight(), pieces);
+  auto const wanted            = std::min(spill_reads_in_flight(), pieces);
+  auto const stripes           = wanted > 1 ? std::min(wanted, spill_readers().size() + 1) : wanted;
   if (stripes <= 1) {
     copy_file_to_device_impl(fd, offset, size, dst, stream, what, true);
     return;
@@ -319,14 +354,16 @@ inline void copy_file_to_device_striped(int fd,
       std::lock_guard<std::mutex> const lock(state.mutex);
       ++state.left;
     }
-    auto job = [&state, &what, fd, offset, at, len, dst, device, ready] {
+    auto job = [&state, &what, fd, offset, at, len, dst, device](cudaError_t ready_state) {
       try {
+        // The pool runs this once the work queued on the caller's stream before the call has
+        // finished, so the copies below land after it.
+        CUDF_CUDA_TRY(ready_state);
         thread_local cudaStream_t own = nullptr;
         CUDF_CUDA_TRY(cudaSetDevice(device));
         if (own == nullptr) {
           CUDF_CUDA_TRY(cudaStreamCreateWithFlags(&own, cudaStreamNonBlocking));
         }
-        CUDF_CUDA_TRY(cudaStreamWaitEvent(own, ready, 0));
         copy_file_to_device_impl(fd,
                                  offset + at,
                                  len,
@@ -343,7 +380,7 @@ inline void copy_file_to_device_striped(int fd,
       if (--state.left == 0) { state.done.notify_all(); }
     };
     try {
-      spill_readers().submit(std::move(job));
+      spill_readers().submit(ready, std::move(job));
     } catch (...) {
       // Stripes not handed out are not read: the call fails once those handed out have stopped.
       std::lock_guard<std::mutex> const lock(state.mutex);
