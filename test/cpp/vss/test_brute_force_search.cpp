@@ -47,6 +47,8 @@
 #include <cmath>
 #include <cstdint>
 #include <random>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -361,5 +363,119 @@ TEST_CASE("brute_force_f16_topk seeds the same k-th distance as seed_bound_f16",
   cudaMemcpy(got.data(), seeded.data(), sizeof(float) * m, cudaMemcpyDeviceToHost);
   for (int64_t r = 0; r < m; ++r) {
     REQUIRE(got[r] == Approx(want[r]).epsilon(1e-5));
+  }
+}
+
+namespace {
+
+// Each query's k nearest by the FP32 direct distance, ties to the lower id: the nearest, then
+// the other k - 1 in ascending id.
+std::vector<std::int32_t> host_nearest_ids(std::vector<float> const& x, std::vector<float> const& q,
+                                           std::int64_t d, std::int64_t k, bool ip, std::int64_t rows)
+{
+  auto const n = static_cast<std::int64_t>(x.size()) / d;
+  std::vector<std::int32_t> out;
+  std::vector<std::pair<float, std::int32_t>> all(static_cast<std::size_t>(n));
+  for (std::int64_t r = 0; r < rows; ++r) {
+    for (std::int64_t c = 0; c < n; ++c) {
+      float acc = 0.f;
+      for (std::int64_t j = 0; j < d; ++j) {
+        float const a = q[static_cast<std::size_t>(r * d + j)];
+        float const b = x[static_cast<std::size_t>(c * d + j)];
+        if (ip) {
+          acc = std::fmaf(a, b, acc);
+        } else {
+          float const e = a - b;
+          acc           = std::fmaf(e, e, acc);
+        }
+      }
+      all[static_cast<std::size_t>(c)] = {ip ? -2.f * acc : acc, static_cast<std::int32_t>(c)};
+    }
+    std::partial_sort(all.begin(), all.begin() + k, all.end());
+    std::vector<std::int32_t> row(static_cast<std::size_t>(k));
+    for (std::int64_t t = 0; t < k; ++t) {
+      row[static_cast<std::size_t>(t)] = all[static_cast<std::size_t>(t)].second;
+    }
+    std::sort(row.begin() + 1, row.end());
+    out.insert(out.end(), row.begin(), row.end());
+  }
+  return out;
+}
+
+}  // namespace
+
+TEST_CASE("gemm_nearest_ids ranks the same ids by its settle, its candidates and every row",
+          "[vss][nearest_ranking]")
+{
+  using sirius::vss::gemm_nearest_ids;
+  using sirius::vss::nearest_ranking;
+  ::cuda::stream_ref stream = cudf::get_default_stream();
+  raft::device_resources res{stream};
+  struct shape {
+    char const* name;
+    std::int64_t d, n, m, k;
+    Metric metric;
+  };
+  // centred and off-centre: clustered rows; ties: 0/1 components, so many equal distances;
+  // near: every centroid four times, three of them one FP32 ulp off in one component.
+  for (auto const& [name, d, n, m, k, metric] : {shape{"centred", 768, 4096, 4096, 32, Metric::L2Expanded},
+                                                 shape{"off-centre", 768, 4096, 4096, 32, Metric::L2Expanded},
+                                                 shape{"off-centre", 128, 1024, 4096, 8, Metric::L2Expanded},
+                                                 shape{"ties", 128, 1024, 2048, 32, Metric::L2Expanded},
+                                                 shape{"ties", 128, 1024, 2048, 1, Metric::L2Expanded},
+                                                 shape{"ties", 128, 1024, 2048, 16, Metric::InnerProduct},
+                                                 shape{"near", 64, 1024, 2048, 8, Metric::L2Expanded}}) {
+    std::mt19937 gen(11);
+    std::normal_distribution<float> g(0.f, 1.f);
+    std::bernoulli_distribution bit(0.5);
+    std::string_view const kind{name};
+    float const offset = kind == "off-centre" ? 1000.f : 0.f;
+    std::vector<float> x(static_cast<std::size_t>(n * d)), q(static_cast<std::size_t>(m * d));
+    if (kind == "ties") {
+      for (auto& v : x) { v = bit(gen) ? 1.f : 0.f; }
+      for (auto& v : q) { v = bit(gen) ? 1.f : 0.f; }
+    } else if (kind == "near") {
+      for (std::int64_t c = 0; c < n; c += 4) {
+        for (std::int64_t j = 0; j < d; ++j) { x[static_cast<std::size_t>(c * d + j)] = g(gen); }
+        for (std::int64_t t = 1; t < 4; ++t) {
+          std::copy_n(x.begin() + c * d, d, x.begin() + (c + t) * d);
+          auto& v = x[static_cast<std::size_t>((c + t) * d + t)];
+          v       = std::nextafter(v, t == 2 ? -INFINITY : INFINITY);
+        }
+      }
+      for (std::int64_t r = 0; r < m; ++r) {
+        for (std::int64_t j = 0; j < d; ++j) {
+          q[static_cast<std::size_t>(r * d + j)] = x[static_cast<std::size_t>((r % n) * d + j)] + 0.3f * g(gen);
+        }
+      }
+    } else {
+      for (auto& v : x) { v = offset + g(gen); }
+      for (std::int64_t r = 0; r < m; ++r) {
+        for (std::int64_t j = 0; j < d; ++j) {
+          q[static_cast<std::size_t>(r * d + j)] = x[static_cast<std::size_t>((r % n) * d + j)] + 0.5f * g(gen);
+        }
+      }
+    }
+    rmm::device_uvector<float> x_d(x.size(), stream), q_d(q.size(), stream);
+    CUDF_CUDA_TRY(cudaMemcpy(x_d.data(), x.data(), x.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CUDF_CUDA_TRY(cudaMemcpy(q_d.data(), q.data(), q.size() * sizeof(float), cudaMemcpyHostToDevice));
+    auto const xv = raft::make_device_matrix_view<const float, int64_t, raft::row_major>(x_d.data(), n, d);
+    auto const qv = raft::make_device_matrix_view<const float, int64_t, raft::row_major>(q_d.data(), m, d);
+    auto const ids_of = [&](nearest_ranking how) {
+      auto ids = gemm_nearest_ids(res, xv, qv, k, metric, cudf::get_current_device_resource_ref(), how);
+      std::vector<std::int32_t> h(ids.size());
+      CUDF_CUDA_TRY(cudaMemcpy(h.data(), ids.data(), h.size() * sizeof(std::int32_t), cudaMemcpyDeviceToHost));
+      return h;
+    };
+    INFO(name << " d=" << d << " centroids=" << n << " k=" << k);
+    auto const settled    = ids_of(nearest_ranking::settled);
+    auto const candidates = ids_of(nearest_ranking::candidates);
+    auto const every_row  = ids_of(nearest_ranking::every_row);
+    REQUIRE(settled.size() == static_cast<std::size_t>(m * k));
+    CHECK(settled == candidates);
+    CHECK(settled == every_row);
+    constexpr std::int64_t checked = 48;
+    auto const want = host_nearest_ids(x, q, d, k, metric == Metric::InnerProduct, checked);
+    CHECK(std::vector<std::int32_t>(settled.begin(), settled.begin() + checked * k) == want);
   }
 }

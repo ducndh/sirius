@@ -41,6 +41,7 @@
 #include <cub/device/device_radix_sort.cuh>
 #include <cub/device/device_segmented_radix_sort.cuh>
 #include <thrust/copy.h>
+#include <thrust/sequence.h>
 #include <thrust/for_each.h>
 #include <thrust/functional.h>
 #include <thrust/iterator/counting_iterator.h>
@@ -528,10 +529,6 @@ int64_t settle_depth(int64_t k, int64_t n)
   return std::min<int64_t>(n, k + std::max<int64_t>(16, k / 2));
 }
 
-/// Scores the bound cannot tell apart that one row may rank directly before it is sent to the
-/// ranking over its candidates instead.
-constexpr int kMaxTiedRun = 64;
-
 /// Rows of selected scores held at once, whatever the GEMM tile.
 constexpr int64_t kSettleBytes = int64_t{64} << 20;
 
@@ -603,38 +600,22 @@ __device__ inline float settle_gap(
   return 2.f * (coef * reach + floor_term);
 }
 
-// The smallest (direct distance, id) among the screen's entries [a, b) of one row.
-__device__ inline unsigned long long run_best(
-  int64_t const* id, int64_t a, int64_t b, float const* q, float const* x, int64_t d, bool ip)
-{
-  auto best = ~0ull;
-  for (int64_t t = a; t < b; ++t) {
-    auto const kv = distance_id_key(settled_distance(q, x + id[t] * d, d, ip),
-                                    static_cast<int32_t>(id[t]));
-    best          = kv < best ? kv : best;
-  }
-  return best;
-}
-
 // vals/ids hold each row's L smallest screen scores, ascending. A screen score is within e of
 // the row's direct distance plus a constant of the row (see gemm_nearest_ids), so two scores
 // more than 2e apart are ordered as their distances are; a run of scores with no gap over 2e
-// between neighbours is ordered by direct distance, then id, which is computed only where the
-// answer needs it: in the run holding position k (which of its members make up the k) and in
-// the first run (which is nearest). The first gap at or past position k proves every centroid
-// after it, selected or not, farther than the k-th. A row is written as its nearest, then the
-// other k - 1 by id; a row without such a gap, with a non-finite score or bound, or with a run
-// to rank longer than kMaxTiedRun goes to @p unsettled.
+// between neighbours is ordered by direct distance, then id, which is needed only where the
+// answer depends on it: in the run holding position k (which of its members make up the k) and
+// in the first run (which is nearest). The first gap at or past position k proves every
+// centroid after it, selected or not, farther than the k-th. A row that needs no direct
+// distance is written here as its nearest, then the other k - 1 by id. A row that does is put in
+// @p pending with its runs in @p plan, and the selection slots to rank in @p pairs. A row without
+// such a gap, or with a non-finite score or bound, goes to @p unsettled.
 __global__ void settle_nearest_kernel(float const* vals,
                                       int64_t const* ids,
-                                      int64_t const* rows_of,
                                       int64_t rows,
                                       int64_t L,
                                       int64_t k,
                                       int64_t n,
-                                      float const* q,
-                                      float const* x,
-                                      int64_t d,
                                       float const* q_sq,
                                       float x_reach,
                                       float inflate,
@@ -644,17 +625,18 @@ __global__ void settle_nearest_kernel(float const* vals,
                                       int64_t row0,
                                       int32_t* out,
                                       int64_t* unsettled,
-                                      unsigned long long* n_unsettled)
+                                      int64_t* pending,
+                                      int4* plan,
+                                      int64_t* pairs,
+                                      unsigned long long* counts)  // unsettled, pending, pairs
 {
   for (int64_t i = blockIdx.x * static_cast<int64_t>(blockDim.x) + threadIdx.x; i < rows;
        i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
-    auto const r        = rows_of != nullptr ? rows_of[i] : row0 + i;
-    float const* v      = vals + i * L;
-    int64_t const* id   = ids + i * L;
-    float const* qr     = q + r * d;
-    int32_t* o          = out + r * k;
-    float const gap     = settle_gap(q_sq[r], x_reach, inflate, coef, floor_term, ip);
-    bool ok             = gap < INFINITY;
+    auto const r      = row0 + i;
+    float const* v    = vals + i * L;
+    int64_t const* id = ids + i * L;
+    float const gap   = settle_gap(q_sq[r], x_reach, inflate, coef, floor_term, ip);
+    bool ok           = gap < INFINITY;
     int64_t j = -1, first_end = -1, run_start = 0;
     for (int64_t t = 0; ok && t < L; ++t) {
       if (!isfinite(v[t])) {
@@ -673,40 +655,77 @@ __global__ void settle_nearest_kernel(float const* vals,
       j = L;
       if (first_end < 0) { first_end = L; }
     }
-    ok = ok && j >= 0 && j - run_start <= kMaxTiedRun && (first_end <= kMaxTiedRun || run_start == 0);
-    if (!ok) {
-      unsettled[atomicAdd(n_unsettled, 1ull)] = r;
+    if (!ok || j < 0) {
+      unsettled[atomicAdd(counts, 1ull)] = r;
       continue;
     }
-    for (int64_t t = 0; t < run_start; ++t) {
-      o[t] = static_cast<int32_t>(id[t]);
-    }
-    unsigned long long nearest =
-      run_start == 0 ? 0 : (first_end == 1 ? static_cast<unsigned long long>(id[0]) : run_best(id, 0, first_end, qr, x, d, ip));
-    if (j - run_start == k - run_start) {
-      for (int64_t t = run_start; t < j; ++t) {
+    // First run [0, a) and the boundary run's slots [b, j) still to rank; when run_start is 0
+    // they are one run.
+    int64_t const a = first_end > 1 ? first_end : 0;
+    int64_t const b = j != k ? (run_start > a ? run_start : a) : j;
+    if (a == 0 && b == j) {
+      int32_t* o = out + r * k;
+      for (int64_t t = 0; t < k; ++t) {
         o[t] = static_cast<int32_t>(id[t]);
       }
-      if (run_start == 0) {
-        nearest = j == 1 ? static_cast<unsigned long long>(id[0]) : run_best(id, 0, j, qr, x, d, ip);
-      }
-    } else {
-      unsigned long long key[kMaxTiedRun];
-      int c = 0;
-      for (int64_t t = run_start; t < j; ++t) {
-        auto const kv = distance_id_key(settled_distance(qr, x + id[t] * d, d, ip),
-                                        static_cast<int32_t>(id[t]));
-        int p         = c++;
-        while (p > 0 && key[p - 1] > kv) {
-          key[p] = key[p - 1];
-          --p;
+      heap_sort(o + 1, k - 1);
+      continue;
+    }
+    auto at = static_cast<int64_t>(atomicAdd(counts + 2, static_cast<unsigned long long>(a + j - b)));
+    for (int64_t t = 0; t < a; ++t) {
+      pairs[at++] = i * L + t;
+    }
+    for (int64_t t = b; t < j; ++t) {
+      pairs[at++] = i * L + t;
+    }
+    plan[i]                               = make_int4(static_cast<int>(run_start), static_cast<int>(j), static_cast<int>(first_end), 0);
+    pending[atomicAdd(counts + 1, 1ull)] = i;
+  }
+}
+
+// The k of a pending row from its runs (see settle_nearest_kernel) and the keys of the slots
+// that needed ranking: the slots before the boundary run, then the smallest keys of that run,
+// with the nearest first and the rest by id.
+__global__ void settle_finish_kernel(int64_t const* pending, int64_t np, int4 const* plan,
+                                     int64_t const* ids, unsigned long long const* keys, int64_t L,
+                                     int64_t k, int64_t row0, int32_t* out)
+{
+  for (int64_t x = blockIdx.x * static_cast<int64_t>(blockDim.x) + threadIdx.x; x < np;
+       x += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+    auto const i         = pending[x];
+    int32_t* o           = out + (row0 + i) * k;
+    int64_t const* id    = ids + i * L;
+    auto const* key      = keys + i * L;
+    auto const rs        = static_cast<int64_t>(plan[i].x);
+    auto const j         = static_cast<int64_t>(plan[i].y);
+    auto const first_end = static_cast<int64_t>(plan[i].z);
+    for (int64_t t = 0; t < rs; ++t) {
+      o[t] = static_cast<int32_t>(id[t]);
+    }
+    unsigned long long prev = 0, low = ~0ull;
+    for (int64_t t = rs; t < k; ++t) {
+      auto best = ~0ull;
+      if (j == k) {
+        best = static_cast<unsigned long long>(static_cast<uint32_t>(id[t]));
+      } else {
+        for (int64_t u = rs; u < j; ++u) {
+          if ((t == rs || key[u] > prev) && key[u] < best) { best = key[u]; }
         }
-        key[p] = kv;
       }
-      for (int64_t t = run_start; t < k; ++t) {
-        o[t] = static_cast<int32_t>(key[t - run_start] & 0xffffffffull);
+      prev = best;
+      if (t == rs) { low = best; }
+      o[t] = static_cast<int32_t>(best & 0xffffffffull);
+    }
+    unsigned long long nearest = static_cast<unsigned long long>(static_cast<uint32_t>(id[0]));
+    if (first_end > 1) {
+      if (rs == 0 && j != k) {
+        nearest = low;
+      } else {
+        nearest = ~0ull;
+        for (int64_t u = 0; u < first_end; ++u) {
+          nearest = key[u] < nearest ? key[u] : nearest;
+        }
       }
-      if (run_start == 0) { nearest = key[0]; }
     }
     auto const first = static_cast<int32_t>(nearest & 0xffffffffull);
     for (int64_t t = 0; t < k; ++t) {
@@ -788,52 +807,84 @@ __global__ void candidate_fill_kernel(float const* scores, int64_t n, int64_t q0
 
 constexpr int kKeyWarps = 4;
 
-// keys[p] = (direct distance, id) of candidate p, each lane summing its own pair in component
+// The pairs of the settle: slot pairs[p] of the selection, row row0 + slot / L.
+struct settle_pairs {
+  int64_t const* pairs;
+  int64_t const* ids;
+  int64_t L, row0;
+  __device__ int64_t row(int64_t p) const { return row0 + pairs[p] / L; }
+  __device__ int32_t centroid(int64_t p) const { return static_cast<int32_t>(ids[pairs[p]]); }
+  __device__ int64_t slot(int64_t p) const { return pairs[p]; }
+};
+
+// The candidates of the rows the settle leaves, by row (owner) in ascending centroid order.
+struct candidate_pairs {
+  int32_t const* cand;
+  int32_t const* owner;
+  int64_t const* rows;
+  __device__ int64_t row(int64_t p) const { return rows[owner[p]]; }
+  __device__ int32_t centroid(int64_t p) const { return cand[p]; }
+  __device__ int64_t slot(int64_t p) const { return p; }
+};
+
+// keys[slot(p)] = (direct distance, id) of pair p, each lane summing its own pair in component
 // order as settled_distance does; a warp stages 32 components of its 32 pairs' rows at a time
 // so that the loads are whole rows' runs rather than one value per pair.
+template <typename Pairs>
 __global__ void __launch_bounds__(kKeyWarps * kWarp)
-  candidate_keys_kernel(int32_t const* cand, int32_t const* owner, int64_t total,
-                        int64_t const* rows, float const* q, float const* x, int64_t d, bool ip,
-                        unsigned long long* keys)
+  pair_keys_kernel(Pairs pairs, int64_t total, float const* q, float const* x, int64_t d, bool ip,
+                   unsigned long long* keys)
 {
   __shared__ float sq[kKeyWarps][kWarp][kWarp + 1];
   __shared__ float sx[kKeyWarps][kWarp][kWarp + 1];
   __shared__ int64_t qoff[kKeyWarps][kWarp], xoff[kKeyWarps][kWarp];
-  int const w    = static_cast<int>(threadIdx.x) / kWarp;
-  int const lane = static_cast<int>(threadIdx.x) % kWarp;
+  int const w     = static_cast<int>(threadIdx.x) / kWarp;
+  int const lane  = static_cast<int>(threadIdx.x) % kWarp;
   auto const step = static_cast<int64_t>(gridDim.x) * kKeyWarps * kWarp;
-  for (int64_t p0 = (static_cast<int64_t>(blockIdx.x) * kKeyWarps + w) * kWarp; p0 < total; p0 += step) {
+  for (int64_t p0 = (static_cast<int64_t>(blockIdx.x) * kKeyWarps + w) * kWarp; p0 < total;
+       p0 += step) {
     int64_t const p = p0 + lane;
     bool const live = p < total;
-    int const pairs = static_cast<int>(min(static_cast<int64_t>(kWarp), total - p0));
+    int const n_pairs = static_cast<int>(min(static_cast<int64_t>(kWarp), total - p0));
+    int32_t const c   = live ? pairs.centroid(p) : 0;
     __syncwarp();
-    qoff[w][lane] = live ? rows[owner[p]] * d : 0;
-    xoff[w][lane] = live ? static_cast<int64_t>(cand[p]) * d : 0;
+    qoff[w][lane] = live ? pairs.row(p) * d : 0;
+    xoff[w][lane] = static_cast<int64_t>(c) * d;
     __syncwarp();
     float acc = 0.f;
     for (int64_t c0 = 0; c0 < d; c0 += kWarp) {
       int const width = static_cast<int>(min(static_cast<int64_t>(kWarp), d - c0));
       if (lane < width) {
-        for (int i = 0; i < pairs; ++i) {
+        for (int i = 0; i < n_pairs; ++i) {
           sq[w][lane][i] = q[qoff[w][i] + c0 + lane];
           sx[w][lane][i] = x[xoff[w][i] + c0 + lane];
         }
       }
       __syncwarp();
       if (live) {
-        for (int c = 0; c < width; ++c) {
+        for (int t = 0; t < width; ++t) {
           if (ip) {
-            acc = fmaf(sq[w][c][lane], sx[w][c][lane], acc);
+            acc = fmaf(sq[w][t][lane], sx[w][t][lane], acc);
           } else {
-            float const e = sq[w][c][lane] - sx[w][c][lane];
+            float const e = sq[w][t][lane] - sx[w][t][lane];
             acc           = fmaf(e, e, acc);
           }
         }
       }
       __syncwarp();
     }
-    if (live) { keys[p] = distance_id_key(ip ? -2.f * acc : acc, cand[p]); }
+    if (live) { keys[pairs.slot(p)] = distance_id_key(ip ? -2.f * acc : acc, c); }
   }
+}
+
+template <typename Pairs>
+void launch_pair_keys(Pairs pairs, int64_t total, float const* q, float const* x, int64_t d,
+                      bool ip, unsigned long long* keys, rmm::cuda_stream_view stream)
+{
+  auto const blocks = static_cast<int>(
+    std::clamp<int64_t>((total + kKeyWarps * kWarp - 1) / (kKeyWarps * kWarp), 1, 65535));
+  pair_keys_kernel<<<blocks, kKeyWarps * kWarp, 0, stream.value()>>>(pairs, total, q, x, d, ip, keys);
+  CUDF_CHECK_CUDA(stream.value());
 }
 
 // out row rows[i]: its nearest, then the other k - 1 of its k smallest keys by id, one warp a row
@@ -919,7 +970,8 @@ rmm::device_uvector<int32_t> gemm_nearest_ids(raft::device_resources const& res,
                                               dataset_matrix_view queries,
                                               int64_t k,
                                               cuvs::distance::DistanceType metric,
-                                              rmm::device_async_resource_ref mr)
+                                              rmm::device_async_resource_ref mr,
+                                              nearest_ranking ranking)
 {
   auto const kind = score_kind_of(metric);
   bool const ip   = kind == score_kind::inner_product;
@@ -965,37 +1017,18 @@ rmm::device_uvector<int32_t> gemm_nearest_ids(raft::device_resources const& res,
   auto const coef     = static_cast<float>(static_cast<double>(4 * d + 32) * u * (1.0 + 1e-5));
   auto const floor_t  = static_cast<float>(static_cast<double>(4 * d + 32) * 1.2e-38);
   auto const L        = settle_depth(k, n);
+  // Per slot: its score, id, key and pair entry.
   auto const sel_rows = std::clamp<int64_t>(
-    kSettleBytes / (L * static_cast<int64_t>(sizeof(float) + sizeof(int64_t))), 1, search.tile_rows);
+    kSettleBytes / (L * static_cast<int64_t>(sizeof(float) + 3 * sizeof(int64_t))), 1, search.tile_rows);
   rmm::device_uvector<float> vals(static_cast<std::size_t>(sel_rows * L), stream, mr);
   rmm::device_uvector<int64_t> ids(static_cast<std::size_t>(sel_rows * L), stream, mr);
+  rmm::device_uvector<unsigned long long> slot_keys(static_cast<std::size_t>(sel_rows * L), stream, mr);
+  rmm::device_uvector<int64_t> pairs(static_cast<std::size_t>(sel_rows * L), stream, mr);
   rmm::device_uvector<int64_t> retry(static_cast<std::size_t>(sel_rows), stream, mr);
-  rmm::device_uvector<unsigned long long> counts(1, stream, mr);
+  rmm::device_uvector<int64_t> pending(static_cast<std::size_t>(sel_rows), stream, mr);
+  rmm::device_uvector<int4> plan(static_cast<std::size_t>(sel_rows), stream, mr);
+  rmm::device_uvector<unsigned long long> counts(3, stream, mr);
   std::vector<int64_t> full_rows;  // rows whose candidates cannot be bounded
-  auto const settle = [&](float const* v, int64_t const* id, int64_t const* rows_of, int64_t nr,
-                          int64_t depth, int64_t row0, int64_t* left, unsigned long long* count) {
-    settle_nearest_kernel<<<grid_for(nr), kBlock, 0, stream.get()>>>(v,
-                                                                    id,
-                                                                    rows_of,
-                                                                    nr,
-                                                                    depth,
-                                                                    k,
-                                                                    n,
-                                                                    queries.data_handle(),
-                                                                    dataset.data_handle(),
-                                                                    d,
-                                                                    search.qn.data(),
-                                                                    x_norm * inflate,
-                                                                    inflate,
-                                                                    coef,
-                                                                    floor_t,
-                                                                    ip,
-                                                                    row0,
-                                                                    out.data(),
-                                                                    left,
-                                                                    count);
-    CUDF_CHECK_CUDA(stream.get());
-  };
   auto const select = [&](float const* scores, int64_t nr, int64_t depth, float* v, int64_t* id) {
     cuvs::selection::select_k(
       res,
@@ -1024,11 +1057,8 @@ rmm::device_uvector<int32_t> gemm_nearest_ids(raft::device_resources const& res,
     candidate_fill_kernel<<<grid_for_warps(nb), kBlock, 0, stream.get()>>>(
       search.scores.data(), n, q0, vals.data(), L, v0, k, rows_d.data(), off_d.data(), nb,
       search.qn.data(), x_norm * inflate, inflate, coef, floor_t, ip, cand.data(), owner.data());
-    auto const key_blocks = static_cast<int>(
-      std::clamp<int64_t>((total + kKeyWarps * kWarp - 1) / (kKeyWarps * kWarp), 1, 65535));
-    candidate_keys_kernel<<<key_blocks, kKeyWarps * kWarp, 0, stream.get()>>>(
-      cand.data(), owner.data(), total, rows_d.data(), queries.data_handle(), dataset.data_handle(), d, ip, keys.data());
-    CUDF_CHECK_CUDA(stream.get());
+    launch_pair_keys(candidate_pairs{cand.data(), owner.data(), rows_d.data()}, total,
+                     queries.data_handle(), dataset.data_handle(), d, ip, keys.data(), stream);
     take_candidates_kernel<<<grid_for_warps(nb), kBlock, 0, stream.get()>>>(
       keys.data(), off_d.data(), rows_d.data(), nb, k, out.data());
     CUDF_CHECK_CUDA(stream.get());
@@ -1067,12 +1097,35 @@ rmm::device_uvector<int32_t> gemm_nearest_ids(raft::device_resources const& res,
     for (int64_t s0 = 0; s0 < t; s0 += sel_rows) {
       auto const s = std::min(sel_rows, t - s0);
       select(search.scores.data() + s0 * n, s, L, vals.data(), ids.data());
-      CUDF_CUDA_TRY(cudaMemsetAsync(counts.data(), 0, sizeof(unsigned long long), stream.get()));
-      settle(vals.data(), ids.data(), nullptr, s, L, q0 + s0, retry.data(), counts.data());
-      unsigned long long again = 0;
-      CUDF_CUDA_TRY(cudaMemcpyAsync(
-        &again, counts.data(), sizeof(again), cudaMemcpyDeviceToHost, stream.get()));
+      if (ranking != nearest_ranking::settled) {
+        thrust::sequence(policy, retry.begin(), retry.begin() + s, q0 + s0);
+        if (ranking == nearest_ranking::candidates) {
+          rank_candidates(q0, q0 + s0, s);
+        } else {
+          auto const at = full_rows.size();
+          full_rows.resize(at + static_cast<std::size_t>(s));
+          CUDF_CUDA_TRY(cudaMemcpyAsync(full_rows.data() + at, retry.data(), static_cast<std::size_t>(s) * sizeof(int64_t),
+                                        cudaMemcpyDeviceToHost, stream.get()));
+          stream.sync();
+        }
+        continue;
+      }
+      CUDF_CUDA_TRY(cudaMemsetAsync(counts.data(), 0, 3 * sizeof(unsigned long long), stream.get()));
+      settle_nearest_kernel<<<grid_for(s), kBlock, 0, stream.get()>>>(vals.data(), ids.data(), s, L, k, n,
+        search.qn.data(), x_norm * inflate, inflate, coef, floor_t, ip, q0 + s0, out.data(),
+        retry.data(), pending.data(), plan.data(), pairs.data(), counts.data());
+      CUDF_CHECK_CUDA(stream.get());
+      unsigned long long c[3] = {0, 0, 0};
+      CUDF_CUDA_TRY(cudaMemcpyAsync(c, counts.data(), sizeof(c), cudaMemcpyDeviceToHost, stream.get()));
       stream.sync();
+      if (c[2] > 0) {
+        launch_pair_keys(settle_pairs{pairs.data(), ids.data(), L, q0 + s0}, static_cast<int64_t>(c[2]),
+                         queries.data_handle(), dataset.data_handle(), d, ip, slot_keys.data(), stream);
+        settle_finish_kernel<<<grid_for(static_cast<int64_t>(c[1])), kBlock, 0, stream.get()>>>(
+          pending.data(), static_cast<int64_t>(c[1]), plan.data(), ids.data(), slot_keys.data(), L, k, q0 + s0, out.data());
+        CUDF_CHECK_CUDA(stream.get());
+      }
+      unsigned long long const again = c[0];
       if (again == 0) { continue; }
       rank_candidates(q0, q0 + s0, static_cast<int64_t>(again));
     }
