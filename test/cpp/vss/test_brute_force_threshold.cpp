@@ -1179,6 +1179,91 @@ TEST_CASE(
   }
 }
 
+namespace {
+
+/// Corpus rows on a 2^-12 grid, far apart, and beside each a probe row q = x + t with q - x = t
+/// exactly: one component of t is 256 + j 2^-12, j in -1..1, and every other is +-257 2^-12, whose
+/// square sits just above half an ulp of the running sum. A sum in component order rounds up at
+/// each term after the big one; the copy path's other lanes add theirs exactly, so the two sums part
+/// by about (d - d / 32) / 2 ulps of the sum.
+std::pair<host_rows, host_rows> round_up_rows(std::int64_t rows, std::int64_t d, unsigned seed)
+{
+  std::mt19937 gen(seed);
+  std::uniform_int_distribution<int> grid(-200 * 4096, 200 * 4096);
+  std::uniform_int_distribution<int> sign(0, 1);
+  std::uniform_int_distribution<int> shift(-1, 1);
+  std::uniform_int_distribution<std::int64_t> at(0, d - 1);
+  auto const g = std::ldexp(1.f, -12);
+  host_rows x(static_cast<std::size_t>(rows * d)), q(x.size());
+  for (std::int64_t i = 0; i < rows; ++i) {
+    // A quarter of the rows put the big term first, where the most terms follow it.
+    auto const big = i % 4 == 0 ? std::int64_t{0} : at(gen);
+    for (std::int64_t c = 0; c < d; ++c) {
+      auto const t = c == big ? 256.f + static_cast<float>(shift(gen)) * g
+                              : (sign(gen) != 0 ? 257.f : -257.f) * g;
+      x[i * d + c] = static_cast<float>(grid(gen)) * g;
+      q[i * d + c] = x[i * d + c] + t;
+    }
+  }
+  return {std::move(x), std::move(q)};
+}
+
+/// sqrtf of the copy path's sum for the pattern above with j = 0 and the big term first.
+float round_up_eps(std::int64_t d)
+{
+  host_rows t(static_cast<std::size_t>(d), 257.f * std::ldexp(1.f, -12));
+  host_rows const zero(t.size(), 0.f);
+  t[0] = 256.f;
+  return std::sqrt(copy_path_squared(t.data(), zero.data(), d));
+}
+
+}  // namespace
+
+TEST_CASE("an L2 radius search keeps a pair whose sum in another order rounds up at every term",
+          "[vss]")
+{
+  raft::device_resources res;
+  auto mr = cudf::get_current_device_resource_ref();
+  struct shape {
+    std::int64_t d, rows;
+  };
+  auto const sh = GENERATE(shape{64, 400}, shape{100, 400}, shape{768, 200}, shape{4096, 60});
+  INFO("d " << sh.d);
+  auto const eps    = round_up_eps(sh.d);
+  auto const radius = sirius::vss::copy_path_search_radius(eps, sh.d);
+  auto const half_widened =
+    static_cast<float>(eps + 0.5 * (static_cast<double>(radius) - static_cast<double>(eps)));
+  auto const [x, q] = round_up_rows(sh.rows, sh.d, 29 + static_cast<unsigned>(sh.d));
+  host_rows both(x);
+  both.insert(both.end(), q.begin(), q.end());
+  for (bool const self : {false, true}) {
+    INFO("self " << self);
+    auto const& probe = self ? both : q;
+    auto const& rows  = self ? both : x;
+    auto qc           = device_rows(probe, sh.d);
+    auto xc           = device_rows(rows, sh.d);
+    auto qv           = list_column_as_dataset_view(qc->view(), sh.d);
+    auto xv           = list_column_as_dataset_view(xc->view(), sh.d);
+    auto const want   = copy_path_pairs(probe, rows, sh.d, eps);
+    auto const cp =
+      sirius::vss::copy_path_threshold(res, xv, qv, eps, Metric::L2SqrtUnexpanded, mr);
+    auto const wide = brute_force_threshold(res, xv, qv, radius, Metric::L2SqrtUnexpanded, mr);
+    raft::resource::sync_stream(res);
+    CHECK(want.size() >= static_cast<std::size_t>(sh.rows / 4));
+    CHECK(differences(pairs_of(cp), want) == 0);
+    // cuVS sums in component order: some pair the copy path keeps lies past half the widening, so
+    // the radius needs all of it.
+    auto const found = pairs_of(wide);
+    float furthest   = 0.f;
+    for (auto const& [pair, v] : want) {
+      auto const it = found.find(pair);
+      REQUIRE(it != found.end());
+      furthest = std::max(furthest, it->second);
+    }
+    CHECK(furthest > half_widened);
+  }
+}
+
 TEST_CASE("copy_path_search_radius widens the radius by the summation bound and no more", "[vss]")
 {
   using sirius::vss::copy_path_search_radius;
