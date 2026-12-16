@@ -826,7 +826,8 @@ widened_chunk_layout widened_layout(std::size_t rows, std::size_t values)
 }
 
 /// Widens a half-stored chunk into @p out as an FP32 list column: @p offsets (rows + 1 INT32) are
-/// copied, @p half (values IEEE halves) widened. Issued on @p stream, complete on return.
+/// copied, @p half (values IEEE halves) widened. A chunk of no rows may have no offsets: its one
+/// offset is written as 0. Issued on @p stream, complete on return.
 void widen_half_chunk(std::int32_t const* offsets,
                       std::uint16_t const* half,
                       std::size_t rows,
@@ -835,6 +836,11 @@ void widen_half_chunk(std::int32_t const* offsets,
                       rmm::cuda_stream_view stream)
 {
   auto const layout = widened_layout(rows, values);
+  if (rows == 0) {
+    CUDF_CUDA_TRY(cudaMemsetAsync(out.data(), 0, sizeof(std::int32_t), stream.get()));
+    stream.sync();
+    return;
+  }
   CUDF_CUDA_TRY(cudaMemcpyAsync(
     out.data(), offsets, (rows + 1) * sizeof(std::int32_t), cudaMemcpyDeviceToDevice, stream.get()));
   vss::widen_float16(half,
@@ -1320,7 +1326,9 @@ class materialized_chunk_source : public vector_chunk_source {
         bool const half = static_cast<cudf::type_id>(layout->values->type_id) ==
                             cudf::type_id::INT16 &&
                           layout->offsets != nullptr;
-        auto const rows   = half ? static_cast<std::size_t>(layout->offsets->num_rows) - 1 : 0;
+        auto const rows   = half && layout->offsets->num_rows > 0
+                              ? static_cast<std::size_t>(layout->offsets->num_rows) - 1
+                              : 0;
         auto const values = half ? static_cast<std::size_t>(layout->values->num_rows) : 0;
         auto const wide   = half ? widened_layout(rows, values).bytes : 0;
         std::shared_ptr<cucascade::memory::reservation> reservation;
@@ -1442,7 +1450,7 @@ class materialized_chunk_source : public vector_chunk_source {
     cudf::lists_column_view const lists{chunk.view};
     auto const rows   = static_cast<std::size_t>(chunk.view.size());
     auto const values = static_cast<std::size_t>(lists.child().size());
-    if (chunk.view.offset() != 0 || lists.offsets().size() != chunk.view.size() + 1) {
+    if (chunk.view.offset() != 0 || (rows > 0 && lists.offsets().size() != chunk.view.size() + 1)) {
       throw std::runtime_error(
         "[sirius_physical_vector_join_stream] a half-stored corpus batch is sliced");
     }

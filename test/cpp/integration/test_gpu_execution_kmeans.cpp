@@ -67,6 +67,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <future>
 #include <iomanip>
 #include <iterator>
@@ -8550,6 +8551,53 @@ std::size_t half_pairs_against_fixed_evaluation(
   return only.size();
 }
 
+/// Every (left id, right id) pair of @p left_rows and @p corpus kept by the evaluation the half
+/// tier decides by (copy_path_squared(), within_radius()), over all rows, sorted as id_pairs()
+/// sorts.
+std::vector<std::pair<std::string, std::string>> rule_pair_ids(row_set const& left_rows,
+                                                               row_set const& corpus,
+                                                               double eps)
+{
+  auto const radius  = static_cast<float>(std::stod(std::to_string(eps)));
+  double const reach = 1.01 * static_cast<double>(radius) * static_cast<double>(radius);
+  std::vector<std::vector<std::pair<std::string, std::string>>> parts(left_rows.size());
+  over_rows_in_threads(left_rows.size(), [&](std::size_t first, std::size_t last) {
+    for (std::size_t i = first; i < last; ++i) {
+      for (std::size_t j = 0; j < corpus.size(); ++j) {
+        // FP32 sums are within 1% of the FP64 one at these widths: rows past it are out.
+        double sum = 0.0;
+        for (int c = 0; c < corpus.dim && sum <= reach; ++c) {
+          auto const t = static_cast<double>(left_rows.row(i)[c]) - corpus.row(j)[c];
+          sum += t * t;
+        }
+        if (!(sum <= reach) && !std::isnan(sum)) { continue; }
+        if (sirius::vss::half_tier::within_radius(
+              copy_path_squared(left_rows.row(i), corpus.row(j), corpus.dim), radius)) {
+          parts[i].emplace_back(std::to_string(left_rows.ids[i]), std::to_string(corpus.ids[j]));
+        }
+      }
+    }
+  });
+  std::vector<std::pair<std::string, std::string>> out;
+  for (auto& part : parts) {
+    out.insert(out.end(), part.begin(), part.end());
+  }
+  std::sort(out.begin(), out.end());
+  return out;
+}
+
+/// The switches of preset @p name, set while the returned object lives.
+std::unique_ptr<scoped_env> preset_env(std::string const& name)
+{
+  auto env          = std::make_unique<scoped_env>();
+  auto const preset = sirius::vss::preset_switches(name);
+  REQUIRE(preset.has_value());
+  for (auto const& [switch_name, value] : *preset) {
+    env->set(switch_name.data(), std::string(value));
+  }
+  return env;
+}
+
 /// Pairs in one of @p a and @p b only, as (left_id, right_id). Each must lie within @p band
 /// (relative) of the radius @p eps by FP64 distance: there two FP32 computations of a squared
 /// distance in different summation orders can round to either side of eps squared, and the FP32
@@ -10776,6 +10824,135 @@ TEST_CASE("a global k-NN join returns only pairs between rows with a distance",
   }
   CHECK(pairs.size() == 6u);
   CHECK(scalar_i64(con, "SELECT count(*) FROM " + sql + ";") == 6);
+}
+
+TEST_CASE("a routed threshold self-join over few deleted or NULL rows gives the rule's pairs",
+          "[vss][kmeans][approx][scan_bounded][isolated_context]")
+{
+  // The general+routes preset over tables a corpus scan can make empty or nearly so: no rows, one,
+  // fewer than the clusters, all in one cluster, every row or half of them deleted, and NULL
+  // vectors. A table without deletes, or whose rows are all deleted, must give every pair the rule
+  // keeps over its live rows (rule_pair_ids()) through every cluster and a subset through one;
+  // every table, the general mode's answer, count and error through every cluster. In either mode a
+  // scanned join still returns the deleted rows of a table that keeps others, and refuses NULL
+  // vectors.
+  scoped_env vars;
+  vars.set("SIRIUS_VECTOR_JOIN_PHASE_DEBUG", "1");
+  sirius::test::scratch_dir scratch{"routes_edges"};
+  sirius::test::shared_test_env env(write_block_rows_yaml(scratch, 4000000000, 4000000000, ""));
+  auto con = env.make_connection();
+  ok_rows(con, "ATTACH " + scratch.file_literal("routes_edges.db") + " AS rte;");
+  ok_rows(con, "USE rte;");
+  constexpr int dim = 64, clusters = 16;
+  auto const base = rotated_rows(2000, dim, 611);
+  std::vector<double> kths;
+  for (auto const& row : reference_kth(base, base, 10)) {
+    kths.push_back(row.kth);
+  }
+  std::nth_element(kths.begin(), kths.begin() + kths.size() / 2, kths.end());
+  double const eps = kths[kths.size() / 2];
+  auto const first = [&](std::size_t n) {
+    row_set out;
+    out.dim = dim;
+    out.ids.assign(base.ids.begin(), base.ids.begin() + static_cast<long>(n));
+    out.values.assign(base.values.begin(), base.values.begin() + static_cast<long>(n * dim));
+    return out;
+  };
+  // 300 rows within 0.01 of base row 0, all nearest one centroid.
+  row_set near_one = first(300);
+  for (std::size_t i = 0; i < near_one.size(); ++i) {
+    for (int c = 0; c < dim; ++c) {
+      near_one.values[i * dim + c] =
+        base.row(0)[c] +
+        0.01f * static_cast<float>((i * 31 + static_cast<std::size_t>(c)) % 7) / 7.f;
+    }
+  }
+  struct shape {
+    std::string name;
+    row_set rows;
+    std::string change;  // SQL run on the table after it is written
+    std::function<bool(long)> live;
+    bool by_rule;  // checked against rule_pair_ids(), else against the general mode only
+  };
+  auto const all  = [](long) { return true; };
+  auto const none = [](long) { return false; };
+  auto const odd  = [](long id) { return id % 2 != 0; };
+  std::vector<shape> const shapes{
+    {"empty", first(0), "", all, true},
+    {"one", first(1), "", all, true},
+    {"five", first(5), "", all, true},
+    {"near_one", near_one, "", all, true},
+    {"deleted_ckpt", first(500), "DELETE FROM {t}; CHECKPOINT;", none, true},
+    {"half_deleted_ckpt", first(500), "DELETE FROM {t} WHERE id % 2 = 0; CHECKPOINT;", odd, false},
+    {"deleted", first(500), "DELETE FROM {t};", none, false},
+    {"half_deleted", first(500), "DELETE FROM {t} WHERE id % 2 = 0;", odd, false},
+    {"nulls", first(500), "UPDATE {t} SET vec = NULL WHERE id % 3 = 0; CHECKPOINT;", all, false},
+    {"all_null", first(200), "UPDATE {t} SET vec = NULL; CHECKPOINT;", all, false}};
+  fit_clustering(con, scratch, "rte", spaced_rows(base, clusters));
+  for (auto const& s : shapes) {
+    INFO("table " << s.name);
+    auto const table = "rte_" + s.name + "_corpus";
+    write_rows_table(con, scratch, table, s.rows);
+    ok_rows(con, "CHECKPOINT;");
+    if (!s.change.empty()) {
+      auto sql = s.change;
+      for (auto at = sql.find("{t}"); at != std::string::npos; at = sql.find("{t}")) {
+        sql.replace(at, 3, table);
+      }
+      ok_rows(con, sql);
+    }
+    row_set live;
+    live.dim = dim;
+    for (std::size_t i = 0; i < s.rows.size(); ++i) {
+      if (!s.live(s.rows.ids[i])) { continue; }
+      live.ids.push_back(s.rows.ids[i]);
+      live.values.insert(live.values.end(), s.rows.row(i), s.rows.row(i) + dim);
+    }
+    auto const want = rule_pair_ids(live, live, eps);
+    auto const join = [&](int probes) {
+      return threshold_scan_join(
+        table,
+        table,
+        eps,
+        ", metric => 'l2', search_mode => 'approx', clustering => 'rte_c', "
+        "n_probes => " +
+          std::to_string(probes));
+    };
+    tier_answer general, general_count;
+    {
+      auto const preset = preset_env("general");
+      general       = try_with_log(con, "SELECT left_id, right_id FROM " + join(clusters) + ";");
+      general_count = try_with_log(con, "SELECT count(*) FROM " + join(clusters) + ";");
+    }
+    INFO("general tier: " << general.tier() << "; general error: " << general.error);
+    auto const routes = preset_env("general+routes");
+    for (int const probes : {1, clusters}) {
+      INFO("n_probes " << probes);
+      auto const routed  = try_with_log(con, "SELECT left_id, right_id FROM " + join(probes) + ";");
+      auto const counted = try_with_log(con, "SELECT count(*) FROM " + join(probes) + ";");
+      INFO("routed tier: " << routed.tier() << "; routed error: " << routed.error);
+      if (!general.error.empty()) {
+        CHECK(routed.error == general.error);
+        CHECK(counted.error == general_count.error);
+        continue;
+      }
+      REQUIRE(routed.error.empty());
+      REQUIRE(counted.error.empty());
+      auto const got = id_pairs(routed.rows);
+      if (!got.empty()) { CHECK(counted.rows.at(0).at(0) == std::to_string(got.size())); }
+      if (s.by_rule) {
+        std::vector<std::pair<std::string, std::string>> outside;
+        std::set_difference(
+          got.begin(), got.end(), want.begin(), want.end(), std::back_inserter(outside));
+        CHECK(outside.empty());
+      }
+      if (probes == clusters) {
+        if (s.by_rule) { CHECK(got == want); }
+        CHECK(got == id_pairs(general.rows));
+        CHECK(counted.rows == general_count.rows);
+      }
+    }
+  }
 }
 
 TEST_CASE("a threshold join over a general half-tier corpus returns the FP32 tier's pairs",
