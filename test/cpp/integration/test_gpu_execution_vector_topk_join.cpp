@@ -21,9 +21,11 @@
 
 #include <catch.hpp>
 #include <duckdb.hpp>
+#include <util/env_guard.hpp>
 #include <utils/gpu_execution_fixture.hpp>
 
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -173,6 +175,33 @@ TEST_CASE_METHOD(VectorTopkJoinFixture,
     CHECK(by_left[id][0][1] == "NULL");
     CHECK(by_left[id][0][2] == "NULL");
   }
+}
+
+TEST_CASE_METHOD(VectorTopkJoinFixture,
+                 "gpu_execution global top-k join returns no pair for a slot no right row fills",
+                 "[integration][gpu_execution][join][vss][vector_topk]")
+{
+  // r's six rows, then one with a NaN component: each left row has six pairs with a distance, 18
+  // in all, so LIMIT 20 leaves two slots no pair fills. DuckDB fills them with the NaN row.
+  run_ok("CREATE TABLE r_nan AS SELECT * FROM r ORDER BY id;");
+  run_ok("INSERT INTO r_nan VALUES (7, ['nan'::FLOAT, 0, 0]);");
+  run_ok("CHECKPOINT;");
+  // The rewrite would take this to the vector join operator; the top-k join's global path is the
+  // one under test.
+  sirius::util::env_guard rewrite("SIRIUS_VSS_SQL_REWRITE", std::string{"0"});
+  auto result = run_on_path(
+    "SELECT l.id, r.id FROM l, r_nan r ORDER BY array_distance(l.v, r.v) LIMIT 20",
+    sirius::test::execution_path::gpu);
+  REQUIRE_FALSE(result->HasError());
+  std::set<std::pair<std::string, std::string>> pairs;
+  std::size_t rows = 0;
+  for (auto const& row : collect_rows(*result)) {
+    CHECK(row[1] != "7");
+    pairs.insert({row[0], row[1]});
+    ++rows;
+  }
+  CHECK(rows == 18u);
+  CHECK(pairs.size() == 18u);
 }
 
 // The join gathers only the columns the query reads; these cover the narrowed layouts.

@@ -21,6 +21,7 @@
 #include <cudf/column/column_factories.hpp>
 #include <cudf/null_mask.hpp>
 #include <cudf/table/table.hpp>
+#include <cudf/unary.hpp>
 
 #include <catch.hpp>
 #include <cucascade/memory/memory_space.hpp>
@@ -456,6 +457,47 @@ TEST_CASE("vector top-k join: LEFT with a non-empty right side matches INNER",
     run(ops, {make_left_batch(LEFT_VECS, LEFT_IDS)}, {make_right_batch(RIGHT_VECS, RIGHT_IDS)});
   REQUIRE(group_by_left(rows) ==
           reference_topk(LEFT_VECS, LEFT_IDS, RIGHT_VECS, RIGHT_IDS, 3, false, l2));
+}
+
+TEST_CASE("vector top-k join: LEFT over several right batches keeps a row with no pair once",
+          "[operator][vss][vector_topk]")
+{
+  // Two more left rows, one with a NaN component and one whose every squared distance overflows
+  // FP32; three right batches of two rows, each below k, so every partial has unfilled slots.
+  auto lv = LEFT_VECS;
+  auto li = LEFT_IDS;
+  lv.push_back({std::nanf(""), 0, 0});
+  li.push_back(103);
+  lv.push_back({3e19F, 3e19F, 3e19F});
+  li.push_back(104);
+  auto ops     = make_ops(/*k=*/3, "l2", /*is_similarity=*/false, 1 << 20, duckdb::JoinType::LEFT);
+  auto batches = run_batches(
+    ops,
+    {make_left_batch(lv, li)},
+    {make_right_batch(slice_of(RIGHT_VECS, 0, 2), slice_of(RIGHT_IDS, 0, 2)),
+     make_right_batch(slice_of(RIGHT_VECS, 2, 4), slice_of(RIGHT_IDS, 2, 4)),
+     make_right_batch(slice_of(RIGHT_VECS, 4, 6), slice_of(RIGHT_IDS, 4, 6))});
+  std::map<int32_t, std::vector<int32_t>> named;
+  std::map<int32_t, int> unnamed;
+  for (auto const& b : batches) {
+    auto view = sirius::get_cudf_table_view(*b);
+    // [left vec, left id, right id, right vec, ranking]
+    REQUIRE(view.num_columns() == 5);
+    auto const lid    = copy_column_to_host<int32_t>(view.column(1));
+    auto const rid    = copy_column_to_host<int32_t>(view.column(2));
+    auto const rid_ok = copy_column_to_host<bool>(cudf::is_valid(view.column(2))->view());
+    auto const val_ok = copy_column_to_host<bool>(cudf::is_valid(view.column(4))->view());
+    for (std::size_t i = 0; i < lid.size(); ++i) {
+      CHECK(rid_ok[i] == val_ok[i]);
+      if (rid_ok[i]) {
+        named[lid[i]].push_back(rid[i]);
+      } else {
+        ++unnamed[lid[i]];
+      }
+    }
+  }
+  CHECK(named == reference_topk(LEFT_VECS, LEFT_IDS, RIGHT_VECS, RIGHT_IDS, 3, false, l2));
+  CHECK(unnamed == std::map<int32_t, int>{{103, 1}, {104, 1}});
 }
 
 TEST_CASE("vector top-k join: a NULL vector throws a clear error", "[operator][vss][vector_topk]")
