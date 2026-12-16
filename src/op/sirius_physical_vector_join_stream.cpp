@@ -301,30 +301,44 @@ struct admission_ticket {
   {
     {
       std::lock_guard<std::mutex> lock(_admission->mutex);
-      --(_settling ? _admission->settling : _admission->in_flight);
+      if (_claimed) { _admission->give_back(_admission->settling); }
+      _admission->give_back(_settling ? _admission->settling : _admission->in_flight);
     }
     rearm();
   }
 
-  /// Whether the join's settle place is free (vector_join_admission::settling).
-  [[nodiscard]] bool settle_place_free() const
+  [[nodiscard]] bool claimed() const
   {
     std::lock_guard<std::mutex> lock(_admission->mutex);
-    return _admission->settling == 0;
+    return _claimed;
   }
 
-  /// Trades the task's place for the settle place, if that is free, and asks for the next task.
-  bool to_settle()
+  /// Holds the join's settle place, if it is free, while the task still holds its own.
+  bool claim_settle()
+  {
+    std::lock_guard<std::mutex> lock(_admission->mutex);
+    if (_settling || _claimed || _admission->settling != 0) { return false; }
+    ++_admission->settling;
+    _claimed = true;
+    return true;
+  }
+
+  /// With the settle place claimed: gives the task's place up, and asks for the next task; or
+  /// (@p settles false) gives the claim back.
+  void end_claim(bool settles)
   {
     {
       std::lock_guard<std::mutex> lock(_admission->mutex);
-      if (_settling || _admission->settling != 0) { return false; }
-      --_admission->in_flight;
-      ++_admission->settling;
+      if (!_claimed) { return; }
+      _claimed = false;
+      if (!settles) {
+        _admission->give_back(_admission->settling);
+        return;
+      }
+      _admission->give_back(_admission->in_flight);
       _settling = true;
     }
     rearm();
-    return true;
   }
 
   /// A task retried after it took the settle place is counted as running again. It does not wait
@@ -332,8 +346,12 @@ struct admission_ticket {
   void rejoin()
   {
     std::lock_guard<std::mutex> lock(_admission->mutex);
+    if (_claimed) {
+      _admission->give_back(_admission->settling);
+      _claimed = false;
+    }
     if (!_settling) { return; }
-    --_admission->settling;
+    _admission->give_back(_admission->settling);
     ++_admission->in_flight;
     _settling = false;
   }
@@ -354,6 +372,7 @@ struct admission_ticket {
 
   std::shared_ptr<vector_join_admission> _admission;
   bool _settling{false};
+  bool _claimed{false};
 };
 
 /// The admission ticket a task input carries (every ticket is one), or null.
@@ -2607,8 +2626,60 @@ void raise_to(std::atomic<std::size_t>& most, std::size_t value)
   while (seen < value && !most.compare_exchange_weak(seen, value)) {}
 }
 
-/// SIRIUS_VSS_SETTLE_OFF_WALK=0: a threshold pair task settles each full log of open pairs on its
-/// own thread, inside the walk, instead of on a thread beside it.
+/// Host memory the page cache could hold now: /proc/meminfo's MemAvailable, which counts
+/// reclaimable cache as free, and within a cgroup v2 limit, the limit less what the cgroup holds
+/// other than its file cache (memory.current counts the cache, memory.stat's active_file and
+/// inactive_file are it; tmpfs pages are not among them). The largest value when neither can be
+/// read; SIRIUS_VSS_TEST_HOST_FREE_BYTES in its place for tests.
+std::size_t host_memory_available()
+{
+  if (auto const* v = std::getenv("SIRIUS_VSS_TEST_HOST_FREE_BYTES"); v != nullptr) {
+    // A count of bytes, in any form strtod takes (1e9 as well as 1000000000).
+    char* end      = nullptr;
+    double const b = std::strtod(v, &end);
+    if (end == v || *end != '\0' || !(b >= 0.0) || !(b < 1.8e19)) {
+      throw std::invalid_argument(std::string("SIRIUS_VSS_TEST_HOST_FREE_BYTES='") + v +
+                                  "' is not a count of bytes");
+    }
+    return static_cast<std::size_t>(b);
+  }
+  std::size_t avail = std::numeric_limits<std::size_t>::max();
+  auto const field  = [](char const* path, char const* format) -> std::optional<std::size_t> {
+    std::FILE* f = std::fopen(path, "r");
+    if (f == nullptr) { return std::nullopt; }
+    std::optional<std::size_t> value;
+    char line[256];
+    while (std::fgets(line, sizeof(line), f) != nullptr) {
+      unsigned long long v = 0;
+      if (std::sscanf(line, format, &v) == 1) {
+        value = static_cast<std::size_t>(v);
+        break;
+      }
+    }
+    std::fclose(f);
+    return value;
+  };
+  if (auto const kb = field("/proc/meminfo", "MemAvailable: %llu kB")) { avail = *kb * 1024; }
+  // memory.max reads "max" where there is no limit, which the format does not take.
+  auto const limit   = field("/sys/fs/cgroup/memory.max", "%llu");
+  auto const current = field("/sys/fs/cgroup/memory.current", "%llu");
+  if (limit && current) {
+    auto const cache = field("/sys/fs/cgroup/memory.stat", "active_file %llu").value_or(0) +
+                       field("/sys/fs/cgroup/memory.stat", "inactive_file %llu").value_or(0);
+    auto const held  = *current > cache ? *current - cache : 0;
+    avail            = std::min(avail, *limit > held ? *limit - held : 0);
+  }
+  return avail;
+}
+
+/// For tests: SIRIUS_VSS_TEST_SETTLE_RESERVATION_SHORT=1 finds the settle's reservation never free
+/// in full, so each block settles in its place on the room its walk had left.
+bool settle_reservation_short()
+{
+  auto const* v = std::getenv("SIRIUS_VSS_TEST_SETTLE_RESERVATION_SHORT");
+  return v != nullptr && std::string_view{v} == "1";
+}
+
 bool topk_settle_overlap_enabled()
 {
   auto const* v = std::getenv("SIRIUS_VSS_TOPK_SETTLE_OVERLAP");
@@ -2631,6 +2702,8 @@ void inject_test_oom(char const* var, char const* where)
   if (x % one_in == 0) { throw rmm::out_of_memory(std::string("injected shortage ") + where); }
 }
 
+/// SIRIUS_VSS_SETTLE_OFF_WALK=0: a threshold pair task settles each full log of open pairs on its
+/// own thread, inside the walk, instead of on a thread beside it.
 bool settle_off_walk_enabled()
 {
   auto const* v = std::getenv("SIRIUS_VSS_SETTLE_OFF_WALK");
@@ -3146,6 +3219,12 @@ void sirius_physical_vector_join_stream::initialize_locked()
   // in the same task after the search has freed its scratch, so a task needs the search's estimate;
   // the quarter on top is for what that stage stages once for all tasks, outside any of them.
   _admission->pipeline = get_pipeline();
+  if (_sirius_ctx != nullptr) {
+    _admission->on_unbalanced = [ctx = _sirius_ctx] {
+      ctx->record_vector_join_block_event(
+        duckdb::SiriusContext::vector_join_block_event::admission_unbalanced);
+    };
+  }
   if (_pair_schedule || (_lists == nullptr && _build_side != nullptr && !_blocks.empty())) {
     _admission->limit = scanned_block_tasks();
   }
@@ -3690,7 +3769,12 @@ void sirius_physical_vector_join_stream::plan_probe_blocks_locked()
   if (!wanted) { return; }
   auto const k_join = std::max<std::int64_t>(
     1, _right_total_rows > 0 ? std::min<std::int64_t>(_request.k, _right_total_rows) : _request.k);
-  std::int64_t block_rows = 0;
+  // Rows a block takes, and (overlap_rows) those it takes when it also holds its settle's part
+  // beside the next block's walk.
+  std::int64_t block_rows   = 0;
+  std::int64_t overlap_rows = 0;
+  bool const overlap        = topk_settle_overlap_possible();
+  _topk_overlap_in_plan     = false;
   if (auto const* env = std::getenv("SIRIUS_VSS_PROBE_BLOCK_ROWS")) {
     block_rows = std::max<std::int64_t>(0, std::atoll(env));
   } else if (pair_tasks) {
@@ -3766,28 +3850,35 @@ void sirius_physical_vector_join_stream::plan_probe_blocks_locked()
       budget          = room / (1.25 * tasks);
       if (budget <= chunk_need) { return; }
     }
-    // A k-NN block that settles beside the next block's walk (topk_settle_overlap_planned()) holds
-    // its settle's part while the next block walks: the share takes one walk and one settle.
-    auto const overlap      = topk_settle_overlap_planned();
-    auto const settle_fixed = overlap ? static_cast<double>(topk_settle_bytes(0, false)) : 0.0;
-    auto const settle_by_row =
-      overlap ? static_cast<double>(topk_settle_bytes(1, !block_rows_on_host())) - settle_fixed
-              : 0.0;
-    block_rows =
-      budget > fixed + settle_fixed
-        ? static_cast<std::int64_t>((budget - fixed - settle_fixed) / (per_row + settle_by_row))
-        : std::int64_t{0};
-    block_rows = std::max<std::int64_t>(block_rows, std::int64_t{1} << 14);
+    auto const rows_within = [&](double extra_fixed, double extra_by_row) {
+      auto const rows =
+        budget > fixed + extra_fixed
+          ? static_cast<std::int64_t>((budget - fixed - extra_fixed) / (per_row + extra_by_row))
+          : std::int64_t{0};
+      return std::max<std::int64_t>(rows, std::int64_t{1} << 14);
+    };
+    block_rows = rows_within(0.0, 0.0);
+    // A k-NN block that settles beside the next block's walk holds its settle's part while the
+    // next block walks: the share then takes one walk and one settle.
+    if (overlap) {
+      auto const settle_fixed = static_cast<double>(topk_settle_bytes(0, false));
+      overlap_rows            = rows_within(
+        settle_fixed,
+        static_cast<double>(topk_settle_bytes(1, !block_rows_on_host())) - settle_fixed);
+    }
     if (device_lists && !reread && block_rows <= static_cast<std::int64_t>(widest_chunk)) {
       return;
     }
   }
   // A threshold block's limit is its routing edges, one column; a top-k block's its answer as
   // well.
+  if (overlap_rows == 0) { overlap_rows = block_rows; }
   auto const column_rows = static_cast<std::int64_t>(std::numeric_limits<cudf::size_type>::max());
-  if (!pair_tasks) { block_rows = std::min<std::int64_t>(block_rows, column_rows / k_join); }
-  block_rows =
-    std::min<std::int64_t>(block_rows, column_rows / std::max<std::int64_t>(_request.n_probes, 1));
+  for (auto* rows : {&block_rows, &overlap_rows}) {
+    if (!pair_tasks) { *rows = std::min<std::int64_t>(*rows, column_rows / k_join); }
+    *rows =
+      std::min<std::int64_t>(*rows, column_rows / std::max<std::int64_t>(_request.n_probes, 1));
+  }
   if (block_rows_on_host()) {
     // The rows live in the host pool. With a disk tier all else there can move out of their way, so
     // they plan on a share of its size; without one nothing there can leave, so on a share of what
@@ -3801,15 +3892,16 @@ void sirius_physical_vector_join_stream::plan_probe_blocks_locked()
         auto const room =
           spills ? hosts.front()->get_max_memory()
                  : std::min(hosts.front()->get_max_memory(), hosts.front()->get_available_memory());
+        auto const rows_in_share = [&](std::size_t blocks) {
+          auto const per_task =
+            kBlockRowsHostShare * static_cast<double>(room) / static_cast<double>(blocks);
+          return std::max(static_cast<std::int64_t>(
+                            per_task / (static_cast<double>(_request.dim) * sizeof(float))),
+                          std::int64_t{1} << 14);
+        };
+        block_rows = std::min(block_rows, rows_in_share(scanned_block_tasks()));
         // A block settling beside the next block's walk keeps its rows: one more block's at once.
-        auto const per_task =
-          kBlockRowsHostShare * static_cast<double>(room) /
-          static_cast<double>(scanned_block_tasks() + (topk_settle_overlap_planned() ? 1 : 0));
-        block_rows =
-          std::min(block_rows,
-                   std::max(static_cast<std::int64_t>(
-                              per_task / (static_cast<double>(_request.dim) * sizeof(float))),
-                            std::int64_t{1} << 14));
+        overlap_rows = std::min(overlap_rows, rows_in_share(scanned_block_tasks() + 1));
       }
     }
   }
@@ -3820,6 +3912,22 @@ void sirius_physical_vector_join_stream::plan_probe_blocks_locked()
     total += static_cast<std::int64_t>(_probe->chunk_rows(i));
   }
   if (total == 0) { return; }
+  // Settling beside the next walk hides a block's settle behind that walk, and its smaller blocks
+  // cost a walk over the corpus each. It is planned where it takes no more blocks, and where the
+  // settle reads its FP32 rows from the drive (the table does not fit in the memory left for the
+  // page cache) with at most twice the blocks: a settle in memory is short against a walk, so more
+  // walks lose, and one that reads the drive is long. Never for one block, which has no next walk.
+  auto const blocks_of = [&](std::int64_t rows) { return (total + rows - 1) / rows; };
+  auto const blocks_alone   = blocks_of(block_rows);
+  auto const blocks_beside = overlap && overlap_rows > 0 ? blocks_of(overlap_rows) : blocks_alone;
+  auto const table_bytes   = static_cast<double>(_right_total_rows) *
+                           static_cast<double>(_request.dim) * sizeof(float);
+  auto const host_free     = overlap ? static_cast<double>(host_memory_available()) : 0.0;
+  if (overlap && overlap_rows > 0 &&
+      topk_settle_beside_planned(blocks_beside, blocks_alone, table_bytes, host_free)) {
+    block_rows            = std::min(block_rows, overlap_rows);
+    _topk_overlap_in_plan = true;
+  }
   auto const cap      = block_rows;
   auto const n_blocks = (total + block_rows - 1) / block_rows;
   block_rows          = (total + n_blocks - 1) / n_blocks;
@@ -3881,12 +3989,21 @@ void sirius_physical_vector_join_stream::plan_probe_blocks_locked()
   if (std::getenv("SIRIUS_VECTOR_JOIN_PHASE_DEBUG") != nullptr) {
     std::fprintf(
       stderr,
-      "[vecjoin-phase] probe blocks: %zu of up to %lld rows over %zu probe chunks%s; "
-      "modeled peak %.2f GiB a block, %.2f GiB kept for the answer's columns\n",
+      "[vecjoin-phase] probe blocks: %zu of up to %lld rows over %zu probe chunks%s%s (%lld "
+      "blocks settling beside the next walk, %lld in place; FP32 rows %.1f GiB, %.1f GiB of host "
+      "memory free); modeled peak %.2f GiB a block, %.2f GiB kept for the answer's columns\n",
       _blocks.size(),
       static_cast<long long>(block_rows),
       _num_left,
       pair_tasks ? ", in pair tasks" : "",
+      !overlap                ? ""
+      : _topk_overlap_in_plan ? ", each settling beside the next walk"
+      : blocks_beside < 2     ? ", settling in place (one block, no next walk)"
+                              : ", settling in place (beside the next walk would take more)",
+      static_cast<long long>(blocks_beside),
+      static_cast<long long>(blocks_alone),
+      table_bytes / 1073741824.0,
+      host_free / 1073741824.0,
       static_cast<double>(estimate_for_rows(static_cast<std::size_t>(block_rows))) / 1073741824.0,
       static_cast<double>(_answer_columns_bytes) / 1073741824.0);
     if (block_rows_on_host() && _lists == nullptr && _centroids != nullptr) {
@@ -5089,9 +5206,11 @@ struct sirius_physical_vector_join_stream::block_state {
     std::vector<std::uint8_t> exact;
   } carried_open;
 
-  /// A k-NN block that settles beside the next block's walk: the device peak of its walk, read
-  /// before its reservation was shrunk for the settle.
-  std::size_t walk_peak{0};
+  /// A k-NN block at its settle: the device peak of its walk, read before its reservation was
+  /// shrunk for the settle, and what the swap found.
+  settle_swap swap;
+  /// Settling beside: the most the stream held past what it held at the swap.
+  std::size_t settle_growth{0};
 
   std::optional<search_state> search;
 };
@@ -8943,6 +9062,18 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     std::vector<std::uint8_t>& exact;
   };
 
+  /// Settling beside the next walk: raises the most the stream has held past what it held at the
+  /// swap to what it holds now.
+  void note_settle_growth(rmm::cuda_stream_view on)
+  {
+    if (!st.swap.beside) { return; }
+    auto* gpu =
+      mem_space->get_memory_resource_as<cucascade::memory::reservation_aware_resource_adaptor>();
+    if (gpu == nullptr) { return; }
+    auto const now = gpu->get_allocated_bytes(on);
+    if (now > st.swap.live) { st.settle_growth = std::max(st.settle_growth, now - st.swap.live); }
+  }
+
   void read_exact(std::vector<std::uint32_t>& pairs)
   {
     read_exact_on(pairs, {w.half_rows, w.half_ids, w.half_distances, w.half_exact}, stream, nullptr);
@@ -9268,6 +9399,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
         w.ht_probe_rows_moved += st.probe_rows_on_host ? static_cast<std::int64_t>(distinct_probe.size()) : 0;
       }
       auto const r1 = std::chrono::steady_clock::now();
+      if (pre == nullptr) { note_settle_growth(on); }
       settle_range.emplace("vj settle score");
       auto& device_corpus = buffers.corpus;
       auto& device_rows   = buffers.rows;
@@ -15167,7 +15299,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     auto const block_number = static_cast<long long>(*join_in->block());
     vss::audit_device_accounting("walk end", block_number, *mem_space, stream);
     if (_op.settle_beside_next_walk(
-          *join_in, *mem_space, stream, n_left, !st.probe_rows_on_host, st.walk_peak)) {
+          *join_in, *mem_space, stream, n_left, !st.probe_rows_on_host, st.swap)) {
       vss::audit_device_accounting("settle beside the next walk", block_number, *mem_space, stream);
       if (dbg) {
         std::fprintf(stderr,
@@ -15744,6 +15876,9 @@ void sirius_physical_vector_join_stream::stop_if_query_ended() const
 }
 
 bool sirius_physical_vector_join_stream::topk_settle_overlap_planned() const
+{ return _topk_overlap_in_plan && topk_settle_overlap_possible(); }
+
+bool sirius_physical_vector_join_stream::topk_settle_overlap_possible() const
 {
   return topk_settle_overlap_enabled() && _request.mode != vss::vector_join_mode::threshold &&
          _lists == nullptr && _centroids != nullptr && _build_side != nullptr &&
@@ -15769,13 +15904,34 @@ std::size_t sirius_physical_vector_join_stream::topk_settle_bytes(std::size_t ro
          (rows_on_device ? rows * row : 0);
 }
 
+bool topk_settle_beside_planned(std::int64_t blocks_beside,
+                                std::int64_t blocks_alone,
+                                double table_bytes,
+                                double host_free_bytes)
+{
+  if (blocks_beside < 2) { return false; }
+  if (blocks_beside <= blocks_alone) { return true; }
+  return table_bytes > host_free_bytes && blocks_beside <= 2 * blocks_alone;
+}
+
+std::size_t sirius_physical_vector_join_stream::topk_settle_held(std::size_t rows,
+                                                                 bool rows_on_device) const
+{
+  auto const k   = static_cast<std::size_t>(std::max<std::int64_t>(
+    1, _right_total_rows > 0 ? std::min<std::int64_t>(_request.k, _right_total_rows) : _request.k));
+  auto const row = static_cast<std::size_t>(_request.dim) * sizeof(float);
+  // The accumulators, one [n x k] block of distances and neighbours, and the rows where on the
+  // device.
+  return rows * k * (sizeof(std::int64_t) + sizeof(float)) + (rows_on_device ? rows * row : 0);
+}
+
 bool sirius_physical_vector_join_stream::settle_beside_next_walk(
   vector_join_stream_input const& input,
   ::cucascade::memory::memory_space& space,
   rmm::cuda_stream_view stream,
   std::int64_t rows,
   bool rows_on_device,
-  std::size_t& walk_peak)
+  settle_swap& swap)
 {
   auto* ticket = ticket_of(input.ticket());
   auto* gpu = space.get_memory_resource_as<cucascade::memory::reservation_aware_resource_adaptor>();
@@ -15784,23 +15940,69 @@ bool sirius_physical_vector_join_stream::settle_beside_next_walk(
     std::lock_guard<std::mutex> lg(_op_mutex);
     if (_blocks.size() < 2) { return false; }
   }
-  if (!ticket->settle_place_free()) { return false; }
-  walk_peak = gpu->get_peak_allocated_bytes(stream);
+  if (!ticket->claim_settle()) { return false; }
+  swap.walk_peak  = gpu->get_peak_allocated_bytes(stream);
+  auto const walk = vss::read_device_accounting(space, stream);
+  swap.live       = walk.stream_allocated;
   // cuCascade cannot shrink a reservation attached to a stream: this one is let go, which returns
   // what the walk left unused (what is live stays charged, outside any reservation), and one for
-  // what the block still allocates takes its place.
-  auto const need = topk_settle_bytes(static_cast<std::size_t>(rows), rows_on_device);
+  // what the block still allocates takes its place: not what it already holds. When that much is
+  // not free, the block settles in its place with as much room as its walk had left.
+  auto const held = topk_settle_held(static_cast<std::size_t>(rows), rows_on_device);
+  auto const need = topk_settle_bytes(static_cast<std::size_t>(rows), rows_on_device) - held;
   gpu->reset_stream_reservation(stream);
-  auto reservation = space.make_reservation_or_null(need);
+  auto reservation = settle_reservation_short() ? nullptr : space.make_reservation_or_null(need);
   bool const whole = reservation != nullptr;
-  if (!whole) { reservation = space.make_reservation_upto(need); }
+  if (!whole) {
+    auto const walk_room = walk.stream_reservation > walk.stream_allocated
+                             ? walk.stream_reservation - walk.stream_allocated
+                             : std::size_t{0};
+    reservation = space.make_reservation_upto(std::max(need, walk_room));
+  }
   if (reservation) {
     gpu->attach_reservation_to_tracker(stream,
                                        std::move(reservation),
                                        nullptr,
                                        std::make_unique<sirius::memory::defragmenter_oom_policy>());
   }
-  return whole && ticket->to_settle();
+  ticket->end_claim(whole);
+  if (!whole) {
+    if (_sirius_ctx != nullptr) {
+      _sirius_ctx->record_vector_join_block_event(
+        duckdb::SiriusContext::vector_join_block_event::settle_in_place_short);
+    }
+    return false;
+  }
+  auto const settle = vss::read_device_accounting(space, stream);
+  swap.room   = settle.stream_reservation > settle.stream_allocated
+                  ? settle.stream_reservation - settle.stream_allocated
+                  : 0;
+  swap.beside = true;
+  if (_sirius_ctx != nullptr) {
+    using event = duckdb::SiriusContext::vector_join_block_event;
+    _sirius_ctx->record_vector_join_block_event(event::settle_beside);
+    // What the walk held stays charged, outside any reservation: once the walk's own buffers are
+    // gone, no more than the accumulators, the rows on the device, each row's bound, and small
+    // buffers.
+    if (settle.outside > walk.outside + held + static_cast<std::size_t>(rows) * sizeof(float) +
+                           (std::size_t{1} << 20)) {
+      _sirius_ctx->record_vector_join_block_event(event::settle_outside_grew);
+    }
+  }
+  if (std::getenv("SIRIUS_VECTOR_JOIN_PHASE_DEBUG") != nullptr) {
+    auto const mib = [](std::size_t b) { return static_cast<double>(b) / 1048576.0; };
+    std::fprintf(stderr,
+                 "[vecjoin-phase] settle swap: stream held %.1f MiB (%.1f modeled), walk "
+                 "reservation %.1f, settle room %.1f MiB of %.1f asked; outside %.1f -> %.1f MiB\n",
+                 mib(swap.live),
+                 mib(held),
+                 mib(walk.stream_reservation),
+                 mib(swap.room),
+                 mib(need),
+                 mib(walk.outside),
+                 mib(settle.outside));
+  }
+  return true;
 }
 
 std::unique_ptr<operator_data> sirius_physical_vector_join_stream::execute(
@@ -15819,6 +16021,14 @@ std::unique_ptr<operator_data> sirius_physical_vector_join_stream::execute(
   tl_probe_split_read_failed = false;
   try {
     auto out = execute_task(input_data, stream_ref);
+    // The settle place is claimed only within settle_beside_next_walk().
+    if (auto* ticket = ticket_of(join_in->ticket()); ticket != nullptr && ticket->claimed()) {
+      if (_sirius_ctx != nullptr) {
+        _sirius_ctx->record_vector_join_block_event(
+          duckdb::SiriusContext::vector_join_block_event::admission_unbalanced);
+      }
+      ticket->end_claim(false);
+    }
     std::lock_guard<std::mutex> lg(_op_mutex);
     if (*join_in->block() < _blocks.size()) { _blocks[*join_in->block()].read_ahead_held = false; }
     return out;
@@ -16208,6 +16418,27 @@ std::unique_ptr<operator_data> sirius_physical_vector_join_stream::execute_task(
   }
   vss::audit_device_accounting("search end", audit_block, *mem_space, stream_ref);
   auto answer = task.shape_answer();
+  if (st.swap.beside && _sirius_ctx != nullptr) {
+    stream.synchronize();
+    auto* gpu =
+      mem_space->get_memory_resource_as<cucascade::memory::reservation_aware_resource_adaptor>();
+    auto const now = gpu != nullptr ? gpu->get_allocated_bytes(stream_ref) : 0;
+    auto const growth =
+      std::max(st.settle_growth, now > st.swap.live ? now - st.swap.live : std::size_t{0});
+    // A stream without a reservation counts no bytes of its own: all it allocated was outside one.
+    if (growth > st.swap.room || gpu == nullptr || !gpu->is_stream_tracked(stream_ref)) {
+      _sirius_ctx->record_vector_join_block_event(
+        duckdb::SiriusContext::vector_join_block_event::settle_over_reservation);
+    }
+    if (std::getenv("SIRIUS_VECTOR_JOIN_PHASE_DEBUG") != nullptr) {
+      std::fprintf(stderr,
+                   "[vecjoin-phase] block %lld settled beside: %.1f MiB allocated past the swap, "
+                   "%.1f MiB reserved for it\n",
+                   audit_block,
+                   static_cast<double>(growth) / 1048576.0,
+                   static_cast<double>(st.swap.room) / 1048576.0);
+    }
+  }
   if (join_in->block() && block_rows_on_host() && _lists == nullptr && _centroids != nullptr) {
     stream.synchronize();
     auto* gpu =
@@ -16224,7 +16455,7 @@ std::unique_ptr<operator_data> sirius_physical_vector_join_stream::execute_task(
                              : static_cast<std::size_t>(rows) *
                                  static_cast<std::size_t>(_request.dim) * sizeof(float));
     auto const observed =
-      std::max(st.walk_peak, gpu != nullptr ? gpu->get_peak_allocated_bytes(stream_ref) : 0);
+      std::max(st.swap.walk_peak, gpu != nullptr ? gpu->get_peak_allocated_bytes(stream_ref) : 0);
     if (_sirius_ctx != nullptr && !st.candidates_grown && scanned_model_applies()) {
       _sirius_ctx->record_vector_join_block_peak(modeled, observed);
     }

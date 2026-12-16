@@ -81,6 +81,15 @@ namespace sirius::op {
 
 struct vector_join_index_state;
 
+/// Whether a k-NN join settles each block beside the next block's walk, given the blocks that
+/// plan takes and the blocks settling in place takes: where it takes no more blocks, or where the
+/// table's FP32 rows (@p table_bytes) do not fit in @p host_free_bytes, so the settle reads them
+/// from the drive, and it takes at most twice the blocks. Never for a single block.
+[[nodiscard]] bool topk_settle_beside_planned(std::int64_t blocks_beside,
+                                              std::int64_t blocks_alone,
+                                              double table_bytes,
+                                              double host_free_bytes);
+
 /// Under SIRIUS_VECTOR_JOIN_PHASE_DEBUG only: a phase line with a scope's wall time as it ends. One
 /// that ends in an exception says so, since the engine retries those and their time counts too.
 class vector_join_debug_wall_time {
@@ -344,6 +353,23 @@ struct vector_join_admission {
   /// Tasks that gave up their place to settle beside the next task's walk, at most one.
   std::size_t settling{0};
   std::weak_ptr<pipeline::sirius_pipeline> pipeline;
+  /// Called, under the mutex, for a place given back that was not held, and as the admission goes
+  /// with places still counted.
+  std::function<void()> on_unbalanced;
+
+  /// Gives back one of @p count's places; one not held is reported, not taken.
+  void give_back(std::size_t& count)
+  {
+    if (count == 0) {
+      if (on_unbalanced) { on_unbalanced(); }
+      return;
+    }
+    --count;
+  }
+  ~vector_join_admission()
+  {
+    if ((in_flight != 0 || settling != 0) && on_unbalanced) { on_unbalanced(); }
+  }
 
   [[nodiscard]] bool capped() const noexcept
   {
@@ -808,21 +834,35 @@ class sirius_physical_vector_join_stream : public sirius_physical_partition_cons
   /// Whether a k-NN block over this join may settle beside the next block's walk: a clustered
   /// search over a scanned corpus stored in half precision beside its FP32 rows
   /// (SIRIUS_VSS_TOPK_SETTLE_OVERLAP=0 never).
+  [[nodiscard]] bool topk_settle_overlap_possible() const;
+  /// Whether its blocks were planned to: possible, and planned only where it takes no more blocks.
   [[nodiscard]] bool topk_settle_overlap_planned() const;
   /// Device bytes a k-NN block of @p rows holds or allocates from its settle on: the settle's
   /// pieces, the accumulators, the answer and the materialize stage's gather, and the block's rows
   /// where @p rows_on_device.
   [[nodiscard]] std::size_t topk_settle_bytes(std::size_t rows, bool rows_on_device) const;
+  /// Of topk_settle_bytes(), what the block already holds at its settle: the accumulators, and its
+  /// rows where @p rows_on_device.
+  [[nodiscard]] std::size_t topk_settle_held(std::size_t rows, bool rows_on_device) const;
+  /// What settle_beside_next_walk() found and took: the walk's device peak, the bytes the stream
+  /// held at the swap and the room its new reservation left, and whether the block settles beside.
+  struct settle_swap {
+    std::size_t walk_peak{0};
+    std::size_t live{0};
+    std::size_t room{0};
+    bool beside{false};
+  };
   /// At a k-NN block's settle, its walk's buffers gone: when no other block is settling, replaces
   /// the task's reservation by one of topk_settle_bytes() and gives the block's admission place to
-  /// the next block, keeping the settle place until the task's ticket goes. Sets @p walk_peak to
-  /// the walk's device peak. False, with the task's place kept, when it does not.
+  /// the next block, keeping the settle place until the task's ticket goes. When that much is not
+  /// free the task takes back the room its walk had left and keeps its place. True when the block
+  /// settles beside.
   bool settle_beside_next_walk(vector_join_stream_input const& input,
                                ::cucascade::memory::memory_space& space,
                                rmm::cuda_stream_view stream,
                                std::int64_t rows,
                                bool rows_on_device,
-                               std::size_t& walk_peak);
+                               settle_swap& swap);
 
   /// Whether a probe block over this join keeps its FP32 rows on the host (see the block's load).
   [[nodiscard]] bool block_rows_on_host() const;
@@ -1049,6 +1089,9 @@ class sirius_physical_vector_join_stream : public sirius_physical_partition_cons
   /// Fixed when the blocks are planned, for readers outside _op_mutex: how many there were, and
   /// the most rows any has (a cut block only gets smaller).
   std::size_t _planned_blocks{0};
+  /// Whether the blocks were planned to settle beside the next block's walk; tasks read it after
+  /// the plan.
+  std::atomic<bool> _topk_overlap_in_plan{false};
   std::int64_t _widest_block_rows{0};
   /// The device bytes the materialize stage keeps for a scanned corpus's output columns, which the
   /// blocks are planned beside.

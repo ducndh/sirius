@@ -631,6 +631,18 @@ class SiriusContext : public ClientContextState {
     /// task's observed device peak to its modeled peak and of modeled to observed, in thousandths.
     uint64_t observed_over_model_permille = 0;
     uint64_t model_over_observed_permille = 0;
+    /// k-NN blocks that settled beside the next block's walk; of those, the settles that allocated
+    /// more than the reservation they took for it, and the swaps after which more was charged
+    /// outside every reservation than at the walk's end and what the settle still holds as modeled.
+    uint64_t settles_beside           = 0;
+    uint64_t settles_over_reservation = 0;
+    uint64_t settles_outside_grew     = 0;
+    /// Blocks that would have settled beside the next walk but found the settle's reservation not
+    /// free in full, and settled in their place.
+    uint64_t settles_in_place_short = 0;
+    /// Admission places given back that were not held, and joins whose admission ended with places
+    /// still counted.
+    uint64_t admission_unbalanced = 0;
   };
   enum class vector_join_block_event : std::uint8_t {
     attempt,
@@ -644,6 +656,11 @@ class SiriusContext : public ClientContextState {
     read_ahead_retry,
     probe_read_beside,
     probe_read_handed_back,
+    settle_beside,
+    settle_over_reservation,
+    settle_outside_grew,
+    admission_unbalanced,
+    settle_in_place_short,
   };
 
   SiriusContext();
@@ -1361,7 +1378,7 @@ class SiriusContext : public ClientContextState {
   std::atomic<uint64_t> vector_join_pairs_finished_{0};
   std::atomic<uint64_t> vector_join_pairs_cut_short_{0};
   std::atomic<uint64_t> vector_join_blocks_on_device_{0};
-  std::array<std::atomic<uint64_t>, 11> vector_join_block_events_{};
+  std::array<std::atomic<uint64_t>, 16> vector_join_block_events_{};
   std::atomic<uint64_t> vector_join_observed_over_model_{0};
   std::atomic<uint64_t> vector_join_model_over_observed_{0};
   std::atomic<uint64_t> transparent_fallback_replan_count_{0};

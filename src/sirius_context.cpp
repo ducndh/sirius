@@ -2266,6 +2266,11 @@ SiriusContext::vector_join_block_stats SiriusContext::get_vector_join_block_stat
       vector_join_observed_over_model_.load(std::memory_order_relaxed),
     .model_over_observed_permille =
       vector_join_model_over_observed_.load(std::memory_order_relaxed),
+    .settles_beside           = at(vector_join_block_event::settle_beside),
+    .settles_over_reservation = at(vector_join_block_event::settle_over_reservation),
+    .settles_outside_grew     = at(vector_join_block_event::settle_outside_grew),
+    .settles_in_place_short   = at(vector_join_block_event::settle_in_place_short),
+    .admission_unbalanced     = at(vector_join_block_event::admission_unbalanced),
   };
 }
 

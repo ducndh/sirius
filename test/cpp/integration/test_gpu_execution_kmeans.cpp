@@ -51,6 +51,7 @@
 #include <vss/pinned_column.hpp>
 #include <vss/run_preset.hpp>
 #include <vss/sirius_physical_vector_join_materialize.hpp>
+#include <vss/sirius_physical_vector_join_stream.hpp>
 #include <vss/spilled_read.hpp>
 #include <vss/statement_fit.hpp>
 #include <vss/vector_clustering.hpp>
@@ -6713,6 +6714,37 @@ std::vector<std::vector<std::string>> rows_probe_direct(duckdb::Connection& con,
   return rows;
 }
 
+/// rows_probe_direct() within @p seconds: past them the statement is interrupted and the test
+/// fails, so a join that stops admitting its blocks fails instead of hanging.
+std::vector<std::vector<std::string>> rows_probe_direct_within(duckdb::Connection& con,
+                                                               std::string const& sql,
+                                                               std::string& phases,
+                                                               int seconds = 600,
+                                                               bool direct = true)
+{
+  std::vector<std::vector<std::string>> rows;
+  std::atomic<bool> returned{false};
+  std::exception_ptr thrown;
+  std::thread runner([&] {
+    try {
+      rows = rows_probe_direct(con, sql, direct, phases);
+    } catch (...) {
+      thrown = std::current_exception();
+    }
+    returned.store(true);
+  });
+  auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
+  while (!returned.load() && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  }
+  bool const in_time = returned.load();
+  if (!in_time) { con.Interrupt(); }
+  runner.join();
+  if (!in_time) { FAIL("the statement did not finish within " << seconds << " s"); }
+  if (thrown) { std::rethrow_exception(thrown); }
+  return rows;
+}
+
 /// Outside RUN_IN_EACH_TIER()'s general run, true; in it, whether @p phases show the join over a
 /// half-stored corpus some of whose rows half precision rounds.
 bool corpus_rounded_if_general(std::string const& phases)
@@ -6910,7 +6942,7 @@ TEST_CASE("a probe block read from the table and retried or cut reads its rows a
   auto const sql = distinct_join_sql("pdc", "pdc_probe");
   std::string phases;
   vars.set("SIRIUS_VSS_PROBE_BLOCK_ROWS", "5120");
-  auto const reference = rows_probe_direct(con, sql, false, phases);
+  auto const reference = rows_probe_direct_within(con, sql, phases, 600, false);
   REQUIRE(reference.size() == 20480u * 10u);
   CHECK(corpus_rounded_if_general(phases));
   vars.set("SIRIUS_VSS_PROBE_BLOCK_ROWS", "20480");
@@ -6918,8 +6950,10 @@ TEST_CASE("a probe block read from the table and retried or cut reads its rows a
   SECTION("cut after failures with the whole device")
   {
     vars.set("SIRIUS_VSS_TEST_BLOCK_OOM_ROWS", "6000");
-    CHECK(probe_rows_differing(reference, rows_probe_direct(con, sql, true, phases)) == 0);
+    CHECK(probe_rows_differing(reference, rows_probe_direct_within(con, sql, phases)) == 0);
     auto const b = sirius::test::get_vector_join_block_stats(con);
+    // Every admission place given back was held, and none is left counted.
+    CHECK(b.admission_unbalanced == a.admission_unbalanced);
     // 20,480 rows to four blocks of 5,120: three cuts, two of them mid-split.
     CHECK(b.failure_cuts - a.failure_cuts == 3);
     CHECK(b.failures == a.failures);
@@ -6929,8 +6963,10 @@ TEST_CASE("a probe block read from the table and retried or cut reads its rows a
   {
     vars.set("SIRIUS_VSS_TEST_BLOCK_OOM_ROWS", "6000");
     vars.set("SIRIUS_VSS_TEST_BLOCK_NOT_WHOLE", "1");
-    CHECK(probe_rows_differing(reference, rows_probe_direct(con, sql, true, phases)) == 0);
+    CHECK(probe_rows_differing(reference, rows_probe_direct_within(con, sql, phases)) == 0);
     auto const b = sirius::test::get_vector_join_block_stats(con);
+    // Every admission place given back was held, and none is left counted.
+    CHECK(b.admission_unbalanced == a.admission_unbalanced);
     CHECK(b.failure_cuts - a.failure_cuts == 3);
     CHECK(b.ordinary_retries - a.ordinary_retries == 6);
     CHECK(b.attempts - a.attempts == 3 * 3 + 4);
@@ -6938,10 +6974,22 @@ TEST_CASE("a probe block read from the table and retried or cut reads its rows a
   SECTION("cut at admission")
   {
     vars.set("SIRIUS_VSS_TEST_ADMIT_ROWS", "6000");
-    CHECK(probe_rows_differing(reference, rows_probe_direct(con, sql, true, phases)) == 0);
+    CHECK(probe_rows_differing(reference, rows_probe_direct_within(con, sql, phases)) == 0);
     auto const b = sirius::test::get_vector_join_block_stats(con);
+    // Every admission place given back was held, and none is left counted.
+    CHECK(b.admission_unbalanced == a.admission_unbalanced);
     CHECK(b.admission_cuts - a.admission_cuts == 3);
     CHECK(deferred_and_parked(phases) == std::pair<long, long>{10, 0});
+  }
+  SECTION("two blocks, cut after failures, settling beside the next walk where the tier does")
+  {
+    vars.set("SIRIUS_VSS_PROBE_BLOCK_ROWS", "10240");
+    vars.set("SIRIUS_VSS_TEST_BLOCK_OOM_ROWS", "6000");
+    CHECK(probe_rows_differing(reference, rows_probe_direct_within(con, sql, phases, 300)) == 0);
+    auto const b = sirius::test::get_vector_join_block_stats(con);
+    CHECK(b.admission_unbalanced == a.admission_unbalanced);
+    CHECK(b.failure_cuts > a.failure_cuts);
+    if (general_tier_run()) { CHECK(b.settles_beside > a.settles_beside); }
   }
 }
 
@@ -7117,6 +7165,87 @@ TEST_CASE("a general half-tier self-join whose probe block finds no host room sc
   CHECK(self == 60000u);
   CHECK(not_zero == 0);
   CHECK(probe_rows_differing(parked, on_device) == 0);
+}
+
+TEST_CASE("a k-NN join plans its settle beside the next walk only where that pays", "[vss][topk_plan]")
+{
+  using sirius::op::topk_settle_beside_planned;
+  constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
+  // 146M x 768 FP32 rows, 10 blocks beside against 6 in place.
+  double const table = 146e6 * 768 * 4;
+  CHECK(topk_settle_beside_planned(10, 6, table, 300 * kGiB));
+  CHECK_FALSE(topk_settle_beside_planned(10, 6, table, 600 * kGiB));
+  // No more blocks: planned whatever the memory.
+  CHECK(topk_settle_beside_planned(2, 2, 2.9 * kGiB, 180 * kGiB));
+  CHECK(topk_settle_beside_planned(5, 6, table, 600 * kGiB));
+  // A single block has no next walk.
+  CHECK_FALSE(topk_settle_beside_planned(1, 1, table, 1 * kGiB));
+  CHECK_FALSE(topk_settle_beside_planned(1, 6, table, 1 * kGiB));
+  CHECK_FALSE(topk_settle_beside_planned(0, 0, table, 1 * kGiB));
+  // Twice the blocks at most.
+  CHECK(topk_settle_beside_planned(12, 6, table, 300 * kGiB));
+  CHECK_FALSE(topk_settle_beside_planned(13, 6, table, 300 * kGiB));
+  CHECK(topk_settle_beside_planned(2, 1, table, 300 * kGiB));
+  CHECK_FALSE(topk_settle_beside_planned(62, 10, table, 300 * kGiB));
+  // The 1M configurations that lost beside: their tables fit in memory.
+  CHECK_FALSE(topk_settle_beside_planned(62, 32, 2.9 * kGiB, 180 * kGiB));
+  CHECK_FALSE(topk_settle_beside_planned(7, 4, 2.9 * kGiB, 180 * kGiB));
+}
+
+TEST_CASE("a k-NN block settling beside the next block's walk allocates within what it reserves",
+          "[vss][kmeans][approx][scan_bounded][probe_direct][isolated_context]")
+{
+  // A general half-tier k-NN block past its walk frees what only the walk reads and takes a
+  // reservation for its settle in place of the walk's, while the next block walks. The settle must
+  // allocate within that reservation, the swap must leave no more charged outside every reservation
+  // than the walk's end did and what the settle still holds, and the answer must be the one the
+  // block settled in its place gives. A block that finds the settle's reservation short settles in
+  // its place and gives the settle place back.
+  scoped_env vars;
+  vars.set("SIRIUS_VSS_PROBE_BLOCK_ROWS", "20000");
+  vars.set("SIRIUS_VSS_TIER_HALF", "2");
+  vars.set("SIRIUS_VSS_HALF_EXACT_DISTANCES", "1");
+  sirius::test::scratch_dir scratch{"half_settle_beside"};
+  sirius::test::shared_test_env env(write_block_rows_yaml(scratch, 4000000000, 4000000000, ""));
+  auto con = env.make_connection();
+  ok_rows(con, "ATTACH " + scratch.file_literal("half_settle_beside.db") + " AS hsb;");
+  ok_rows(con, "USE hsb;");
+  create_scanned_join_tables(con, "hsb", 60000, 256, false);
+  for (char const* probe : {"hsb_corpus", "hsb_probe"}) {
+    INFO("probe " << probe);
+    auto const sql = scanned_join_sql("hsb", probe, "left_id, right_id, distance");
+    std::string in_place_phases, beside_phases;
+    vars.set("SIRIUS_VSS_TOPK_SETTLE_OVERLAP", "0");
+    auto const in_place = rows_probe_direct(con, sql, true, in_place_phases);
+    REQUIRE(in_place.size() == (probe == std::string{"hsb_corpus"} ? 60000u : 30000u) * 10u);
+    vars.set("SIRIUS_VSS_TOPK_SETTLE_OVERLAP", "1");
+    auto const a      = sirius::test::get_vector_join_block_stats(con);
+    auto const beside = rows_probe_direct(con, sql, true, beside_phases);
+    auto const b      = sirius::test::get_vector_join_block_stats(con);
+    std::string swaps;
+    for (std::size_t at = beside_phases.find("[vecjoin-phase] settle"); at != std::string::npos;
+         at = beside_phases.find("[vecjoin-phase] settle", at + 1)) {
+      swaps += beside_phases.substr(at, beside_phases.find('\n', at) - at) + "\n";
+    }
+    INFO(swaps);
+    CHECK(beside_phases.find("settles beside the next block's walk") != std::string::npos);
+    CHECK(b.settles_beside > a.settles_beside);
+    CHECK(b.settles_over_reservation == a.settles_over_reservation);
+    CHECK(b.settles_outside_grew == a.settles_outside_grew);
+    CHECK(b.admission_unbalanced == a.admission_unbalanced);
+    CHECK(probe_rows_differing(in_place, beside) == 0);
+
+    std::string short_phases;
+    vars.set("SIRIUS_VSS_TEST_SETTLE_RESERVATION_SHORT", "1");
+    auto const c     = sirius::test::get_vector_join_block_stats(con);
+    auto const short_ = rows_probe_direct(con, sql, true, short_phases);
+    auto const d     = sirius::test::get_vector_join_block_stats(con);
+    vars.set("SIRIUS_VSS_TEST_SETTLE_RESERVATION_SHORT", "0");
+    CHECK(d.settles_in_place_short > c.settles_in_place_short);
+    CHECK(d.settles_beside == c.settles_beside);
+    CHECK(d.admission_unbalanced == c.admission_unbalanced);
+    CHECK(probe_rows_differing(in_place, short_) == 0);
+  }
 }
 
 TEST_CASE("a probe block that runs out of memory reading a split is not cut",
