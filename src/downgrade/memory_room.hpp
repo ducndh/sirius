@@ -57,8 +57,11 @@ class memory_room {
    */
   class stop_scope {
    public:
+    /// An empty @p stopped leaves this thread bound to nothing while alive.
     explicit stop_scope(std::function<bool()> stopped) noexcept;
     ~stop_scope();
+    /// What this thread is bound to, for a thread it starts to bind to as well; empty when unbound.
+    [[nodiscard]] static std::function<bool()> bound();
     stop_scope(stop_scope const&)            = delete;
     stop_scope& operator=(stop_scope const&) = delete;
 

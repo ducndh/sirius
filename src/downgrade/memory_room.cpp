@@ -97,11 +97,15 @@ std::string long_wait(cucascade::memory::memory_reservation_manager& manager,
 }  // namespace
 
 memory_room::stop_scope::stop_scope(std::function<bool()> stopped) noexcept
-  : _stopped(std::move(stopped)), _previous(std::exchange(thread_stop, &_stopped))
+  : _stopped(std::move(stopped)),
+    _previous(std::exchange(thread_stop, _stopped ? &_stopped : nullptr))
 {
 }
 
 memory_room::stop_scope::~stop_scope() { thread_stop = _previous; }
+
+std::function<bool()> memory_room::stop_scope::bound()
+{ return thread_stop != nullptr ? *thread_stop : std::function<bool()>{}; }
 
 memory_room::memory_room(executors const* all,
                          std::chrono::milliseconds warn_every,

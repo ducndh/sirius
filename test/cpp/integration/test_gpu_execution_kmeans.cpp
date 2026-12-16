@@ -10921,7 +10921,8 @@ TEST_CASE("a threshold join's probe splits read on threads go into the block in 
   // leaves the block's allocations as they were, and each reader's reservation ends with nothing
   // allocated under it: a piece freed on another thread than the one that read it would charge
   // the free to that thread's reservation. Any other error of a read fails the statement, while the
-  // piece after it is held for its turn, and that piece is let go.
+  // piece after it is held for its turn, and that piece is let go, also when other readers wait for
+  // host memory.
   sirius::test::scratch_dir scratch{"probe_load_order"};
   auto const yaml = write_block_rows_yaml(scratch, 4000000000, 4000000000, "");
   {
@@ -11019,6 +11020,20 @@ TEST_CASE("a threshold join's probe splits read on threads go into the block in 
   auto const failed =
     within([&] { return try_with_log(con, join(eps)); }, "a statement whose probe read failed");
   CHECK(failed.error.find("injected error reading a probe split on a thread") != std::string::npos);
+
+  // Now each even piece's reader first waits for more HOST memory than the engine has, which only
+  // a stop ends (or a minute). The statement must still end with the odd piece's failure at once,
+  // not wait out the readers it leaves.
+  vars.set("SIRIUS_VSS_TEST_PROBE_READER_HOST_WAIT", "1");
+  auto const asked = std::chrono::steady_clock::now();
+  auto const left_waiting =
+    within([&] { return try_with_log(con, join(eps)); }, "a statement left by waiting readers");
+  auto const took = std::chrono::steady_clock::now() - asked;
+  UNSCOPED_INFO("error: " << left_waiting.error);
+  CHECK(left_waiting.error.find("injected error reading a probe split on a thread") !=
+        std::string::npos);
+  CHECK(took < std::chrono::seconds(20));
+  vars.set("SIRIUS_VSS_TEST_PROBE_READER_HOST_WAIT", "0");
   vars.set("SIRIUS_VSS_TEST_PROBE_READER_ERROR", "0");
   vars.set("SIRIUS_VSS_TEST_PROBE_READER_DELAY_MS", "0");
   auto const after =

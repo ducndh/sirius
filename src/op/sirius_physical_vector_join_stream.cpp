@@ -23,6 +23,7 @@
 #include "cuda/vss/knn_merge.hpp"
 #include "data/data_batch_utils.hpp"
 #include "data/sirius_converter_registry.hpp"
+#include "downgrade/memory_room.hpp"
 #include "duckdb/common/exception.hpp"
 #include "memory/defragmenter_oom_policy.hpp"
 #include "memory/sirius_memory_reservation_manager.hpp"
@@ -5261,6 +5262,8 @@ class sirius_physical_vector_join_stream::probe_prefetch {
   std::unique_ptr<vss::block_host_rows> rows;
   std::size_t pieces_done{0};
   std::atomic<bool> stop{false};
+  /// What the task that started the reader is bound to.
+  std::function<bool()> query_stopped;
   double seconds{0.0};
   std::thread thread;
 };
@@ -5285,8 +5288,13 @@ void sirius_physical_vector_join_stream::start_probe_prefetch(
   }
   int device = 0;
   CUDF_CUDA_TRY(cudaGetDevice(&device));
-  auto* raw = pf.get();
-  pf->thread = std::thread([this, raw, host, &space, device] {
+  auto* raw         = pf.get();
+  pf->query_stopped = parallel::memory_room::stop_scope::bound();
+  pf->thread        = std::thread([this, raw, host, &space, device] {
+    // A wait for memory here ends when the query stops, as one on the task's thread does, and
+    // when the reader is told to stop, so that whoever joins it never waits for memory.
+    parallel::memory_room::stop_scope const stop_waits{
+      [raw] { return raw->stop.load() || (raw->query_stopped && raw->query_stopped()); }};
     cudaSetDevice(device);
     auto const start  = std::chrono::steady_clock::now();
     auto const dim    = _request.dim;
@@ -5611,7 +5619,13 @@ class sirius_physical_vector_join_stream::block_task {
       auto const dev = vss::read_device_accounting(*mem_space, ::cuda::stream_ref{stream.value()});
       return dev.max >= dev.reserved + dev.outside + (bare + 2) * one_read;
     };
+    // A reader's wait for memory ends when the query stops, as one on the task's thread does, and
+    // when the load is left, so that the task never joins a reader that waits for memory.
+    auto const query_stopped = parallel::memory_room::stop_scope::bound();
+    std::atomic<bool> leaving{false};
     auto work = [&] {
+      parallel::memory_room::stop_scope const stop_waits{
+        [&] { return leaving.load() || (query_stopped && query_stopped()); }};
       cudaSetDevice(device);
       for (;;) {
         std::size_t i = 0;
@@ -5668,6 +5682,24 @@ class sirius_physical_vector_join_stream::block_task {
               fail != nullptr && std::string_view{fail} == "1" && (i - first_piece) % 2 == 1) {
             throw std::runtime_error("injected error reading a probe split on a thread");
           }
+          // SIRIUS_VSS_TEST_PROBE_READER_HOST_WAIT=1 (tests only): a thread's read of an even piece
+          // first holds 2 MiB of a HOST space and waits for more than the rest, which only a stop
+          // ends, or 60 s.
+          if (auto const* wait = std::getenv("SIRIUS_VSS_TEST_PROBE_READER_HOST_WAIT");
+              wait != nullptr && std::string_view{wait} == "1" && (i - first_piece) % 2 == 0 &&
+              ctx != nullptr) {
+            auto& memory = ctx->get_memory_manager();
+            auto* host   = const_cast<cucascade::memory::memory_space*>(
+              memory.get_memory_spaces_for_tier(cucascade::memory::Tier::HOST).front());
+            auto const held  = host->make_reservation_or_null(std::size_t{2} << 20);
+            auto const until = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+            cucascade::memory::any_memory_space_in_tier_with_preference const request(
+              cucascade::memory::Tier::HOST, static_cast<std::size_t>(host->get_device_id()));
+            static_cast<void>(ctx->get_memory_room().reserve(
+              memory, request, host->get_max_memory() - (std::size_t{2} << 20) + 1, [until] {
+                return std::chrono::steady_clock::now() > until;
+              }));
+          }
           auto chunk = _op._probe->stage_for_task(pieces[i].chunk, *mem_space, stream);
           stream.synchronize();
           std::unique_lock<std::mutex> lock(m);
@@ -5696,7 +5728,8 @@ class sirius_physical_vector_join_stream::block_task {
           std::lock_guard<std::mutex> lock(m);
           --in_flight;
           if (!charged) { --bare; }
-          if (!error) {
+          // Past finish(), a read that ends is one the load left: its stop is no error.
+          if (!error && !released) {
             error       = std::current_exception();
             error_piece = i;
           }
@@ -5712,6 +5745,7 @@ class sirius_physical_vector_join_stream::block_task {
         stop     = true;
         released = true;
       }
+      leaving = true;
       cv.notify_all();
       for (auto& t : pool) {
         if (t.joinable()) { t.join(); }

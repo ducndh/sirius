@@ -102,12 +102,13 @@ std::shared_ptr<cucascade::data_batch> make_host_batch(
 
 /// A HOST space with a reservation of @p held bytes the test keeps, then idle data batches in a
 /// repository its executor sweeps until less than @p free_below is free, with that executor
-/// running.
+/// running. Unless @p registered, the executor sees the batches only after register_batches().
 struct host_fixture {
   host_fixture(bool disk,
                std::size_t held,
                std::size_t free_below,
-               std::size_t host_bytes = 64 * kMiB)
+               std::size_t host_bytes = 64 * kMiB,
+               bool registered        = true)
     : manager(make_manager(disk, host_bytes))
   {
     gpu  = manager->get_memory_space(ccm::Tier::GPU, 0);
@@ -119,13 +120,12 @@ struct host_fixture {
       REQUIRE(hold != nullptr);
     }
     lifecycle.open_query(kQueryId);
-    auto& repositories = *registry.create_for_query(kQueryId);
-    auto repository    = std::make_unique<cucascade::shared_data_repository>();
+    unregistered = std::make_unique<cucascade::shared_data_repository>();
     for (int i = 0; i < 256 && host->get_available_memory() >= free_below; ++i) {
-      repository->add_data_batch(make_host_batch(*gpu, {host}, *manager, stream));
+      unregistered->add_data_batch(make_host_batch(*gpu, {host}, *manager, stream));
     }
     REQUIRE(host->get_available_memory() < free_below);
-    repositories.add_new_repository(1, "out", std::move(repository));
+    if (registered) { register_batches(); }
     sirius::exec::downgrade_executor_config config{
       .thread_pool    = {.num_threads = 1, .thread_name_prefix = "downgrade-host"},
       .monitor_period = std::chrono::milliseconds{1}};
@@ -133,6 +133,9 @@ struct host_fixture {
       lifecycle, config, registry, host->get_id(), host, *manager));
     executors.back()->start();
   }
+
+  void register_batches()
+  { registry.create_for_query(kQueryId)->add_new_repository(1, "out", std::move(unregistered)); }
 
   ~host_fixture()
   {
@@ -148,6 +151,7 @@ struct host_fixture {
   sirius::exec::query_lifecycle_registry lifecycle;
   sirius::data::data_repository_manager_registry registry;
   std::unique_ptr<ccm::reservation> hold;
+  std::unique_ptr<cucascade::shared_data_repository> unregistered;
   sirius::parallel::memory_room::executors executors;
 };
 
@@ -301,6 +305,54 @@ TEST_CASE("host reservations on threads bound to a stopped query stop waiting", 
   CHECK(took < 100ms);
   CHECK_THAT(first_outcome, Catch::Matchers::ContainsSubstring("was cancelled"));
   CHECK_THAT(second_outcome, Catch::Matchers::ContainsSubstring("was cancelled"));
+}
+
+// A request for room that moved nothing is made again: here the first finds no batch to spill, as
+// none is in a repository yet. Asked only once, the wait would last until the hold is released
+// after the deadline below.
+TEST_CASE("a host reservation asks for room again after a request that moved nothing",
+          "[memory_room]")
+{
+  host_fixture f(/*disk=*/true, 16 * kMiB, 20 * kMiB, 64 * kMiB, /*registered=*/false);
+  REQUIRE_FALSE(f.host->should_downgrade_memory());
+  sirius::parallel::memory_room const room{&f.executors};
+  auto pending = std::async(std::launch::async, [&] { return outcome_of(room, f, 24 * kMiB); });
+  bool const settled = pending.wait_for(300ms) == std::future_status::ready;
+  f.register_batches();
+  bool const in_time = pending.wait_for(5s) == std::future_status::ready;
+  if (!in_time) { f.hold.reset(); }
+  CHECK_FALSE(settled);
+  CHECK(in_time);
+  CHECK(pending.get() == "reserved");
+}
+
+// A thread a task starts binds itself to what the task's thread is bound to, and its wait ends
+// with the query's. A thread bound to nothing has nothing to hand on.
+TEST_CASE("a thread bound to the stop its starter is bound to stops waiting with it",
+          "[memory_room]")
+{
+  using stop_scope = sirius::parallel::memory_room::stop_scope;
+  CHECK_FALSE(static_cast<bool>(stop_scope::bound()));
+  host_fixture f(/*disk=*/false, 16 * kMiB, 20 * kMiB);
+  sirius::parallel::memory_room const room{&f.executors};
+  std::atomic<bool> query_stopped{false};
+  std::future<std::string> started;
+  {
+    stop_scope const in_task{[&] { return query_stopped.load(); }};
+    started = std::async(std::launch::async, [&, stopped = stop_scope::bound()] {
+      stop_scope const bound{stopped};
+      return outcome_of(room, f, 24 * kMiB);
+    });
+  }
+  CHECK_FALSE(static_cast<bool>(stop_scope::bound()));
+  bool const settled = started.wait_for(500ms) == std::future_status::ready;
+  query_stopped      = true;
+  bool const left    = started.wait_for(1s) == std::future_status::ready;
+  if (!left) { f.hold.reset(); }
+  auto const outcome = started.get();
+  CHECK_FALSE(settled);
+  CHECK(left);
+  CHECK_THAT(outcome, Catch::Matchers::ContainsSubstring("was cancelled"));
 }
 
 // The executor serves one request at a time, so a request for room can still be queued when its
