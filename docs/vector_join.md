@@ -11,7 +11,7 @@ cosine, exact or approximate over a k-means clustering (`search_mode => 'approx'
 
 ## Reported distances
 
-By default, an approximate top-k L2 join over a scanned corpus (`build_source => 'scan'`, a
+By default, an approximate top-k or threshold L2 join over a scanned corpus (`build_source => 'scan'`, a
 clustering, no `cluster_column`) stores the corpus in half precision with each row's rounding
 error, and the neighbours it returns are those of the FP32 rows, up to ties at the k-th distance.
 The `distance` it reports is to the corpus row's half-precision copy (and from the probe row's
@@ -25,8 +25,8 @@ FP32 rows. `SIRIUS_VSS_HALF_EXACT_DISTANCES=1` reports FP32 distances instead, a
 reading the FP32 rows of every reported pair at the end of each probe block (measured on 32.2M
 rows on a SATA drive: 4,660 s against 2,983 s).
 `SIRIUS_VSS_TIER_HALF=0` (or `SIRIUS_VSS_PRESET=fp32-tier`) keeps the corpus in FP32. Every other
-join (threshold, inner product, cosine, a pinned corpus) computes its distances from the FP32
-rows.
+join (inner product, cosine, a best-match threshold join, a pinned corpus) computes its distances
+from the FP32 rows.
 
 ## Clusters built by the statement
 

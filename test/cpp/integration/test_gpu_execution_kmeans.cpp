@@ -9769,7 +9769,8 @@ half_radius_totals check_half_radius(duckdb::Connection& con,
                                      double eps,
                                      bool intervals,
                                      bool exact_sums       = false,
-                                     bool fixed_evaluation = true)
+                                     bool fixed_evaluation = true,
+                                     int n_probes          = 8)
 {
   half_radius_totals all;
   auto const widening = static_cast<double>(sirius::vss::half_interval_widening(corpus.dim));
@@ -9779,11 +9780,12 @@ half_radius_totals check_half_radius(duckdb::Connection& con,
     auto const& left_rows = self ? corpus : probe;
     auto const at_left    = position_of(left_rows);
     auto const at_corpus  = position_of(corpus);
-    auto const join       = threshold_scan_join(self ? p + "_corpus" : p + "_probe",
-                                          p + "_corpus",
-                                          eps,
-                                          ", metric => 'l2', search_mode => 'approx', clustering => '" +
-                                            p + "_c', n_probes => 8");
+    auto const join =
+      threshold_scan_join(self ? p + "_corpus" : p + "_probe",
+                          p + "_corpus",
+                          eps,
+                          ", metric => 'l2', search_mode => 'approx', clustering => '" + p +
+                            "_c', n_probes => " + std::to_string(n_probes));
     auto const rows_sql   = "SELECT left_id, right_id, distance FROM " + join + ";";
     auto const ids_sql    = "SELECT left_id, right_id FROM " + join + ";";
     auto const count_sql  = "SELECT count(*) FROM " + join + ";";
@@ -9956,6 +9958,16 @@ void check_half_radius_data_sets(duckdb::Connection& con, sirius::test::scratch_
     auto const probe  = rotated_rows(3000, dim, 516, 1000000, &corpus);
     setup("hrd", corpus, probe);
     auto const t = check_half_radius(con, "hrd", corpus, probe, median_kth(corpus, probe), true);
+    CHECK(t.in > 0);
+  }
+  SECTION("one cluster probed")
+  {
+    // A radius join's bounded search is one sweep under the radius, whatever the probe count.
+    auto const corpus = with_duplicates(rotated_rows(12000, dim, 595));
+    auto const probe  = rotated_rows(3000, dim, 596, 1000000, &corpus);
+    setup("hr1", corpus, probe);
+    auto const t =
+      check_half_radius(con, "hr1", corpus, probe, median_kth(corpus, probe), true, false, true, 1);
     CHECK(t.in > 0);
   }
   SECTION("rows far from the origin")

@@ -7724,7 +7724,8 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     // replaces. With one probe sweep 0 is the whole search already, and sweep 1 would only repeat
     // it.
     // A radius join takes it only over a corpus stored in half precision, whose rows it allows
-    // for (half_radius_flush()); over FP32 rows it keeps the exact radius search.
+    // for (half_radius_flush()); over FP32 rows it keeps the exact radius search. Its radius is
+    // every row's bound and it runs sweep 1 alone, so one probe takes it too.
     // A corpus row past half's range (an infinite rounding error on record) leaves a search over
     // half-rounded rows nothing to filter or rank it with: the block searches the FP32 rows, as
     // for a probe row past that range below.
@@ -7734,10 +7735,11 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       });
     bool const half_radius =
       radius_join && _op._half_error_column.has_value() && !keyed && !best_only;
-    bool const scan_f16_shape =
-      _lists == nullptr && !s.int8_search && gemm_search_enabled() && bound_gemm_enabled && l2 &&
-      corpus_in_f16_range && (!radius_join || half_radius) && st.earlier_cut == nullptr &&
-      s.n_probes > 1 && vss::bound_filter_f16_supports(dim) && scan_bounded_enabled();
+    bool const scan_f16_shape = _lists == nullptr && !s.int8_search && gemm_search_enabled() &&
+                                bound_gemm_enabled && l2 && corpus_in_f16_range &&
+                                (!radius_join || half_radius) && st.earlier_cut == nullptr &&
+                                (s.n_probes > 1 || radius_join) &&
+                                vss::bound_filter_f16_supports(dim) && scan_bounded_enabled();
     bool const f16_lists_shape =
       !s.int8_search && gemm_search_enabled() && _lists != nullptr &&
       _lists->encoding == vss::list_encoding::float16 && _lists->has_exact_rows() &&
@@ -7759,9 +7761,9 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     if (_op._half_error_column) {
       // The corpus's vector column holds the rows' half copies. Only the bounded search over a
       // scanned corpus allows for what they lost; any other would score the copies as the rows.
-      // A block that search does not take (a probe row outside half's range, one probe, the
-      // bounded search switched off, an earlier_by cut) reads the batches' FP32 column instead,
-      // as it would a corpus stored in full precision.
+      // A block that search does not take (a probe row outside half's range, one probe of a top-k
+      // join, the bounded search switched off, an earlier_by cut) reads the batches' FP32 column
+      // instead, as it would a corpus stored in full precision.
       if ((pair_step != nullptr || building_for_pairs) && !half_radius) {
         throw std::runtime_error(
           "[sirius_physical_vector_join_stream] the corpus was stored in half precision beside its "
@@ -16544,8 +16546,9 @@ bool sirius_physical_vector_join_stream::scanned_search_reads_half(
   const vss::vector_join_request& request, std::int64_t n_clusters)
 {
   auto const* bounded = std::getenv("SIRIUS_VSS_BOUND_GEMM");
-  return std::min<std::int64_t>(request.n_probes, n_clusters) > 1 && request.earlier_by.empty() &&
-         gemm_search_enabled() && scan_bounded_enabled() &&
+  return (std::min<std::int64_t>(request.n_probes, n_clusters) > 1 ||
+          request.mode == vss::vector_join_mode::threshold) &&
+         request.earlier_by.empty() && gemm_search_enabled() && scan_bounded_enabled() &&
          (bounded == nullptr || std::strcmp(bounded, "0") != 0) &&
          vss::bound_filter_f16_supports(request.dim);
 }
@@ -16719,10 +16722,10 @@ std::size_t sirius_physical_vector_join_stream::estimate_for_rows(std::size_t n_
     // A scanned corpus searched like FLOAT16 lists also holds the probe rounded to half and each
     // staged chunk's half copy and norms.
     // A radius join takes that search only over a corpus stored in half precision.
-    bool const scan_bounded = _lists == nullptr && _request.metric == "l2" && probes > 1 &&
-                              (_request.mode != vss::vector_join_mode::threshold ||
-                               half_intervals) &&
-                              scan_bounded_enabled();
+    bool const scan_bounded =
+      _lists == nullptr && _request.metric == "l2" &&
+      (_request.mode == vss::vector_join_mode::threshold ? half_intervals : probes > 1) &&
+      scan_bounded_enabled();
     if (_lists != nullptr || scan_bounded) {
       auto const capacity = std::max<std::size_t>(std::size_t{1} << 22, 4 * n_left * k);
       // A flush works on up to a full buffer; over half-rounded rows a radius join's flush also

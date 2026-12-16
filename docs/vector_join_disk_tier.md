@@ -42,7 +42,7 @@ statement, the switches, sizing, and what has and has not been tested.
    DuckDB table by row position (no FP32 copy is parked); rows it cannot read that way are parked
    beside the corpus as side batches. The neighbour ids are those of the FP32 tier, up to ties at
    the k-th distance; a reported distance is to the half rows, within the two rows' rounding errors
-   of the FP32 one, unless `SIRIUS_VSS_HALF_EXACT_DISTANCES=1` (see [vector_join.md](vector_join.md)). Whether the data is exact in half precision is detected,
+   of the FP32 one, unless `SIRIUS_VSS_HALF_EXACT_DISTANCES=1` (see [vector_join.md](vector_join.md)). An L2 threshold join takes this mode at any probe count, one included: its pairs are those of the FP32 tier, a pair the half rows accept without reading the FP32 row is reported at its distance to the corpus row's half copy, and `SIRIUS_VSS_HALF_EXACT_DISTANCES=1` reports the FP32 distance of every pair when the query reads the distance. Whether the data is exact in half precision is detected,
    not chosen: when every corpus row equals its half copy, the blocks search the half rows without
    rounding intervals, contender log or settle. Joins the general mode does not cover keep the
    corpus in FP32 by themselves (see Defaults and fallbacks).
@@ -299,8 +299,8 @@ FP32 rows can stay beside the corpus. Everything else runs as with `SIRIUS_VSS_T
 | Top-k L2, self-join or two tables, stored table | general mode, FP32 rows read from the table | `half precision with rounding errors, FP32 rows read from the table` |
 | Same, table with deletes, updates or uncheckpointed appends | general mode, FP32 rows beside the corpus (side batches) | `... FP32 rows beside the corpus: the table has deletes, updates or appends since its checkpoint` |
 | Same, vector column neither `Uncompressed` nor `ALPRD` | general mode; the rows it cannot read keep side batches | `... FP32 rows read from the table` (the settle line shows `0 from the table`) |
-| Threshold, inner product, cosine | FP32 tier | `FP32: not a top-k L2 join` |
-| One cluster probed, `earlier_by`, a width not a multiple of 16, `SIRIUS_VSS_BOUND_GEMM=0` or another switch that turns the bounded search off | FP32 tier | `FP32: the join does not run the bounded half-precision search` |
+| Inner product, cosine, a best-match threshold join | FP32 tier | `FP32: not an L2 join`, `FP32: a best-match threshold join` |
+| One cluster probed in a top-k join, `earlier_by`, a width not a multiple of 16, `SIRIUS_VSS_BOUND_GEMM=0` or another switch that turns the bounded search off | FP32 tier | `FP32: the join does not run the bounded half-precision search` |
 | A self-join whose probe must read the corpus scan's batches (`SIRIUS_VSS_SELF_JOIN_SHARE=1`, a probe not readable from its table) | FP32 tier (with `HALF_ROUTES=1` or pair-once: general mode with carried routing) | `FP32: the probe reads the corpus scan's batches` |
 | `SIRIUS_VSS_HALF_SIDE=0`, `SIRIUS_VSS_INGEST_SORT=1` | FP32 tier | `FP32: SIRIUS_VSS_...` |
 | A `cluster_column`, an exact (unclustered) join, a corpus that is a relation, pinned or host lists | unchanged: these never had a half tier | no line |
