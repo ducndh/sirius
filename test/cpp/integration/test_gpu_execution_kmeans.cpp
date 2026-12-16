@@ -2189,6 +2189,76 @@ TEST_CASE_METHOD(KMeansFixture,
   }
 }
 
+TEST_CASE_METHOD(KMeansFixture,
+                 "a threshold join over float16 lists of wide rows exact in half precision keeps "
+                 "the pairs at its radius",
+                 "[integration][gpu_execution][array][vss][kmeans][approx][lists]")
+{
+  // 1,024-wide rows on a 2^-10 grid below 2 in magnitude, so their half copies are exact and the
+  // filter's only slack is its allowance for its own FP32 sums, whose error at these norms is
+  // many times the squared radius. Each probe row is its corpus row moved on four components by
+  // multiples of 2^-10, so that the copy path's D is exact: the same D0 for most, D0 plus or minus
+  // a little for the rest, with eps = sqrtf(D0).
+  constexpr std::int64_t d = 1024, n = 200;
+  std::mt19937 gen(29);
+  std::normal_distribution<double> normal(0.0, 0.5);
+  std::uniform_int_distribution<std::int64_t> column(0, d - 1);
+  std::uniform_int_distribution<int> side(0, 1), bump(-1, 1);
+  std::vector<float> x(static_cast<std::size_t>(n * d)), q(x.size());
+  for (auto& v : x) {
+    v = static_cast<float>(std::round(std::clamp(normal(gen), -1.9, 1.9) * 1024.0) / 1024.0);
+  }
+  std::int64_t const steps[4] = {37, 29, 23, 31};
+  float d0                    = 0.f;
+  for (auto const a : steps) {
+    d0 += static_cast<float>(a * a) * 0x1p-20f;
+  }
+  for (std::int64_t i = 0; i < n; ++i) {
+    std::copy_n(x.begin() + i * d, d, q.begin() + i * d);
+    std::set<std::int64_t> used;
+    for (int j = 0; j < 4; ++j) {
+      std::int64_t c = column(gen);
+      while (!used.insert(c).second) {
+        c = column(gen);
+      }
+      auto const a = steps[j] + (j == 0 ? bump(gen) : 0);
+      q[static_cast<std::size_t>(i * d + c)] +=
+        (side(gen) ? 1.f : -1.f) * static_cast<float>(a) * 0x1p-10f;
+    }
+  }
+  float const eps  = std::sqrt(d0);
+  auto const limit = sirius::vss::half_tier::squared_radius_limit(eps);
+  std::ostringstream eps_text;
+  eps_text << std::setprecision(17) << static_cast<double>(eps);
+  append_rows(*con, "kmrw_corpus", x, d, 0);
+  append_rows(*con, "kmrw_probe", q, d, 100000);
+  run_ok("CHECKPOINT;");
+  for (auto const* t : {"kmrw_corpus", "kmrw_probe"}) {
+    run_ok(std::string("SELECT * FROM pin_table(name => '") + t +
+           "', tier => 'gpu', format => 'duckdb');");
+  }
+  run_ok(
+    "SELECT * FROM sirius_kmeans_fit('kmrw_corpus','vec', name => 'kmrw_c', n_clusters => 8);");
+  auto built =
+    query_ok(*con,
+             "SELECT encoding FROM sirius_kmeans_build_lists('kmrw_corpus','vec','kmrw_c', "
+             "storage => 'float16');");
+  REQUIRE(built->Collection().GetValue(0, 0).ToString() == "float16");
+  auto const root = [](float v) { return std::sqrt(v); };
+  auto const want = pairs_within(q, ids_from(100000, n), x, ids_from(0, n), d, limit, root);
+  CHECK(want.size() >= static_cast<std::size_t>(n / 2));
+  CHECK(want.size() < static_cast<std::size_t>(n));
+  auto const got =
+    pairs_read(*con,
+               "SELECT left_id, right_id, distance FROM sirius_knn_join('kmrw_probe',"
+               "'vec','kmrw_corpus','vec', metric => 'l2', join_mode => 'threshold', "
+               "eps => " +
+                 eps_text.str() +
+                 ", search_mode => 'approx', clustering => "
+                 "'kmrw_c', n_probes => 8, left_output_columns => ['id'], "
+                 "right_output_columns => ['id'])");
+  CHECK(pairs_apart(got, want) == 0);
+}
 
 namespace {
 
@@ -2425,6 +2495,62 @@ TEST_CASE_METHOD(KMeansFixture,
     INFO((r->HasError() ? r->GetError() : std::string("no error")));
     CHECK(r->HasError());
     if (r->HasError()) { CHECK(r->GetError().find("zero vector") != std::string::npos); }
+  }
+}
+
+TEST_CASE_METHOD(KMeansFixture,
+                 "a cosine radius join finds a row of subnormal components with itself",
+                 "[integration][gpu_execution][array][vss][kmeans][approx]")
+{
+  // Row 7 is row 6 times 2^-140: every component subnormal, the largest below 2^-127, where the
+  // power of two that scales a row into range is itself past FP32's range. Its unit row must still
+  // be row 6's direction, to within the components' lost bits, in every search that normalizes.
+  constexpr std::int64_t d = 64, n = 300;
+  std::mt19937 gen(11);
+  std::normal_distribution<float> normal(0.f, 1.f);
+  std::vector<float> x(static_cast<std::size_t>(n * d));
+  for (auto& v : x) {
+    v = normal(gen);
+  }
+  float amax = 0.f;
+  for (std::int64_t c = 0; c < d; ++c) {
+    auto& v = x[static_cast<std::size_t>(7 * d + c)];
+    v       = std::ldexp(x[static_cast<std::size_t>(6 * d + c)], -140);
+    amax    = std::max(amax, std::fabs(v));
+  }
+  REQUIRE(amax > 0.f);
+  REQUIRE(amax < 0x1p-127f);
+  append_rows(*con, "kmcs_corpus", x, d, 0);
+  run_ok("CREATE TABLE kmcs_lists AS SELECT * FROM kmcs_corpus;");
+  run_ok("CHECKPOINT;");
+  for (auto const* t : {"kmcs_corpus", "kmcs_lists"}) {
+    run_ok(std::string("SELECT * FROM pin_table(name => '") + t +
+           "', tier => 'gpu', format => 'duckdb');");
+  }
+  run_ok(
+    "SELECT * FROM sirius_kmeans_fit('kmcs_corpus','vec', name => 'kmcs_c', n_clusters => 4);");
+  run_ok(
+    "SELECT * FROM sirius_kmeans_fit('kmcs_lists','vec', name => 'kmcs_lc', n_clusters => 4);");
+  run_ok(
+    "SELECT * FROM sirius_kmeans_build_lists('kmcs_lists','vec','kmcs_lc', storage => 'float32', "
+    "metric => 'cosine');");
+  auto const scan = std::string(", probe_source => 'scan', build_source => 'scan'");
+  for (auto const& [corpus, how] : std::vector<std::pair<std::string, std::string>>{
+         {"kmcs_corpus", "search_mode => 'exact'"},
+         {"kmcs_corpus", "search_mode => 'exact'" + scan},
+         {"kmcs_corpus", "search_mode => 'approx', clustering => 'kmcs_c', n_probes => 4" + scan},
+         {"kmcs_lists", "search_mode => 'approx', clustering => 'kmcs_lc', n_probes => 4"}}) {
+    INFO(how);
+    auto const got = pairs_read(
+      *con,
+      "SELECT left_id, right_id, distance FROM sirius_knn_join('" + corpus + "','vec','" + corpus +
+        "','vec', metric => 'cosine', join_mode => 'threshold', eps => 0.001, "
+        "output_type => 'distance', left_output_columns => ['id'], right_output_columns => "
+        "['id'], " +
+        how + ")");
+    CHECK(got.count({7, 7}) == 1);
+    CHECK(got.count({7, 6}) == 1);
+    CHECK(got.count({6, 7}) == 1);
   }
 }
 

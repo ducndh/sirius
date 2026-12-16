@@ -2670,12 +2670,13 @@ __global__ void normalize_rows_kernel(
     // A finite nonzero row whose squared norm leaves FP32's normal range (it overflows, or
     // underflows and loses its direction) is normalized scaled by a power of two, which is
     // exact and puts its squared norm in [1, dim]. Other rows take the unscaled path unchanged.
-    float scale = 1.f;
+    // The power is applied to each component: below 2^-127, 2^-ilogb(amax) itself overflows.
+    int shift = 0;
     if (!(s >= 0x1p-126f && s <= 3.4028235e38f) && amax > 0.f && amax <= 3.4028235e38f) {
-      scale = ldexpf(1.f, -ilogbf(amax));
+      shift = -ilogbf(amax);
       s     = 0.f;
       for (int64_t c = lane; c < dim; c += 32) {
-        float const v = x[r * dim + c] * scale;
+        float const v = ldexpf(x[r * dim + c], shift);
         s             = fmaf(v, v, s);
       }
 #pragma unroll
@@ -2686,7 +2687,7 @@ __global__ void normalize_rows_kernel(
     if (amax == 0.f && lane == 0 && zero_rows != nullptr) { atomicAdd(zero_rows, 1ull); }
     float const inv = s > 0.f ? rsqrtf(s) : 0.f;
     for (int64_t c = lane; c < dim; c += 32) {
-      out[r * dim + c] = (x[r * dim + c] * scale) * inv;
+      out[r * dim + c] = ldexpf(x[r * dim + c], shift) * inv;
     }
   }
 }

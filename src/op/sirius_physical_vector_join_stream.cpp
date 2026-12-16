@@ -11292,8 +11292,10 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       phase("nearest-cluster sweep");
       s.bound.emplace(static_cast<std::size_t>(n_left), stream, mr);
       if (radius_join) {
-        vss::fill_bound(
-          s.bound->data(), n_left, s.scan_f16 ? half_radius_filter_bound() : s.radius_bound, stream);
+        auto const filter_bound = s.scan_f16             ? half_radius_filter_bound()
+                                  : s.f16_bounded && !ip ? half_lists_filter_bound()
+                                                         : s.radius_bound;
+        vss::fill_bound(s.bound->data(), n_left, filter_bound, stream);
       } else if (po_seeded()) {
         // What the earlier blocks delivered to these rows, and their bounds: each from k distinct
         // pairs of probed clusters, so no sweep has to set one.
@@ -14660,6 +14662,16 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     auto const next = static_cast<double>(std::nextafter(s.search_radius, INFINITY));
     auto const sums = 1.01 * static_cast<double>(dim + 4) * 0x1p-24;
     return std::nextafter(static_cast<float>(next * next * (1 + 2 * sums)), INFINITY);
+  }
+
+  /// The bound a radius join's filter over FLOAT16 lists runs under. A pair the re-score keeps
+  /// (D <= s.radius_bound) has its squared distance in exact arithmetic within D's rounding, the
+  /// allowance half_radius_filter_bound() makes: the filter limit of this bound admits it.
+  [[nodiscard]] float half_lists_filter_bound() const
+  {
+    auto const sums = 1.01 * static_cast<double>(dim + 4) * 0x1p-24;
+    return std::nextafter(static_cast<float>(static_cast<double>(s.radius_bound) * (1 + 2 * sums)),
+                          INFINITY);
   }
 
   void append_radius_pairs(vss::radius_pairs& kept)
