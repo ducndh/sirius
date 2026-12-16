@@ -39,7 +39,6 @@ void clear_switches()
                            "SIRIUS_VSS_TIER_HALF",
                            "SIRIUS_VSS_HALF_FROM_TABLE",
                            "SIRIUS_VSS_PROBE_LOAD_READS",
-                           "SIRIUS_VSS_PROBE_ROOM_AHEAD",
                            "SIRIUS_VSS_SELF_JOIN_SHARE",
                            "SIRIUS_VSS_HALF_ROUTES",
                            "SIRIUS_VSS_PAIR_ONCE",
@@ -68,14 +67,8 @@ TEST_CASE("run presets name their switches, and an unknown name is refused",
   CHECK(*preset_switches("default") == *fp32);
   auto const general = preset_switches("general");
   REQUIRE(general.has_value());
-  CHECK(general->size() == 3);
-  auto const reader = preset_switches("general+reader");
-  REQUIRE(reader.has_value());
-  bool reads_three = false;
-  for (auto const& [k, v] : *reader) {
-    if (k == "SIRIUS_VSS_PROBE_LOAD_READS") { reads_three = v == "3"; }
-  }
-  CHECK(reads_three);
+  CHECK(general->size() == 2);
+  CHECK_FALSE(preset_switches("general+reader").has_value());
   CHECK_FALSE(preset_switches("generic").has_value());
 
   clear_switches();

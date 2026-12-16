@@ -14,8 +14,8 @@ set, the join runs the general mode: it stores the corpus on the tier in half pr
 error and settles the few pairs half precision cannot order by reading their FP32 rows back from the table: same
 neighbours, about half the tier. That is the supported configuration; joins it does not cover (threshold, cosine,
 inner product, one probe) keep the FP32 tier on their own. The `fp32-tier` preset is the reference for answers
-(`default` is its old name); the other presets (`general+routes`, `general+routes+paironce`, `general+prefix`,
-`general+reader`) are measurements of optional pieces, kept so their trade-off can be checked on a new machine, not
+(`default` is its old name); the other presets (`general+routes`, `general+routes+paironce`, `general+prefix`)
+are measurements of optional pieces, kept so their trade-off can be checked on a new machine, not
 configurations to run in production.
 Everything you need is in this branch: `docs/vector_join_disk_tier.md` (switches, measured numbers, known issues)
 and `scripts/` beside this file. Read the doc's Presets and Measured results sections once before you start.
@@ -168,7 +168,7 @@ It waits for a lock so only one GPU job runs, records everything in `$OUT_DIR/<t
 | iii. Quarter | `TABLE=<t>_s4_1`: `fp32-tier` and no preset, `ANSWER=sample` | same pairs; tier peaks ~1.02x / ~0.53x of the quarter's FP32 bytes | full table row each; check no preset vs fp32-tier |
 | iv. Full, no preset | `TABLE=<t> TAG=f_gen` (then again with `ANSWER=sample` if the answer file fits) | `probe blocks` line within the build's expected time; blocks finishing at a steady pace | everything; repeat once |
 | v. Full, `fp32-tier` | only if the tier holds ~1.02x the FP32 corpus bytes + 15%; else skip and say so | | as iv |
-| vi. Matrix | at quarter, then full where it helps: each of `general+routes`, `general+routes+paironce`, `general+prefix`, `general+reader` against no preset, same build, back to back | | table rows + stage table |
+| vi. Matrix | at quarter, then full where it helps: each of `general+routes`, `general+routes+paironce`, `general+prefix` against no preset, same build, back to back | | table rows + stage table |
 
 Row-by-row check: `K=10 REF_NEXT=$OUT_DIR/s_def11_all.parquet DB=$DB TABLE=<sample table> $S/check_neighbours.sh
 $OUT_DIR/s_def_all.parquet $OUT_DIR/s_<p>_all.parquet`. It prints rows differing, rows not explained by a tie
@@ -195,8 +195,6 @@ same for these joins). "GH200" = 113.5M rows on NVMe (`general` 1,811 s, stage "
   +13.2% (3,363 s): its device memory made 15 probe blocks instead of 12, so 3 more corpus passes (chunk wait +298 s),
   and the filter took +52 s. On any GPU with reduced FP64, any neighbour difference that is not a tie is a surprise
   (the bound relies on FP64).
-- `general+reader`: does reading three probe splits at once help on your drives? GH200: self-join +18% at quarter,
-  two-table -1%. A100/SATA: +0.6% (3,014 and 2,966 s), within the spread of `general`.
 - `general` with `SHAPE=two` (one table as two sides): GH200 2,015 s (+11%); A100/SATA 2,932 s (-1.3%).
 A true two-table join (`PROBE_TABLE=<a 10% sample table>`) has never run at scale.
 

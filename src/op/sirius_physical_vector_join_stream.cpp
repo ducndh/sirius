@@ -206,14 +206,6 @@ std::size_t probe_load_reads(bool threshold)
   return threshold ? std::clamp<std::size_t>(vss::usable_cpus() / 8, 2, 8) : std::size_t{1};
 }
 
-/// Whether a block's room in the host pool is made while its rows are read rather than before
-/// (SIRIUS_VSS_PROBE_ROOM_AHEAD=1; default off): the spill it takes then overlaps the reads.
-bool probe_room_ahead_on()
-{
-  auto const* v = std::getenv("SIRIUS_VSS_PROBE_ROOM_AHEAD");
-  return v != nullptr && std::string_view{v} == "1";
-}
-
 /// Probe rows of a block routed, or brought back from the host, at once.
 constexpr std::int64_t kRoutedPieceRows = std::int64_t{1} << 17;
 
@@ -5172,9 +5164,7 @@ class sirius_physical_vector_join_stream::block_task {
       // SIRIUS_VSS_TEST_NO_HOST_ROOM=1 (tests only): the pool has no room for the block's rows.
       auto const* no_room   = std::getenv("SIRIUS_VSS_TEST_NO_HOST_ROOM");
       bool const test_no_room = no_room != nullptr && std::string_view{no_room} == "1";
-      bool const room_ahead =
-        !test_no_room && probe_room_ahead_on() && st.host_rows->make_room_ahead(0);
-      st.probe_rows_on_host = !test_no_room && (room_ahead || st.host_rows->make_room_for_rest(0));
+      st.probe_rows_on_host   = !test_no_room && st.host_rows->make_room_for_rows();
       auto const room_end = std::chrono::steady_clock::now();
       std::size_t reading = 0;
       double read_s = 0.0, append_s = 0.0;
@@ -5230,7 +5220,7 @@ class sirius_physical_vector_join_stream::block_task {
         auto const now = std::chrono::steady_clock::now();
         std::fprintf(stderr,
                      "[vecjoin-phase] block load %lld: %lld rows, %.2f GB, room %.3f s, reads %.3f "
-                     "s, appends %.3f s, after room %.3f s (%zu reads at once, room %s)\n",
+                     "s, appends %.3f s, after room %.3f s (%zu reads at once, room made first)\n",
                      join_in->block() ? static_cast<long long>(*join_in->block()) : -1LL,
                      static_cast<long long>(block->rows),
                      static_cast<double>(block->rows) * static_cast<double>(dim) * 4.0 / 1e9,
@@ -5238,8 +5228,7 @@ class sirius_physical_vector_join_stream::block_task {
                      read_s,
                      append_s,
                      std::chrono::duration<double>(now - room_end).count(),
-                     reads,
-                     room_ahead ? "made while reading" : "made first");
+                     reads);
       }
     }
     if (block == nullptr) {

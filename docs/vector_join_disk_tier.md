@@ -278,11 +278,10 @@ statement prints one `[vecjoin-preset]` line on stderr
 | Preset | Switches it sets | What it is |
 |---|---|---|
 | `fp32-tier` | `TIER_HALF=0` | FP32 corpus on the tier. The reference for answers. `default` is an old name of it (accepted, with a deprecation line). |
-| `general` | `TIER_HALF=2 HALF_FROM_TABLE=1 PROBE_ROOM_AHEAD=0` | What no preset runs, with the general mode forced (`TIER_HALF=2`): the same for every join the default takes it for; a join the beside form does not take keeps its FP32 rows inside the half-precision corpus batches instead of staying FP32. The configuration of the measured runs below. |
+| `general` | `TIER_HALF=2 HALF_FROM_TABLE=1` | What no preset runs, with the general mode forced (`TIER_HALF=2`): the same for every join the default takes it for; a join the beside form does not take keeps its FP32 rows inside the half-precision corpus batches instead of staying FP32. The configuration of the measured runs below. |
 | `general+routes` | `general` + `SELF_JOIN_SHARE=1 HALF_ROUTES=1 PAIR_ONCE=0` | Self-join only: one shared scan; each row carries its routing (ranked from its FP32 row) and probe blocks hold half rows. |
 | `general+routes+paironce` | `general` + `PAIR_ONCE=1` | Self-join only: pair-once (each pair compared once) over the general mode, with carried routing. |
 | `general+prefix` | `general` + `HALF_PREFIX=auto` | The FP16 filter screens pairs on 3/8 of the width in principal-component coordinates first (384 at 1,024-d, rounded down to a multiple of 16; none under 16). |
-| `general+reader` | `general` with `PROBE_LOAD_READS=3 PROBE_ROOM_AHEAD=1` | A probe block's table splits read three at once, its host room made while reading. |
 
 All names are `SIRIUS_VSS_<name>`. In a two-table join (different tables, or
 `SIRIUS_VSS_SELF_JOIN_SHARE=0`) the routes and pair-once presets run as `general`.
@@ -346,7 +345,6 @@ CPUs the process may use (its affinity mask and cgroup CPU quota), not the machi
 | `SIRIUS_VSS_ROW_READ_THREADS` / `_GAP` / `_SPAN` | `64` / `4` / `64` | Settle reads from parked side batches: threads, rows this close read as one span, longest span. |
 | `SIRIUS_VSS_HALF_PIECE_BY_ROWS`, `_HALF_LOG_REUSE`, `_HALF_LOG_PARALLEL`, `_HALF_PINNED_STAGING` | `1` | Settle and contender-log speedups (pieces cut by distinct rows, log storage reused across blocks, log passes over logs of 1 Mi pairs or more on as many threads as the process may use, at most 64, pinned staging); `0` turns each off. Same answer. Read per block. |
 | `SIRIUS_VSS_PROBE_LOAD_READS` | threshold: one per 8 usable CPUs, 2 to 8; top-k: `1` | Probe splits a block reads from its table at once (up to 8), each only while the device has room for it. `1` reads them one by one. |
-| `SIRIUS_VSS_PROBE_ROOM_AHEAD` | `0` | `1`: make a probe block's host-pool room on a thread while its splits are read. |
 | `SIRIUS_VSS_HALF_SIDE` | `1` | With `TIER_HALF=2`: `0` keeps the FP32 rows inside the corpus batches instead of side batches. Unset `TIER_HALF` and `0` here: the FP32 tier. |
 | `SIRIUS_VSS_PAIR_ONCE` | `0` | `1`: self-join only. Each pair of rows is compared once instead of twice; the corpus is read about (B+1)/2 times for B blocks. Needs host memory outside the pools for every row's running top-k and bound: rows x (8k + 4) bytes + rows x n_probes x 2 bytes (148 B/row at k 10, 32 probes). In the general mode each row keeps instead its pairs met in reverse that are still open, 2k slots, for its own block's settle: rows x (16k + 4) + rows x n_probes x 2 bytes (228 B/row at k 10, 32 probes); the self-join keeps the shared scan, the FP32 rows stay beside the corpus (side batches, or the table with `SIRIUS_VSS_HALF_FROM_TABLE=1`), each row carries its routing ranked from its FP32 row (132 B/row more on the tier at 32 probes) and the probe blocks hold half rows. Refused (logged, normal schedule) when that passes `SIRIUS_VSS_PAIR_ONCE_HOST_SHARE` of the process's memory limit or the pool plus it passes the limit, for threshold, cosine or inner product, or when the bounded FP16 search is off. |
 | `SIRIUS_VSS_PAIR_ONCE_GENERAL` | `1` | `0`: pair-once is refused in the general mode, and the self-join gets its own probe scan as without pair-once. |
@@ -446,7 +444,6 @@ process limit 56 GB, DuckDB 8 GB, page cache dropped before each run, `max_sort_
 | `general+routes` (2 runs) | 3,096-3,133 s | 770-795 s | 2,326-2,338 s | 1,506-1,515 s | 326 s | 74 GB |
 | `general+routes+paironce` | 2,622 s | 794 s | 1,828 s | 775 s | 328 s | 70.2 GB |
 | `general+prefix` (15 blocks) | 3,363 s | 753 s | 2,611 s | 1,576 s | 238 s | 67.8 GB |
-| `general+reader` (2 runs) | 2,966-3,014 s | 722-762 s | 2,244-2,252 s | 1,276-1,285 s | 229-237 s | 70-72 GB |
 
 - Here the join waits on reads (the drive ~86-92% busy): the corpus chunk wait is 57% of the
   `general` join span (15 s of 1,446 s on the GH200). Pair-once, which reads the corpus about half
@@ -577,7 +574,7 @@ Tested:
 - 1-5M-row samples, row by row against the FP32 tier, on the GH200 and on x86 (A100, RTX A5000).
   At this branch's tip on an RTX A5000 (2M synthetic 1,024-d FP32 rows, 1,024 clusters, 5 blocks,
   tier in memory so no timings): every preset gives 20,000,000 pairs; against `default`, 6 rows
-  differ in `general`, `general+prefix`, `general+reader` and `general` two-table, all ties; 7 in
+  differ in `general`, `general+prefix` and `general` two-table, all ties; 7 in
   `general+routes` and `general+routes+paironce`, one of them the centroid tie above. A true
   two-table join (200k probe rows against the 2M) under `general`: 0 rows differ. A threshold
   join under `general` (it runs on the FP32 tier) gives `default`'s pairs and sum.
@@ -597,6 +594,6 @@ Never run:
   FP32 tier and the usual schedule).
 - Two different tables at scale (unit tests and one table read as two sides only), or a probe on
   another drive than the corpus.
-- `general+routes`, `general+prefix`, `general+reader` at the 113.5M-row size (quarter there; full
+- `general+routes` and `general+prefix` at the 113.5M-row size (quarter there; full
   size only on the A100 with 32.2M rows).
 - More than one GPU, more than one tier drive.

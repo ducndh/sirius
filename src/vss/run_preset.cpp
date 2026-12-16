@@ -40,8 +40,7 @@ std::vector<preset> const& presets()
 {
   static std::vector<preset> const all = [] {
     std::vector<switch_setting> const general{{"SIRIUS_VSS_TIER_HALF", "2"},
-                                              {"SIRIUS_VSS_HALF_FROM_TABLE", "1"},
-                                              {"SIRIUS_VSS_PROBE_ROOM_AHEAD", "0"}};
+                                              {"SIRIUS_VSS_HALF_FROM_TABLE", "1"}};
     auto with = [&](std::vector<switch_setting> more) {
       auto out = general;
       for (auto const& s : more) {
@@ -55,17 +54,14 @@ std::vector<preset> const& presets()
       }
       return out;
     };
-    return std::vector<preset>{
-      {kFp32Name, {{"SIRIUS_VSS_TIER_HALF", "0"}}},
-      {"general", general},
-      {"general+routes",
-       with({{"SIRIUS_VSS_SELF_JOIN_SHARE", "1"},
-             {"SIRIUS_VSS_HALF_ROUTES", "1"},
-             {"SIRIUS_VSS_PAIR_ONCE", "0"}})},
-      {"general+routes+paironce", with({{"SIRIUS_VSS_PAIR_ONCE", "1"}})},
-      {"general+prefix", with({{"SIRIUS_VSS_HALF_PREFIX", "auto"}})},
-      {"general+reader",
-       with({{"SIRIUS_VSS_PROBE_LOAD_READS", "3"}, {"SIRIUS_VSS_PROBE_ROOM_AHEAD", "1"}})}};
+    return std::vector<preset>{{kFp32Name, {{"SIRIUS_VSS_TIER_HALF", "0"}}},
+                               {"general", general},
+                               {"general+routes",
+                                with({{"SIRIUS_VSS_SELF_JOIN_SHARE", "1"},
+                                      {"SIRIUS_VSS_HALF_ROUTES", "1"},
+                                      {"SIRIUS_VSS_PAIR_ONCE", "0"}})},
+                               {"general+routes+paironce", with({{"SIRIUS_VSS_PAIR_ONCE", "1"}})},
+                               {"general+prefix", with({{"SIRIUS_VSS_HALF_PREFIX", "auto"}})}};
   }();
   return all;
 }
