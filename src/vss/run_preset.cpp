@@ -34,15 +34,13 @@ constexpr std::string_view kOldDefaultName = "default";
 constexpr std::string_view kFp32Name       = "fp32-tier";
 
 // "general": the corpus on the tier in half precision with its rounding error, the FP32 rows read
-// back from the stored table for the pairs half precision leaves open, probe splits read one by
-// one. The others change one thing against it. "fp32-tier": the corpus in FP32, the reference
-// for answers.
+// back from the stored table for the pairs half precision leaves open. The others change one thing
+// against it. "fp32-tier": the corpus in FP32, the reference for answers.
 std::vector<preset> const& presets()
 {
   static std::vector<preset> const all = [] {
     std::vector<switch_setting> const general{{"SIRIUS_VSS_TIER_HALF", "2"},
                                               {"SIRIUS_VSS_HALF_FROM_TABLE", "1"},
-                                              {"SIRIUS_VSS_PROBE_LOAD_READS", "1"},
                                               {"SIRIUS_VSS_PROBE_ROOM_AHEAD", "0"}};
     auto with = [&](std::vector<switch_setting> more) {
       auto out = general;

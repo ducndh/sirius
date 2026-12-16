@@ -68,7 +68,7 @@ TEST_CASE("run presets name their switches, and an unknown name is refused",
   CHECK(*preset_switches("default") == *fp32);
   auto const general = preset_switches("general");
   REQUIRE(general.has_value());
-  CHECK(general->size() == 4);
+  CHECK(general->size() == 3);
   auto const reader = preset_switches("general+reader");
   REQUIRE(reader.has_value());
   bool reads_three = false;

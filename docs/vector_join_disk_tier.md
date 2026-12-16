@@ -278,7 +278,7 @@ statement prints one `[vecjoin-preset]` line on stderr
 | Preset | Switches it sets | What it is |
 |---|---|---|
 | `fp32-tier` | `TIER_HALF=0` | FP32 corpus on the tier. The reference for answers. `default` is an old name of it (accepted, with a deprecation line). |
-| `general` | `TIER_HALF=2 HALF_FROM_TABLE=1 PROBE_LOAD_READS=1 PROBE_ROOM_AHEAD=0` | What no preset runs, with the general mode forced (`TIER_HALF=2`): the same for every join the default takes it for; a join the beside form does not take keeps its FP32 rows inside the half-precision corpus batches instead of staying FP32. The configuration of the measured runs below. |
+| `general` | `TIER_HALF=2 HALF_FROM_TABLE=1 PROBE_ROOM_AHEAD=0` | What no preset runs, with the general mode forced (`TIER_HALF=2`): the same for every join the default takes it for; a join the beside form does not take keeps its FP32 rows inside the half-precision corpus batches instead of staying FP32. The configuration of the measured runs below. |
 | `general+routes` | `general` + `SELF_JOIN_SHARE=1 HALF_ROUTES=1 PAIR_ONCE=0` | Self-join only: one shared scan; each row carries its routing (ranked from its FP32 row) and probe blocks hold half rows. |
 | `general+routes+paironce` | `general` + `PAIR_ONCE=1` | Self-join only: pair-once (each pair compared once) over the general mode, with carried routing. |
 | `general+prefix` | `general` + `HALF_PREFIX=auto` | The FP16 filter screens pairs on 3/8 of the width in principal-component coordinates first (384 at 1,024-d, rounded down to a multiple of 16; none under 16). |
@@ -345,7 +345,7 @@ CPUs the process may use (its affinity mask and cgroup CPU quota), not the machi
 | `SIRIUS_VSS_TABLE_LAYOUT_CACHE_MB` | sized to the table | Cap of the cache of ALPRD segment layouts used by table row reads (min 256 MiB, max 16 GiB; plain heap, logged). A miss costs two more file reads. |
 | `SIRIUS_VSS_ROW_READ_THREADS` / `_GAP` / `_SPAN` | `64` / `4` / `64` | Settle reads from parked side batches: threads, rows this close read as one span, longest span. |
 | `SIRIUS_VSS_HALF_PIECE_BY_ROWS`, `_HALF_LOG_REUSE`, `_HALF_LOG_PARALLEL`, `_HALF_PINNED_STAGING` | `1` | Settle and contender-log speedups (pieces cut by distinct rows, log storage reused across blocks, log passes over logs of 1 Mi pairs or more on as many threads as the process may use, at most 64, pinned staging); `0` turns each off. Same answer. Read per block. |
-| `SIRIUS_VSS_PROBE_LOAD_READS` | `1` | Probe splits a block reads from its table at once (up to 8). |
+| `SIRIUS_VSS_PROBE_LOAD_READS` | threshold: one per 8 usable CPUs, 2 to 8; top-k: `1` | Probe splits a block reads from its table at once (up to 8), each only while the device has room for it. `1` reads them one by one. |
 | `SIRIUS_VSS_PROBE_ROOM_AHEAD` | `0` | `1`: make a probe block's host-pool room on a thread while its splits are read. |
 | `SIRIUS_VSS_PROBE_PREFETCH` | `0` | `1`: read the next block's probe rows into free host-pool room during a search. Read nothing at quarter scale (no room under its gates); not run at full size. |
 | `SIRIUS_VSS_HALF_SIDE` | `1` | With `TIER_HALF=2`: `0` keeps the FP32 rows inside the corpus batches instead of side batches. Unset `TIER_HALF` and `0` here: the FP32 tier. |

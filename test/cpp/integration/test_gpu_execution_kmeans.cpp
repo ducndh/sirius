@@ -10957,10 +10957,19 @@ TEST_CASE("a threshold join's probe splits read on threads go into the block in 
   std::nth_element(d.begin(), d.begin() + static_cast<std::ptrdiff_t>(d.size() / 2), d.end());
   auto const eps = "join_mode => 'threshold', eps => " + std::to_string(d[d.size() / 2]);
 
+  auto const s0  = sirius::test::get_vector_join_block_stats(con);
   auto const one = run_with_log(con, join(eps));
   INFO(one.log.substr(0, 4000));
   REQUIRE(deferred_and_parked(one.log).first >= 4);
   REQUIRE(one.rows.size() > 60000u);
+  // One at a time, as asked, reads no split on a thread; left unset, a threshold join's blocks
+  // read them on threads.
+  CHECK(sirius::test::get_vector_join_block_stats(con).probe_reads_beside == s0.probe_reads_beside);
+  ::unsetenv("SIRIUS_VSS_PROBE_LOAD_READS");
+  auto const d0         = sirius::test::get_vector_join_block_stats(con);
+  auto const by_default = ok_rows(con, join(eps));
+  CHECK(sirius::test::get_vector_join_block_stats(con).probe_reads_beside > d0.probe_reads_beside);
+  CHECK(by_default == one.rows);
 
   vars.set("SIRIUS_VSS_PROBE_LOAD_READS", "3");
   vars.set("SIRIUS_VSS_TEST_PROBE_READER_DELAY_MS", "300");

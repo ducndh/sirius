@@ -193,13 +193,16 @@ bool chunk_read_ahead_on()
 }
 
 /// Splits of a probe read from its table that a block's load reads at once
-/// (SIRIUS_VSS_PROBE_LOAD_READS, default 1: one by one, up to 8). One split's read alternates
-/// between the drive and the device, so a single reader leaves each idle half the time.
-std::size_t probe_load_reads()
+/// (SIRIUS_VSS_PROBE_LOAD_READS, 1 to 8; 1 reads them one by one). One split's read alternates
+/// between the drive and the device, so a single reader leaves each idle half the time. By
+/// default a threshold join's block reads one split per 8 CPUs the process may run on
+/// (usable_cpus()), from 2 to 8, as many as the device has room for (load_pieces_concurrently());
+/// any other block reads them one by one.
+std::size_t probe_load_reads(bool threshold)
 {
   auto const* v = std::getenv("SIRIUS_VSS_PROBE_LOAD_READS");
-  return v != nullptr ? std::clamp<std::size_t>(std::strtoull(v, nullptr, 10), 1, 8)
-                      : std::size_t{1};
+  if (v != nullptr) { return std::clamp<std::size_t>(std::strtoull(v, nullptr, 10), 1, 8); }
+  return threshold ? std::clamp<std::size_t>(vss::usable_cpus() / 8, 2, 8) : std::size_t{1};
 }
 
 /// Whether a block's room in the host pool is made while its rows are read rather than before
@@ -5447,7 +5450,9 @@ class sirius_physical_vector_join_stream::block_task {
       auto const room_end = std::chrono::steady_clock::now();
       std::size_t reading = 0;
       double read_s = 0.0, append_s = 0.0;
-      auto const reads = _op._probe_splits != nullptr ? probe_load_reads() : std::size_t{1};
+      auto const reads = _op._probe_splits != nullptr
+                           ? probe_load_reads(_request.mode == vss::vector_join_mode::threshold)
+                           : std::size_t{1};
       try {
         if (reads > 1 && st.probe_rows_on_host && block->pieces.size() > first_piece + 1) {
           st.probe_rows_on_host = load_pieces_concurrently(
@@ -5528,7 +5533,9 @@ class sirius_physical_vector_join_stream::block_task {
         at += values;
         return true;
       };
-      auto const reads = _op._probe_splits != nullptr ? probe_load_reads() : std::size_t{1};
+      auto const reads    = _op._probe_splits != nullptr
+                              ? probe_load_reads(_request.mode == vss::vector_join_mode::threshold)
+                              : std::size_t{1};
       std::size_t reading = 0;
       double read_s = 0.0, append_s = 0.0;
       if (reads > 1 && block->pieces.size() > 1) {
