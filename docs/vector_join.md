@@ -28,6 +28,24 @@ rows on a SATA drive: 4,660 s against 2,983 s).
 join (inner product, cosine, a best-match threshold join, a pinned corpus) computes its distances
 from the FP32 rows.
 
+## Threshold joins near eps
+
+An L2 threshold join keeps a pair when `sqrtf` of its FP32 squared distance, summed the way the
+FP32 re-score sums it, is at most eps, whichever search finds the pair. A cosine threshold join
+applies the same test to the rows normalized in FP32: a pair is in when that sum over the two unit
+rows is at most fl(2 eps), and its distance is half the sum.
+This holds for the exact search, for a clustered search that probes every cluster,
+and for lists built with `metric => 'cosine'` at any probe count. A clustered search over rows
+as stored that probes fewer clusters ranks by 1 - q.x / (|q| |x|) from a GEMM instead, which near
+eps can keep or drop a pair the exact join decides the other way: on 1M x 768 rows at eps 0.091
+its self-join returned between 1,156 and 1,163 more pairs than the rule's 705,797,865, a
+different number on each of four runs.
+
+A zero row has no cosine distance. Every search that normalizes the rows refuses it with an
+error naming the zero rows, and so does building lists with `metric => 'cosine'`. The clustered
+search over rows as stored that probes fewer clusters leaves the zero row's pairs out instead,
+as DuckDB does: its `array_cosine_distance` is NaN for a zero vector, which is never within eps.
+
 ## Clusters built by the statement
 
 Without `clustering =>`, an approximate join over a scanned corpus (`vector_join_clusters = n`,

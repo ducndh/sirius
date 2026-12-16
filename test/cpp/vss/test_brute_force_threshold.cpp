@@ -1288,3 +1288,115 @@ TEST_CASE("copy_path_search_radius widens the radius by the summation bound and 
     }
   }
 }
+
+namespace {
+
+/// Every pair whose copy_path_squared is at most @p limit, with that sum.
+pair_set copy_path_squared_pairs(host_rows const& queries,
+                                 host_rows const& dataset,
+                                 std::int64_t d,
+                                 float limit)
+{
+  pair_set out;
+  auto const m = static_cast<std::int64_t>(queries.size()) / d;
+  auto const n = static_cast<std::int64_t>(dataset.size()) / d;
+  for (std::int64_t i = 0; i < m; ++i) {
+    for (std::int64_t j = 0; j < n; ++j) {
+      auto const v = copy_path_squared(queries.data() + i * d, dataset.data() + j * d, d);
+      if (v <= limit) { out[{i, j}] = v; }
+    }
+  }
+  return out;
+}
+
+}  // namespace
+
+TEST_CASE(
+  "a squared radius search keeps the pairs the copy path puts within it in every search",
+  "[vss]")
+{
+  // A squared radius is what a cosine radius join searches with over unit rows (twice eps). Rows
+  // about the unit sphere, and rows far from the origin, with pairs within about 12 FP32 ulps of
+  // the limit by the copy path's sum.
+  raft::device_resources res;
+  auto mr = cudf::get_current_device_resource_ref();
+  struct shape {
+    std::int64_t d, rows;
+    float centre;
+  };
+  auto const sh    = GENERATE(shape{64, 400, 0.f},
+                           shape{64, 400, 3000.f},
+                           shape{100, 400, 0.f},
+                           shape{100, 400, 3000.f},
+                           shape{768, 300, 0.f},
+                           shape{768, 300, 3000.f},
+                           shape{64, 2300, 0.f});
+  auto const eps   = sh.centre == 0.f ? 0.1f : 10.f;
+  auto const limit = sirius::vss::half_tier::squared_radius_limit(eps);
+  INFO("d " << sh.d << " centre " << sh.centre);
+  auto const [x, q] =
+    near_radius_rows(sh.rows, sh.d, sh.centre, eps, 29 + static_cast<unsigned>(sh.d));
+  host_rows both(x);
+  both.insert(both.end(), q.begin(), q.end());
+  for (bool const self : {false, true}) {
+    INFO("self " << self);
+    auto const& probe = self ? both : q;
+    auto const& rows  = self ? both : x;
+    auto qc           = device_rows(probe, sh.d);
+    auto xc           = device_rows(rows, sh.d);
+    auto qv           = list_column_as_dataset_view(qc->view(), sh.d);
+    auto xv           = list_column_as_dataset_view(xc->view(), sh.d);
+    auto const want   = copy_path_squared_pairs(probe, rows, sh.d, limit);
+    auto const search = [&](auto&& how) {
+      auto const found = how();
+      raft::resource::sync_stream(res);
+      return pairs_of(found);
+    };
+    auto const cp = search(
+      [&] { return sirius::vss::copy_path_threshold(res, xv, qv, limit, Metric::L2Unexpanded, mr); });
+    auto const again = search(
+      [&] { return sirius::vss::copy_path_threshold(res, xv, qv, limit, Metric::L2Unexpanded, mr); });
+    auto const screened = search(
+      [&] { return sirius::vss::screened_threshold(res, xv, qv, limit, Metric::L2Unexpanded, mr); });
+    auto const exact = search(
+      [&] { return sirius::vss::exact_threshold(res, xv, qv, limit, Metric::L2Unexpanded, mr); });
+    auto const cuvs =
+      search([&] { return brute_force_threshold(res, xv, qv, limit, Metric::L2Unexpanded, mr); });
+    auto const count = sirius::vss::copy_path_threshold(
+      res, xv, qv, limit, Metric::L2Unexpanded, mr, /*count_only=*/true);
+    raft::resource::sync_stream(res);
+    CHECK(want.size() >= static_cast<std::size_t>(sh.rows / 4));
+    CHECK(differences(cp, want) == 0);
+    CHECK(differences(again, want) == 0);
+    CHECK(differences(screened, want) == 0);
+    CHECK(differences(exact, want) == 0);
+    CHECK(count.n_edges == static_cast<std::int64_t>(want.size()));
+    // cuVS's own order decides some of these pairs the other way, or the rows would not test it.
+    if (sh.d == 64) { CHECK(differences(cuvs, want) > 0); }
+  }
+}
+
+TEST_CASE("copy_path_search_squared_radius widens the limit by the summation bound and no more",
+          "[vss]")
+{
+  using sirius::vss::copy_path_search_squared_radius;
+  CHECK(std::isnan(copy_path_search_squared_radius(std::nanf(""), 64)));
+  CHECK(copy_path_search_squared_radius(-1.f, 64) == -1.f);
+  CHECK(std::isinf(copy_path_search_squared_radius(std::numeric_limits<float>::infinity(), 64)));
+  CHECK(std::isinf(copy_path_search_squared_radius(std::numeric_limits<float>::max(), 64)));
+  CHECK(std::isfinite(copy_path_search_squared_radius(1e38f, 64)));
+  for (std::int64_t const d : {1, 64, 100, 768, 4096}) {
+    for (float const limit : {1e-30f, 1e-3f, 0.2f, 2.f, 670.4998779296875f, 1e30f}) {
+      auto const r = copy_path_search_squared_radius(limit, d);
+      INFO("d " << d << " limit " << limit);
+      CHECK(r > limit);
+      // Where the limit is far above the underflow term: the two sums' relative bounds,
+      // (d + d / 32 + 6) u, plus the 2^-40 margin.
+      if (limit >= 1e-3f) {
+        auto const u = std::ldexp(1.0, -24);
+        CHECK(static_cast<double>(r) <=
+              limit * (1.0 + (d + d / 32.0 + 7) * u * 1.01 + std::ldexp(1.0, -39)));
+      }
+    }
+  }
+}

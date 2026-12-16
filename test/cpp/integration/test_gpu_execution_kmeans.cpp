@@ -28,6 +28,7 @@
 
 #include <rmm/cuda_stream.hpp>
 #include <rmm/device_buffer.hpp>
+#include <rmm/device_uvector.hpp>
 #include <rmm/error.hpp>
 
 #include <cuda_runtime_api.h>
@@ -2188,6 +2189,244 @@ TEST_CASE_METHOD(KMeansFixture,
   }
 }
 
+
+namespace {
+
+/// @p rows normalized as the engine normalizes them (vss::normalize_rows), back on the host.
+std::vector<float> unit_rows(std::vector<float> const& rows, std::int64_t d)
+{
+  auto stream = cudf::get_default_stream();
+  rmm::device_uvector<float> in(rows.size(), stream), out(rows.size(), stream);
+  CUDF_CUDA_TRY(
+    cudaMemcpy(in.data(), rows.data(), rows.size() * sizeof(float), cudaMemcpyHostToDevice));
+  sirius::vss::normalize_rows(
+    in.data(), static_cast<std::int64_t>(rows.size()) / d, d, out.data(), stream);
+  std::vector<float> host(rows.size());
+  CUDF_CUDA_TRY(
+    cudaMemcpy(host.data(), out.data(), host.size() * sizeof(float), cudaMemcpyDeviceToHost));
+  return host;
+}
+
+/// Unit corpus rows (normalized as the engine does), and beside each a probe row near the unit
+/// sphere whose normalized copy is within about 12 FP32 ulps of @p limit from it by the copy
+/// path's squared distance. Each step of the search normalizes every probe row on the device.
+std::pair<std::vector<float>, std::vector<float>> unit_rows_near_limit(std::int64_t rows,
+                                                                       std::int64_t d,
+                                                                       float limit,
+                                                                       unsigned seed)
+{
+  std::mt19937 gen(seed);
+  std::normal_distribution<double> normal(0.0, 1.0);
+  std::uniform_int_distribution<int> step(-6, 6);
+  std::vector<float> raw(static_cast<std::size_t>(rows * d));
+  std::vector<double> g(raw.size());
+  for (auto& v : raw) {
+    v = static_cast<float>(normal(gen));
+  }
+  for (auto& v : g) {
+    v = normal(gen);
+  }
+  auto const x = unit_rows(raw, d);
+  std::vector<double> lo(static_cast<std::size_t>(rows)), hi(lo.size()), len(lo.size());
+  for (std::int64_t i = 0; i < rows; ++i) {
+    double l = 0;
+    for (std::int64_t c = 0; c < d; ++c) {
+      l += g[static_cast<std::size_t>(i * d + c)] * g[static_cast<std::size_t>(i * d + c)];
+    }
+    len[static_cast<std::size_t>(i)] = std::sqrt(l);
+    lo[static_cast<std::size_t>(i)]  = 0.5 * std::sqrt(static_cast<double>(limit));
+    hi[static_cast<std::size_t>(i)]  = 1.5 * std::sqrt(static_cast<double>(limit));
+  }
+  std::vector<float> q(raw.size());
+  auto const place = [&](std::vector<double> const& s) {
+    for (std::int64_t i = 0; i < rows; ++i) {
+      for (std::int64_t c = 0; c < d; ++c) {
+        auto const at = static_cast<std::size_t>(i * d + c);
+        q[at] = static_cast<float>(x[at] + s[static_cast<std::size_t>(i)] * g[at] /
+                                             len[static_cast<std::size_t>(i)]);
+      }
+    }
+    auto const uq = unit_rows(q, d);
+    std::vector<float> sq(static_cast<std::size_t>(rows));
+    for (std::int64_t i = 0; i < rows; ++i) {
+      sq[static_cast<std::size_t>(i)] = copy_path_sq(uq.data() + i * d, x.data() + i * d, d);
+    }
+    return sq;
+  };
+  std::vector<double> mid(lo.size());
+  for (int it = 0; it < 60; ++it) {
+    for (std::size_t i = 0; i < mid.size(); ++i) {
+      mid[i] = 0.5 * (lo[i] + hi[i]);
+    }
+    auto const sq = place(mid);
+    for (std::size_t i = 0; i < mid.size(); ++i) {
+      (sq[i] <= limit ? lo[i] : hi[i]) = mid[i];
+    }
+  }
+  for (std::size_t i = 0; i < mid.size(); ++i) {
+    mid[i] = lo[i] * (1.0 + step(gen) * std::ldexp(1.0, -23));
+  }
+  place(mid);
+  return {x, q};
+}
+
+}  // namespace
+
+TEST_CASE_METHOD(KMeansFixture,
+                 "every cosine radius search keeps a pair when the FP32 distance of its unit rows is "
+                 "within twice eps",
+                 "[integration][gpu_execution][array][vss][kmeans][approx][lists]")
+{
+  // The rule: both sides normalized in FP32 by vss::normalize_rows, D the FP32 re-score's sum of
+  // squared differences between them, a pair in when D <= fl(2 eps), its distance D / 2. Probe
+  // rows whose normalized copies lie within a few ulps of that limit by D; the exact search, the
+  // clusters probed at every cluster, and FP32 and float16 lists of unit and of raw rows probed at
+  // every cluster, and lists of unit rows at two, must each keep exactly the rule's pairs (a
+  // subset at two probes), the same on a second run. The corpus is unit rows, or the same rows
+  // times 256. Raw rows probed at fewer than every cluster are ranked by the GEMM's cosine and
+  // are not held to the rule.
+  struct shape {
+    std::int64_t d, rows;
+    float scale;
+  };
+  auto const sh  = GENERATE(shape{64, 600, 1.f}, shape{100, 600, 256.f}, shape{768, 300, 1.f},
+                           shape{768, 300, 256.f});
+  auto const tag = "kmcr" + std::to_string(sh.d) + (sh.scale == 1.f ? "u" : "s");
+  INFO("d " << sh.d << " scale " << sh.scale);
+  auto [x, q] = unit_rows_near_limit(sh.rows, sh.d, 0.02f, 53 + static_cast<unsigned>(sh.d));
+  for (auto& v : x) {
+    v *= sh.scale;
+  }
+  auto const ux = unit_rows(x, sh.d), uq = unit_rows(q, sh.d);
+  // eps with fl(2 eps) the median planted D, so pairs fall on both sides of it.
+  std::vector<float> planted;
+  for (std::int64_t i = 0; i < sh.rows; ++i) {
+    planted.push_back(copy_path_sq(uq.data() + i * sh.d, ux.data() + i * sh.d, sh.d));
+  }
+  std::nth_element(planted.begin(), planted.begin() + sh.rows / 2, planted.end());
+  float const twice = planted[static_cast<std::size_t>(sh.rows / 2)];
+  float const eps   = twice / 2.f;
+  REQUIRE(2.f * eps == twice);
+  std::ostringstream eps_text;
+  eps_text << std::setprecision(17) << static_cast<double>(eps);
+  append_rows(*con, tag + "_corpus", x, sh.d, 0);
+  append_rows(*con, tag + "_probe", q, sh.d, 100000);
+  run_ok("CREATE TABLE " + tag + "_all AS SELECT * FROM " + tag + "_corpus UNION ALL SELECT * FROM " +
+         tag + "_probe;");
+  // Lists of unit rows (metric => 'cosine'), and lists of the rows as they are; float16 lists need
+  // a width that is a multiple of 16. Every table exists before the one checkpoint, since a
+  // scanned join refuses a table pinned before one.
+  std::vector<std::pair<std::string, bool>> list_kinds{{"float32", true}, {"float32", false}};
+  if (sh.d % 16 == 0) {
+    list_kinds.emplace_back("float16", true);
+    list_kinds.emplace_back("float16", false);
+  }
+  std::vector<std::string> pinned{tag + "_corpus", tag + "_probe", tag + "_all"};
+  for (auto const* side : {"_corpus", "_all"}) {
+    for (auto const& [storage, unit] : list_kinds) {
+      pinned.push_back(tag + side + "_l" + storage + (unit ? "u" : "r"));
+      run_ok("CREATE TABLE " + pinned.back() + " AS SELECT * FROM " + tag + side + ";");
+    }
+  }
+  run_ok("CHECKPOINT;");
+  for (auto const& t : pinned) {
+    run_ok("SELECT * FROM pin_table(name => '" + t + "', tier => 'gpu', format => 'duckdb');");
+  }
+  std::vector<float> u_all(ux);
+  u_all.insert(u_all.end(), uq.begin(), uq.end());
+  auto const half = [](float v) { return 0.5f * v; };
+  for (bool const self : {false, true}) {
+    INFO("self " << self);
+    auto const corpus = tag + (self ? "_all" : "_corpus");
+    auto const probe  = tag + (self ? "_all" : "_probe");
+    auto const all_ids = ids_from(0, sh.rows, ids_from(100000, sh.rows));
+    auto const want    = self ? pairs_within(u_all, all_ids, u_all, all_ids, sh.d, twice, half)
+                              : pairs_within(
+                               uq, ids_from(100000, sh.rows), ux, ids_from(0, sh.rows), sh.d, twice, half);
+    CHECK(want.size() >= static_cast<std::size_t>(sh.rows / 4));
+    // Clusters over a table are read by the scanned join, lists by the pinned one; the exact
+    // search runs both.
+    auto const join = [&](const std::string& corpus_table, const std::string& how, bool scanned) {
+      return pairs_read(*con,
+                        "SELECT left_id, right_id, distance FROM sirius_knn_join('" + probe +
+                          "','vec','" + corpus_table +
+                          "','vec', metric => 'cosine', join_mode => 'threshold', eps => " +
+                          eps_text.str() +
+                          ", output_type => 'distance', left_output_columns => ['id'], "
+                          "right_output_columns => ['id'], " +
+                          (scanned ? "probe_source => 'scan', build_source => 'scan', " : "") +
+                          how + ")");
+    };
+    for (bool const scanned : {false, true}) {
+      INFO("exact, scanned " << scanned);
+      auto const exact = join(corpus, "search_mode => 'exact'", scanned);
+      CHECK(pairs_apart(exact, want) == 0);
+      CHECK(pairs_apart(join(corpus, "search_mode => 'exact'", scanned), exact) == 0);
+    }
+    run_ok("SELECT * FROM sirius_kmeans_fit('" + corpus + "','vec', name => '" + corpus +
+           "_c', n_clusters => 8);");
+    auto const clusters = "search_mode => 'approx', clustering => '" + corpus + "_c', n_probes => ";
+    CHECK(pairs_apart(join(corpus, clusters + "8", true), want) == 0);
+    for (auto const& [storage, unit] : list_kinds) {
+      INFO("lists " << storage << " unit " << unit);
+      auto const lists = corpus + "_l" + storage + (unit ? "u" : "r");
+      run_ok("SELECT * FROM sirius_kmeans_fit('" + lists + "','vec', name => '" + lists +
+             "_c', n_clusters => 8);");
+      run_ok("SELECT * FROM sirius_kmeans_build_lists('" + lists + "','vec','" + lists +
+             "_c', storage => '" + storage + "'" + (unit ? ", metric => 'cosine'" : "") + ");");
+      auto const at = "search_mode => 'approx', clustering => '" + lists + "_c', n_probes => ";
+      CHECK(pairs_apart(join(lists, at + "8", false), want) == 0);
+      if (unit) { CHECK(pairs_apart(join(lists, at + "2", false), want, /*subset=*/true) == 0); }
+    }
+  }
+}
+
+TEST_CASE_METHOD(KMeansFixture,
+                 "a cosine radius join over a zero row fails in every search that normalizes the rows",
+                 "[integration][gpu_execution][array][vss][kmeans][approx]")
+{
+  // A zero row has no direction, so no search that normalizes the rows can decide its pairs by the
+  // unit rows' distance: the exact search and the clustered one probing every cluster refuse it,
+  // over pinned and scanned tables.
+  constexpr std::int64_t d = 64, n = 300;
+  std::mt19937 gen(7);
+  std::normal_distribution<float> normal(0.f, 1.f);
+  std::vector<float> x(static_cast<std::size_t>(n * d)), q(x.size());
+  for (auto& v : x) {
+    v = normal(gen);
+  }
+  for (auto& v : q) {
+    v = normal(gen);
+  }
+  std::fill_n(x.begin() + 7 * d, d, 0.f);
+  append_rows(*con, "kmcz_corpus", x, d, 0);
+  append_rows(*con, "kmcz_probe", q, d, 100000);
+  run_ok("CREATE TABLE kmcz_lists AS SELECT * FROM kmcz_corpus;");
+  run_ok("CHECKPOINT;");
+  for (auto const* t : {"kmcz_corpus", "kmcz_probe", "kmcz_lists"}) {
+    run_ok(std::string("SELECT * FROM pin_table(name => '") + t + "', tier => 'gpu', format => 'duckdb');");
+  }
+  run_ok("SELECT * FROM sirius_kmeans_fit('kmcz_corpus','vec', name => 'kmcz_c', n_clusters => 4);");
+  run_ok("SELECT * FROM sirius_kmeans_fit('kmcz_lists','vec', name => 'kmcz_lc', n_clusters => 4);");
+  run_ok("SELECT * FROM sirius_kmeans_build_lists('kmcz_lists','vec','kmcz_lc', storage => 'float32');");
+  auto const scan = std::string(", probe_source => 'scan', build_source => 'scan'");
+  for (auto const& [corpus, how] : std::vector<std::pair<std::string, std::string>>{
+         {"kmcz_corpus", "search_mode => 'exact'"},
+         {"kmcz_corpus", "search_mode => 'exact'" + scan},
+         {"kmcz_corpus", "search_mode => 'approx', clustering => 'kmcz_c', n_probes => 4" + scan},
+         {"kmcz_lists", "search_mode => 'approx', clustering => 'kmcz_lc', n_probes => 4"}}) {
+    INFO(how);
+    auto r = con->Query(
+      "SELECT left_id, right_id, distance FROM sirius_knn_join('kmcz_probe','vec','" + corpus +
+      "','vec', metric => 'cosine', join_mode => 'threshold', eps => 0.5, "
+      "output_type => 'distance', left_output_columns => ['id'], right_output_columns => ['id'], " +
+      how + ")");
+    REQUIRE(r);
+    INFO((r->HasError() ? r->GetError() : std::string("no error")));
+    CHECK(r->HasError());
+    if (r->HasError()) { CHECK(r->GetError().find("zero vector") != std::string::npos); }
+  }
+}
 
 TEST_CASE_METHOD(
   KMeansFixture,

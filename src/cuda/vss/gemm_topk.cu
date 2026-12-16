@@ -1687,9 +1687,13 @@ struct row_as_int32 {
 
 struct outside_radius {
   float eps;
+  bool sqrt_radius;
   template <typename Pair>
   __device__ bool operator()(Pair const& p) const
-  { return !(sqrtf(thrust::get<2>(p)) <= eps); }
+  {
+    auto const d = thrust::get<2>(p);
+    return !((sqrt_radius ? sqrtf(d) : d) <= eps);
+  }
 };
 
 struct square_root {
@@ -1710,25 +1714,51 @@ std::unique_ptr<cudf::column> first_elements(std::unique_ptr<cudf::column> colum
 
 }  // namespace
 
-float copy_path_search_radius(float eps, int64_t dim)
+namespace {
+
+/// The largest any FP32 order's sum of @p dim squared differences can be when the copy path's is
+/// at most @p t (brute_force_threshold.hpp has the argument).
+double copy_path_other_sum(double t, int64_t dim)
 {
-  if (!(eps >= 0.f)) { return eps; }
   double const u     = std::ldexp(1.0, -24);
   double const d     = static_cast<double>(dim);
   auto const gamma   = [&](double h) { return h * u / (1.0 - h * u); };
   double const g_cp  = gamma(std::ceil(d / 32.0) + 5.0);
   double const g_any = gamma(d);
   double const tiny  = 4.0 * d * std::ldexp(1.0, -126);
-  double const t     = static_cast<double>(half_tier::squared_radius_limit(eps));
   double const exact = (t + tiny * (1.0 + g_cp)) / (1.0 - g_cp);
-  double const other = exact * (1.0 + g_any) + tiny * (1.0 + g_any);
+  return exact * (1.0 + g_any) + tiny * (1.0 + g_any);
+}
+
+float rounded_up(double r)
+{
+  auto f = static_cast<float>(r);
+  return static_cast<double>(f) < r ? std::nextafter(f, std::numeric_limits<float>::infinity()) : f;
+}
+
+}  // namespace
+
+float copy_path_search_radius(float eps, int64_t dim)
+{
+  if (!(eps >= 0.f)) { return eps; }
+  double const other =
+    copy_path_other_sum(static_cast<double>(half_tier::squared_radius_limit(eps)), dim);
   // A sum past FLT_MAX is inf in FP32, and only an infinite radius keeps it.
   if (!(other < static_cast<double>(std::numeric_limits<float>::max()))) {
     return std::numeric_limits<float>::infinity();
   }
-  double const r = std::sqrt(other) * (1.0 + std::ldexp(1.0, -20));
-  auto f         = static_cast<float>(r);
-  return static_cast<double>(f) < r ? std::nextafter(f, std::numeric_limits<float>::infinity()) : f;
+  return rounded_up(std::sqrt(other) * (1.0 + std::ldexp(1.0, -20)));
+}
+
+float copy_path_search_squared_radius(float limit, int64_t dim)
+{
+  if (!(limit >= 0.f)) { return limit; }
+  double const other = copy_path_other_sum(static_cast<double>(limit), dim);
+  if (!(other < static_cast<double>(std::numeric_limits<float>::max()))) {
+    return std::numeric_limits<float>::infinity();
+  }
+  // The margin covers the double arithmetic above, a few units of 2^-53.
+  return rounded_up(other * (1.0 + std::ldexp(1.0, -40)));
 }
 
 threshold_join_result copy_path_threshold(raft::device_resources const& res,
@@ -1739,16 +1769,22 @@ threshold_join_result copy_path_threshold(raft::device_resources const& res,
                                           rmm::device_async_resource_ref mr,
                                           bool count_only)
 {
-  CUDF_EXPECTS(metric == cuvs::distance::DistanceType::L2SqrtUnexpanded,
-               "copy_path_threshold: an L2 radius only");
+  bool const sqrt_radius = metric == cuvs::distance::DistanceType::L2SqrtUnexpanded;
+  CUDF_EXPECTS(sqrt_radius || metric == cuvs::distance::DistanceType::L2Unexpanded,
+               "copy_path_threshold: an L2 radius or a squared one only");
   auto const d = dataset.extent(1);
   CUDF_EXPECTS(queries.extent(1) == d, "VSS dataset and query dimensionality must match");
   CUDF_EXPECTS(queries.extent(0) <= std::numeric_limits<int32_t>::max(),
                "copy_path_threshold: more query rows than int32 numbers");
   CUDF_EXPECTS(static_cast<double>(d) * unit_roundoff() <= 0.25,
                "copy_path_threshold: too many dimensions for its rounding bound");
-  auto found =
-    brute_force_threshold(res, dataset, queries, copy_path_search_radius(eps, d), metric, mr);
+  auto found = brute_force_threshold(
+    res,
+    dataset,
+    queries,
+    sqrt_radius ? copy_path_search_radius(eps, d) : copy_path_search_squared_radius(eps, d),
+    metric,
+    mr);
   auto const n = found.n_edges;
   if (n == 0) {
     return count_only ? threshold_join_result{nullptr, nullptr, nullptr, 0} : std::move(found);
@@ -1766,9 +1802,10 @@ threshold_join_result copy_path_threshold(raft::device_resources const& res,
       queries.data_handle(), rows32.data(), 0, cols, dist, n, source.view, d, stream, mr);
   }
   auto const first = thrust::make_zip_iterator(rows, cols, dist);
-  auto const kept  = thrust::remove_if(policy, first, first + n, outside_radius{eps}) - first;
+  auto const kept =
+    thrust::remove_if(policy, first, first + n, outside_radius{eps, sqrt_radius}) - first;
   if (count_only) { return threshold_join_result{nullptr, nullptr, nullptr, kept}; }
-  thrust::transform(policy, dist, dist + kept, dist, square_root{});
+  if (sqrt_radius) { thrust::transform(policy, dist, dist + kept, dist, square_root{}); }
   return threshold_join_result{first_elements(std::move(found.query_rows), kept, stream),
                                first_elements(std::move(found.neighbors), kept, stream),
                                first_elements(std::move(found.distances), kept, stream),
@@ -1805,8 +1842,7 @@ threshold_join_result screened_threshold(raft::device_resources const& res,
   CUDF_EXPECTS(queries.extent(1) == d, "VSS dataset and query dimensionality must match");
   auto const u = unit_roundoff();
   if (n == 0 || m == 0 || static_cast<double>(d) * u > 0.01) {
-    return sqrt_radius ? copy_path_threshold(res, dataset, queries, eps, metric, mr, count_only)
-                       : brute_force_threshold(res, dataset, queries, eps, metric, mr);
+    return copy_path_threshold(res, dataset, queries, eps, metric, mr, count_only);
   }
 
   std::size_t capacity = count_only ? 0 : std::size_t{1} << 20;
@@ -1927,9 +1963,7 @@ threshold_join_result screened_threshold(raft::device_resources const& res,
     if (screen_worthwhile != nullptr) { *screen_worthwhile = false; }
     auto const rest_queries = raft::make_device_matrix_view<const float, int64_t, raft::row_major>(
       queries.data_handle() + answered * d, m - answered, d);
-    auto rest = sqrt_radius
-                  ? copy_path_threshold(res, dataset, rest_queries, eps, metric, mr, count_only)
-                  : brute_force_threshold(res, dataset, rest_queries, eps, metric, mr);
+    auto rest = copy_path_threshold(res, dataset, rest_queries, eps, metric, mr, count_only);
     if (answered == 0) { return rest; }
     auto const rest_edges = static_cast<std::size_t>(rest.n_edges);
     if (!count_only && rest_edges > 0) {
@@ -2253,7 +2287,8 @@ threshold_join_result exact_threshold(raft::device_resources const& res,
   return exact_screen_applies(metric, queries.extent(0), dataset.extent(0))
            ? screened_threshold(
                res, dataset, queries, eps, metric, mr, count_only, screen_worthwhile)
-         : metric == cuvs::distance::DistanceType::L2SqrtUnexpanded
+         : metric == cuvs::distance::DistanceType::L2SqrtUnexpanded ||
+               metric == cuvs::distance::DistanceType::L2Unexpanded
            ? copy_path_threshold(res, dataset, queries, eps, metric, mr, count_only)
            : brute_force_threshold(res, dataset, queries, eps, metric, mr);
 }

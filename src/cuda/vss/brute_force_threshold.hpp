@@ -132,13 +132,15 @@ threshold_join_result screened_threshold(
   bool* screen_worthwhile           = nullptr);
 
 /**
- * @brief The edge list of an L2 radius search (@p metric L2SqrtUnexpanded) decided as the half
- * tier decides it: a pair is in when sqrtf(D) <= @p eps, D the FP32 sum of (q_c - x_c)^2 that
- * exact_distances computes (the copy path), and its distance is sqrtf(D).
+ * @brief The edge list of an L2 radius search decided as the half tier decides it, D the FP32 sum
+ * of (q_c - x_c)^2 that exact_distances computes (the copy path). With @p metric L2SqrtUnexpanded
+ * a pair is in when sqrtf(D) <= @p eps and its distance is sqrtf(D); with L2Unexpanded (a squared
+ * radius, which cosine uses over unit rows) it is in when D <= @p eps and its distance is D.
  *
- * @ref brute_force_threshold searches the radius @ref copy_path_search_radius returns, which keeps
- * every such pair; the copy path re-scores what it keeps, then decides and reports. Edge order is
- * unspecified. With @p count_only the columns come back null and only n_edges is set.
+ * @ref brute_force_threshold searches the radius @ref copy_path_search_radius (or
+ * @ref copy_path_search_squared_radius) returns, which keeps every such pair; the copy path
+ * re-scores what it keeps, then decides and reports. Edge order is unspecified. With
+ * @p count_only the columns come back null and only n_edges is set.
  */
 threshold_join_result copy_path_threshold(
   raft::device_resources const& res,
@@ -167,9 +169,17 @@ threshold_join_result copy_path_threshold(
  */
 float copy_path_search_radius(float eps, int64_t dim);
 
+/**
+ * @brief The squared form of @ref copy_path_search_radius: a bound that every FP32 sum of the
+ * @p dim squared differences of a pair with copy-path sum D <= @p limit is within, whatever the
+ * sum's order. The same two summation bounds, without the square root; rounded up. Infinite when
+ * that bound passes FLT_MAX; @p limit itself when nothing can be within.
+ */
+float copy_path_search_squared_radius(float limit, int64_t dim);
+
 /// An exact radius search: @ref screened_threshold where the screen applies
-/// (@ref exact_screen_applies), else @ref copy_path_threshold for an L2 radius and
-/// @ref brute_force_threshold for the rest.
+/// (@ref exact_screen_applies), else @ref copy_path_threshold for an L2 radius or a squared one,
+/// and @ref brute_force_threshold for the rest.
 threshold_join_result exact_threshold(
   raft::device_resources const& res,
   dataset_matrix_view dataset,

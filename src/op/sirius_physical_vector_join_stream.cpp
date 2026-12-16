@@ -2064,10 +2064,11 @@ vss::threshold_join_result threshold_search(raft::device_resources const& res,
                                             bool count_only            = false,
                                             screen_gate* gate          = nullptr)
 {
-  // An L2 radius is decided by the copy path whichever search finds its pairs, as the half tier
-  // decides it.
+  // An L2 radius, or a squared one (cosine over unit rows), is decided by the copy path whichever
+  // search finds its pairs, as the half tier decides it.
   auto const plain = [&] {
-    return metric == cuvs::distance::DistanceType::L2SqrtUnexpanded
+    return metric == cuvs::distance::DistanceType::L2SqrtUnexpanded ||
+               metric == cuvs::distance::DistanceType::L2Unexpanded
              ? vss::copy_path_threshold(res, dataset, queries, eps, metric, mr, count_only)
              : vss::brute_force_threshold(res, dataset, queries, eps, metric, mr);
   };
@@ -7326,11 +7327,13 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     }
     s.n_probes = std::clamp<std::int64_t>(_request.n_probes, 1, _op._n_clusters);
     po_setup();
-    // Every cluster probed is the exact join through lists. A cosine join over lists of rows as
-    // they are (not unit rows) then ranks as the exhaustive fold does: the probe and each chunk
-    // normalized in FP32, L2 from the differences between them, halved at the end. No coded
-    // search takes such lists, so only FP32 slices are affected: FLOAT16 lists stage theirs from
-    // the kept FP32 rows (exact_lists_corpus).
+    // Every cluster probed is the exact join through lists. A cosine join over rows as they are
+    // (not unit rows) then ranks as the exhaustive fold does: the probe and each chunk normalized
+    // in FP32, L2 from the differences between them, halved at the end, and a radius join keeps a
+    // pair by the exact search's rule, |q^ - x^|^2 by the copy path within 2 eps. Below every
+    // cluster such rows rank by the GEMM's 1 - q.x / (|q| |x|), which near eps can keep or drop a
+    // pair the rule decides the other way. No coded search takes such rows, so only FP32 slices
+    // are affected: FLOAT16 lists stage theirs from the kept FP32 rows (exact_lists_corpus).
     s.direct_cosine =
       !s.unit_cosine && _request.metric == "cosine" && s.n_probes >= _op._n_clusters;
     if (s.unit_cosine || s.direct_cosine) { st.radius_scale = 0.5f; }
