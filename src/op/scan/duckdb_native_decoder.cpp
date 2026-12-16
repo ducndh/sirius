@@ -710,14 +710,16 @@ void batched_h2d(std::vector<void*> const& dst,
 #endif
 }
 
-/// A reservation of @p bytes of host staging, preferring the HOST space on @p numa_node and
-/// waiting while other work holds the memory. Reservations carry no owner, so a wait cannot tell
-/// memory another statement will release from memory this statement holds while it waits here;
-/// only a request larger than every HOST space's whole limit is known never to be granted, and
-/// that one fails at once instead of waiting. @p host_capacity is the largest configured HOST
+/// A reservation of @p bytes of host staging, preferring the HOST space on @p numa_node. When it
+/// does not fit, @p room moves data out of the space, then the call waits while other work holds
+/// the memory. Reservations carry no owner, so a wait cannot tell memory another statement will
+/// release from memory this statement holds while it waits here; only a request larger than every
+/// HOST space's whole limit is known never to be granted, and that one fails at once instead of
+/// waiting. @p host_capacity is the largest configured HOST
 /// capacity: a limit below it was set by the reservation limit, which the message then names.
 std::unique_ptr<cucascade::memory::reservation> reserve_host_staging(
   cucascade::memory::memory_reservation_manager& host_mem_mgr,
+  sirius::parallel::memory_room const& room,
   int numa_node,
   std::size_t bytes,
   std::size_t row_groups,
@@ -746,13 +748,14 @@ std::unique_ptr<cucascade::memory::reservation> reserve_host_staging(
   }
   ccm::any_memory_space_in_tier_with_preference host_req(ccm::Tier::HOST,
                                                          static_cast<std::size_t>(numa_node));
-  return host_mem_mgr.request_reservation(host_req, bytes);
+  return room.reserve(host_mem_mgr, host_req, bytes);
 }
 
 void submit_and_await(rmm::device_buffer& device_buf,
                       staging_state const& s,
                       cucascade::io::datasource& datasource,
                       cucascade::memory::memory_reservation_manager& host_mem_mgr,
+                      sirius::parallel::memory_room const& room,
                       int host_numa_node,
                       std::size_t coalesce_max_gap,
                       std::size_t row_groups,
@@ -830,7 +833,7 @@ void submit_and_await(rmm::device_buffer& device_buf,
   namespace acct           = sirius::vss::build_account;
   auto const reserve_start = acct::now_if_enabled();
   auto reservation =
-    reserve_host_staging(host_mem_mgr, host_numa_node, host_bytes, row_groups, host_capacity);
+    reserve_host_staging(host_mem_mgr, room, host_numa_node, host_bytes, row_groups, host_capacity);
   if (acct::enabled()) {
     acct::get().scan_host_reserve.add(host_bytes, reserve_start, acct::clock::now());
   }
@@ -1136,6 +1139,7 @@ std::unique_ptr<cudf::table> decode_duckdb_native_split(
                      staging,
                      *datasource,
                      sirius_st->get_memory_manager(),
+                     sirius_st->get_memory_room(),
                      host_numa,
                      coalesce_max_gap,
                      row_groups.size(),

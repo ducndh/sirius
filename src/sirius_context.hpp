@@ -19,6 +19,7 @@
 #include "creator/task_creator.hpp"
 #include "data/data_repository_manager_registry.hpp"
 #include "downgrade/downgrade_executor.hpp"
+#include "downgrade/memory_room.hpp"
 #include "event/query_event_publisher.hpp"
 #include "exec/query_admission.hpp"
 #include "exec/query_lifecycle_registry.hpp"
@@ -1022,6 +1023,12 @@ class SiriusContext : public ClientContextState {
   [[nodiscard]] const std::vector<std::unique_ptr<sirius::parallel::downgrade_executor>>&
   get_downgrade_executors() const;
 
+  /// \brief Room for reservations that do not fit, from the downgrade executors.
+  [[nodiscard]] const sirius::parallel::memory_room& get_memory_room() const noexcept
+  {
+    return memory_room_;
+  }
+
   [[nodiscard]] sirius::creator::task_creator& get_task_creator();
   [[nodiscard]] const sirius::creator::task_creator& get_task_creator() const;
 
@@ -1349,6 +1356,7 @@ class SiriusContext : public ClientContextState {
   // them so initialize() failure also stops/destroys the borrowers before the cache.
   std::unique_ptr<sirius::scan_manager::sirius_scan_manager> scan_manager_;
   std::vector<std::unique_ptr<sirius::parallel::downgrade_executor>> downgrade_executors_;
+  sirius::parallel::memory_room memory_room_{&downgrade_executors_};
   std::unique_ptr<sirius::creator::task_creator> task_creator_;
 
   std::shared_ptr<sirius::event::query_event_publisher> event_publisher_{

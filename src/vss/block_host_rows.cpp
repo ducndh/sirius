@@ -74,26 +74,6 @@ void for_each_block_range(blocks const& allocation,
 
 }  // namespace
 
-std::unique_ptr<cucascade::memory::reservation> reserve_or_spill(
-  duckdb::SiriusContext* ctx, cucascade::memory::memory_space& space, std::size_t bytes)
-{
-  auto res = space.make_reservation_or_null(bytes);
-  if (res || ctx == nullptr) { return res; }
-  std::unique_ptr<cucascade::memory::reservation> got;
-  std::mutex m;
-  ctx->get_downgrade_executor(space.get_id())
-    .request_downgrade([&]() {
-      std::lock_guard<std::mutex> const lock(m);
-      if (!got) {
-        auto r = space.make_reservation_or_null(bytes);
-        if (r && r->size() >= bytes) { got = std::move(r); }
-      }
-      return got != nullptr;
-    })
-    .get();
-  return got;
-}
-
 bool make_staging_room(duckdb::SiriusContext* ctx,
                        cucascade::memory::memory_space& space,
                        rmm::cuda_stream_view stream,
@@ -104,8 +84,9 @@ bool make_staging_room(duckdb::SiriusContext* ctx,
     auto const* v = std::getenv("SIRIUS_VSS_STAGE_OWN_RESERVATION");
     return v != nullptr && std::string_view{v} == "1";
   }();
+  auto const room = ctx != nullptr ? ctx->get_memory_room() : parallel::memory_room{};
   if (own) {
-    reservation = reserve_or_spill(ctx, space, bytes);
+    reservation = room.try_reserve(space, bytes);
     return reservation != nullptr;
   }
   auto* gpu = space.get_memory_resource_as<cucascade::memory::reservation_aware_resource_adaptor>();
@@ -114,16 +95,7 @@ bool make_staging_room(duckdb::SiriusContext* ctx,
   auto const free_now = gpu->get_available_memory();
   auto const with     = gpu->get_available_memory(stream);
   auto const tracked  = with > free_now ? with - free_now : 0;
-  auto const fits     = [&] { return gpu->get_available_memory() + tracked >= bytes; };
-  if (fits() || ctx == nullptr) { return fits(); }
-  std::atomic<bool> room{false};
-  ctx->get_downgrade_executor(space.get_id())
-    .request_downgrade([&]() {
-      if (!room.load()) { room.store(fits()); }
-      return room.load();
-    })
-    .get();
-  return room.load();
+  return room.make_room(space, [&] { return gpu->get_available_memory() + tracked >= bytes; });
 }
 
 block_host_rows::block_host_rows(cucascade::shared_data_repository& repository,
@@ -191,7 +163,7 @@ bool block_host_rows::make_room(std::size_t bytes)
   if (bytes > _host_space.get_max_memory()) { return false; }
   auto const& spiller = _ctx.get_downgrade_executor(_host_space.get_id());
   if (!spiller.has_disk_tier()) { return _host_space.make_reservation_or_null(bytes) != nullptr; }
-  return reserve_or_spill(&_ctx, _host_space, bytes) != nullptr;
+  return _ctx.get_memory_room().try_reserve(_host_space, bytes) != nullptr;
 }
 
 bool block_host_rows::make_room_for_block()
@@ -226,7 +198,7 @@ bool block_host_rows::make_room_ahead(std::int64_t held)
         std::unique_lock<std::mutex> lock(_room_mutex);
         if (_room_stop) { break; }
       }
-      auto r = reserve_or_spill(&_ctx, _host_space, bytes);
+      auto r = _ctx.get_memory_room().try_reserve(_host_space, bytes);
       std::lock_guard<std::mutex> lock(_room_mutex);
       if (r == nullptr) {
         _room_failed = true;

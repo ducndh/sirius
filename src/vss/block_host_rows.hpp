@@ -40,13 +40,6 @@ class SiriusContext;
 
 namespace sirius::vss {
 
-/// A reservation of @p bytes in @p space. Nothing but the downgrade executor moves what fills a
-/// space: a task's own request does not, and a blocking wait for memory no one is freeing never
-/// returns. So this asks it directly, the way the pipeline executor does for a short task
-/// reservation, until the bytes fit or there is nothing left it may spill. Null if they never fit.
-std::unique_ptr<cucascade::memory::reservation> reserve_or_spill(
-  duckdb::SiriusContext* ctx, cucascade::memory::memory_space& space, std::size_t bytes);
-
 /// Room in @p space for a staging copy of @p bytes made on @p stream from this thread. The copy is
 /// allocated from the space's own resource, which charges it where that thread's (or stream's)
 /// allocations go: the task's reservation under per-thread tracking, the space's free memory on a
