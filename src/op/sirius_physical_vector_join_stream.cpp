@@ -5352,10 +5352,12 @@ class sirius_physical_vector_join_stream::block_task {
   /// on this thread as each comes in; false from it stops the load, and the call returns false. A
   /// thread starts a read only while the device has room for it beside every reservation, and
   /// takes a reservation of one read for it; where the engine tracks reservations per thread, the
-  /// read's allocations are charged to it. A piece no thread has taken when this thread needs it is
-  /// read here, under the block's reservation, as without the switch; so is one whose read ran out
-  /// of memory on a thread, and no thread starts another read for the block after that. Any other
-  /// error of a read is rethrown here, @p reading naming its chunk.
+  /// read's allocations are charged to it. The engine charges a free to the freeing thread's
+  /// reservation, so a thread keeps its piece, and its reservation, until the piece is appended,
+  /// and frees it itself before this thread goes on. A piece no thread has taken when this thread
+  /// needs it is read here, under the block's reservation, as without the switch; so is one whose
+  /// read ran out of memory on a thread, and no thread starts another read for the block after
+  /// that. Any other error of a read is rethrown here, @p reading naming its chunk.
   template <typename Append>
   bool load_pieces_concurrently(std::size_t first_piece,
                                 std::size_t reads,
@@ -5372,6 +5374,8 @@ class sirius_physical_vector_join_stream::block_task {
     std::condition_variable cv;
     std::size_t next_read = first_piece, next_append = first_piece, in_flight = 0;
     bool stop = false;
+    // Set once this thread appends no more: a thread then frees the piece it keeps.
+    bool released        = false;
     auto const n_threads = std::min(reads, pieces.size() - first_piece);
     auto const one_read  = std::max<std::size_t>(_op._probe_read_bytes, 1);
     std::map<std::size_t, staged_vector_chunk> done;
@@ -5442,15 +5446,18 @@ class sirius_physical_vector_join_stream::block_task {
           }
           auto chunk = _op._probe->stage_for_task(pieces[i].chunk, *mem_space, stream);
           stream.synchronize();
-          std::lock_guard<std::mutex> lock(m);
+          std::unique_lock<std::mutex> lock(m);
           busy += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-          done.emplace(i, std::move(chunk));
+          auto const kept = done.emplace(i, std::move(chunk)).first;
           --in_flight;
           if (!charged) { --bare; }
           if (ctx != nullptr) {
             ctx->record_vector_join_block_event(
               duckdb::SiriusContext::vector_join_block_event::probe_read_beside);
           }
+          cv.notify_all();
+          cv.wait(lock, [&] { return released || next_append > i; });
+          done.erase(kept);
         } catch (rmm::out_of_memory const&) {
           std::lock_guard<std::mutex> lock(m);
           --in_flight;
@@ -5478,7 +5485,8 @@ class sirius_physical_vector_join_stream::block_task {
     auto finish = [&] {
       {
         std::lock_guard<std::mutex> lock(m);
-        stop = true;
+        stop     = true;
+        released = true;
       }
       cv.notify_all();
       for (auto& t : pool) {
@@ -5489,8 +5497,9 @@ class sirius_physical_vector_join_stream::block_task {
     try {
       for (std::size_t t = 0; t < n_threads; ++t) { pool.emplace_back(work); }
       for (std::size_t i = first_piece; i < pieces.size() && appended; ++i) {
-        staged_vector_chunk chunk;
-        bool here = false;
+        staged_vector_chunk read_here;
+        staged_vector_chunk const* chunk = &read_here;
+        bool here                        = false;
         {
           std::unique_lock<std::mutex> lock(m);
           cv.wait(lock, [&] {
@@ -5501,9 +5510,8 @@ class sirius_physical_vector_join_stream::block_task {
             reading = pieces[error_piece].chunk;
             break;
           }
-          if (done.count(i) > 0) {
-            chunk = std::move(done.at(i));
-            done.erase(i);
+          if (auto const at = done.find(i); at != done.end()) {
+            chunk = &at->second;
           } else {
             if (handed_back.erase(i) == 0) { ++next_read; }
             here = true;
@@ -5512,18 +5520,20 @@ class sirius_physical_vector_join_stream::block_task {
         reading = pieces[i].chunk;
         if (here) {
           auto const t0 = std::chrono::steady_clock::now();
-          chunk         = _op._probe->stage_for_task(pieces[i].chunk, *mem_space, stream);
+          read_here     = _op._probe->stage_for_task(pieces[i].chunk, *mem_space, stream);
           read_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         }
         auto const t1   = std::chrono::steady_clock::now();
-        auto const rows = vss::list_column_as_dataset_view(chunk.view, dim);
+        auto const rows = vss::list_column_as_dataset_view(chunk->view, dim);
         appended =
           append(rows.data_handle() + pieces[i].begin * dim, pieces[i].end - pieces[i].begin);
         append_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count();
-        chunk = staged_vector_chunk{};
+        read_here = staged_vector_chunk{};
         {
-          std::lock_guard<std::mutex> lock(m);
+          std::unique_lock<std::mutex> lock(m);
           ++next_append;
+          cv.notify_all();
+          cv.wait(lock, [&] { return done.count(i) == 0; });
         }
         cv.notify_all();
       }

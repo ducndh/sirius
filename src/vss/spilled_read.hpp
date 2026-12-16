@@ -257,24 +257,26 @@ class spill_reader_pool {
 
   [[nodiscard]] std::size_t size() const noexcept { return _threads.size(); }
 
-  /// Runs @p work once @p ready has completed, with cudaSuccess, or with the error querying
-  /// @p ready returned.
-  void submit(cudaEvent_t ready, std::function<void(cudaError_t)> work)
+  /// Runs @p work with @p device current once @p ready has completed, with cudaSuccess, or with
+  /// the error that setting @p device or querying @p ready returned.
+  void submit(int device, cudaEvent_t ready, std::function<void(cudaError_t)> work)
   {
     {
       std::lock_guard<std::mutex> const lock(_mutex);
-      _jobs.push_back(job{ready, std::move(work)});
+      _jobs.push_back(job{device, ready, std::move(work)});
     }
     _wake.notify_one();
   }
 
  private:
   struct job {
+    int device{0};
     cudaEvent_t ready{nullptr};
     std::function<void(cudaError_t)> work;
   };
   void run()
   {
+    int current = -1;
     for (;;) {
       job taken;
       cudaError_t state = cudaSuccess;
@@ -284,7 +286,11 @@ class spill_reader_pool {
           _wake.wait(lock, [&] { return _stop || !_jobs.empty(); });
           if (_jobs.empty()) { return; }
           auto const it = std::find_if(_jobs.begin(), _jobs.end(), [&](job const& j) {
-            state = cudaEventQuery(j.ready);
+            state = j.device == current ? cudaSuccess : cudaSetDevice(j.device);
+            if (state == cudaSuccess) {
+              current = j.device;
+              state   = cudaEventQuery(j.ready);
+            }
             return state != cudaErrorNotReady;
           });
           if (it != _jobs.end()) {
@@ -354,13 +360,12 @@ inline void copy_file_to_device_striped(int fd,
       std::lock_guard<std::mutex> const lock(state.mutex);
       ++state.left;
     }
-    auto job = [&state, &what, fd, offset, at, len, dst, device](cudaError_t ready_state) {
+    auto job = [&state, &what, fd, offset, at, len, dst](cudaError_t ready_state) {
       try {
-        // The pool runs this once the work queued on the caller's stream before the call has
-        // finished, so the copies below land after it.
+        // The pool runs this on the caller's device once the work queued on the caller's stream
+        // before the call has finished, so the copies below land after it.
         CUDF_CUDA_TRY(ready_state);
         thread_local cudaStream_t own = nullptr;
-        CUDF_CUDA_TRY(cudaSetDevice(device));
         if (own == nullptr) {
           CUDF_CUDA_TRY(cudaStreamCreateWithFlags(&own, cudaStreamNonBlocking));
         }
@@ -380,7 +385,7 @@ inline void copy_file_to_device_striped(int fd,
       if (--state.left == 0) { state.done.notify_all(); }
     };
     try {
-      spill_readers().submit(ready, std::move(job));
+      spill_readers().submit(device, ready, std::move(job));
     } catch (...) {
       // Stripes not handed out are not read: the call fails once those handed out have stopped.
       std::lock_guard<std::mutex> const lock(state.mutex);
