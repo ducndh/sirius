@@ -24,6 +24,7 @@
 #include "sirius_config.hpp"
 
 #include <cstddef>
+#include <functional>
 #include <memory>
 #include <span>
 #include <string>
@@ -143,7 +144,8 @@ struct insert_delta_workset {
   cucascade::memory::memory_reservation_manager& reservation_manager,
   sirius::memory::topology_index const& topology,
   std::span<int const> gpu_ids,
-  parallel::memory_room const& room = {});
+  parallel::memory_room const& room      = {},
+  std::function<bool()> const& cancelled = {});
 
 /**
  * Drop all-invisible bundles and clear all-visible bundles' masks so they
@@ -165,7 +167,8 @@ void run_insert_delta_jobs(std::span<insert_delta_job_request> requests,
                            cucascade::memory::memory_reservation_manager& reservation_manager,
                            sirius::memory::topology_index const& topology,
                            std::span<int const> gpu_ids,
-                           parallel::memory_room const& room = {});
+                           parallel::memory_room const& room      = {},
+                           std::function<bool()> const& cancelled = {});
 
 /// One per-operator split cut from a bundle: the scan info plus the mask and
 /// placement to attach to the outgoing scan_operator_input.

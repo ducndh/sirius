@@ -259,6 +259,11 @@ std::int64_t steady_now_ns()
 }
 }  // namespace
 
+bool downgrade_executor::spill_paused() const noexcept
+{
+  return steady_now_ns() < _spill_paused_until_ns.load();
+}
+
 void downgrade_executor::note_failed_conversion(char const* what)
 {
   auto const failed = _failed_conversions.fetch_add(1, std::memory_order_relaxed) + 1;

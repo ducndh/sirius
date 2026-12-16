@@ -189,6 +189,9 @@ class downgrade_executor {
    */
   bool has_disk_tier() const;
 
+  /// Whether spilling is paused after failed conversions; requests are answered at once meanwhile.
+  [[nodiscard]] bool spill_paused() const noexcept;
+
   /**
    * @brief Number of downgrade requests the monitor loop has issued (test-only).
    *

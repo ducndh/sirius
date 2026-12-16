@@ -35,11 +35,15 @@
 #include <data/sirius_converter_registry.hpp>
 #include <utils/utils.hpp>
 
+#include <atomic>
 #include <chrono>
 #include <filesystem>
 #include <future>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <string>
+#include <thread>
 #include <vector>
 
 using namespace std::chrono_literals;
@@ -52,16 +56,19 @@ constexpr std::size_t kMiB = 1ull << 20;
 
 const sirius::query_id_t kQueryId = sirius::make_query_id(1);
 
-/// One GPU and a 64 MiB HOST space whose downgrade monitor fires only at 99.9 % full, so data
-/// below that stays in HOST unless someone asks for room. A disk tier when @p disk.
-std::unique_ptr<sirius::memory::sirius_memory_reservation_manager> make_manager(bool disk)
+using clock = std::chrono::steady_clock;
+
+/// One GPU and a HOST space of @p host_bytes whose downgrade monitor fires only at 99.9 % full,
+/// so data below that stays in HOST unless someone asks for room. A disk tier when @p disk.
+std::unique_ptr<sirius::memory::sirius_memory_reservation_manager> make_manager(
+  bool disk, std::size_t host_bytes = 64 * kMiB)
 {
   sirius::converter_registry::reset_for_testing();
   ccm::reservation_manager_configurator builder;
   builder.set_number_of_gpus(1)
     .set_gpu_usage_limit(512 * kMiB)
     .set_reservation_fraction_per_gpu(0.9)
-    .set_per_numa_region_capacity(64 * kMiB)
+    .set_per_numa_region_capacity(host_bytes)
     .use_gpu_id_as_host_id()
     .set_reservation_fraction_per_numa_region(1.0)
     .set_downgrade_fractions_per_numa_region(0.999, 0.99);
@@ -97,7 +104,11 @@ std::shared_ptr<cucascade::data_batch> make_host_batch(
 /// repository its executor sweeps until less than @p free_below is free, with that executor
 /// running.
 struct host_fixture {
-  host_fixture(bool disk, std::size_t held, std::size_t free_below) : manager(make_manager(disk))
+  host_fixture(bool disk,
+               std::size_t held,
+               std::size_t free_below,
+               std::size_t host_bytes = 64 * kMiB)
+    : manager(make_manager(disk, host_bytes))
   {
     gpu  = manager->get_memory_space(ccm::Tier::GPU, 0);
     host = manager->get_memory_space(ccm::Tier::HOST, 0);
@@ -162,4 +173,164 @@ TEST_CASE("a host reservation the monitor leaves waiting gets room from the exec
   CHECK(in_time);
   REQUIRE(reservation != nullptr);
   CHECK(reservation->size() >= 24 * kMiB);
+}
+
+namespace {
+
+ccm::any_memory_space_in_tier_with_preference const host_request(ccm::Tier::HOST, 0);
+
+/// The error a reservation of @p bytes ends with, or "reserved" when it is granted.
+std::string outcome_of(sirius::parallel::memory_room const& room,
+                       host_fixture& f,
+                       std::size_t bytes,
+                       std::function<bool()> const& cancelled = {})
+{
+  try {
+    auto reservation = room.reserve(*f.manager, host_request, bytes, cancelled);
+    return reservation != nullptr ? "reserved" : "null";
+  } catch (std::runtime_error const& e) {
+    return e.what();
+  }
+}
+
+}  // namespace
+
+// No disk tier, so the idle batches have nowhere to go and nothing frees 24 MiB. The wait does
+// not give up by itself: it reports itself once each period, with what it waits for and what
+// would give it room, until it is cancelled. The space then still grants a reservation that fits.
+TEST_CASE("a host reservation nothing can make room for waits, warns, and ends when cancelled",
+          "[memory_room]")
+{
+  host_fixture f(/*disk=*/false, 16 * kMiB, 20 * kMiB);
+  std::mutex warned_mutex;
+  std::vector<std::string> warned;
+  sirius::parallel::memory_room const room{&f.executors, 200ms, [&](std::string const& text) {
+                                             std::lock_guard<std::mutex> const lock(warned_mutex);
+                                             warned.push_back(text);
+                                           }};
+  std::atomic<bool> cancel{false};
+  auto pending       = std::async(std::launch::async, [&] {
+    return outcome_of(room, f, 24 * kMiB, [&] { return cancel.load(); });
+  });
+  bool const settled = pending.wait_for(1100ms) == std::future_status::ready;
+  std::vector<std::string> seen;
+  {
+    std::lock_guard<std::mutex> const lock(warned_mutex);
+    seen = warned;
+  }
+  auto const asked = clock::now();
+  cancel           = true;
+  bool const left  = pending.wait_for(1s) == std::future_status::ready;
+  auto const took  = clock::now() - asked;
+  if (!left) { f.hold.reset(); }
+  auto const outcome = pending.get();
+  CHECK_FALSE(settled);
+  CHECK(seen.size() >= 3);
+  CHECK(seen.size() <= 6);
+  REQUIRE_FALSE(seen.empty());
+  CHECK_THAT(seen.front(),
+             Catch::Matchers::ContainsSubstring("a wait for 24 MiB of HOST memory space 0"));
+  CHECK_THAT(seen.front(), Catch::Matchers::ContainsSubstring("no disk tier"));
+  CHECK_THAT(seen.front(), Catch::Matchers::ContainsSubstring("memory.host.capacity_bytes"));
+  CHECK(left);
+  CHECK(took < 100ms);
+  CHECK_THAT(outcome, Catch::Matchers::ContainsSubstring("was cancelled"));
+  CHECK(outcome_of(room, f, 4 * kMiB) == "reserved");
+}
+
+// Memory another holder keeps unchanged is granted once that holder lets it go, however long
+// that takes.
+TEST_CASE("a host reservation waits for a holder that releases its memory", "[memory_room]")
+{
+  host_fixture f(/*disk=*/false, 16 * kMiB, 20 * kMiB);
+  sirius::parallel::memory_room const room{&f.executors, 100ms, [](std::string const&) {}};
+  auto pending = std::async(std::launch::async, [&] { return outcome_of(room, f, 24 * kMiB); });
+  bool const settled = pending.wait_for(1500ms) == std::future_status::ready;
+  f.hold.reset();
+  CHECK_FALSE(settled);
+  CHECK(pending.get() == "reserved");
+}
+
+// Cancelling ends the wait within a poll, where nothing else would end it.
+TEST_CASE("a cancelled host reservation stops waiting at once", "[memory_room]")
+{
+  host_fixture f(/*disk=*/false, 16 * kMiB, 20 * kMiB);
+  sirius::parallel::memory_room const room{&f.executors};
+  std::atomic<bool> cancel{false};
+  auto pending       = std::async(std::launch::async, [&] {
+    return outcome_of(room, f, 24 * kMiB, [&] { return cancel.load(); });
+  });
+  bool const settled = pending.wait_for(1s) == std::future_status::ready;
+  auto const asked   = clock::now();
+  cancel             = true;
+  bool const left    = pending.wait_for(1s) == std::future_status::ready;
+  auto const took    = clock::now() - asked;
+  if (!left) { f.hold.reset(); }
+  auto const outcome = pending.get();
+  CHECK_FALSE(settled);
+  CHECK(left);
+  CHECK(took < 100ms);
+  CHECK_THAT(outcome, Catch::Matchers::ContainsSubstring("was cancelled"));
+}
+
+// A task executor binds the thread running a task to whether the task's query still runs. Two
+// waits on such threads end together once the query stops, though nobody cancels them.
+TEST_CASE("host reservations on threads bound to a stopped query stop waiting", "[memory_room]")
+{
+  host_fixture f(/*disk=*/false, 16 * kMiB, 20 * kMiB);
+  sirius::parallel::memory_room const room{&f.executors};
+  std::atomic<bool> query_stopped{false};
+  auto const wait_in_task = [&] {
+    sirius::parallel::memory_room::stop_scope const bound{[&] { return query_stopped.load(); }};
+    return outcome_of(room, f, 24 * kMiB);
+  };
+  auto first         = std::async(std::launch::async, wait_in_task);
+  auto second        = std::async(std::launch::async, wait_in_task);
+  bool const settled = first.wait_for(1s) == std::future_status::ready ||
+                       second.wait_for(0s) == std::future_status::ready;
+  auto const asked = clock::now();
+  query_stopped    = true;
+  bool const left  = first.wait_for(1s) == std::future_status::ready &&
+                    second.wait_for(1s) == std::future_status::ready;
+  auto const took = clock::now() - asked;
+  if (!left) { f.hold.reset(); }
+  auto const first_outcome  = first.get();
+  auto const second_outcome = second.get();
+  CHECK_FALSE(settled);
+  CHECK(left);
+  CHECK(took < 100ms);
+  CHECK_THAT(first_outcome, Catch::Matchers::ContainsSubstring("was cancelled"));
+  CHECK_THAT(second_outcome, Catch::Matchers::ContainsSubstring("was cancelled"));
+}
+
+// The executor serves one request at a time, so a request for room can still be queued when its
+// wait ends. Served after that, it must neither take the memory nor spill data for a reservation
+// nobody waits for any more.
+TEST_CASE("a request for room left behind by a cancelled wait does nothing", "[memory_room]")
+{
+  host_fixture f(/*disk=*/true, 16 * kMiB, 20 * kMiB);
+  auto const free_before = f.host->get_available_memory();
+  std::promise<void> release_executor;
+  auto executor_held = release_executor.get_future().share();
+  auto holder        = f.executors.front()->request_downgrade([executor_held] {
+    executor_held.wait();
+    return true;
+  });
+  sirius::parallel::memory_room const room{&f.executors};
+  std::atomic<bool> cancel{false};
+  auto pending       = std::async(std::launch::async, [&] {
+    return outcome_of(room, f, 24 * kMiB, [&] { return cancel.load(); });
+  });
+  bool const settled = pending.wait_for(300ms) == std::future_status::ready;
+  cancel             = true;
+  bool const left    = pending.wait_for(1s) == std::future_status::ready;
+  if (!left) { f.hold.reset(); }
+  auto const outcome = pending.get();
+  release_executor.set_value();
+  holder.get();
+  f.executors.front()->request_downgrade([] { return true; }).get();
+  CHECK_FALSE(settled);
+  CHECK(left);
+  CHECK_THAT(outcome, Catch::Matchers::ContainsSubstring("was cancelled"));
+  CHECK(f.host->get_available_memory() == free_before);
 }

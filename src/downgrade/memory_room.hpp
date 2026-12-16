@@ -19,9 +19,11 @@
 #include <cucascade/memory/common.hpp>
 #include <cucascade/memory/memory_reservation.hpp>
 
+#include <chrono>
 #include <cstddef>
 #include <functional>
 #include <memory>
+#include <string>
 #include <vector>
 
 namespace cucascade::memory {
@@ -45,10 +47,35 @@ class downgrade_executor;
 class memory_room {
  public:
   using executors = std::vector<std::unique_ptr<downgrade_executor>>;
+  /// Where a long wait reports itself.
+  using warning_sink = std::function<void(std::string const&)>;
+
+  /**
+   * @brief Binds this thread, while alive, to @p stopped: a wait in reserve() on it ends once
+   *        @p stopped holds. A task executor binds the thread that runs a task to whether the
+   *        task's query still runs, so that a failed statement's other tasks stop waiting too.
+   */
+  class stop_scope {
+   public:
+    explicit stop_scope(std::function<bool()> stopped) noexcept;
+    ~stop_scope();
+    stop_scope(stop_scope const&)            = delete;
+    stop_scope& operator=(stop_scope const&) = delete;
+
+   private:
+    std::function<bool()> _stopped;
+    std::function<bool()> const* _previous;
+  };
 
   memory_room() = default;
-  /// @p all must outlive every use of this room.
-  explicit memory_room(executors const* all) noexcept : _executors(all) {}
+  /**
+   * @param all Executors to ask for room; must outlive every use of this room.
+   * @param warn_every How long a wait goes on before it reports itself, and how often after.
+   * @param warn Where it reports; the engine log when empty.
+   */
+  explicit memory_room(executors const* all,
+                       std::chrono::milliseconds warn_every = std::chrono::minutes{1},
+                       warning_sink warn                    = {}) noexcept;
 
   /// The executor of @p space; null when it has none.
   [[nodiscard]] downgrade_executor* executor_for(cucascade::memory::memory_space_id space) const;
@@ -68,16 +95,26 @@ class memory_room {
 
   /**
    * @brief Reserve @p bytes in a space @p request names. When none has them free, ask the
-   *        executor of its first candidate for room, then wait for a release.
-   * @return Null only when every candidate shut down.
+   *        executor of the first candidate large enough for room, then wait for a release.
+   *
+   * Reservations carry no owner, so a wait cannot tell memory that will be released from memory
+   * that never will, and it never gives up by itself. It ends when the bytes are granted, when
+   * @p cancelled or this thread's stop_scope holds, or with the executor's error. Each
+   * @p warn_every it reports what it waits for and the settings that would give it room.
+   *
+   * @return Null only when @p request names no space.
+   * @throws std::runtime_error when the wait is cancelled or stopped.
    */
   [[nodiscard]] std::unique_ptr<cucascade::memory::reservation> reserve(
     cucascade::memory::memory_reservation_manager& manager,
     cucascade::memory::reservation_request_strategy const& request,
-    std::size_t bytes) const;
+    std::size_t bytes,
+    std::function<bool()> const& cancelled = {}) const;
 
  private:
   executors const* _executors{nullptr};
+  std::chrono::milliseconds _warn_every{std::chrono::minutes{1}};
+  warning_sink _warn;
 };
 
 }  // namespace sirius::parallel

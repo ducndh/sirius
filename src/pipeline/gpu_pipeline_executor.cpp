@@ -21,6 +21,7 @@
 #include "cuda/device_health.hpp"
 #include "cuda_runtime_api.h"
 #include "downgrade/downgrade_executor.hpp"
+#include "downgrade/memory_room.hpp"
 #include "exec/leased_callable.hpp"
 #include "log/logging.hpp"
 #include "op/sirius_physical_operator.hpp"
@@ -457,6 +458,8 @@ void gpu_pipeline_executor::process_task(
         // Counted until the task is done with its memory: its reservation goes back when
         // execute() returns or throws.
         tasks_in_flight_count const in_flight{std::move(tasks_in_flight)};
+        parallel::memory_room::stop_scope const stop_waits{
+          [this, query_id] { return !_query_lifecycle.accepts_work(query_id); }};
         try {
           try {
             if (completion) completion->record_task_started();

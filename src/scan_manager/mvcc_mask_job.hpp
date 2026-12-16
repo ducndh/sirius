@@ -24,6 +24,7 @@
 
 #include <atomic>
 #include <cstddef>
+#include <functional>
 #include <memory>
 #include <span>
 #include <string>
@@ -157,7 +158,8 @@ struct mvcc_mask_workset {
   std::span<mvcc_mask_job_request> requests,
   cucascade::memory::memory_reservation_manager& reservation_manager,
   sirius::memory::topology_index const& topology,
-  parallel::memory_room const& room = {});
+  parallel::memory_room const& room      = {},
+  std::function<bool()> const& cancelled = {});
 
 /**
  * @brief Reset every work whose fill dropped no rows back to the default
@@ -187,6 +189,7 @@ void run_mvcc_mask_jobs(std::span<mvcc_mask_job_request> requests,
                         exec::scoped_dispatcher& dispatcher,
                         cucascade::memory::memory_reservation_manager& reservation_manager,
                         sirius::memory::topology_index const& topology,
-                        parallel::memory_room const& room = {});
+                        parallel::memory_room const& room      = {},
+                        std::function<bool()> const& cancelled = {});
 
 }  // namespace sirius::scan_manager

@@ -16,8 +16,8 @@
 
 #pragma once
 
-#include "duckdb/planner/table_filter.hpp"
 #include "downgrade/memory_room.hpp"
+#include "duckdb/planner/table_filter.hpp"
 #include "duckdb_table_identity.hpp"
 #include "event/query_event_publisher.hpp"
 #include "exec/scoped_dispatcher.hpp"

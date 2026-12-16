@@ -1971,7 +1971,8 @@ void sirius_scan_manager::prepare_for_query(
                        *state->dispatcher,
                        _reservation_manager,
                        *_topology_index,
-                       _memory_room);
+                       _memory_room,
+                       interrupted);
   }
   if (mvcc_mask_cache_enabled()) {
     // Only writer-free builds whose snapshot covers every existing commit qualify.
@@ -2005,7 +2006,8 @@ void sirius_scan_manager::prepare_for_query(
                           _reservation_manager,
                           *_topology_index,
                           delta_gpu_ids,
-                          _memory_room);
+                          _memory_room,
+                          interrupted);
   }
 
   // Provider handoff, deferred to behind the mask run so ownership is a
