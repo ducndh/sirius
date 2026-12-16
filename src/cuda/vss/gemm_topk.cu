@@ -353,7 +353,9 @@ struct gemm_search {
       auto const t = std::min(tile_rows, m - q0);
       // Row-major scores[t x n] = qa_tile[t x dp] * xa[n x dp]^T, which column-major cuBLAS sees
       // as scores^T[n x t] = xa^T(op T of a dp x n matrix) * qa_tile^T. FP32 compute, no TF32:
-      // the answer is exact to FP32 rounding, like the brute-force search it replaces.
+      // the answer is exact to FP32 rounding, like the brute-force search it replaces. The
+      // pedantic compute type keeps it so under NVIDIA_TF32_OVERRIDE=1, which turns plain
+      // CUBLAS_COMPUTE_32F and any math mode set on the handle into TF32.
       auto const status = cublasGemmEx(handle,
                                        CUBLAS_OP_T,
                                        CUBLAS_OP_N,
@@ -371,7 +373,7 @@ struct gemm_search {
                                        scores.data(),
                                        CUDA_R_32F,
                                        static_cast<int>(n),
-                                       CUBLAS_COMPUTE_32F,
+                                       CUBLAS_COMPUTE_32F_PEDANTIC,
                                        CUBLAS_GEMM_DEFAULT);
       CUDF_EXPECTS(status == CUBLAS_STATUS_SUCCESS, "GEMM search: cublasGemmEx failed");
       if (!consume(q0, t)) { return; }
