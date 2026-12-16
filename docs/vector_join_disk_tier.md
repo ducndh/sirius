@@ -323,6 +323,14 @@ Environment variables, read at plan or run time. Defaults are what you get with 
 (or set to the empty string). Host threads of the join (log passes, settle, routing) follow the
 CPUs the process may use (its affinity mask and cgroup CPU quota), not the machine's count.
 
+A removed switch that is still set is named, not ignored silently: the first join planned in the
+process logs a WARNING and a `[vecjoin-deprecated]` line on stderr with each one set, and the join
+runs as if it were unset. Among them: `SIRIUS_VSS_PAIR_ONCE` and its `_PAIR_ONCE_*` switches,
+`_PROBE_PREFETCH`, `_PROBE_ROOM_AHEAD`, `_HALF_SETTLE_ROUNDS`, `_GROUP`, `_KERNEL`, `_COUNTS`,
+`_ENGINE_RESTORE`, `_RESTORE_VIA_HOST`, `_RESCORE_FROM_HALF` and `_SPILL_DIRECT` (the full list is
+in `src/vss/run_preset.cpp`). `TIER_HALF=1` reads as `0`, the FP32 tier, with the same warning. The
+presets `default` (now `fp32-tier`), `general+reader` and `general+routes+paironce` were removed.
+
 | Variable | Default | What it does, when to use it |
 |---|---|---|
 | `SIRIUS_VSS_TIER_HALF` | unset (general mode where it applies) | Unset: the general mode for the joins listed in Defaults and fallbacks, FP32 for the rest. `0`: the FP32 tier for every join (the reference). `2`: the general mode wherever the join is top-k L2, its FP32 rows inside the corpus batches where they cannot stay beside it. Whether the data is exact in half precision is detected, not chosen. |

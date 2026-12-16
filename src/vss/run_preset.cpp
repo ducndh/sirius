@@ -19,6 +19,8 @@
 #include <algorithm>
 #include <cstdlib>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 
 extern char** environ;
 
@@ -118,13 +120,46 @@ bool half_from_table()
 
 std::string deprecation_notice()
 {
+  std::string out;
   auto const* v = switch_value("SIRIUS_VSS_TIER_HALF");
   if (v != nullptr && std::string_view{v} == "1") {
-    return "SIRIUS_VSS_TIER_HALF=1 (half precision only) was removed and reads as 0, the FP32 "
-           "tier; "
-           "with the switch unset the general mode detects a corpus half precision holds exactly";
+    out =
+      "SIRIUS_VSS_TIER_HALF=1 (half precision only) was removed and reads as 0, the FP32 tier; "
+      "with the switch unset the general mode detects a corpus half precision holds exactly";
   }
-  return {};
+  // Switches that were removed: a setting of one is ignored, so it is named.
+  static constexpr std::string_view kRemoved =
+    "SIRIUS_VECTOR_JOIN_STREAMING SIRIUS_VSS_AUTO_INT8 SIRIUS_VSS_CHECK_EACH_LAUNCH "
+    "SIRIUS_VSS_COUNTS SIRIUS_VSS_COUNTS_DIR SIRIUS_VSS_COUNTS_RADII "
+    "SIRIUS_VSS_CUVS_OVERSEARCH SIRIUS_VSS_DEMAND_DUMP SIRIUS_VSS_EARLIER_CUT "
+    "SIRIUS_VSS_ENGINE_RESTORE SIRIUS_VSS_GROUP SIRIUS_VSS_HALF_LOG_REUSE "
+    "SIRIUS_VSS_HALF_PIECE_BY_ROWS SIRIUS_VSS_HALF_PINNED_STAGING "
+    "SIRIUS_VSS_HALF_SETTLE_ROUNDS SIRIUS_VSS_INGEST_SORT SIRIUS_VSS_KEEP_LIST_CHUNKS "
+    "SIRIUS_VSS_KERNEL SIRIUS_VSS_PAIR_ONCE SIRIUS_VSS_PAIR_ONCE_CHECK_ROUTING "
+    "SIRIUS_VSS_PAIR_ONCE_GENERAL SIRIUS_VSS_PAIR_ONCE_GROUP_REVERSE "
+    "SIRIUS_VSS_PAIR_ONCE_HOST_SHARE SIRIUS_VSS_PAIR_ONCE_ROUTES "
+    "SIRIUS_VSS_PAIR_ONCE_TEST_CANDIDATES SIRIUS_VSS_PAIR_ONCE_TEST_FALLBACK "
+    "SIRIUS_VSS_PAIR_ONCE_TEST_OOM SIRIUS_VSS_PAIR_ONCE_TEST_OOM_AFTER "
+    "SIRIUS_VSS_PAIR_ONCE_TEST_OOM_MID_PIECE SIRIUS_VSS_PAIR_ONCE_TEST_SLOTS "
+    "SIRIUS_VSS_PROBE_PREFETCH SIRIUS_VSS_PROBE_PREFETCH_KEEP SIRIUS_VSS_PROBE_ROOM_AHEAD "
+    "SIRIUS_VSS_REGISTER_EPILOGUE SIRIUS_VSS_RESCORE_FROM_HALF SIRIUS_VSS_RESTORE_VIA_HOST "
+    "SIRIUS_VSS_REWRITE_DUMP SIRIUS_VSS_REWRITE_LISTS SIRIUS_VSS_SPILL_DIRECT "
+    "SIRIUS_VSS_STAGE_OWN_RESERVATION SIRIUS_VSS_TEST_NO_RESCORE SIRIUS_VSS_TEST_NO_SETTLE "
+    "SIRIUS_VSS_TEST_ROOM_AHEAD";
+  std::string set;
+  for (std::size_t at = 0; at < kRemoved.size();) {
+    auto const end = std::min(kRemoved.find(' ', at), kRemoved.size());
+    std::string const name{kRemoved.substr(at, end - at)};
+    if (auto const* value = std::getenv(name.c_str()); value != nullptr) {
+      set += (set.empty() ? "" : " ") + name + "=" + value;
+    }
+    at = end + 1;
+  }
+  if (!set.empty()) {
+    out += (out.empty() ? "" : "; ") +
+           std::string{"these switches no longer exist and are ignored: "} + set;
+  }
+  return out;
 }
 
 void apply_preset_from_env()
