@@ -5585,11 +5585,17 @@ class sirius_physical_vector_join_stream::block_task {
     std::size_t error_piece = 0;
     double busy             = 0.0;
     std::set<std::size_t> handed_back;
+    bool const report = std::getenv("SIRIUS_VECTOR_JOIN_PHASE_DEBUG") != nullptr;
+    // What the readers' own reservations still held allocated as each ended.
+    std::atomic<std::size_t> left_on_readers{0};
     // Reads in flight whose allocations no reservation of their own holds.
     std::size_t bare = 0;
     using manager    = memory::sirius_memory_reservation_manager;
     auto* const gpu =
       mem_space->get_memory_resource_as<cucascade::memory::reservation_aware_resource_adaptor>();
+    auto const block_allocated_before =
+      report && gpu != nullptr ? gpu->get_allocated_bytes(::cuda::stream_ref{stream.value()})
+                               : std::size_t{0};
     bool const per_thread = manager::gpu_allocation_tracking_scope(*mem_space) !=
                             manager::allocation_tracking_scope::PER_STREAM;
     auto* const ctx       = _op._sirius_ctx;
@@ -5626,11 +5632,14 @@ class sirius_physical_vector_join_stream::block_task {
           cucascade::memory::reservation_aware_resource_adaptor* gpu;
           ::cuda::stream_ref stream;
           bool charged;
+          std::atomic<std::size_t>* left;
           ~detach_on_exit()
           {
-            if (charged) { gpu->reset_stream_reservation(stream); }
+            if (!charged) { return; }
+            *left += gpu->get_allocated_bytes(stream);
+            gpu->reset_stream_reservation(stream);
           }
-        } const detach{gpu, ::cuda::stream_ref{stream.value()}, charged};
+        } const detach{gpu, ::cuda::stream_ref{stream.value()}, charged, &left_on_readers};
         auto const t0 = std::chrono::steady_clock::now();
         try {
           // SIRIUS_VSS_TEST_PROBE_READER_DELAY_MS (tests only): a thread waits this long before it
@@ -5645,6 +5654,12 @@ class sirius_physical_vector_join_stream::block_task {
           if (auto const* oom = std::getenv("SIRIUS_VSS_TEST_PROBE_READER_OOM");
               oom != nullptr && std::string_view{oom} == "1") {
             throw rmm::out_of_memory("injected out of memory reading a probe split on a thread");
+          }
+          // SIRIUS_VSS_TEST_PROBE_READER_ERROR=1 (tests only): a thread's read of an odd piece
+          // fails with an error other than out of memory.
+          if (auto const* fail = std::getenv("SIRIUS_VSS_TEST_PROBE_READER_ERROR");
+              fail != nullptr && std::string_view{fail} == "1" && (i - first_piece) % 2 == 1) {
+            throw std::runtime_error("injected error reading a probe split on a thread");
           }
           auto chunk = _op._probe->stage_for_task(pieces[i].chunk, *mem_space, stream);
           stream.synchronize();
@@ -5745,6 +5760,19 @@ class sirius_physical_vector_join_stream::block_task {
     }
     finish();
     read_s += busy;
+    if (report && gpu != nullptr) {
+      // Each thread frees its piece under its own reservation: the load leaves the block's
+      // allocations as they were, and no reader's reservation ends holding an allocation, which
+      // the engine would then count outside every reservation.
+      std::fprintf(
+        stderr,
+        "[vecjoin-phase] block load %lld accounting: block's allocations %+lld bytes, "
+        "left on its readers' reservations %zu bytes\n",
+        join_in->block() ? static_cast<long long>(*join_in->block()) : -1LL,
+        static_cast<long long>(gpu->get_allocated_bytes(::cuda::stream_ref{stream.value()})) -
+          static_cast<long long>(block_allocated_before),
+        left_on_readers.load());
+    }
     if (error) { std::rethrow_exception(error); }
     return appended;
   }

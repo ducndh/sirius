@@ -66,6 +66,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iomanip>
 #include <iterator>
 #include <map>
@@ -6927,6 +6928,25 @@ bool corpus_rounded_if_general(std::string const& phases)
          rounded > 0;
 }
 
+/// Each concurrent probe load's accounting line: its change to the block's allocations, and what
+/// its readers' reservations still held allocated as they ended.
+std::vector<std::array<long long, 2>> probe_load_accounting(std::string const& phases)
+{
+  std::vector<std::array<long long, 2>> out;
+  std::string const key = "accounting: block's allocations ";
+  for (auto at = phases.find(key); at != std::string::npos; at = phases.find(key, at + 1)) {
+    std::array<long long, 2> a{};
+    if (std::sscanf(phases.c_str() + at,
+                    "accounting: block's allocations %lld bytes, left on its readers' reservations "
+                    "%lld bytes",
+                    &a[0],
+                    &a[1]) == 2) {
+      out.push_back(a);
+    }
+  }
+  return out;
+}
+
 /// The "N splits deferred, M parked" of a probe read from its source, or {-1, -1}.
 std::pair<long, long> deferred_and_parked(std::string const& phases)
 {
@@ -10897,7 +10917,11 @@ TEST_CASE("a threshold join's probe splits read on threads go into the block in 
   // them. With SIRIUS_VSS_PROBE_LOAD_READS=3 threads read a block's splits beside the task, each
   // odd one held back so the one after it comes in first: the rows must still go into the block
   // in split order, to the pairs and distances of one read at a time. A read on a thread that runs
-  // out of memory goes back to the task, which reads it without failing the block.
+  // out of memory goes back to the task, which reads it without failing the block. Each load
+  // leaves the block's allocations as they were, and each reader's reservation ends with nothing
+  // allocated under it: a piece freed on another thread than the one that read it would charge
+  // the free to that thread's reservation. Any other error of a read fails the statement, while the
+  // piece after it is held for its turn, and that piece is let go.
   sirius::test::scratch_dir scratch{"probe_load_order"};
   auto const yaml = write_block_rows_yaml(scratch, 4000000000, 4000000000, "");
   {
@@ -10940,22 +10964,55 @@ TEST_CASE("a threshold join's probe splits read on threads go into the block in 
 
   vars.set("SIRIUS_VSS_PROBE_LOAD_READS", "3");
   vars.set("SIRIUS_VSS_TEST_PROBE_READER_DELAY_MS", "300");
+  auto const balanced = [](tier_answer const& run) {
+    auto const loads = probe_load_accounting(run.log);
+    CHECK(loads.size() >= 2);
+    for (auto const& [block, left] : loads) {
+      CHECK(block == 0);
+      CHECK(left == 0);
+    }
+  };
   auto const a     = sirius::test::get_vector_join_block_stats(con);
-  auto const three = ok_rows(con, join(eps));
+  auto const three = run_with_log(con, join(eps));
   auto const b     = sirius::test::get_vector_join_block_stats(con);
   CHECK(b.probe_reads_beside - a.probe_reads_beside >= 4);
   CHECK(b.probe_reads_handed_back == a.probe_reads_handed_back);
-  CHECK(three == one.rows);
+  CHECK(three.rows == one.rows);
+  balanced(three);
 
   vars.set("SIRIUS_VSS_TEST_PROBE_READER_DELAY_MS", "0");
   vars.set("SIRIUS_VSS_TEST_PROBE_READER_OOM", "1");
   auto const c        = sirius::test::get_vector_join_block_stats(con);
-  auto const returned = ok_rows(con, join(eps));
+  auto const returned = run_with_log(con, join(eps));
   auto const e        = sirius::test::get_vector_join_block_stats(con);
   CHECK(e.probe_reads_handed_back - c.probe_reads_handed_back > 0);
   CHECK(e.probe_reads_beside == c.probe_reads_beside);
   CHECK(e.ordinary_retries == c.ordinary_retries);
   CHECK(e.whole_device_failures == c.whole_device_failures);
   CHECK(e.failures == c.failures);
-  CHECK(returned == one.rows);
+  CHECK(returned.rows == one.rows);
+  balanced(returned);
+
+  vars.set("SIRIUS_VSS_TEST_PROBE_READER_OOM", "0");
+  vars.set("SIRIUS_VSS_TEST_PROBE_READER_DELAY_MS", "300");
+  vars.set("SIRIUS_VSS_TEST_PROBE_READER_ERROR", "1");
+  // A statement held up by a piece no one lets go never returns: past the wait, the process ends.
+  auto const within = [](auto run, char const* what) {
+    auto pending = std::async(std::launch::async, run);
+    if (pending.wait_for(std::chrono::seconds(120)) != std::future_status::ready) {
+      // stderr may be captured by the statement still running.
+      std::printf("%s did not return within 120 s\n", what);
+      std::fflush(stdout);
+      std::_Exit(3);
+    }
+    return pending.get();
+  };
+  auto const failed =
+    within([&] { return try_with_log(con, join(eps)); }, "a statement whose probe read failed");
+  CHECK(failed.error.find("injected error reading a probe split on a thread") != std::string::npos);
+  vars.set("SIRIUS_VSS_TEST_PROBE_READER_ERROR", "0");
+  vars.set("SIRIUS_VSS_TEST_PROBE_READER_DELAY_MS", "0");
+  auto const after =
+    within([&] { return ok_rows(con, join(eps)); }, "the statement after a failed probe read");
+  CHECK(after == one.rows);
 }
