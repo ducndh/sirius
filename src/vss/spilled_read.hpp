@@ -210,16 +210,17 @@ inline void copy_file_to_device_impl(int fd,
   ++times.calls;
 }
 
-/// Reads of one range in flight at once: SIRIUS_VSS_SPILL_READS, by default one per 8 CPUs the
-/// process may run on (usable_cpus()), from 2 to 8. One 8 MiB pread at a time leaves an NVMe drive
-/// below its rate; a few in flight reach it.
+/// Reads of one range in flight at once: SIRIUS_VSS_SPILL_READS (1 to 16), by default one per 8
+/// CPUs the process may run on (usable_cpus()), from 2 to 4. One 8 MiB pread at a time leaves an
+/// NVMe drive below its rate; 4 in flight reach it, and more only add pinned staging and work
+/// queued on the GPU.
 inline std::size_t spill_reads_in_flight()
 {
   static std::size_t const n = [] {
     auto const* v = std::getenv("SIRIUS_VSS_SPILL_READS");
     long const r =
       v != nullptr ? std::strtol(v, nullptr, 10) : static_cast<long>(usable_cpus() / 8);
-    return static_cast<std::size_t>(v != nullptr ? std::clamp(r, 1L, 16L) : std::clamp(r, 2L, 8L));
+    return static_cast<std::size_t>(v != nullptr ? std::clamp(r, 1L, 16L) : std::clamp(r, 2L, 4L));
   }();
   return n;
 }
