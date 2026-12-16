@@ -1922,9 +1922,8 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
   // (general_half_beside()). A shared probe does, so the FP32 rows would ride through the corpus's
   // sort, partition and spill with it, three times the half rows' bytes. Unless set, a self-join in
   // that mode gets its own probe scan when the join reads that probe's blocks from the table: then
-  // neither side moves the FP32 rows through the build. SIRIUS_VSS_PAIR_ONCE=1 keeps the shared
-  // scan: its blocks are row ranges of the corpus batches. With SIRIUS_VSS_TIER_HALF unset, a
-  // corpus the beside form does not take stays in FP32.
+  // neither side moves the FP32 rows through the build. With SIRIUS_VSS_TIER_HALF unset, a corpus
+  // the beside form does not take stays in FP32.
   auto const tier_half = sirius::vss::tier_half();
   // The joins that allow for a corpus's rounding (the bounded half-precision search's intervals
   // and settle): a top-k L2 join, and an L2 radius join that keeps every pair within it.
@@ -1980,7 +1979,6 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
     if (auto const* v = std::getenv("SIRIUS_VSS_SELF_JOIN_SHARE"); v != nullptr) {
       share_scan = std::string_view{v} != "0";
     } else if (sirius::op::sirius_physical_vector_join_stream::probe_direct_enabled() &&
-               !sirius::op::sirius_physical_vector_join_stream::pair_once_general_enabled() &&
                general_half_beside(false)) {
       // The join reads a probe from the table only through the duckdb-native scan; any other scan
       // of it would park the probe's rows, a pass over them that the shared scan saves.
@@ -1999,14 +1997,10 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
   }
   // A shared self-join over such a corpus may still keep the FP32 rows beside it: each row then
   // carries its routing, ranked from its FP32 row as it is labelled, and the join's probe blocks
-  // read the half rows only. Taken for SIRIUS_VSS_PAIR_ONCE=1 (SIRIUS_VSS_PAIR_ONCE_ROUTES=0 keeps
-  // the FP32 rows in the batches instead) and for SIRIUS_VSS_HALF_ROUTES=1.
+  // read the half rows only. Taken for SIRIUS_VSS_HALF_ROUTES=1.
   bool const carry_routes = share_scan && general_half_beside(false) && [] {
     auto const* routes = std::getenv("SIRIUS_VSS_HALF_ROUTES");
-    if (routes != nullptr) { return std::string_view{routes} == "1"; }
-    auto const* po_routes = std::getenv("SIRIUS_VSS_PAIR_ONCE_ROUTES");
-    return sirius::op::sirius_physical_vector_join_stream::pair_once_general_enabled() &&
-           !(po_routes != nullptr && std::string_view{po_routes} == "0");
+    return routes != nullptr && std::string_view{routes} == "1";
   }();
   if (share_scan) {
     req.probe_shares_build  = true;

@@ -6,7 +6,7 @@
 #   DB, TABLE, CENTS     database file, corpus table, centroid table (prepare_data.sh centroids)       [required]
 #   CONFIG, TIER_DIR     engine YAML and its tier directory (make_config.sh; must hold .vecjoin_tier)    [required]
 #   PRESET               SIRIUS_VSS_PRESET: empty for none (the code's defaults, the general mode) | fp32-tier
-#                        (the reference) | general | general+routes | general+routes+paironce | general+prefix
+#                        (the reference) | general | general+routes | general+prefix
 #                                                                                                        [empty]
 #   PROBE_TABLE          probe table; a different table makes a two-table join                           [TABLE]
 #   SHAPE                self | two (two: the same table read as two sides, SIRIUS_VSS_SELF_JOIN_SHARE=0)  [self]

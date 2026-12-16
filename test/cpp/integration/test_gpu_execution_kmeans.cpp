@@ -5434,67 +5434,6 @@ TEST_CASE("a probe block that runs out of memory at its end is cut until it fits
   }
 }
 
-TEST_CASE("a pair-once block is cut only before it runs",
-          "[vss][kmeans][approx][scan_bounded][isolated_context]")
-{
-  RUN_IN_EACH_TIER();
-  // Pair-once blocks keep per-row state for the whole table across blocks, and a block delivers to
-  // the later blocks' rows as it runs, so one can be cut only before it does. Failing with all the
-  // device it could hold, it is retried as it is once and then fails the query, naming its size.
-  sirius::test::scratch_dir scratch{"block_oom_pair_once"};
-  sirius::test::shared_test_env env(write_block_rows_yaml(scratch, 4000000000, 4000000000, ""));
-  auto con = env.make_connection();
-  ok_rows(con, "ATTACH " + scratch.file_literal("block_oom_pair_once.db") + " AS bop;");
-  ok_rows(con, "USE bop;");
-  create_scanned_join_tables(con, "bop", 60000);
-  struct unset_on_exit {
-    ~unset_on_exit()
-    {
-      ::unsetenv("SIRIUS_VSS_PROBE_BLOCK_ROWS");
-      ::unsetenv("SIRIUS_VSS_TEST_BLOCK_OOM_ROWS");
-      ::unsetenv("SIRIUS_VSS_TEST_ADMIT_ROWS");
-      ::unsetenv("SIRIUS_VSS_PAIR_ONCE");
-    }
-  } unset_env;
-  ::setenv("SIRIUS_VSS_PAIR_ONCE", "1", 1);
-  SECTION("one that has not run is cut at admission")
-  {
-    // SIRIUS_VSS_TEST_ADMIT_ROWS takes a block of more rows not to fit: the two planned blocks of
-    // 30,000 rows become eight of 7,500, each cut before it ran, the rest of a cut block next.
-    ::setenv("SIRIUS_VSS_PROBE_BLOCK_ROWS", "7500", 1);
-    auto const reference = distance_multiset(con, scanned_join_sql("bop", "bop_corpus"));
-    REQUIRE(reference.size() == 60000u * 10u);
-    ::setenv("SIRIUS_VSS_PROBE_BLOCK_ROWS", "30000", 1);
-    ::setenv("SIRIUS_VSS_TEST_ADMIT_ROWS", "10000", 1);
-    auto const a   = sirius::test::get_vector_join_block_stats(con);
-    auto const cut = distance_multiset(con, scanned_join_sql("bop", "bop_corpus"));
-    ::unsetenv("SIRIUS_VSS_TEST_ADMIT_ROWS");
-    auto const b = sirius::test::get_vector_join_block_stats(con);
-    CHECK(b.admission_cuts - a.admission_cuts == 6);
-    CHECK(b.attempts - a.attempts == 6 + 8);
-    CHECK(distance_mismatches(cut, reference) == 0);
-  }
-  SECTION("one that runs out of memory with the whole device is retried once, then fails")
-  {
-    ::setenv("SIRIUS_VSS_PROBE_BLOCK_ROWS", "20000", 1);
-    ::setenv("SIRIUS_VSS_TEST_BLOCK_OOM_ROWS", "10000", 1);
-    auto const a      = sirius::test::get_vector_join_block_stats(con);
-    auto const failed = con.Query(scanned_join_sql("bop", "bop_corpus"));
-    REQUIRE(failed);
-    REQUIRE(failed->HasError());
-    INFO("query error: " << failed->GetError());
-    CHECK(failed->GetError().find("probe block 0 of 20000 rows ran out of device memory") !=
-          std::string::npos);
-    CHECK(failed->GetError().find("pair-once blocks cannot be cut") != std::string::npos);
-    CHECK(failed->GetError().find("SIRIUS_VSS_PROBE_BLOCK_ROWS") != std::string::npos);
-    auto const b = sirius::test::get_vector_join_block_stats(con);
-    CHECK(b.whole_device_failures - a.whole_device_failures == 2);
-    CHECK(b.identical_retries - a.identical_retries == 1);
-    CHECK(b.failures - a.failures == 1);
-    CHECK(b.failure_cuts == a.failure_cuts);
-  }
-}
-
 TEST_CASE("an attempt that runs out of memory holding chunks read ahead is retried once without",
           "[vss][kmeans][approx][scan_bounded][isolated_context]")
 {
@@ -5596,7 +5535,6 @@ TEST_CASE("reading ahead into the next sweep leaves a scanned join's answer as i
     {
       ::unsetenv("SIRIUS_VSS_PROBE_BLOCK_ROWS");
       ::unsetenv("SIRIUS_VSS_READ_AHEAD_ACROSS");
-      ::unsetenv("SIRIUS_VSS_PAIR_ONCE");
       ::unsetenv("SIRIUS_VSS_FIRST_MET");
     }
   } unset_env;
@@ -5613,13 +5551,11 @@ TEST_CASE("reading ahead into the next sweep leaves a scanned join's answer as i
     std::sort(out.begin(), out.end());
     return out;
   };
-  for (auto const& [label, probe, pair_once] :
-       {std::tuple<std::string, std::string, bool>{"self", "rac_corpus", false},
-        std::tuple<std::string, std::string, bool>{"two-table", "rac_probe", false},
-        std::tuple<std::string, std::string, bool>{"pair-once", "rac_corpus", true}}) {
+  for (auto const& [label, probe] :
+       {std::pair<std::string, std::string>{"self", "rac_corpus"},
+        std::pair<std::string, std::string>{"two-table", "rac_probe"}}) {
     DYNAMIC_SECTION(label)
     {
-      ::setenv("SIRIUS_VSS_PAIR_ONCE", pair_once ? "1" : "0", 1);
       ::setenv("SIRIUS_VSS_READ_AHEAD_ACROSS", "0", 1);
       auto const a     = sirius::test::get_vector_join_block_stats(con);
       auto const apart = run(probe);
@@ -5658,91 +5594,11 @@ TEST_CASE("reading ahead into the next sweep leaves a scanned join's answer as i
   }
 }
 
-TEST_CASE("pair-once's reverse filter grouped into few launches answers as one launch a slice does",
-          "[vss][kmeans][approx][scan_bounded][isolated_context]")
-{
-  RUN_IN_EACH_TIER();
-  // SIRIUS_VSS_PAIR_ONCE_GROUP_REVERSE=1 sends a group of the reverse filter's slices as one
-  // grouped search. The pairs that pass are the same, so the answer is: the same (row, distance)
-  // multiset, and the same neighbours short of each row's k-th distance. With a candidate buffer
-  // of 20,000 pairs, groups overflow it and are made again a slice at a time.
-  sirius::test::scratch_dir scratch{"group_reverse"};
-  sirius::test::shared_test_env env(write_block_rows_yaml(scratch, 4000000000, 4000000000, ""));
-  auto con = env.make_connection();
-  ok_rows(con, "ATTACH " + scratch.file_literal("group_reverse.db") + " AS grv;");
-  ok_rows(con, "USE grv;");
-  create_scanned_join_tables(con, "grv", 600000);
-  struct unset_on_exit {
-    ~unset_on_exit()
-    {
-      ::unsetenv("SIRIUS_VSS_PROBE_BLOCK_ROWS");
-      ::unsetenv("SIRIUS_VSS_PAIR_ONCE");
-      ::unsetenv("SIRIUS_VSS_PAIR_ONCE_GROUP_REVERSE");
-      ::unsetenv("SIRIUS_VSS_PAIR_ONCE_TEST_CANDIDATES");
-    }
-  } unset_env;
-  ::setenv("SIRIUS_VSS_PROBE_BLOCK_ROWS", "150000", 1);
-  ::setenv("SIRIUS_VSS_PAIR_ONCE", "1", 1);
-  using answer   = std::vector<std::tuple<long long, double, long long>>;
-  auto const run = [&] {
-    answer out;
-    for (auto const& r :
-         ok_rows(con, scanned_join_sql("grv", "grv_corpus", "left_id, distance, right_id"))) {
-      out.emplace_back(std::stoll(r.at(0)), std::stod(r.at(1)), std::stoll(r.at(2)));
-    }
-    std::sort(out.begin(), out.end());
-    return out;
-  };
-  auto const launches = [] {
-    auto const l = sirius::vss::f16_filter_launch_counts();
-    return l.cutlass_single + l.cutlass_group + l.fused_single;
-  };
-  for (char const* buffer : {"", "20000"}) {
-    DYNAMIC_SECTION("candidate buffer " << (*buffer != 0 ? buffer : "as planned"))
-    {
-      if (*buffer != 0) { ::setenv("SIRIUS_VSS_PAIR_ONCE_TEST_CANDIDATES", buffer, 1); }
-      ::unsetenv("SIRIUS_VSS_PAIR_ONCE_GROUP_REVERSE");
-      auto const l0     = launches();
-      auto const single = run();
-      auto const l1     = launches();
-      ::setenv("SIRIUS_VSS_PAIR_ONCE_GROUP_REVERSE", "1", 1);
-      auto const grouped = run();
-      auto const l2      = launches();
-      if (*buffer == 0) { CHECK(l2 - l1 < l1 - l0); }
-      REQUIRE(single.size() == 600000u * 10u);
-      REQUIRE(grouped.size() == single.size());
-      std::size_t distances = 0;
-      for (std::size_t i = 0; i < single.size(); ++i) {
-        distances += std::get<0>(single[i]) != std::get<0>(grouped[i]) ||
-                     std::get<1>(single[i]) != std::get<1>(grouped[i]);
-      }
-      CHECK(distances == 0);
-      auto const inside = [](answer const& x) {
-        std::vector<std::pair<long long, long long>> out;
-        for (std::size_t i = 0; i < x.size();) {
-          auto e = i;
-          while (e < x.size() && std::get<0>(x[e]) == std::get<0>(x[i])) {
-            ++e;
-          }
-          auto const kth = std::get<1>(x[e - 1]);
-          for (auto r = i; r < e; ++r) {
-            if (std::get<1>(x[r]) < kth) { out.emplace_back(std::get<0>(x[r]), std::get<2>(x[r])); }
-          }
-          i = e;
-        }
-        std::sort(out.begin(), out.end());
-        return out;
-      };
-      CHECK(inside(single) == inside(grouped));
-    }
-  }
-}
-
 TEST_CASE("a scanned probe block's device peak stays within its modeled peak",
           "[vss][kmeans][approx][scan_bounded][isolated_context]")
 {
   // The block model of a scanned corpus searched with its rows on the host, against what each
-  // block's task holds at its most, over self-join, two-table and pair-once with each half tier.
+  // block's task holds at its most, over self-join and two-table with each half tier.
   // The read-ahead past the next chunk is held to one chunk: reads queued past it take what room
   // is left beside a full flush, not budgeted room.
   sirius::test::scratch_dir scratch{"block_peak"};
@@ -5754,10 +5610,8 @@ TEST_CASE("a scanned probe block's device peak stays within its modeled peak",
   struct unset_on_exit {
     ~unset_on_exit()
     {
-      for (char const* v : {"SIRIUS_VSS_PROBE_BLOCK_ROWS",
-                            "SIRIUS_VSS_READ_AHEAD_DEPTH",
-                            "SIRIUS_VSS_TIER_HALF",
-                            "SIRIUS_VSS_PAIR_ONCE"}) {
+      for (char const* v :
+           {"SIRIUS_VSS_PROBE_BLOCK_ROWS", "SIRIUS_VSS_READ_AHEAD_DEPTH", "SIRIUS_VSS_TIER_HALF"}) {
         ::unsetenv(v);
       }
     }
@@ -5765,13 +5619,10 @@ TEST_CASE("a scanned probe block's device peak stays within its modeled peak",
   ::setenv("SIRIUS_VSS_PROBE_BLOCK_ROWS", "150000", 1);
   ::setenv("SIRIUS_VSS_READ_AHEAD_DEPTH", "1", 1);
   for (char const* half : {"0", "2"}) {
-    for (auto const& [label, probe, pair_once] :
-         {std::tuple<std::string, std::string, bool>{"self", "bpk_corpus", false},
-          std::tuple<std::string, std::string, bool>{"two-table", "bpk_probe", false},
-          std::tuple<std::string, std::string, bool>{"pair-once", "bpk_corpus", true}}) {
-      if (pair_once && std::string_view{half} == "2") { continue; }
+    for (auto const& [label, probe] :
+         {std::pair<std::string, std::string>{"self", "bpk_corpus"},
+          std::pair<std::string, std::string>{"two-table", "bpk_probe"}}) {
       ::setenv("SIRIUS_VSS_TIER_HALF", half, 1);
-      ::setenv("SIRIUS_VSS_PAIR_ONCE", pair_once ? "1" : "0", 1);
       INFO(label << ", SIRIUS_VSS_TIER_HALF=" << half);
       auto const rows = ok_rows(con, scanned_join_sql("bpk", probe));
       CHECK(rows.size() == (probe == "bpk_corpus" ? 600000u : 300000u) * 10u);
@@ -9161,26 +9012,24 @@ TEST_CASE("a scanned vector join leaves out the rows deleted from its table",
   }
 }
 
-TEST_CASE("pair-once over a general half-tier corpus answers as the join without it and the FP32 tier",
+TEST_CASE("a general half-tier self-join with and without carried routes answers as the FP32 tier",
           "[vss][kmeans][approx][scan_bounded][isolated_context]")
 {
-  // SIRIUS_VSS_TIER_HALF=2 over rows half precision cannot hold, with SIRIUS_VSS_PAIR_ONCE=1: the
-  // reverse direction keeps each later row's open pairs for its own block to settle. Every
-  // reported pair's FP32 row is read (SIRIUS_VSS_HALF_EXACT_DISTANCES=1), so each run prints FP32
-  // distances: the (row, distance) multiset is the FP32 tier's, and so is each row's set of
-  // neighbours nearer than its k-th distance. Also over rows whose rounding error is of the order
-  // of their neighbours' distance gaps, over a corpus with exact duplicates (groups of
-  // 31 copies, and pairs), with fewer slots than the planned 2 k (rows overflow them and are
-  // settled early), with block retries and deliveries cut short by running out of memory, and
-  // with blocks cut at admission. SIRIUS_VSS_PAIR_ONCE_GENERAL=0 refuses the corpus as before.
+  // SIRIUS_VSS_TIER_HALF=2 over rows half precision cannot hold, the probe read from the corpus
+  // scan's batches (SIRIUS_VSS_SELF_JOIN_SHARE=1), and with the rows carrying their routing
+  // (SIRIUS_VSS_HALF_ROUTES=1). Every reported pair's FP32 row is read
+  // (SIRIUS_VSS_HALF_EXACT_DISTANCES=1), so each run prints FP32 distances: the (row, distance)
+  // multiset is the FP32 tier's, and so is each row's set of neighbours nearer than its k-th
+  // distance. Also over rows whose rounding error is of the order of their neighbours' distance
+  // gaps, and over a corpus with exact duplicates (groups of 31 copies, and pairs).
   scoped_env vars;
   vars.set("SIRIUS_VSS_PROBE_BLOCK_ROWS", "30000");
   vars.set("SIRIUS_VSS_HALF_EXACT_DISTANCES", "1");
   vars.set("SIRIUS_VECTOR_JOIN_PHASE_DEBUG", "1");
-  sirius::test::scratch_dir scratch{"pair_once_general"};
+  sirius::test::scratch_dir scratch{"general_routes"};
   sirius::test::shared_test_env env(write_block_rows_yaml(scratch, 4000000000, 4000000000, ""));
   auto con = env.make_connection();
-  ok_rows(con, "ATTACH " + scratch.file_literal("pair_once_general.db") + " AS pog;");
+  ok_rows(con, "ATTACH " + scratch.file_literal("general_routes.db") + " AS pog;");
   ok_rows(con, "USE pog;");
   create_scanned_join_tables(con, "pog", 120000, 64, false);
   // pog_corpus's rows, with rows 0-1,199 copies of rows 50,000-50,039 and each odd row below
@@ -9257,7 +9106,6 @@ TEST_CASE("pair-once over a general half-tier corpus answers as the join without
     DYNAMIC_SECTION(corpus)
     {
       vars.set("SIRIUS_VSS_TIER_HALF", "0");
-      vars.set("SIRIUS_VSS_PAIR_ONCE", "0");
       auto const fp32 = run(corpus);
       REQUIRE(fp32.distances.size() == 120000u * 10u);
       vars.set("SIRIUS_VSS_TIER_HALF", "2");
@@ -9273,75 +9121,6 @@ TEST_CASE("pair-once over a general half-tier corpus answers as the join without
         CHECK(count_of(carried.log, " FP32 probe rows read") > 0);
         CHECK(carried.distances == fp32.distances);
         CHECK(carried.inside == fp32.inside);
-      }
-      ::unsetenv("SIRIUS_VSS_SELF_JOIN_SHARE");
-      vars.set("SIRIUS_VSS_PAIR_ONCE", "1");
-      {
-        auto const po = run(corpus);
-        CHECK(po.log.find("pair-once block 3 half intervals") != std::string::npos);
-        CHECK(count_of(po.log, " slots loaded") > 0);
-        CHECK(count_of(po.log, " reverse pairs kept") > 0);
-        CHECK(count_of(po.log, " FP32 chunks staged to route") == 0);
-        CHECK(count_of(po.log, " FP32 probe rows read") > 0);
-        CHECK(po.distances == fp32.distances);
-        CHECK(po.inside == fp32.inside);
-      }
-      {
-        // The FP32 rows in the corpus batches, the first block routing the later rows from them.
-        scoped_env in_batches;
-        in_batches.set("SIRIUS_VSS_PAIR_ONCE_ROUTES", "0");
-        auto const po = run(corpus);
-        CHECK(count_of(po.log, " FP32 chunks staged to route") > 0);
-        CHECK(po.distances == fp32.distances);
-        CHECK(po.inside == fp32.inside);
-      }
-      {
-        scoped_env from_table;
-        from_table.set("SIRIUS_VSS_HALF_FROM_TABLE", "1");
-        auto const po = run(corpus);
-        CHECK(po.distances == fp32.distances);
-        CHECK(po.inside == fp32.inside);
-      }
-      {
-        scoped_env few;
-        few.set("SIRIUS_VSS_PAIR_ONCE_TEST_SLOTS", "10");
-        auto const po = run(corpus);
-        CHECK(count_of(po.log, " crowded rows settled early") > 0);
-        CHECK(po.distances == fp32.distances);
-        CHECK(po.inside == fp32.inside);
-      }
-      {
-        // Block 1 runs out of memory after its second delivery to later rows, the first block with
-        // a routing piece half gathered, and each block's first attempt after its search.
-        scoped_env retry;
-        retry.set("SIRIUS_VSS_PAIR_ONCE_TEST_OOM", "1");
-        retry.set("SIRIUS_VSS_PAIR_ONCE_TEST_OOM_MID_PIECE", "1");
-        retry.set("SIRIUS_VSS_TEST_BLOCK_OOM_PARTIAL", "1");
-        auto const a  = sirius::test::get_vector_join_block_stats(con);
-        auto const po = run(corpus);
-        auto const b  = sirius::test::get_vector_join_block_stats(con);
-        CHECK(b.attempts - a.attempts > 4);
-        CHECK(po.distances == fp32.distances);
-        CHECK(po.inside == fp32.inside);
-      }
-      {
-        // Blocks of more than 10,000 rows are taken not to fit: each is cut before it runs.
-        scoped_env cut;
-        cut.set("SIRIUS_VSS_TEST_ADMIT_ROWS", "10000");
-        auto const a  = sirius::test::get_vector_join_block_stats(con);
-        auto const po = run(corpus);
-        auto const b  = sirius::test::get_vector_join_block_stats(con);
-        CHECK(b.admission_cuts - a.admission_cuts > 0);
-        CHECK(po.distances == fp32.distances);
-        CHECK(po.inside == fp32.inside);
-      }
-      {
-        scoped_env off;
-        off.set("SIRIUS_VSS_PAIR_ONCE_GENERAL", "0");
-        auto const refused = run(corpus);
-        CHECK(refused.log.find("half intervals: ") != std::string::npos);
-        CHECK(refused.log.find("pair-once block") == std::string::npos);
-        CHECK(refused.distances == fp32.distances);
       }
     }
   }
@@ -11381,61 +11160,6 @@ TEST_CASE("a half-tier top-k join keeps a k-th neighbour that equals its half co
   CHECK(answer.tier() == "half precision with rounding errors, FP32 rows read from the table");
   CHECK(answer.rows.size() == probe.size() * k);
   CHECK(rows_not_nearest(answer.rows, corpus, probe, kth, k) == 0);
-}
-
-TEST_CASE("a pair-once half-tier self-join counts the later rows' rounding errors",
-          "[vss][kmeans][approx][scan_bounded][isolated_context]")
-{
-  // Rows of multiples of 1/8 near 3000, where half precision's spacing is 2: every row loses up
-  // to 1 a component to the rounding, far more than the gaps between its neighbours' distances,
-  // and FP32 sums of the differences are exact, so many distances tie exactly. The pair-once
-  // self-join keeps each later row's open pairs for that row's own block, whose bounds must count
-  // the later row's rounding error as well as the corpus row's. Probe blocks of 700 rows, the
-  // corpus past a 100 MB host pool onto a disk tier.
-  constexpr int dim = 64, n = 20000, k = 10;
-  std::mt19937 gen(1214);
-  std::uniform_int_distribution<int> offset(0, 7), centre_of(0, 31), step_of(0, 6);
-  constexpr std::array<float, 7> steps{-0.5f, -0.125f, 0.f, 0.f, 0.f, 0.125f, 0.5f};
-  std::vector<float> centres(32 * dim);
-  for (auto& v : centres) { v = 3000.f + static_cast<float>(offset(gen)); }
-  row_set rows;
-  rows.dim = dim;
-  for (int i = 0; i < n; ++i) {
-    auto const c = static_cast<std::size_t>(centre_of(gen));
-    for (int j = 0; j < dim; ++j) {
-      rows.values.push_back(centres[c * dim + static_cast<std::size_t>(j)] +
-                            steps[static_cast<std::size_t>(step_of(gen))]);
-    }
-    rows.ids.push_back(i);
-  }
-  // Every 50th row a copy of the row before it.
-  for (std::size_t i = 49; i < rows.size(); i += 50) {
-    std::copy(rows.row(i - 1), rows.row(i - 1) + dim, rows.values.begin() + static_cast<long>(i * dim));
-  }
-
-  scoped_env vars;
-  vars.set("SIRIUS_VECTOR_JOIN_PHASE_DEBUG", "1");
-  vars.set("SIRIUS_VSS_PROBE_BLOCK_ROWS", "700");
-  vars.set("SIRIUS_VSS_PAIR_ONCE", "1");
-  sirius::test::scratch_dir scratch{"half_pair_once_errors"};
-  auto const disk = scratch.path() / "disk";
-  std::filesystem::create_directories(disk);
-  sirius::test::shared_test_env env(write_block_rows_yaml(scratch, 1000000000, 100000000, disk.string()));
-  auto con = env.make_connection();
-  ok_rows(con, "ATTACH " + scratch.file_literal("half_pair_once_errors.db") + " AS hpo;");
-  ok_rows(con, "USE hpo;");
-  write_rows_table(con, scratch, "hpo_corpus", rows);
-  fit_clustering(con, scratch, "hpo", spaced_rows(rows, 16));
-  auto const answer = run_with_log(
-    con,
-    "SELECT left_id, right_id FROM sirius_knn_join('hpo_corpus','vec','hpo_corpus','vec', "
-    "probe_source => 'scan', build_source => 'scan', k => 10, left_output_columns => ['id'], "
-    "right_output_columns => ['id'], metric => 'l2', search_mode => 'approx', clustering => "
-    "'hpo_c', n_probes => 16);");
-  CHECK(answer.tier().rfind("half precision with rounding errors, FP32 rows read from the table", 0) == 0);
-  CHECK(answer.log.find("pair-once block 3 half intervals") != std::string::npos);
-  CHECK(answer.rows.size() == rows.size() * k);
-  CHECK(rows_not_nearest(answer.rows, rows, rows, reference_kth(rows, rows, k), k) == 0);
 }
 
 TEST_CASE("a threshold self-join's probe blocks read several splits at once to the same pairs",

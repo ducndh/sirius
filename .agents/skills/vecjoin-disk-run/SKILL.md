@@ -14,7 +14,7 @@ set, the join runs the general mode: it stores the corpus on the tier in half pr
 error and settles the few pairs half precision cannot order by reading their FP32 rows back from the table: same
 neighbours, about half the tier. That is the supported configuration; joins it does not cover (threshold, cosine,
 inner product, one probe) keep the FP32 tier on their own. The `fp32-tier` preset is the reference for answers;
-the other presets (`general+routes`, `general+routes+paironce`, `general+prefix`)
+the other presets (`general+routes`, `general+prefix`)
 are measurements of optional pieces, kept so their trade-off can be checked on a new machine, not
 configurations to run in production.
 Everything you need is in this branch: `docs/vector_join_disk_tier.md` (switches, measured numbers, known issues)
@@ -132,8 +132,7 @@ Rules from our runs (465 GB FP32 corpus; scale by your FP32 corpus bytes = rows 
   `DUCK_MEM` (30 GB); the contender log (17 B a pair, ~3 x k x block rows before it prunes, ~6 GB a block for
   us) once per block running and once more for a kept spare (`SIRIUS_VSS_HALF_LOG_SPARES`, default 1); the crowded
   settle's index vectors (up to about the log's size again, while it runs); pinned settle staging (256 MiB per
-  block running at 1,024-d); the table layout cache (~6 B a row, at most 16 GiB); pair-once state if on (228 B a
-  row, must stay under 0.25 x the process limit or pair-once is refused). Each join ends with a
+  block running at 1,024-d); the table layout cache (~6 B a row, at most 16 GiB). Each join ends with a
   `[vecjoin-host]` line giving each of these as it reached. Run under a cgroup limit (`MEM_MAX=` in run_join.sh) so an overrun is an OOM
   kill of the run, not of the machine. On Grace machines bind host memory to the CPU's node (`NUMA_NODE=0`).
   If RAM is larger than the table, set `DROP_CACHES=1` (run_join drops the page cache before the run): the tier
@@ -168,7 +167,7 @@ It waits for a lock so only one GPU job runs, records everything in `$OUT_DIR/<t
 | iii. Quarter | `TABLE=<t>_s4_1`: `fp32-tier` and no preset, `ANSWER=sample` | same pairs; tier peaks ~1.02x / ~0.53x of the quarter's FP32 bytes | full table row each; check no preset vs fp32-tier |
 | iv. Full, no preset | `TABLE=<t> TAG=f_gen` (then again with `ANSWER=sample` if the answer file fits) | `probe blocks` line within the build's expected time; blocks finishing at a steady pace | everything; repeat once |
 | v. Full, `fp32-tier` | only if the tier holds ~1.02x the FP32 corpus bytes + 15%; else skip and say so | | as iv |
-| vi. Matrix | at quarter, then full where it helps: each of `general+routes`, `general+routes+paironce`, `general+prefix` against no preset, same build, back to back | | table rows + stage table |
+| vi. Matrix | at quarter, then full where it helps: each of `general+routes`, `general+prefix` against no preset, same build, back to back | | table rows + stage table |
 
 Row-by-row check: `K=10 REF_NEXT=$OUT_DIR/s_def11_all.parquet DB=$DB TABLE=<sample table> $S/check_neighbours.sh
 $OUT_DIR/s_def_all.parquet $OUT_DIR/s_<p>_all.parquet`. It prints rows differing, rows not explained by a tie
@@ -185,12 +184,6 @@ same for these joins). "GH200" = 113.5M rows on NVMe (`general` 1,811 s, stage "
   build work and settle reads? GH200: +3% at quarter. A100/SATA: +4.8% (3,133 and 3,096 s): against the mean of
   the `general` runs, probe load -144 s, first bound -39 s, re-score+merge -50 s, but chunk wait +233 s (the routing
   rides on the tier: tier read +59 GB, peak 74 vs 70.5 GB) and settle +88 s (25.7k FP32 rows/s instead of ~38k).
-- `general+routes+paironce`: does reading the corpus about half as often beat the reverse filter pass? GH200:
-  +118 s at full size (1,929 vs 1,811 s; chunk wait was 15 s, nothing to save). A100/SATA: -11.8% (2,622 s): chunk
-  wait -502 s, probe load -171 s, first bound -79 s, filter -77 s, re-score+merge -54 s against reverse stages
-  +366 s and settle +91 s (18 probe blocks instead of 12: its device model adds pair-once state and a larger step).
-  It pays only where corpus reads dominate the join span. Check the log for `SIRIUS_VSS_PAIR_ONCE=1 not taken`
-  (host share too small: 228 B a row).
 - `general+prefix`: does screening on 384 principal coordinates pay on your GPU? GH200: +6% at quarter. A100/SATA:
   +13.2% (3,363 s): its device memory made 15 probe blocks instead of 12, so 3 more corpus passes (chunk wait +298 s),
   and the filter took +52 s. On any GPU with reduced FP64, any neighbour difference that is not a tie is a surprise

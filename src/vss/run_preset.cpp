@@ -53,14 +53,12 @@ std::vector<preset> const& presets()
       }
       return out;
     };
-    return std::vector<preset>{{kFp32Name, {{"SIRIUS_VSS_TIER_HALF", "0"}}},
-                               {"general", general},
-                               {"general+routes",
-                                with({{"SIRIUS_VSS_SELF_JOIN_SHARE", "1"},
-                                      {"SIRIUS_VSS_HALF_ROUTES", "1"},
-                                      {"SIRIUS_VSS_PAIR_ONCE", "0"}})},
-                               {"general+routes+paironce", with({{"SIRIUS_VSS_PAIR_ONCE", "1"}})},
-                               {"general+prefix", with({{"SIRIUS_VSS_HALF_PREFIX", "auto"}})}};
+    return std::vector<preset>{
+      {kFp32Name, {{"SIRIUS_VSS_TIER_HALF", "0"}}},
+      {"general", general},
+      {"general+routes",
+       with({{"SIRIUS_VSS_SELF_JOIN_SHARE", "1"}, {"SIRIUS_VSS_HALF_ROUTES", "1"}})},
+      {"general+prefix", with({{"SIRIUS_VSS_HALF_PREFIX", "auto"}})}};
   }();
   return all;
 }

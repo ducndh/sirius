@@ -663,9 +663,6 @@ class sirius_physical_vector_join_stream : public sirius_physical_partition_cons
   /// Whether a probe scanned from a stored DuckDB table may be read by the join a block at a time
   /// from the table (read_probe_from_source()); SIRIUS_VSS_PROBE_DIRECT=0 parks it instead.
   [[nodiscard]] static bool probe_direct_enabled();
-  /// SIRIUS_VSS_PAIR_ONCE=1 is set and may run over a corpus stored in half precision beside its
-  /// FP32 rows (SIRIUS_VSS_TIER_HALF=2); SIRIUS_VSS_PAIR_ONCE_GENERAL=0 refuses that corpus.
-  [[nodiscard]] static bool pair_once_general_enabled();
 
   /// As half_corpus_columns(), with the FP32 rows outside the corpus batches, in @p side: each
   /// batch carries each row's rounding error in @p error_column and where its FP32 row is there
@@ -726,7 +723,6 @@ class sirius_physical_vector_join_stream : public sirius_physical_partition_cons
   class block_task;
   class clustered_search;
   class task_account;
-  struct pair_once_state;
 
   /// Resolve both pinned tables and snapshot per-batch views plus right-batch row
   /// offsets. Idempotent; caller holds _op_mutex. On the build path this is a no-op until
@@ -774,14 +770,16 @@ class sirius_physical_vector_join_stream : public sirius_physical_partition_cons
                                               bool planning_a_block = false) const;
   /// A block's device bytes over a scanned corpus searched by the bounded FP16 filter with its rows
   /// on the host, by phase: routing, then the search (what the rows hold, the candidate buffer, the
-  /// pair-once state, the staged chunks, the gathered probe rows, and the largest per-chunk step),
+  /// staged chunks, the gathered probe rows, and the largest per-chunk step),
   /// then shaping the answer. Its peak is the largest phase. Of the per-chunk step, the GEMM's
   /// score tile with a prepared chunk (chunk_prep) and a chunk rounded to half (chunk_half), apart.
   struct block_bytes {
-    std::size_t routing{0}, rows{0}, candidates{0}, pair_once{0}, staged{0}, gather{0},
-      transient{0}, shaping{0}, chunk_prep{0}, chunk_half{0}, load{0};
+    std::size_t routing{0}, rows{0}, candidates{0}, staged{0}, gather{0}, transient{0}, shaping{0},
+      chunk_prep{0}, chunk_half{0}, load{0};
     [[nodiscard]] std::size_t search() const
-    { return rows + candidates + pair_once + staged + gather + transient; }
+    {
+      return rows + candidates + staged + gather + transient;
+    }
     [[nodiscard]] std::size_t total() const
     { return std::max({load, routing, search(), shaping}) + (std::size_t{1} << 20); }
   };
@@ -867,20 +865,6 @@ class sirius_physical_vector_join_stream : public sirius_physical_partition_cons
   /// a task reads across PCIe once per sweep); leaves @c _blocks empty otherwise. Caller holds
   /// _op_mutex, after the corpus and probe sources are set up.
   void plan_probe_blocks_locked();
-  /// SIRIUS_VSS_PAIR_ONCE=1: sets up @c _pair_once when this join can run as one (see
-  /// pair_once_state). Caller holds _op_mutex, after plan_probe_blocks_locked().
-  void plan_pair_once_locked();
-  /// SIRIUS_VSS_PAIR_ONCE=1 is set.
-  [[nodiscard]] static bool pair_once_requested();
-  /// Why this join's request cannot run pair-once, or null when its shape can.
-  [[nodiscard]] char const* pair_once_shape_refusal() const;
-  /// The per-row state's host bytes for @p routed_rows routed rows, against the limits it must
-  /// stay within; refusal is null when it fits.
-  struct pair_once_host {
-    std::size_t bytes{0}, limit{0}, pool{0}, process_limit{0};
-    char const* refusal{nullptr};
-  };
-  [[nodiscard]] pair_once_host pair_once_host_check(std::int64_t routed_rows) const;
   /// Tasks to hand out: one per probe block, or one per probe chunk when there are none.
   [[nodiscard]] std::size_t num_tasks() const
   {
@@ -1084,10 +1068,6 @@ class sirius_physical_vector_join_stream : public sirius_physical_partition_cons
   /// The device bytes the materialize stage keeps for a scanned corpus's output columns, which the
   /// blocks are planned beside.
   std::size_t _answer_columns_bytes{0};
-  /// Set when a self-join's blocks each meet every pair of rows once (plan_pair_once_locked()).
-  std::shared_ptr<pair_once_state> _pair_once;
-  /// Set once plan_pair_once_locked() has decided; until then the estimate assumes the shape's answer.
-  bool _pair_once_decided{false};
   host_pair_block_pool _host_pair_blocks;
   /// Set when the join runs in pair tasks; _blocks are then what it walks, and the other members
   /// here say how far. All read and written under _op_mutex.

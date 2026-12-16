@@ -41,7 +41,6 @@ void clear_switches()
                            "SIRIUS_VSS_PROBE_LOAD_READS",
                            "SIRIUS_VSS_SELF_JOIN_SHARE",
                            "SIRIUS_VSS_HALF_ROUTES",
-                           "SIRIUS_VSS_PAIR_ONCE",
                            "SIRIUS_VSS_HALF_PREFIX"}) {
     ::unsetenv(name);
   }
@@ -86,7 +85,6 @@ TEST_CASE("a run preset sets only the switches the environment leaves unset",
   CHECK(env_or_empty("SIRIUS_VSS_TIER_HALF") == "2");
   CHECK(env_or_empty("SIRIUS_VSS_HALF_FROM_TABLE") == "1");
   CHECK(env_or_empty("SIRIUS_VSS_HALF_ROUTES") == "1");
-  CHECK(env_or_empty("SIRIUS_VSS_PAIR_ONCE") == "0");
   CHECK(env_or_empty("SIRIUS_VSS_SELF_JOIN_SHARE") == "0");
   auto const line = preset_summary();
   CHECK(line.find("preset general+routes: set ") == 0);
