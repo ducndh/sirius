@@ -2248,7 +2248,8 @@ TEST_CASE_METHOD(KMeansFixture,
 {
   // A thousand from the origin, |q|^2 + |c|^2 - 2 q.c rounds by more than the gaps between a
   // row's nearest centroids. The clusters a probe row reaches must not follow the block it is
-  // routed in, so threshold and top-k, self and two-table, answer alike at every block size.
+  // routed in, so threshold and top-k, self and two-table, answer alike at every block size, and
+  // as a host oracle that routes each row to its nearest centroids by the direct FP32 distance.
   auto const gen = [](const std::string& seed) {
     return "list_transform(range(32), lambda d: 1000.0 + ((hash(i * 1000 + d + " + seed +
            ") % 4000)::FLOAT / 1000.0))::FLOAT[32]";
@@ -2269,6 +2270,111 @@ TEST_CASE_METHOD(KMeansFixture,
   } unset_env;
   auto const count = [&](const std::string& sql) {
     return std::stoll(ok_rows(*con, sql).at(0).at(0));
+  };
+  constexpr std::int64_t d = 32, n_cents = 256, n_probes = 16, k = 10;
+  constexpr float eps = 6.5f, band = 1.0e-4f;
+  auto const each_row = [&](const std::string& sql, auto&& take) {
+    auto r = con->Query(sql);
+    INFO(sql << ": " << (r->HasError() ? r->GetError() : std::string()));
+    REQUIRE_FALSE(r->HasError());
+    while (auto chunk = r->Fetch()) {
+      if (chunk->size() == 0) { break; }
+      for (duckdb::idx_t i = 0; i < chunk->size(); ++i) { take(*chunk, i); }
+    }
+  };
+  auto const rows_of = [&](const std::string& table) {
+    std::vector<float> out;
+    each_row("SELECT vec FROM " + table + " ORDER BY id", [&](duckdb::DataChunk& c, duckdb::idx_t i) {
+      auto const row = c.GetValue(0, i);
+      REQUIRE_FALSE(row.IsNull());
+      for (auto const& v : duckdb::ArrayValue::GetChildren(row)) {
+        REQUIRE_FALSE(v.IsNull());
+        out.push_back(v.GetValue<float>());
+      }
+    });
+    return out;
+  };
+  auto const cents  = rows_of("kmoc_cents");
+  auto const corpus = rows_of("kmoc_corpus");
+  REQUIRE(cents.size() == static_cast<std::size_t>(n_cents * d));
+  // e = q - x rounded, acc = fma(e, e, acc) in component order, as the routing ranks.
+  auto const sq = [](float const* a, float const* b) {
+    float acc = 0.f;
+    for (std::int64_t j = 0; j < d; ++j) {
+      float const e = a[j] - b[j];
+      acc           = std::fmaf(e, e, acc);
+    }
+    return acc;
+  };
+  auto const nearest = [&](float const* row, std::int64_t take) {
+    std::vector<std::pair<float, std::int32_t>> all(static_cast<std::size_t>(n_cents));
+    for (std::int64_t c = 0; c < n_cents; ++c) {
+      all[static_cast<std::size_t>(c)] = {sq(row, cents.data() + c * d), static_cast<std::int32_t>(c)};
+    }
+    std::partial_sort(all.begin(), all.begin() + take, all.end());
+    std::vector<bool> in(static_cast<std::size_t>(n_cents));
+    for (std::int64_t t = 0; t < take; ++t) { in[static_cast<std::size_t>(all[static_cast<std::size_t>(t)].second)] = true; }
+    return std::make_pair(all.front().second, in);
+  };
+  auto const n_corpus = static_cast<std::int64_t>(corpus.size()) / d;
+  std::vector<std::int32_t> label(static_cast<std::size_t>(n_corpus));
+  for (std::int64_t r = 0; r < n_corpus; ++r) { label[static_cast<std::size_t>(r)] = nearest(corpus.data() + r * d, 1).first; }
+  // Every probe row's distances to the corpus rows in the clusters it probes.
+  auto const reachable = [&](const std::string& probe) {
+    auto const rows = rows_of(probe);
+    std::vector<std::vector<std::pair<float, std::int32_t>>> out(rows.size() / d);
+    for (std::size_t l = 0; l < out.size(); ++l) {
+      auto const in = nearest(rows.data() + l * d, n_probes).second;
+      for (std::int64_t r = 0; r < n_corpus; ++r) {
+        if (!in[static_cast<std::size_t>(label[static_cast<std::size_t>(r)])]) { continue; }
+        out[l].push_back({std::sqrt(sq(rows.data() + l * d, corpus.data() + r * d)), static_cast<std::int32_t>(r)});
+      }
+      std::sort(out[l].begin(), out[l].end());
+    }
+    return out;
+  };
+  // Pairs within eps (threshold) or each row's k smallest distances (top-k), against the host's.
+  // A pair within band of eps may round either way; top-k compares distances, as above.
+  auto const wrong_rows = [&](const std::string& table, const std::string& probe, bool threshold) {
+    auto const want = reachable(probe);
+    std::vector<std::vector<std::pair<float, std::int32_t>>> got(want.size());
+    each_row("SELECT * FROM " + table, [&](duckdb::DataChunk& c, duckdb::idx_t i) {
+      REQUIRE_FALSE(c.GetValue(0, i).IsNull());
+      REQUIRE_FALSE(c.GetValue(1, i).IsNull());
+      auto const l = c.GetValue(0, i).GetValue<std::int64_t>();
+      REQUIRE(l >= 0);
+      REQUIRE(static_cast<std::size_t>(l) < got.size());
+      got[static_cast<std::size_t>(l)].push_back(
+        threshold ? std::pair<float, std::int32_t>{0.f, c.GetValue(1, i).GetValue<std::int32_t>()}
+                  : std::pair<float, std::int32_t>{c.GetValue(1, i).GetValue<float>(), 0});
+    });
+    std::int64_t wrong = 0;
+    for (std::size_t l = 0; l < want.size(); ++l) {
+      auto& g = got[l];
+      std::sort(g.begin(), g.end());
+      bool ok = true;
+      if (threshold) {
+        std::vector<std::int32_t> sure, maybe;
+        for (auto const& [dist, id] : want[l]) {
+          if (dist <= eps - band) { sure.push_back(id); }
+          if (dist <= eps + band) { maybe.push_back(id); }
+        }
+        std::sort(sure.begin(), sure.end());
+        std::sort(maybe.begin(), maybe.end());
+        std::vector<std::int32_t> ids;
+        for (auto const& e : g) { ids.push_back(e.second); }
+        ok = std::includes(ids.begin(), ids.end(), sure.begin(), sure.end()) &&
+             std::includes(maybe.begin(), maybe.end(), ids.begin(), ids.end());
+      } else {
+        auto const take = std::min<std::size_t>(static_cast<std::size_t>(k), want[l].size());
+        ok              = g.size() == take;
+        for (std::size_t t = 0; ok && t < take; ++t) {
+          ok = std::abs(g[t].first - want[l][t].first) <= band * std::max(1.f, want[l][t].first);
+        }
+      }
+      wrong += ok ? 0 : 1;
+    }
+    return wrong;
   };
   // Rows at exactly the k-th distance may swap, so top-k compares (row, distance).
   for (auto const& [mode, columns] :
@@ -2293,6 +2399,7 @@ TEST_CASE_METHOD(KMeansFixture,
       }
       INFO(probe << ": " << mode);
       REQUIRE(count("SELECT count(*) FROM kmoc_0") > 0);
+      CHECK(wrong_rows("kmoc_0", probe, columns == "left_id, right_id") == 0);
       for (std::size_t r = 1; r < block_rows.size(); ++r) {
         auto const other = "kmoc_" + std::to_string(r);
         INFO("block rows " << block_rows[r]);
