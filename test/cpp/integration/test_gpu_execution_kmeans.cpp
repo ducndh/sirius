@@ -1971,6 +1971,224 @@ TEST_CASE_METHOD(KMeansFixture,
   }
 }
 
+namespace {
+
+/// The squared distance the FP32 re-score computes (exact_distances): lane l adds (q_c - x_c)^2
+/// for c = l, l + 32, ... by FMA, then lane l adds lane l ^ o's sum for o = 16, 8, 4, 2, 1.
+float copy_path_sq(float const* q, float const* x, std::int64_t d)
+{
+  float lane[32] = {};
+  for (std::int64_t c = 0; c < d; ++c) {
+    float const t = q[c] - x[c];
+    lane[c % 32]  = std::fmaf(t, t, lane[c % 32]);
+  }
+  for (int o = 16; o > 0; o /= 2) {
+    float next[32];
+    for (int l = 0; l < 32; ++l) {
+      next[l] = lane[l] + lane[l ^ o];
+    }
+    std::copy(next, next + 32, lane);
+  }
+  return lane[0];
+}
+
+/// A table (id INTEGER, vec FLOAT[d]) holding @p values exactly, ids from @p first_id.
+void append_rows(duckdb::Connection& con,
+                 const std::string& table,
+                 std::vector<float> const& values,
+                 std::int64_t d,
+                 std::int32_t first_id)
+{
+  query_ok(con, "CREATE TABLE " + table + " (id INTEGER, vec FLOAT[" + std::to_string(d) + "]);");
+  duckdb::Appender app(con, duckdb::Identifier{table});
+  auto const rows = static_cast<std::int64_t>(values.size()) / d;
+  for (std::int64_t r = 0; r < rows; ++r) {
+    duckdb::vector<duckdb::Value> v;
+    for (std::int64_t c = 0; c < d; ++c) {
+      v.push_back(duckdb::Value::FLOAT(values[static_cast<std::size_t>(r * d + c)]));
+    }
+    app.BeginRow();
+    app.Append<std::int32_t>(first_id + static_cast<std::int32_t>(r));
+    app.Append(duckdb::Value::ARRAY(duckdb::LogicalType::FLOAT, std::move(v)));
+    app.EndRow();
+  }
+  app.Close();
+}
+
+using rule_pairs = std::map<std::pair<std::int64_t, std::int64_t>, float>;
+
+/// A join's (left_id, right_id) -> distance, as the engine returned it.
+rule_pairs pairs_read(duckdb::Connection& con, const std::string& sql)
+{
+  auto r   = query_ok(con, sql);
+  auto& rs = r->Collection();
+  rule_pairs out;
+  for (duckdb::idx_t i = 0; i < rs.Count(); ++i) {
+    out[{rs.GetValue(0, i).GetValue<std::int64_t>(), rs.GetValue(1, i).GetValue<std::int64_t>()}] =
+      rs.GetValue(2, i).GetValue<float>();
+  }
+  REQUIRE(out.size() == rs.Count());
+  return out;
+}
+
+/// Pairs one side has and the other not, or with other distance bits; with @p subset, only what
+/// @p got has beyond @p want.
+std::int64_t pairs_apart(rule_pairs const& got, rule_pairs const& want, bool subset = false)
+{
+  std::int64_t n = 0;
+  for (auto const& [k, v] : got) {
+    auto const it = want.find(k);
+    n += it == want.end() || std::memcmp(&it->second, &v, sizeof v) != 0;
+  }
+  if (!subset) {
+    for (auto const& [k, v] : want) {
+      n += got.find(k) == got.end();
+    }
+  }
+  return n;
+}
+
+/// Corpus rows, and beside each a probe row whose copy-path squared distance to it lies within
+/// about 12 FP32 ulps of @p limit on either side.
+std::pair<std::vector<float>, std::vector<float>> rows_near_limit(
+  std::int64_t rows, std::int64_t d, double spread, float limit, unsigned seed)
+{
+  std::mt19937 gen(seed);
+  std::normal_distribution<double> normal(0.0, 1.0);
+  std::uniform_int_distribution<int> step(-6, 6);
+  std::vector<float> x(static_cast<std::size_t>(rows * d)), q(x.size());
+  std::vector<double> g(static_cast<std::size_t>(d));
+  auto const reach = std::sqrt(static_cast<double>(limit));
+  for (std::int64_t i = 0; i < rows; ++i) {
+    float* xi  = x.data() + i * d;
+    float* qi  = q.data() + i * d;
+    double len = 0;
+    for (std::int64_t c = 0; c < d; ++c) {
+      xi[c] = static_cast<float>(spread * normal(gen));
+      g[c]  = normal(gen);
+      len += g[c] * g[c];
+    }
+    len            = std::sqrt(len);
+    auto const put = [&](double s) {
+      for (std::int64_t c = 0; c < d; ++c) {
+        qi[c] = static_cast<float>(xi[c] + s * g[c] / len);
+      }
+      return copy_path_sq(qi, xi, d);
+    };
+    double lo = 0.5 * reach, hi = 1.5 * reach;
+    for (int it = 0; it < 80; ++it) {
+      auto const mid                = 0.5 * (lo + hi);
+      (put(mid) <= limit ? lo : hi) = mid;
+    }
+    put(lo * (1.0 + step(gen) * std::ldexp(1.0, -23)));
+  }
+  return {std::move(x), std::move(q)};
+}
+
+/// Ids @p first, @p first + 1, ... for @p n rows, followed by @p more.
+std::vector<std::int64_t> ids_from(std::int64_t first,
+                                   std::int64_t n,
+                                   std::vector<std::int64_t> more = {})
+{
+  std::vector<std::int64_t> ids(static_cast<std::size_t>(n));
+  std::iota(ids.begin(), ids.end(), first);
+  ids.insert(ids.end(), more.begin(), more.end());
+  return ids;
+}
+
+/// Every (probe, corpus) pair whose copy-path squared distance over @p q and @p x is at most
+/// @p limit, keyed by the rows' ids, with @p report of it.
+rule_pairs pairs_within(std::vector<float> const& q,
+                        std::vector<std::int64_t> const& q_ids,
+                        std::vector<float> const& x,
+                        std::vector<std::int64_t> const& x_ids,
+                        std::int64_t d,
+                        float limit,
+                        float (*report)(float))
+{
+  auto const m = static_cast<std::int64_t>(q.size()) / d;
+  auto const n = static_cast<std::int64_t>(x.size()) / d;
+  auto const workers =
+    static_cast<std::int64_t>(std::clamp(std::thread::hardware_concurrency(), 1u, 16u));
+  std::vector<rule_pairs> parts(static_cast<std::size_t>(workers));
+  std::vector<std::thread> pool;
+  for (std::int64_t w = 0; w < workers; ++w) {
+    pool.emplace_back([&, w] {
+      for (std::int64_t i = m * w / workers; i < m * (w + 1) / workers; ++i) {
+        for (std::int64_t j = 0; j < n; ++j) {
+          auto const v = copy_path_sq(q.data() + i * d, x.data() + j * d, d);
+          if (v <= limit) { parts[static_cast<std::size_t>(w)][{q_ids[static_cast<std::size_t>(i)], x_ids[static_cast<std::size_t>(j)]}] = report(v); }
+        }
+      }
+    });
+  }
+  for (auto& t : pool) {
+    t.join();
+  }
+  rule_pairs out;
+  for (auto& p : parts) {
+    out.merge(p);
+  }
+  return out;
+}
+
+}  // namespace
+
+TEST_CASE_METHOD(KMeansFixture,
+                 "a threshold join over float16 lists keeps a pair when sqrtf of its FP32 "
+                 "distance is within eps",
+                 "[integration][gpu_execution][array][vss][kmeans][approx][lists]")
+{
+  // Probe rows within a few ulps of eps from their corpus row by the FP32 re-score's own sum D.
+  // eps * eps = 100 sits one float below T = squared_radius_limit(10), the largest D with
+  // sqrtf(D) <= 10, so the pairs at D = T tell sqrtf(D) <= eps from D <= eps * eps.
+  constexpr std::int64_t d = 64, n = 600;
+  float const eps          = 10.f;
+  auto const limit         = sirius::vss::half_tier::squared_radius_limit(eps);
+  REQUIRE(limit > eps * eps);
+  auto const [x, q] = rows_near_limit(n, d, 10.0 * eps / 8.0, limit, 41);
+  append_rows(*con, "kmrf_corpus", x, d, 0);
+  append_rows(*con, "kmrf_probe", q, d, 100000);
+  run_ok("CREATE TABLE kmrf_all AS SELECT * FROM kmrf_corpus UNION ALL SELECT * FROM kmrf_probe;");
+  run_ok("CHECKPOINT;");
+  for (auto const* t : {"kmrf_corpus", "kmrf_probe", "kmrf_all"}) {
+    run_ok(std::string("SELECT * FROM pin_table(name => '") + t + "', tier => 'gpu', format => 'duckdb');");
+  }
+  std::vector<float> all(x);
+  all.insert(all.end(), q.begin(), q.end());
+  auto const root = [](float v) { return std::sqrt(v); };
+  for (bool const self : {false, true}) {
+    INFO("self " << self);
+    auto const corpus = std::string(self ? "kmrf_all" : "kmrf_corpus");
+    run_ok("SELECT * FROM sirius_kmeans_fit('" + corpus + "','vec', name => '" + corpus +
+           "_c', n_clusters => 8);");
+    auto built = query_ok(*con,
+                          "SELECT encoding FROM sirius_kmeans_build_lists('" + corpus + "','vec','" +
+                            corpus + "_c', storage => 'float16');");
+    REQUIRE(built->Collection().GetValue(0, 0).ToString() == "float16");
+    auto const all_ids = ids_from(0, n, ids_from(100000, n));
+    auto const want    = self ? pairs_within(all, all_ids, all, all_ids, d, limit, root)
+                              : pairs_within(q, ids_from(100000, n), x, ids_from(0, n), d, limit, root);
+    // Planted pairs with fl(eps * eps) < D <= T: kept by sqrtf(D) <= eps, dropped by D <= eps^2.
+    std::int64_t at_t = 0;
+    for (std::int64_t i = 0; i < n; ++i) {
+      auto const v = copy_path_sq(q.data() + i * d, x.data() + i * d, d);
+      at_t += v > eps * eps && v <= limit;
+    }
+    CHECK(at_t > 0);
+    auto const got = pairs_read(*con,
+                                "SELECT left_id, right_id, distance FROM sirius_knn_join('" +
+                                  std::string(self ? "kmrf_all" : "kmrf_probe") + "','vec','" +
+                                  corpus + "','vec', metric => 'l2', join_mode => 'threshold', "
+                                  "eps => 10.0, search_mode => 'approx', clustering => '" + corpus +
+                                  "_c', n_probes => 8, left_output_columns => ['id'], "
+                                  "right_output_columns => ['id'])");
+    CHECK(want.size() >= static_cast<std::size_t>(n / 4));
+    CHECK(pairs_apart(got, want) == 0);
+  }
+}
+
+
 TEST_CASE_METHOD(
   KMeansFixture,
   "a threshold join over UINT8 and float16 cluster lists gives the exact join's pairs",

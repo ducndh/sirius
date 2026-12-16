@@ -8035,9 +8035,10 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
         }
       }
     }
-    // The kernels compare squared distances.
+    // The kernels compare squared distances. An L2 radius is the largest D with sqrtf(D) <= eps,
+    // so a re-scored pair is kept exactly when sqrtf of its FP32 distance is within eps.
     s.radius_bound = s.search_metric == cuvs::distance::DistanceType::L2SqrtExpanded
-                       ? s.search_radius * s.search_radius
+                       ? vss::half_tier::squared_radius_limit(s.search_radius)
                        : s.search_radius;
     // Gap-checked re-score (top-k joins over inexact rows only): before a stretch's candidates are
     // re-scored, each row's k-th FP32 distance is bounded from its k best codes and its running
@@ -8977,12 +8978,11 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     if (radius_join) {
       // FP16 survivors were re-scored above and are held to the radius again in FP32; int8
       // distances are already exact. Lists' ids stay layout rows until here; a scanned corpus
-      // (stored in half precision, every row equal to its half copy) has corpus rows, and is held
-      // to the radius by the exact search's own test, sqrtf(D) <= eps.
+      // (stored in half precision, every row equal to its half copy) has corpus rows.
       auto kept = vss::take_within(
         *w.candidates,
         w.pending,
-        _lists != nullptr ? s.radius_bound : vss::half_tier::squared_radius_limit(s.search_radius),
+        s.radius_bound,
         s.rescore && _lists != nullptr ? static_cast<std::int64_t const*>(_lists->row_ids->data())
                                        : nullptr,
         s.sqrt_at_end,
