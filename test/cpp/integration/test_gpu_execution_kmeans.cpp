@@ -10028,6 +10028,57 @@ TEST_CASE("a k-NN row with fewer than k usable neighbours gets only those; a NaN
   }
 }
 
+TEST_CASE("a global k-NN join returns only pairs between rows with a distance",
+          "[vss][kmeans][isolated_context]")
+{
+  RUN_IN_EACH_TIER();
+  // Four probe rows, one with a NaN component; six corpus rows, four with one. Only the three
+  // finite probe rows and the two finite corpus rows have distances: six pairs, under k = 8.
+  constexpr int dim = 64;
+  auto const d      = static_cast<std::size_t>(dim);
+  float const nan   = std::numeric_limits<float>::quiet_NaN();
+  row_set corpus{dim, {}, {}}, probe{dim, {}, {}};
+  for (long i = 0; i < 6; ++i) {
+    for (std::size_t j = 0; j < d; ++j) {
+      corpus.values.push_back(static_cast<float>(i) + 0.01f * static_cast<float>(j));
+    }
+    if (i >= 2) { corpus.values[corpus.values.size() - d + static_cast<std::size_t>(i)] = nan; }
+    corpus.ids.push_back(i);
+  }
+  for (long i = 0; i < 4; ++i) {
+    for (std::size_t j = 0; j < d; ++j) {
+      probe.values.push_back(i == 3 && j == 5 ? nan : 0.5f * static_cast<float>(i));
+    }
+    probe.ids.push_back(100 + i);
+  }
+  sirius::test::scratch_dir scratch{"knn_global_nan"};
+  sirius::test::shared_test_env env(write_block_rows_yaml(scratch, 4000000000, 4000000000, ""));
+  auto con = env.make_connection();
+  ok_rows(con, "ATTACH " + scratch.file_literal("knn_global_nan.db") + " AS kgn;");
+  ok_rows(con, "USE kgn;");
+  write_rows_table(con, scratch, "kgn_corpus", corpus);
+  write_rows_table(con, scratch, "kgn_probe", probe);
+  auto const sql =
+    std::string{"sirius_knn_join('kgn_probe','vec','kgn_corpus','vec', probe_source => 'scan', "
+                "build_source => 'scan', k => 8, join_mode => 'global', search_mode => 'exact', "
+                "left_output_columns => ['id'], right_output_columns => ['id'], metric => 'l2')"};
+  auto r     = query_ok(con, "SELECT left_id, right_id FROM " + sql + ";");
+  auto& rows = r->Collection();
+  REQUIRE(r->RowCount() == 6);
+  std::set<std::pair<long, long>> pairs;
+  for (std::size_t i = 0; i < r->RowCount(); ++i) {
+    auto const left  = rows.GetValue(0, i).GetValue<std::int64_t>();
+    auto const right = rows.GetValue(1, i).GetValue<std::int64_t>();
+    CHECK(left >= 100);
+    CHECK(left < 103);
+    CHECK(right >= 0);
+    CHECK(right < 2);
+    pairs.insert({left, right});
+  }
+  CHECK(pairs.size() == 6u);
+  CHECK(scalar_i64(con, "SELECT count(*) FROM " + sql + ";") == 6);
+}
+
 TEST_CASE("a threshold join over a general half-tier corpus returns the FP32 tier's pairs",
           "[vss][kmeans][approx][scan_bounded][isolated_context]")
 {

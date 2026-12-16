@@ -23,6 +23,10 @@
 #include <duckdb.hpp>
 #include <utils/gpu_execution_fixture.hpp>
 
+#include <map>
+#include <string>
+#include <vector>
+
 namespace {
 
 class VectorTopkJoinFixture : public sirius::test::GpuExecutionFixture {
@@ -138,6 +142,37 @@ TEST_CASE_METHOD(VectorTopkJoinFixture,
   compare_gpu_vs_cpu(
     "SELECT l.id, rr.id FROM l, LATERAL "
     "(SELECT r.id FROM r_empty r ORDER BY array_distance(l.v, r.v) LIMIT 3) rr");
+}
+
+TEST_CASE_METHOD(VectorTopkJoinFixture,
+                 "gpu_execution LEFT top-k join keeps a left row with no usable neighbour",
+                 "[integration][gpu_execution][join][vss][vector_topk]")
+{
+  // Row 1 has a NaN component and so no distance; every squared distance of row 2 overflows FP32.
+  // Row 3, a usable one, comes last, where an entry the merge left unnamed must not reach.
+  run_ok("CREATE TABLE ln (id INTEGER, v FLOAT[3]);");
+  run_ok("INSERT INTO ln VALUES (1, ['nan'::FLOAT, 0, 0]), (2, [3e19, 3e19, 3e19]), (3, [0,0,0]);");
+  run_ok("CHECKPOINT;");
+  auto result = run_on_path(
+    "SELECT l.id, rr.id, rr.d FROM ln l LEFT JOIN LATERAL (SELECT r.id, array_distance(l.v, r.v) "
+    "AS d FROM r ORDER BY d LIMIT 3) rr ON TRUE",
+    sirius::test::execution_path::gpu);
+  REQUIRE_FALSE(result->HasError());
+  std::map<std::string, std::vector<std::vector<std::string>>> by_left;
+  for (auto const& row : collect_rows(*result)) {
+    by_left[row[0]].push_back(row);
+  }
+  REQUIRE(by_left.size() == 3);
+  REQUIRE(by_left["3"].size() == 3);
+  CHECK(by_left["3"][0][1] == "1");
+  CHECK(by_left["3"][1][1] == "2");
+  CHECK(by_left["3"][2][1] == "3");
+  for (auto const* id : {"1", "2"}) {
+    INFO("left row " << id);
+    REQUIRE(by_left[id].size() == 1);
+    CHECK(by_left[id][0][1] == "NULL");
+    CHECK(by_left[id][0][2] == "NULL");
+  }
 }
 
 // The join gathers only the columns the query reads; these cover the narrowed layouts.

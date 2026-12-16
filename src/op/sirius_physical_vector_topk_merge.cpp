@@ -28,10 +28,12 @@
 #include <cudf/concatenate.hpp>
 #include <cudf/copying.hpp>
 #include <cudf/filling.hpp>
+#include <cudf/replace.hpp>
 #include <cudf/scalar/scalar.hpp>
 #include <cudf/stream_compaction.hpp>
 #include <cudf/table/table.hpp>
 #include <cudf/table/table_view.hpp>
+#include <cudf/unary.hpp>
 
 #include <raft/core/device_resources.hpp>
 
@@ -173,6 +175,9 @@ std::unique_ptr<operator_data> sirius_physical_vector_topk_merge::execute(
   }
   auto stacked_payload   = cudf::concatenate(payload_views, stream, mr);
   auto stacked_distances = cudf::concatenate(distance_views, stream, mr);
+  // A NULL distance is a slot no right row filled: it ranks after every pair.
+  cudf::numeric_scalar<float> const last(std::numeric_limits<float>::infinity(), true, stream);
+  auto rank_keys = cudf::replace_nulls(stacked_distances->view(), last, stream, mr);
 
   // Ids are row positions in the stacked payload, so the merged ids gather it directly.
   cudf::numeric_scalar<std::int64_t> zero64(0, true, stream);
@@ -182,7 +187,7 @@ std::unique_ptr<operator_data> sirius_physical_vector_topk_merge::execute(
 
   raft::device_resources res{stream};
   auto merged = vss::knn_merge_parts_topk(
-    res, stacked_distances->view(), stacked_ids->view(), n_left, n_parts, k, stream, mr);
+    res, rank_keys->view(), stacked_ids->view(), n_left, n_parts, k, stream, mr);
 
   // Merged results are k per left row, nearest first: left row i repeated k times.
   cudf::numeric_scalar<cudf::size_type> zero(0, true, stream);
@@ -191,19 +196,44 @@ std::unique_ptr<operator_data> sirius_physical_vector_topk_merge::execute(
   auto left_map  = cudf::repeat(
     cudf::table_view({left_rows->view()}), static_cast<cudf::size_type>(k), stream, mr);
 
-  // When the whole right side has fewer than k rows, padding rows (at +inf) survive the merge;
-  // drop them.
-  cudf::numeric_scalar<float> pad_distance(std::numeric_limits<float>::max(), true, stream);
-  auto is_real = cudf::binary_operation(merged.distances->view(),
-                                        pad_distance,
-                                        cudf::binary_operator::LESS,
-                                        cudf::data_type{cudf::type_id::BOOL8},
-                                        stream,
-                                        mr);
-  auto kept    = cudf::apply_boolean_mask(
-    cudf::table_view(
-      {left_map->get_column(0).view(), merged.neighbors->view(), merged.distances->view()}),
-    is_real->view(),
+  // A merged entry names a pair when its id is a stacked position (the merge may leave an entry
+  // whose key is +inf without one) whose distance is not NULL. Those rank first in each row, so a
+  // row whose first entry names none has no pair: LEFT keeps that entry as its one row, with NULL
+  // right columns and a NULL ranking.
+  auto const bool8   = cudf::data_type{cudf::type_id::BOOL8};
+  auto const stacked = n_parts * part_rows;
+  cudf::numeric_scalar<std::int64_t> const unfilled(stacked, true, stream);
+  auto const from  = cudf::binary_operation(
+    merged.neighbors->view(), zero64, cudf::binary_operator::GREATER_EQUAL, bool8, stream, mr);
+  auto const below = cudf::binary_operation(
+    merged.neighbors->view(), unfilled, cudf::binary_operator::LESS, bool8, stream, mr);
+  auto const in_range = cudf::binary_operation(
+    from->view(), below->view(), cudf::binary_operator::LOGICAL_AND, bool8, stream, mr);
+  auto right_rows =
+    cudf::copy_if_else(merged.neighbors->view(), unfilled, in_range->view(), stream, mr);
+  auto found = std::move(cudf::gather(cudf::table_view({stacked_distances->view()}),
+                                      right_rows->view(),
+                                      cudf::out_of_bounds_policy::NULLIFY,
+                                      stream,
+                                      mr)
+                           ->release()
+                           .front());
+  auto keep = cudf::is_valid(found->view(), stream, mr);
+  right_rows = cudf::copy_if_else(right_rows->view(), unfilled, keep->view(), stream, mr);
+  if (join_type == duckdb::JoinType::LEFT) {
+    auto slot = cudf::sequence(static_cast<cudf::size_type>(part_rows), zero, one, stream, mr);
+    cudf::numeric_scalar<cudf::size_type> const width(
+      static_cast<cudf::size_type>(k), true, stream);
+    auto const in_row = cudf::binary_operation(
+      slot->view(), width, cudf::binary_operator::MOD, slot->type(), stream, mr);
+    auto const first_slot = cudf::binary_operation(
+      in_row->view(), zero, cudf::binary_operator::EQUAL, bool8, stream, mr);
+    keep = cudf::binary_operation(
+      keep->view(), first_slot->view(), cudf::binary_operator::LOGICAL_OR, bool8, stream, mr);
+  }
+  auto kept = cudf::apply_boolean_mask(
+    cudf::table_view({left_map->get_column(0).view(), right_rows->view(), found->view()}),
+    keep->view(),
     stream,
     mr);
   auto kept_cols       = kept->release();
@@ -238,7 +268,7 @@ std::unique_ptr<operator_data> sirius_physical_vector_topk_merge::execute(
                   ->release();
     auto right_cols = cudf::gather(stacked_payload->view(),
                                    cudf::slice(right_idx, {s, e}).front(),
-                                   cudf::out_of_bounds_policy::DONT_CHECK,
+                                   cudf::out_of_bounds_policy::NULLIFY,
                                    stream,
                                    mr)
                         ->release();

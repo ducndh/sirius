@@ -35,8 +35,10 @@
 #include <cudf/filling.hpp>
 #include <cudf/scalar/scalar.hpp>
 #include <cudf/sorting.hpp>
+#include <cudf/stream_compaction.hpp>
 #include <cudf/table/table.hpp>
 #include <cudf/table/table_view.hpp>
+#include <cudf/transform.hpp>
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/traits.hpp>
 
@@ -421,12 +423,27 @@ std::unique_ptr<operator_data> sirius_physical_vector_topk_join::execute(
   auto neighbors = std::move(knn.neighbors);
   auto distances = std::move(knn.distances);
   if (k_eff < k) {
-    // Padding rows: an out-of-range index gathers as NULL, at a distance that never wins the merge
-    // over a real neighbor.
+    // Padding rows, at an out-of-range index that gathers as NULL.
     cudf::numeric_scalar<std::int64_t> const id_filler(n_right, true, stream);
-    cudf::numeric_scalar<float> const dist_filler(std::numeric_limits<float>::max(), true, stream);
+    cudf::numeric_scalar<float> const dist_filler(
+      std::numeric_limits<float>::infinity(), true, stream);
     neighbors = pad_rows_to_k(neighbors->view(), n_left, k_eff, k, id_filler, stream, mr);
     distances = pad_rows_to_k(distances->view(), n_left, k_eff, k, dist_filler, stream, mr);
+  }
+  // A slot no right row fills (a pad, or id -1 from exact_topk) gets a NULL distance: the merge
+  // tells it from a real pair by that, not by its distance.
+  {
+    cudf::numeric_scalar<std::int64_t> const first(0, true, stream);
+    cudf::numeric_scalar<std::int64_t> const end(n_right, true, stream);
+    auto const bool8   = cudf::data_type{cudf::type_id::BOOL8};
+    auto const from    = cudf::binary_operation(
+      neighbors->view(), first, cudf::binary_operator::GREATER_EQUAL, bool8, stream, mr);
+    auto const below   = cudf::binary_operation(
+      neighbors->view(), end, cudf::binary_operator::LESS, bool8, stream, mr);
+    auto const filled  = cudf::binary_operation(
+      from->view(), below->view(), cudf::binary_operator::LOGICAL_AND, bool8, stream, mr);
+    auto [mask, nulls] = cudf::bools_to_mask(filled->view(), stream, mr);
+    if (nulls > 0) { distances->set_null_mask(std::move(*mask), nulls); }
   }
 
   // Gather the right payload while we still have right batch at hand.
@@ -497,7 +514,8 @@ std::unique_ptr<operator_data> sirius_physical_vector_topk_join::execute_global(
   auto knn = vss::exact_topk(res, dataset, queries, k_eff, metric_type, mr);
   if (cosine) { halve_distances(*knn.distances, stream); }
 
-  // Candidates are k_eff per left row: left row i repeated k_eff times.
+  // Candidates are k_eff per left row: left row i repeated k_eff times. A slot no right row filled
+  // (id -1) is no candidate.
   cudf::numeric_scalar<cudf::size_type> zero(0, true, stream);
   cudf::numeric_scalar<cudf::size_type> one(1, true, stream);
   auto left_rows = cudf::sequence(static_cast<cudf::size_type>(n_left), zero, one, stream, mr);
@@ -508,6 +526,16 @@ std::unique_ptr<operator_data> sirius_physical_vector_topk_join::execute_global(
   candidates.push_back(std::move(knn.neighbors));
   candidates.push_back(std::move(knn.distances));
   auto kept = std::make_unique<cudf::table>(std::move(candidates));
+  {
+    cudf::numeric_scalar<std::int64_t> const first(0, true, stream);
+    auto const filled = cudf::binary_operation(kept->get_column(1).view(),
+                                               first,
+                                               cudf::binary_operator::GREATER_EQUAL,
+                                               cudf::data_type{cudf::type_id::BOOL8},
+                                               stream,
+                                               mr);
+    kept = cudf::apply_boolean_mask(kept->view(), filled->view(), stream, mr);
+  }
 
   // Only this pair's k closest candidates can reach the global top-k; drop the rest before
   // gathering any columns.

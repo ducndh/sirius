@@ -257,7 +257,7 @@ sides with `SIRIUS_VSS_SELF_JOIN_SHARE=0` runs the two-table shape. Omitting `cl
 selects the one-pass build; a table already written in cluster order can pass
 `cluster_column => 'cluster'` instead.
 
-A probe row gets no pair for a slot no corpus row fills: fewer than k pairs where its probed clusters hold fewer than k rows with a distance (a row with a NaN component has none), and none for a NaN probe row; DuckDB on the CPU fills those slots with rows at a NaN distance.
+A probe row gets no pair for a slot no corpus row fills: fewer than k pairs where its probed clusters hold fewer than k rows with a distance (a row with a NaN component has none), and none for a NaN probe row; DuckDB on the CPU fills those slots with rows at a NaN distance. A pair whose FP32 squared distance overflows, which coordinates near 1.8e19 and above can cause, has no distance either and is not returned, where DuckDB returns it at an infinite distance. Under `LEFT JOIN LATERAL` a probe row with no pair still appears once, with NULL right columns.
 
 To keep the pairs, write them out (`COPY (SELECT ...) TO 'pairs.parquet'`) instead of aggregating.
 A `WHERE` on the join's output does not run; to look at part of the answer, write it out and

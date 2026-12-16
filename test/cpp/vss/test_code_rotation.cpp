@@ -33,9 +33,11 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <numeric>
 #include <optional>
 #include <random>
+#include <utility>
 #include <vector>
 
 // rotate_rows promises each output is one fmaf chain over k = 0..d-1 in order: a row's codes
@@ -768,5 +770,43 @@ TEST_CASE("nearest_cluster_topk ranks like plain loops at any row width", "[vss]
       }
     }
     CHECK(wrong == 0);
+  }
+}
+
+TEST_CASE("fold_topk_rows stops at a part's first unfilled slot", "[vss]")
+{
+  auto const stream = cudf::get_default_stream();
+  float const inf   = std::numeric_limits<float>::infinity();
+  // Part row: an unfilled slot (-1, inf), then (0, 0.0), which would win every accumulator slot.
+  std::vector<float> const part_d{inf, 0.f};
+  std::vector<std::int64_t> const part_n{-1, 0};
+  for (auto const& [acc_d0, acc_n0] :
+       {std::pair{std::vector<float>{1.f, 2.f, inf}, std::vector<std::int64_t>{10, 11, -1}},
+        std::pair{std::vector<float>{inf, inf, inf}, std::vector<std::int64_t>{-1, -1, -1}}}) {
+    auto const k = static_cast<std::int64_t>(acc_d0.size());
+    rmm::device_uvector<float> acc_d(acc_d0.size(), stream), pd(part_d.size(), stream);
+    rmm::device_uvector<std::int64_t> acc_n(acc_n0.size(), stream), pn(part_n.size(), stream),
+      rows(1, stream);
+    std::int64_t const row0 = 0;
+    cudaMemcpy(acc_d.data(), acc_d0.data(), acc_d0.size() * sizeof(float), cudaMemcpyDefault);
+    cudaMemcpy(
+      acc_n.data(), acc_n0.data(), acc_n0.size() * sizeof(std::int64_t), cudaMemcpyDefault);
+    cudaMemcpy(pd.data(), part_d.data(), part_d.size() * sizeof(float), cudaMemcpyDefault);
+    cudaMemcpy(pn.data(), part_n.data(), part_n.size() * sizeof(std::int64_t), cudaMemcpyDefault);
+    cudaMemcpy(rows.data(), &row0, sizeof row0, cudaMemcpyDefault);
+    sirius::vss::fold_topk_rows(
+      acc_d.data(), acc_n.data(), k, pd.data(), pn.data(), 2, 2, rows.data(), 1, 100, stream);
+    std::vector<float> got_d(acc_d0.size());
+    std::vector<std::int64_t> got_n(acc_n0.size());
+    cudaMemcpyAsync(
+      got_d.data(), acc_d.data(), got_d.size() * sizeof(float), cudaMemcpyDefault, stream.get());
+    cudaMemcpyAsync(got_n.data(),
+                    acc_n.data(),
+                    got_n.size() * sizeof(std::int64_t),
+                    cudaMemcpyDefault,
+                    stream.get());
+    stream.sync();
+    CHECK(got_d == acc_d0);
+    CHECK(got_n == acc_n0);
   }
 }
