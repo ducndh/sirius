@@ -223,6 +223,14 @@ rmm::device_uvector<int32_t> gemm_nearest_ids(
   rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref(),
   nearest_ranking ranking           = nearest_ranking::settled);
 
+/// Device bytes gemm_nearest_ids allocates beyond its prepared rows, score tile and answer, for
+/// @p m queries against @p n rows of dimension @p d: the settle's buffers, then the larger of a
+/// candidate batch and a batch of the ranking over every row.
+std::size_t gemm_nearest_ids_scratch_bytes(int64_t m, int64_t n, int64_t d, int64_t k);
+
+/// Every device byte gemm_nearest_ids allocates through its resource at once, at most.
+std::size_t gemm_nearest_ids_bytes(int64_t m, int64_t n, int64_t d, int64_t k);
+
 /**
  * @brief Expanded-L2 top-k over byte-valued vectors held as int8 (value - 128), on the int8 tensor
  *        cores.

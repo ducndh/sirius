@@ -16834,7 +16834,16 @@ sirius_physical_vector_join_stream::scanned_block_estimate(std::size_t n_left, s
   // measured 1.5 GiB for 37,500 rows routed to 1,000 of 1,024 clusters); then the ids keyed by
   // cluster and sorted, two buffers of keys beside them.
   auto const per_piece_edge = 2 * (sizeof(std::int64_t) + sizeof(float) + sizeof(std::int32_t));
-  b.routing = std::max(n_left * probes * sizeof(std::int32_t) +
+  // The ranking's own buffers for a piece (vss::gemm_nearest_ids), and under cosine the unit
+  // copies of the piece and of the centroids it ranks them against.
+  auto const ranking_scratch = [&](std::size_t rows) {
+    return vss::gemm_nearest_ids_scratch_bytes(static_cast<std::int64_t>(rows),
+                                               static_cast<std::int64_t>(n_clusters),
+                                               static_cast<std::int64_t>(dim),
+                                               static_cast<std::int64_t>(probes)) +
+           (_request.metric == "cosine" ? (rows + n_clusters) * f32_row : 0);
+  };
+  b.routing = std::max(n_left * probes * sizeof(std::int32_t) + ranking_scratch(piece) +
                          piece * (f32_row + prep_row + probes * per_piece_edge) +
                          std::min(tile, piece * n_clusters * sizeof(float)) + n_clusters * prep_row,
                        n_left * probes * (sizeof(std::int32_t) + 2 * sizeof(std::uint64_t)));
@@ -16894,7 +16903,8 @@ sirius_physical_vector_join_stream::scanned_block_estimate(std::size_t n_left, s
     // chunk's FP32 rows to route them.
     if (half_intervals && !_route_column) { b.pair_once += max_chunk_rows * f32_row; }
     auto const reverse_piece = static_cast<std::size_t>(kRoutedPieceRows);
-    auto const reverse_routing = reverse_piece * (f32_row + prep_row + probes * per_piece_edge) +
+    auto const reverse_routing = ranking_scratch(reverse_piece) +
+                                 reverse_piece * (f32_row + prep_row + probes * per_piece_edge) +
                                  std::min(tile, reverse_piece * n_clusters * sizeof(float)) +
                                  n_clusters * prep_row;
     auto const reverse_flush = flush_scratch(static_cast<std::int64_t>(kReverseCandidates),

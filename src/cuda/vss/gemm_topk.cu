@@ -778,11 +778,13 @@ __global__ void candidate_count_kernel(float const* scores, int64_t n, int64_t q
 }
 
 // Row i's candidates (ascending centroid id) at cand[offsets[i], offsets[i + 1]), with i in owner.
+// Nothing is written past a row's range; a row whose candidates do not fill it exactly sets @p bad.
 __global__ void candidate_fill_kernel(float const* scores, int64_t n, int64_t q0,
                                       float const* vals, int64_t L, int64_t v0, int64_t k,
                                       int64_t const* rows, int64_t const* offsets, int64_t nr,
                                       float const* q_sq, float x_reach, float inflate, float coef,
-                                      float floor_term, bool ip, int32_t* cand, int32_t* owner)
+                                      float floor_term, bool ip, int32_t* cand, int32_t* owner,
+                                      unsigned* bad)
 {
   auto const warps = static_cast<int64_t>(gridDim.x) * (blockDim.x / kWarp);
   auto const lane  = static_cast<int>(threadIdx.x % kWarp);
@@ -791,17 +793,19 @@ __global__ void candidate_fill_kernel(float const* scores, int64_t n, int64_t q0
     float const lim  = candidate_limit(vals, L, r - v0, k, q_sq[r], x_reach, inflate, coef, floor_term, ip);
     float const* row = scores + (r - q0) * n;
     auto at          = offsets[i];
+    auto const end   = offsets[i + 1];
     for (int64_t j0 = 0; j0 < n; j0 += kWarp) {
       auto const j      = j0 + lane;
       bool const take   = j < n && row[j] <= lim;
       unsigned const in = __ballot_sync(0xffffffffu, take);
-      if (take) {
-        auto const p = at + __popc(in & ((1u << lane) - 1u));
-        cand[p]      = static_cast<int32_t>(j);
-        owner[p]     = static_cast<int32_t>(i);
+      auto const p      = at + __popc(in & ((1u << lane) - 1u));
+      if (take && p < end) {
+        cand[p]  = static_cast<int32_t>(j);
+        owner[p] = static_cast<int32_t>(i);
       }
       at += __popc(in);
     }
+    if (lane == 0 && at != end) { atomicExch(bad, 1u); }
   }
 }
 
@@ -1054,9 +1058,15 @@ rmm::device_uvector<int32_t> gemm_nearest_ids(raft::device_resources const& res,
                                   cudaMemcpyHostToDevice, stream.get()));
     rmm::device_uvector<int32_t> cand(static_cast<std::size_t>(total), stream, mr), owner(cand.size(), stream, mr);
     rmm::device_uvector<unsigned long long> keys(cand.size(), stream, mr);
+    rmm::device_uvector<unsigned> bad(1, stream, mr);
+    CUDF_CUDA_TRY(cudaMemsetAsync(bad.data(), 0, sizeof(unsigned), stream.get()));
     candidate_fill_kernel<<<grid_for_warps(nb), kBlock, 0, stream.get()>>>(
       search.scores.data(), n, q0, vals.data(), L, v0, k, rows_d.data(), off_d.data(), nb,
-      search.qn.data(), x_norm * inflate, inflate, coef, floor_t, ip, cand.data(), owner.data());
+      search.qn.data(), x_norm * inflate, inflate, coef, floor_t, ip, cand.data(), owner.data(),
+      bad.data());
+    CUDF_EXPECTS(bad.element(0, stream) == 0u,
+                 "gemm_nearest_ids: a row's candidates differ between their count and their fill",
+                 std::logic_error);
     launch_pair_keys(candidate_pairs{cand.data(), owner.data(), rows_d.data()}, total,
                      queries.data_handle(), dataset.data_handle(), d, ip, keys.data(), stream);
     take_candidates_kernel<<<grid_for_warps(nb), kBlock, 0, stream.get()>>>(
@@ -1178,6 +1188,44 @@ rmm::device_uvector<int32_t> gemm_nearest_ids(raft::device_resources const& res,
   }
   stream.sync();
   return out;
+}
+
+std::size_t gemm_nearest_ids_scratch_bytes(int64_t m, int64_t n, int64_t d, int64_t k)
+{
+  if (m <= 0 || n <= 0) { return 0; }
+  k                   = std::clamp<int64_t>(k, 1, n);
+  auto const L        = settle_depth(k, n);
+  auto const tile     = static_cast<int64_t>(gemm_search_tile_bytes());
+  auto const tile_rows =
+    std::clamp<int64_t>(tile / (n * static_cast<int64_t>(sizeof(float))), 1, std::min<int64_t>(m, 65535));
+  auto const sel_rows = std::clamp<int64_t>(
+    kSettleBytes / (L * static_cast<int64_t>(sizeof(float) + 3 * sizeof(int64_t))), 1, tile_rows);
+  auto const i64 = static_cast<int64_t>(sizeof(int64_t));
+  // The settle's buffers: per row a plan, a retry and a pending entry; per slot a score, an id,
+  // a key and a pair entry; three counts.
+  auto const work = sel_rows * (static_cast<int64_t>(sizeof(int4)) + 2 * i64) +
+                    sel_rows * L * (3 * i64 + static_cast<int64_t>(sizeof(float))) + 3 * i64;
+  auto const keys = std::max<int64_t>(kCandidateKeys, n);
+  // A candidate batch: id, owner and key a candidate; rows, offsets and counts a row.
+  auto const candidates = keys * (2 * static_cast<int64_t>(sizeof(int32_t)) + i64) + sel_rows * 3 * i64 + 2 * i64;
+  // The ranking over every centroid: its keys, their sorted copy and cub's own copy, its rows.
+  auto const every_row = 3 * keys * i64 + m * i64 + (int64_t{1} << 20);
+  // The column mean, and room for the rounding of each allocation.
+  auto const centre    = d * static_cast<int64_t>(sizeof(float) + sizeof(double));
+  return static_cast<std::size_t>(work + std::max(candidates, every_row) + centre + (int64_t{1} << 16));
+}
+
+std::size_t gemm_nearest_ids_bytes(int64_t m, int64_t n, int64_t d, int64_t k)
+{
+  if (m <= 0 || n <= 0) { return 0; }
+  auto const dp        = (d + 1 + 3) / 4 * 4;
+  auto const tile_rows = std::clamp<int64_t>(
+    static_cast<int64_t>(gemm_search_tile_bytes()) / (n * static_cast<int64_t>(sizeof(float))), 1,
+    std::min<int64_t>(m, 65535));
+  auto const f   = static_cast<int64_t>(sizeof(float));
+  auto const own = (n + m) * dp * f + (n + m) * f + tile_rows * n * f +
+                   m * std::clamp<int64_t>(k, 1, n) * static_cast<int64_t>(sizeof(int32_t));
+  return static_cast<std::size_t>(own) + gemm_nearest_ids_scratch_bytes(m, n, d, k);
 }
 
 knn_result gemm_l2_topk(raft::device_resources const& res,
