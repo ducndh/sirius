@@ -3942,7 +3942,7 @@ static void SiriusPostOptimizeVectorJoin(OptimizerExtensionInput& input,
     }
   }
   // After the rewrite, so that a plain-SQL count(*) over a threshold predicate is matched too.
-  if (gpu_plan) { sirius::vss::push_count_into_vector_joins(*plan); }
+  if (gpu_plan) { sirius::vss::push_count_into_vector_joins(input.optimizer.binder, plan); }
   stamp_vector_join_cardinality(input.context, *plan);
 }
 

@@ -77,9 +77,11 @@ std::size_t rewrite_plain_sql_vector_joins(duckdb::ClientContext& context,
 bool plan_has_vector_distance(duckdb::LogicalOperator& plan);
 
 /// `SELECT count(*)` directly over a threshold vector join: the join counts its pairs instead of
-/// producing them, and the aggregate sums the one count each probe batch returns. Returns how
-/// many joins were changed. For a plan Sirius is about to run, after the plain-SQL rewrite.
-std::size_t push_count_into_vector_joins(duckdb::LogicalOperator& plan);
+/// producing them, and the aggregate sums the one count each probe batch returns, 0 when there is
+/// none. Returns how many joins were changed. For a plan Sirius is about to run, after the
+/// plain-SQL rewrite; @p binder gives the table index of the projection that holds the 0.
+std::size_t push_count_into_vector_joins(duckdb::Binder& binder,
+                                         duckdb::unique_ptr<duckdb::LogicalOperator>& plan);
 
 /// The aggregate push_count_into_vector_joins plans, which the extension registers in the catalog.
 duckdb::AggregateFunction vector_join_count_sum_function();

@@ -238,6 +238,72 @@ TEST_CASE_METHOD(SqlRewriteFixture,
 }
 
 TEST_CASE_METHOD(SqlRewriteFixture,
+                 "a count over a vector join with an empty side is DuckDB's",
+                 "[integration][gpu_execution][array][vss][vector_join][sql_rewrite]")
+{
+  // Created before the tables' checkpoint: a scan of a pinned table refuses a later one.
+  run_ok("CREATE TABLE sr_probe_none (id INTEGER, cat INTEGER, vec FLOAT[8]);");
+  run_ok("CREATE TABLE sr_corpus_none (id INTEGER, cat INTEGER, vec FLOAT[8]);");
+  SqlRewriteTables tables(*this);
+  for (auto const* t : {"sr_probe_none", "sr_corpus_none"}) {
+    run_ok(std::string("SELECT * FROM pin_table(name => '") + t +
+           "', tier => 'gpu', format => 'duckdb');");
+  }
+  auto const duckdb_rows = [&](std::string const& sql) {
+    run_ok("SET gpu_execution = false;");
+    auto rows = sorted_rows(*con, sql);
+    run_ok("SET gpu_execution = true;");
+    return rows;
+  };
+  struct sides {
+    char const* probe;
+    char const* corpus;
+  };
+  for (auto const [probe, corpus] : {sides{"sr_probe_none", "sr_corpus"},
+                                     sides{"sr_probe", "sr_corpus_none"},
+                                     sides{"sr_probe_none", "sr_corpus_none"}}) {
+    std::string const pairs = std::string{"FROM "} + probe + " p, " + corpus +
+                              " c WHERE array_distance(p.vec, c.vec) <= 0.9";
+    for (auto const* sources : {"", ", probe_source => 'scan', build_source => 'scan'"}) {
+      std::string const join = std::string{"sirius_knn_join('"} + probe + "','vec','" + corpus +
+                               "','vec', metric => 'l2'" + sources;
+      INFO(join);
+      // The pushed-down count, and the aggregates it leaves to the aggregate operator.
+      CHECK(sorted_rows(
+              *con, "SELECT count(*) FROM " + join + ", join_mode => 'threshold', eps => 0.9);") ==
+            duckdb_rows("SELECT count(*) " + pairs + ";"));
+      CHECK(
+        sorted_rows(*con,
+                    "SELECT count(left_id), sum(left_id), min(distance) FROM " + join +
+                      ", join_mode => 'threshold', eps => 0.9, left_output_columns => ['id']);") ==
+        duckdb_rows("SELECT count(p.id), sum(p.id), min(array_distance(p.vec, c.vec)) " + pairs +
+                    ";"));
+      CHECK(sorted_rows(*con,
+                        "SELECT left_id, count(*) FROM " + join +
+                          ", join_mode => 'threshold', eps => 0.9, left_output_columns => ['id']) "
+                          "GROUP BY left_id;")
+              .empty());
+      CHECK(sorted_rows(*con, "SELECT count(*) FROM " + join + ", k => 5);") ==
+            std::vector<std::vector<std::string>>{{"0"}});
+    }
+    // Plain SQL, a probe filter that leaves no row, and a grouped count.
+    require_gpu_matches_duckdb(*con, "SELECT count(*) " + pairs + ";");
+    CHECK(sorted_rows(*con, "SELECT count(*) " + pairs + " AND p.id < 0;") ==
+          duckdb_rows("SELECT count(*) " + pairs + " AND p.id < 0;"));
+    CHECK(sorted_rows(*con, "SELECT p.cat, count(*) " + pairs + " GROUP BY p.cat;") ==
+          duckdb_rows("SELECT p.cat, count(*) " + pairs + " GROUP BY p.cat;"));
+  }
+  // Every probe row filtered out before the join, on a probe that is not empty.
+  CHECK(sorted_rows(*con,
+                    "SELECT count(*) FROM sr_probe p, sr_corpus c WHERE array_distance(p.vec, "
+                    "c.vec) <= 0.9 AND p.id < 0;") == std::vector<std::vector<std::string>>{{"0"}});
+  for (auto const* t : {"sr_probe_none", "sr_corpus_none"}) {
+    con->Query(std::string("SELECT * FROM unpin_table('") + t + "');");
+    run_ok(std::string("DROP TABLE ") + t + ";");
+  }
+}
+
+TEST_CASE_METHOD(SqlRewriteFixture,
                  "a range on the similarity or the distance runs as the vector join",
                  "[integration][gpu_execution][array][vss][vector_join][sql_rewrite]")
 {

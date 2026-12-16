@@ -39,6 +39,7 @@
 #include "duckdb/planner/expression/bound_conjunction_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
+#include "duckdb/planner/expression/bound_operator_expression.hpp"
 #include "duckdb/planner/expression/bound_unnest_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/filter/conjunction_filter.hpp"
@@ -3573,11 +3574,13 @@ duckdb::AggregateFunction vector_join_count_sum_function()
                                    duckdb::FunctionNullHandling::DEFAULT_NULL_HANDLING);
 }
 
-std::size_t push_count_into_vector_joins(LogicalOperator& plan)
+std::size_t push_count_into_vector_joins(duckdb::Binder& binder,
+                                         unique_ptr<LogicalOperator>& slot_of)
 {
   std::size_t n = 0;
+  auto& plan    = *slot_of;
   for (auto& child : plan.children) {
-    if (child) { n += push_count_into_vector_joins(*child); }
+    if (child) { n += push_count_into_vector_joins(binder, child); }
   }
   if (plan.type != duckdb::LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY ||
       plan.children.size() != 1) {
@@ -3627,10 +3630,29 @@ std::size_t push_count_into_vector_joins(LogicalOperator& plan)
     nullptr,
     nullptr,
     duckdb::AggregateType::NON_DISTINCT);
-  summed->SetAlias(agg.expressions[0]->GetAlias());
+  auto const alias = agg.expressions[0]->GetAlias();
+  summed->SetAlias(alias);
   agg.expressions[0] = std::move(summed);
-  // The operators above cache their types; the join's and the aggregate's just changed.
   plan.ResolveOperatorTypes();
+
+  // With no probe batch the sum has no input and is NULL, where count(*) is 0. A projection above
+  // takes the aggregate's table index, so the operators above read it in the aggregate's place.
+  auto const counted  = binder.GenerateTableIndex();
+  auto const visible  = agg.aggregate_index;
+  agg.aggregate_index = counted;
+  auto zero_if_none   = duckdb::make_uniq<duckdb::BoundOperatorExpression>(
+    duckdb::ExpressionType::OPERATOR_COALESCE, duckdb::LogicalType::BIGINT);
+  zero_if_none->GetChildrenMutable().push_back(duckdb::make_uniq<duckdb::BoundColumnRefExpression>(
+    duckdb::LogicalType::BIGINT, duckdb::ColumnBinding(counted, duckdb::ProjectionIndex(0))));
+  zero_if_none->GetChildrenMutable().push_back(
+    duckdb::make_uniq<duckdb::BoundConstantExpression>(duckdb::Value::BIGINT(0)));
+  zero_if_none->SetAlias(alias);
+  duckdb::vector<unique_ptr<duckdb::Expression>> outputs;
+  outputs.push_back(std::move(zero_if_none));
+  auto top = duckdb::make_uniq<duckdb::LogicalProjection>(visible, std::move(outputs));
+  top->children.push_back(std::move(slot_of));
+  slot_of = std::move(top);
+  slot_of->ResolveOperatorTypes();
   SIRIUS_LOG_INFO(
     "[vector_join] count(*) pushed into the threshold join: it counts pairs and emits none");
   return n + 1;
