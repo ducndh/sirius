@@ -63,7 +63,9 @@ std::unique_ptr<cudf::column> make_left_row_index(std::int64_t n_left,
                                                   rmm::device_async_resource_ref mr);
 
 /**
- * @brief Per-row top-k: keep every pair, tagged with its left row.
+ * @brief Per-row top-k: keep every pair, tagged with its left row. A slot no corpus row filled
+ *        (id -1) is left out, so a row with fewer than k usable neighbours has fewer pairs; the
+ *        global and threshold forms leave such slots out too.
  */
 shaped_join_result shape_per_row_top_k(std::unique_ptr<cudf::column> neighbors,
                                        std::unique_ptr<cudf::column> distances,

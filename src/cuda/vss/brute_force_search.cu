@@ -125,7 +125,32 @@ void trim_to_k(std::unique_ptr<cudf::column>& neighbors_col,
   neighbors_col = std::move(cols[0]);
   distances_col = std::move(cols[1]);
 }
+
+__global__ void mark_missing_kernel(int64_t* ids, float* distances, int64_t n, int64_t n_rows)
+{
+  for (int64_t i = blockIdx.x * static_cast<int64_t>(blockDim.x) + threadIdx.x; i < n;
+       i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+    if (ids[i] < 0 || ids[i] >= n_rows) {
+      ids[i]       = -1;
+      distances[i] = INFINITY;
+    }
+  }
+}
 }  // namespace
+
+void mark_missing_neighbors(knn_result& result, int64_t n_rows, ::cuda::stream_ref stream)
+{
+  auto const n = static_cast<int64_t>(result.neighbors->size());
+  if (n == 0) { return; }
+  constexpr int kThreads = 256;
+  auto const blocks = static_cast<int>(std::min<int64_t>((n + kThreads - 1) / kThreads, 65535));
+  mark_missing_kernel<<<blocks, kThreads, 0, stream.get()>>>(
+    result.neighbors->mutable_view().data<int64_t>(),
+    result.distances->mutable_view().data<float>(),
+    n,
+    n_rows);
+  CUDF_CHECK_CUDA(stream.get());
+}
 
 struct brute_force_index::impl {
   bf::index<float, float> index;
@@ -174,7 +199,11 @@ knn_result brute_force_knn_untrimmed(raft::device_resources const& res,
   }();
   // FAISS has no separable build step, so a prebuilt index buys it nothing; it re-reads the
   // dataset view the index borrowed.
-  if (use_faiss) { return brute_force_knn_faiss(res, idx.dataset, queries, k, idx.metric, mr); }
+  if (use_faiss) {
+    auto result = brute_force_knn_faiss(res, idx.dataset, queries, k, idx.metric, mr);
+    mark_missing_neighbors(result, n_rows, raft::resource::get_cuda_stream(res));
+    return result;
+  }
 #endif
 
   // Everything runs on res's stream so the search, the output allocations, and
@@ -201,7 +230,9 @@ knn_result brute_force_knn_untrimmed(raft::device_resources const& res,
   bf::search(res, search_params, idx.index, queries, neighbors_view, distances_view);
 
   // The search runs async on res's stream.
-  return knn_result{std::move(neighbors_col), std::move(distances_col), n_queries, k_search};
+  knn_result result{std::move(neighbors_col), std::move(distances_col), n_queries, k_search};
+  mark_missing_neighbors(result, n_rows, stream);
+  return result;
 }
 
 knn_result brute_force_knn(raft::device_resources const& res,
@@ -241,7 +272,9 @@ knn_result brute_force_knn(raft::device_resources const& res,
     CUDF_EXPECTS(dataset.extent(1) == queries.extent(1),
                  "VSS dataset and query dimensionality must match");
     CUDF_EXPECTS(k >= 1 && k <= dataset.extent(0), "VSS k must satisfy 1 <= k <= n_rows");
-    return brute_force_knn_faiss(res, dataset, queries, k, metric, mr);
+    auto result = brute_force_knn_faiss(res, dataset, queries, k, metric, mr);
+    mark_missing_neighbors(result, dataset.extent(0), raft::resource::get_cuda_stream(res));
+    return result;
   }
 #endif
   // cuVS ranks an inner product largest first and reports it as a similarity; the join folds
@@ -292,7 +325,9 @@ knn_result brute_force_f16_topk(raft::device_resources const& res,
     raft::make_device_matrix_view<int64_t, int64_t>(
       neighbors->mutable_view().data<int64_t>(), m, k),
     raft::make_device_matrix_view<float, int64_t>(distances->mutable_view().data<float>(), m, k));
-  return knn_result{std::move(neighbors), std::move(distances), m, k};
+  knn_result result{std::move(neighbors), std::move(distances), m, k};
+  mark_missing_neighbors(result, n, stream);
+  return result;
 }
 
 }  // namespace sirius::vss

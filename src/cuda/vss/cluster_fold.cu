@@ -87,11 +87,17 @@ __global__ void fold_topk_rows_kernel(float* acc_d,
   auto const* pd = part_d + i * part_width;
   auto const* pn = part_n + i * part_width;
 
+  // A part's entries past its rows (id -1, at +inf, last in its order) are not candidates.
+  int64_t kb = 0;
+  while (kb < k_eff && pn[kb] >= 0) {
+    ++kb;
+  }
+
   // Forward pass, reads only: ties go to the accumulator.
   int64_t ia = 0;
   int64_t ib = 0;
   while (ia + ib < k) {
-    if (ib < k_eff && (ia >= k || pd[ib] < ad[ia])) {
+    if (ib < kb && (ia >= k || pd[ib] < ad[ia])) {
       ++ib;
     } else {
       ++ia;

@@ -461,28 +461,9 @@ vss::shaped_join_result sirius_physical_vector_join_stream::index_join_task(
                  static_cast<long long>(misses));
   }
 
-  auto shaped = vss::shape_per_row_top_k(
+  // The shaping leaves out the misses.
+  return vss::shape_per_row_top_k(
     std::move(neighbors_col), std::move(distances_col), n_left, k_join, stream, mr);
-  if (misses > 0) {
-    cudf::numeric_scalar<std::int64_t> const zero(0, true, stream);
-    auto const kept_mask = cudf::binary_operation(shaped.neighbors->view(),
-                                                  zero,
-                                                  cudf::binary_operator::GREATER_EQUAL,
-                                                  cudf::data_type{cudf::type_id::BOOL8},
-                                                  stream,
-                                                  mr);
-    auto kept            = cudf::apply_boolean_mask(
-                             cudf::table_view{
-                               {shaped.left_rows->view(), shaped.neighbors->view(), shaped.distances->view()}},
-                             kept_mask->view(),
-                             stream,
-                             mr)
-                             ->release();
-    shaped.left_rows     = std::move(kept[0]);
-    shaped.neighbors     = std::move(kept[1]);
-    shaped.distances     = std::move(kept[2]);
-  }
-  return shaped;
 }
 
 }  // namespace sirius::op

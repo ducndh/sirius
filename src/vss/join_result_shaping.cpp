@@ -50,6 +50,43 @@ shaped_join_result from_table(std::unique_ptr<cudf::table> t)
   return shaped_join_result{std::move(cols[0]), std::move(cols[1]), std::move(cols[2])};
 }
 
+std::unique_ptr<cudf::column> names_a_row(cudf::column_view const& neighbors,
+                                          ::cuda::stream_ref stream,
+                                          rmm::device_async_resource_ref mr)
+{
+  cudf::numeric_scalar<std::int64_t> const zero(0, true, stream);
+  return cudf::binary_operation(neighbors,
+                                zero,
+                                cudf::binary_operator::GREATER_EQUAL,
+                                cudf::data_type{cudf::type_id::BOOL8},
+                                stream,
+                                mr);
+}
+
+bool all_true(cudf::column_view const& mask, ::cuda::stream_ref stream)
+{
+  if (mask.size() == 0) { return true; }
+  auto const all = cudf::reduce(mask,
+                                *cudf::make_all_aggregation<cudf::reduce_aggregation>(),
+                                cudf::data_type{cudf::type_id::BOOL8},
+                                stream);
+  return all->is_valid(stream) && static_cast<cudf::numeric_scalar<bool> const&>(*all).value(stream);
+}
+
+// A slot no corpus row filled (id -1) is no pair: the row has fewer than k answers.
+shaped_join_result drop_unfilled(shaped_join_result r,
+                                 ::cuda::stream_ref stream,
+                                 rmm::device_async_resource_ref mr)
+{
+  auto const keep = names_a_row(r.neighbors->view(), stream, mr);
+  if (all_true(keep->view(), stream)) { return r; }
+  return from_table(cudf::apply_boolean_mask(
+    triple_view(r.left_rows->view(), r.neighbors->view(), r.distances->view()),
+    keep->view(),
+    stream,
+    mr));
+}
+
 }  // namespace
 
 std::unique_ptr<cudf::column> make_left_row_index(std::int64_t n_left,
@@ -78,8 +115,11 @@ shaped_join_result shape_per_row_top_k(std::unique_ptr<cudf::column> neighbors,
                                        ::cuda::stream_ref stream,
                                        rmm::device_async_resource_ref mr)
 {
-  return shaped_join_result{
-    make_left_row_index(n_left, k, stream, mr), std::move(neighbors), std::move(distances)};
+  return drop_unfilled(
+    shaped_join_result{
+      make_left_row_index(n_left, k, stream, mr), std::move(neighbors), std::move(distances)},
+    stream,
+    mr);
 }
 
 shaped_join_result shape_global_top_k(cudf::column_view const& neighbors,
@@ -101,11 +141,14 @@ shaped_join_result shape_global_top_k(cudf::column_view const& neighbors,
   auto const take      = static_cast<cudf::size_type>(std::min(k_global, available));
   auto const winners   = cudf::slice(order->view(), {0, take}).front();
 
-  return from_table(cudf::gather(triple_view(left_rows->view(), neighbors, distances),
-                                 winners,
-                                 cudf::out_of_bounds_policy::DONT_CHECK,
-                                 stream,
-                                 mr));
+  return drop_unfilled(
+    from_table(cudf::gather(triple_view(left_rows->view(), neighbors, distances),
+                            winners,
+                            cudf::out_of_bounds_policy::DONT_CHECK,
+                            stream,
+                            mr)),
+    stream,
+    mr);
 }
 
 shaped_join_result shape_threshold(cudf::column_view const& neighbors,
@@ -151,8 +194,15 @@ shaped_join_result shape_threshold(cudf::column_view const& neighbors,
       any->is_valid(stream) && static_cast<cudf::numeric_scalar<bool> const&>(*any).value(stream);
   }
 
+  auto const named = names_a_row(neighbors, stream, mr);
+  auto const both  = cudf::binary_operation(keep->view(),
+                                           named->view(),
+                                           cudf::binary_operator::LOGICAL_AND,
+                                           cudf::data_type{cudf::type_id::BOOL8},
+                                           stream,
+                                           mr);
   return from_table(cudf::apply_boolean_mask(
-    triple_view(left_rows->view(), neighbors, distances), keep->view(), stream, mr));
+    triple_view(left_rows->view(), neighbors, distances), both->view(), stream, mr));
 }
 
 }  // namespace sirius::vss

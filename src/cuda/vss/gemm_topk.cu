@@ -491,7 +491,9 @@ knn_result gemm_topk(raft::device_resources const& res,
   finish_topk_kernel<<<grid_for(m * k), kBlock, 0, stream.get()>>>(
     out_d, m, k, search.qn.data(), static_cast<int>(*kind));
   CUDF_CHECK_CUDA(stream.get());
-  return knn_result{std::move(neighbors), std::move(distances), m, k};
+  knn_result result{std::move(neighbors), std::move(distances), m, k};
+  mark_missing_neighbors(result, n, stream);
+  return result;
 }
 
 knn_result gemm_l2_topk(raft::device_resources const& res,
@@ -1543,7 +1545,9 @@ knn_result gemm_int8_topk(raft::device_resources const& res,
   finish_int8_topk_kernel<<<grid_for(m * k), kBlock, 0, stream.get()>>>(
     out_d, m, k, q_sq, take_sqrt);
   CUDF_CHECK_CUDA(stream.get());
-  return knn_result{std::move(neighbors), std::move(distances), m, k};
+  knn_result result{std::move(neighbors), std::move(distances), m, k};
+  mark_missing_neighbors(result, n, stream);
+  return result;
 }
 
 knn_result gemm_f16_topk(raft::device_resources const& res,
@@ -1624,7 +1628,9 @@ knn_result gemm_f16_topk(raft::device_resources const& res,
   finish_f16_topk_kernel<<<grid_for(m * k), kBlock, 0, stream.get()>>>(
     out_d, m, k, q_sq, take_sqrt);
   CUDF_CHECK_CUDA(stream.get());
-  return knn_result{std::move(neighbors), std::move(distances), m, k};
+  knn_result result{std::move(neighbors), std::move(distances), m, k};
+  mark_missing_neighbors(result, n, stream);
+  return result;
 }
 
 }  // namespace sirius::vss

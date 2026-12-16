@@ -40,11 +40,18 @@ namespace sirius::vss {
  * first.
  */
 struct knn_result {
-  std::unique_ptr<cudf::column> neighbors;  ///< INT64 row indices into the dataset.
-  std::unique_ptr<cudf::column> distances;  ///< FLOAT32 distances to those rows.
+  std::unique_ptr<cudf::column> neighbors;  ///< INT64 row indices into the dataset; -1 for none.
+  std::unique_ptr<cudf::column> distances;  ///< FLOAT32 distances to those rows; +inf for none.
   int64_t n_queries;
   int64_t k;
 };
+
+/**
+ * @brief Mark as none (id -1 at +inf) every entry of @p result that names no row of a dataset of
+ *        @p n_rows rows. A selection over scores that are NaN pads its rows with an index past the
+ *        dataset at a finite distance.
+ */
+void mark_missing_neighbors(knn_result& result, int64_t n_rows, ::cuda::stream_ref stream);
 
 /**
  * @brief A brute-force index over a borrowed dataset, reusable across searches.

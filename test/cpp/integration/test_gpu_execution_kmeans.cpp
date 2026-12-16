@@ -9887,6 +9887,147 @@ void check_half_radius_data_sets(duckdb::Connection& con, sirius::test::scratch_
 
 }  // namespace
 
+TEST_CASE("a k-NN row with fewer than k usable neighbours gets only those; a NaN probe row gets none",
+          "[vss][kmeans][approx][scan_bounded][isolated_context]")
+{
+  RUN_IN_EACH_TIER();
+  // Four clusters at 100 along an axis each. The first holds six finite rows and twenty rows with
+  // a NaN component, which no distance reaches; the others hold 500 finite rows. A probe row near
+  // the first centroid, with one cluster probed, has six neighbours, and a NaN probe row none.
+  // Neither gets a row for a slot no corpus row filled, where the table's last row used to appear.
+  constexpr int dim = 64;
+  auto const d      = static_cast<std::size_t>(dim);
+  std::mt19937 gen(911);
+  std::normal_distribution<float> noise(0.f, 0.5f);
+  auto const near   = [&](row_set& rows, int c, long id) {
+    for (std::size_t j = 0; j < d; ++j) {
+      rows.values.push_back((static_cast<int>(j) == c ? 100.f : 0.f) + noise(gen));
+    }
+    rows.ids.push_back(id);
+  };
+  float const nan = std::numeric_limits<float>::quiet_NaN();
+  row_set cents{dim, {}, {}}, corpus{dim, {}, {}}, probe{dim, {}, {}};
+  for (int c = 0; c < 4; ++c) {
+    for (std::size_t j = 0; j < d; ++j) {
+      cents.values.push_back(static_cast<int>(j) == c ? 100.f : 0.f);
+    }
+    cents.ids.push_back(c);
+  }
+  long id = 0;
+  for (int i = 0; i < 6; ++i) { near(corpus, 0, id++); }
+  for (int c = 1; c < 4; ++c) {
+    for (int i = 0; i < 500; ++i) { near(corpus, c, id++); }
+  }
+  long const finite_rows = id;
+  for (int i = 0; i < 20; ++i) {
+    near(corpus, 0, id++);
+    corpus.values[corpus.values.size() - d + (i < 10 ? 0 : 1)] = nan;
+  }
+  for (int i = 0; i < 4; ++i) { near(probe, 0, 1000000 + i); }
+  for (int i = 4; i < 8; ++i) { near(probe, 1, 1000000 + i); }
+  probe.values.insert(probe.values.end(), d, nan);
+  probe.ids.push_back(1000008);
+
+  sirius::test::scratch_dir scratch{"knn_short_rows"};
+  sirius::test::shared_test_env env(write_block_rows_yaml(scratch, 4000000000, 4000000000, ""));
+  auto con = env.make_connection();
+  ok_rows(con, "ATTACH " + scratch.file_literal("knn_short_rows.db") + " AS ksr;");
+  ok_rows(con, "USE ksr;");
+  write_rows_table(con, scratch, "ksr_corpus", corpus);
+  write_rows_table(con, scratch, "ksr_probe", probe);
+  fit_clustering(con, scratch, "ksr", cents);
+  scoped_env vars;
+
+  auto const join = [](std::string const& left, std::string const& mode, int k) {
+    return "sirius_knn_join('" + left + "','vec','ksr_corpus','vec', probe_source => 'scan', " +
+           "build_source => 'scan', k => " + std::to_string(k) +
+           ", left_output_columns => ['id'], right_output_columns => ['id'], metric => 'l2', " + mode +
+           ")";
+  };
+  // Per probe row, its neighbours' ids; each row's count against count(*).
+  auto const answer = [&](std::string const& sql) {
+    auto r = query_ok(con, "SELECT left_id, right_id FROM " + sql + ";");
+    std::map<long, std::vector<long>> by_row;
+    std::size_t total = 0;
+    auto& rows        = r->Collection();
+    for (std::size_t i = 0; i < r->RowCount(); ++i) {
+      by_row[rows.GetValue(0, i).GetValue<std::int64_t>()].push_back(
+        rows.GetValue(1, i).GetValue<std::int64_t>());
+      ++total;
+    }
+    CHECK(scalar_i64(con, "SELECT count(*) FROM " + sql + ";") == static_cast<std::int64_t>(total));
+    return by_row;
+  };
+  auto const one_cluster = std::string{"search_mode => 'approx', clustering => 'ksr_c', n_probes => 1"};
+  auto const check_short = [&](std::map<long, std::vector<long>> const& rows, long first_probe) {
+    for (auto const& [left, right] : rows) {
+      INFO("probe row " << left);
+      CHECK(std::set<long>(right.begin(), right.end()).size() == right.size());
+      for (auto const r : right) {
+        CHECK(r >= 0);
+        CHECK(r < finite_rows);
+      }
+      bool const near_short = left >= first_probe && left < first_probe + (first_probe == 0 ? 6 : 4);
+      CHECK(right.size() == (near_short ? 6u : 10u));
+      if (near_short) { CHECK(*std::max_element(right.begin(), right.end()) < 6); }
+    }
+  };
+  SECTION("two tables, one cluster probed")
+  {
+    auto const rows = answer(join("ksr_probe", one_cluster, 10));
+    CHECK(rows.size() == 8u);
+    CHECK(rows.count(1000008) == 0);
+    check_short(rows, 1000000);
+  }
+  SECTION("two tables in probe blocks of three rows")
+  {
+    vars.set("SIRIUS_VSS_PROBE_BLOCK_ROWS", "3");
+    auto const rows = answer(join("ksr_probe", one_cluster, 10));
+    CHECK(rows.size() == 8u);
+    check_short(rows, 1000000);
+  }
+  SECTION("a self-join, one cluster probed")
+  {
+    auto const rows = answer(join("ksr_corpus", one_cluster, 10));
+    CHECK(rows.size() == static_cast<std::size_t>(finite_rows));
+    check_short(rows, 0);
+  }
+  SECTION("the exact join")
+  {
+    for (auto const* left : {"ksr_probe", "ksr_corpus"}) {
+      INFO(left);
+      auto const rows = answer(join(left, "search_mode => 'exact'", 10));
+      CHECK(rows.size() == (std::string{left} == "ksr_probe" ? 8u : static_cast<std::size_t>(finite_rows)));
+      for (auto const& [l, right] : rows) {
+        CHECK(right.size() == 10u);
+        for (auto const r : right) { CHECK((r >= 0 && r < finite_rows)); }
+      }
+    }
+  }
+  if (general_tier_run()) {
+    SECTION("two clusters probed by the bounded half-precision search, k past the usable rows")
+    {
+      // A row near the short cluster reaches 526 rows, 506 of them finite. The NaN probe row reaches fewer than k rows and is
+      // refused, so it is left out here.
+      ok_rows(con, "CREATE TABLE ksr_finite AS SELECT * FROM ksr_probe WHERE id < 1000008;");
+      ok_rows(con, "CHECKPOINT;");
+      auto const rows =
+        answer(join("ksr_finite", "search_mode => 'approx', clustering => 'ksr_c', n_probes => 2", 520));
+      CHECK(rows.size() == 8u);
+      for (auto const& [left, right] : rows) {
+        INFO("probe row " << left);
+        // A row near another centroid probes the short cluster or one of 500 rows second.
+        if (left < 1000004) {
+          CHECK(right.size() == 506u);
+        } else {
+          CHECK((right.size() == 506u || right.size() == 520u));
+        }
+        for (auto const r : right) { CHECK((r >= 0 && r < finite_rows)); }
+      }
+    }
+  }
+}
+
 TEST_CASE("a threshold join over a general half-tier corpus returns the FP32 tier's pairs",
           "[vss][kmeans][approx][scan_bounded][isolated_context]")
 {
