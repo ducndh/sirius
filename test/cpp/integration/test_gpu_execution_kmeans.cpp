@@ -10381,16 +10381,20 @@ half_radius_totals check_half_radius(duckdb::Connection& con,
     if (differing > 0) { WARN(differing << " pairs differ from the FP32 tier's"); }
     if (self && !fixed_evaluation) {
       // Probe blocks of the corpus scan's half copies, carrying their routing: a block with a row
-      // past half's range searches the rows' FP32 copies, not the half ones, and answers as the
-      // FP32 tier does. (Elsewhere routing ranked at labelling may probe other clusters.)
+      // past half's range searches the rows' FP32 copies, not the half ones, and keeps only pairs
+      // the rule keeps (rule_pair_ids()). Routing ranked at labelling may probe other clusters than
+      // the FP32 tier does, so its pairs are a subset of the rule's, not the FP32 tier's.
       scoped_env routes;
       routes.set("SIRIUS_VSS_SELF_JOIN_SHARE", "1");
       routes.set("SIRIUS_VSS_HALF_ROUTES", "1");
       auto const routed = run_with_log(con, rows_sql);
       CHECK(routed.tier().find("rows carry their routing") != std::string::npos);
-      auto const routed_differing =
-        pairs_differing_past_band(id_pairs(routed.rows), pairs, left_rows, corpus, eps, band);
-      if (routed_differing > 0) { WARN(routed_differing << " routed pairs differ from the FP32 tier's"); }
+      auto const got  = id_pairs(routed.rows);
+      auto const rule = rule_pair_ids(corpus, corpus, eps);
+      std::vector<std::pair<std::string, std::string>> outside;
+      std::set_difference(
+        got.begin(), got.end(), rule.begin(), rule.end(), std::back_inserter(outside));
+      CHECK(outside.empty());
     }
     {
       // Every pair the rounding leaves open is settled by one evaluation of its FP32 distance,
@@ -10826,6 +10830,184 @@ TEST_CASE("a global k-NN join returns only pairs between rows with a distance",
   CHECK(scalar_i64(con, "SELECT count(*) FROM " + sql + ";") == 6);
 }
 
+/// @p n pairs of rows of width @p dim in [1, 2), where half precision's spacing is 2^-10: each
+/// component of a pair's two rows sits 2^-12 above and below one midpoint between two half values,
+/// so the two round apart and their half copies are twice as far apart as the rows. Each row's
+/// rounding error points along the pair's difference, and the distance of the half copies exceeds
+/// the rows' by the sum of the two errors: only an interval of both errors' width holds the pair.
+row_set straddling_pairs(int n, int dim, std::uint32_t seed)
+{
+  std::mt19937 gen(seed);
+  std::uniform_int_distribution<int> step(0, 1022);
+  row_set out;
+  out.dim = dim;
+  for (int i = 0; i < n; ++i) {
+    std::vector<float> mid(static_cast<std::size_t>(dim));
+    for (auto& v : mid) {
+      v = 1.f + static_cast<float>(step(gen)) * 0x1p-10f + 0x1p-11f;
+    }
+    for (float const side : {0x1p-12f, -0x1p-12f}) {
+      for (auto const v : mid) {
+        out.values.push_back(v + side);
+      }
+      out.ids.push_back(static_cast<long>(out.ids.size()));
+    }
+  }
+  return out;
+}
+
+TEST_CASE("a routed threshold self-join keeps the pairs the rule keeps",
+          "[vss][kmeans][approx][scan_bounded][isolated_context]")
+{
+  // The general+routes preset's threshold self-join, whose probe blocks are the corpus scan's half
+  // copies with each row's routing ranked from its FP32 row, against every pair rule_pair_ids()
+  // keeps over all rows: through every cluster all of them, through fewer a subset, and a count of
+  // what it returns. A reported distance is within the two rows' rounding errors of the FP64
+  // distance, as in the general mode, and the FP32 distance with SIRIUS_VSS_HALF_EXACT_DISTANCES=1.
+  // Rows with duplicates (pairs at distance 0), far from the origin (pairs the rounding leaves
+  // open, settled from the table), integers with squared distances on the radius, a corpus with
+  // rows past half's range (searched in FP32), and pairs whose half distance exceeds theirs by both
+  // rows' whole rounding errors; one of them with the corpus spilled to disk.
+  constexpr int dim = 64, clusters = 16;
+  struct data_set {
+    std::string p;
+    row_set rows;
+    double eps;
+    int n_probes;    // the fewer clusters probed, 0 for every cluster only
+    bool distances;  // also with SIRIUS_VSS_HALF_EXACT_DISTANCES=1
+  };
+  auto const median_kth = [](row_set const& rows) {
+    std::vector<double> kths;
+    for (auto const& row : reference_kth(rows, rows, 10)) {
+      kths.push_back(row.kth);
+    }
+    std::nth_element(kths.begin(), kths.begin() + kths.size() / 2, kths.end());
+    return kths[kths.size() / 2];
+  };
+  auto const past_range = [] {
+    auto rows = with_duplicates(rotated_rows(3000, dim, 655));
+    for (std::size_t i = 1001; i < 1051; ++i) {
+      for (int c = 0; c < dim; ++c) {
+        rows.values[i * dim + c] += 70000.f;
+      }
+    }
+    return rows;
+  }();
+  auto const duplicates = with_duplicates(rotated_rows(3000, dim, 631));
+  auto const far        = offset_rows(with_duplicates(rotated_rows(3000, dim, 641)), 1000.f);
+  auto const integers   = integer_rows(2000, dim, 16, 3000.f, 651);
+  auto const straddling = straddling_pairs(1000, dim, 671);
+  bool const spilled    = GENERATE(false, true);
+  INFO("spilled " << spilled);
+  std::vector<data_set> sets;
+  if (spilled) {
+    sets.push_back({"rtsd", duplicates, median_kth(duplicates), 4, false});
+  } else {
+    sets.push_back({"rtd", duplicates, median_kth(duplicates), 1, true});
+    sets.push_back({"rtf", far, median_kth(far), 4, false});
+    sets.push_back({"rti", integers, 4.0, 0, false});
+    sets.push_back({"rts", straddling, 0.6 * 0x1p-10 * std::sqrt(double{dim}), 0, false});
+    sets.push_back({"rto", past_range, median_kth(duplicates), 0, false});
+  }
+  scoped_env vars;
+  vars.set("SIRIUS_VECTOR_JOIN_PHASE_DEBUG", "1");
+  vars.set("SIRIUS_VSS_PROBE_BLOCK_ROWS", "1000");
+  sirius::test::scratch_dir scratch{spilled ? "routed_radius_disk" : "routed_radius"};
+  auto const disk = scratch.path() / "disk";
+  std::filesystem::create_directories(disk);
+  auto const yaml = spilled ? write_block_rows_yaml(scratch,
+                                                    1000000000,
+                                                    100000000,
+                                                    disk.string(),
+                                                    "      downgrade_trigger_fraction: 0.002\n"
+                                                    "      downgrade_stop_fraction: 0.001\n")
+                            : write_block_rows_yaml(scratch, 4000000000, 4000000000, "");
+  if (spilled) {
+    // The device's own share: the corpus scan's batches leave it as soon as they idle.
+    std::ifstream in(yaml);
+    std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    auto const at = text.find("      reservation_limit_fraction: 1.0\n");
+    REQUIRE(at != std::string::npos);
+    text.insert(at,
+                "      downgrade_trigger_fraction: 0.01\n      downgrade_stop_fraction: 0.005\n");
+    std::ofstream(yaml) << text;
+  }
+  sirius::test::shared_test_env env(yaml);
+  auto con = env.make_connection();
+  ok_rows(con, "ATTACH " + scratch.file_literal("routed_radius.db") + " AS rtr;");
+  ok_rows(con, "USE rtr;");
+  auto const disk_before = sirius::vss::spilled_read_timers().bytes.load();
+  auto const before      = sirius::test::get_vector_join_pair_stats(con);
+  auto const routes      = preset_env("general+routes");
+  for (auto const& s : sets) {
+    INFO("data set " << s.p);
+    write_rows_table(con, scratch, s.p + "_corpus", s.rows);
+    fit_clustering(con, scratch, s.p, spaced_rows(s.rows, clusters));
+    auto const want     = rule_pair_ids(s.rows, s.rows, s.eps);
+    auto const at       = position_of(s.rows);
+    auto const widening = static_cast<double>(sirius::vss::half_interval_widening(dim));
+    auto const fp64     = [&](std::vector<std::string> const& r) {
+      return fp64_distance(
+        s.rows.row(at.at(std::stol(r.at(0)))), s.rows.row(at.at(std::stol(r.at(1)))), dim);
+    };
+    auto const join = [&](int probes) {
+      return threshold_scan_join(s.p + "_corpus",
+                                 s.p + "_corpus",
+                                 s.eps,
+                                 ", metric => 'l2', search_mode => 'approx', clustering => '" +
+                                   s.p + "_c', n_probes => " + std::to_string(probes));
+    };
+    REQUIRE(want.size() > s.rows.size());
+    std::vector<int> probe_counts{clusters};
+    if (s.n_probes > 0) { probe_counts.push_back(s.n_probes); }
+    for (int const probes : probe_counts) {
+      INFO("n_probes " << probes);
+      auto const routed =
+        run_with_log(con, "SELECT left_id, right_id, distance FROM " + join(probes) + ";");
+      CHECK(routed.tier().find("rows carry their routing") != std::string::npos);
+      auto const got = id_pairs(routed.rows);
+      if (probes == clusters) {
+        CHECK(got == want);
+      } else {
+        std::vector<std::pair<std::string, std::string>> outside;
+        std::set_difference(
+          got.begin(), got.end(), want.begin(), want.end(), std::back_inserter(outside));
+        CHECK(outside.empty());
+        CHECK(run_with_log(con, "SELECT count(*) FROM " + join(probes) + ";").rows.at(0).at(0) ==
+              std::to_string(got.size()));
+      }
+      std::size_t off = 0;
+      for (auto const& r : routed.rows) {
+        auto const d    = fp64(r);
+        auto const room = (half_error_of(s.rows.row(at.at(std::stol(r.at(0)))), dim) +
+                           half_error_of(s.rows.row(at.at(std::stol(r.at(1)))), dim)) *
+                            (1 + widening) +
+                          d * 1e-5 + 1e-6;
+        off += std::abs(std::stod(r.at(2)) - d) > room ? 1 : 0;
+      }
+      CHECK(off == 0);
+    }
+    if (s.distances) {
+      scoped_env exact;
+      exact.set("SIRIUS_VSS_HALF_EXACT_DISTANCES", "1");
+      auto const printed =
+        run_with_log(con, "SELECT left_id, right_id, distance FROM " + join(clusters) + ";");
+      CHECK(id_pairs(printed.rows) == want);
+      std::size_t differ = 0;
+      for (auto const& r : printed.rows) {
+        auto const d = fp64(r);
+        differ += std::abs(std::stod(r.at(2)) - d) > d * 2e-6 + 1e-6 ? 1 : 0;
+      }
+      CHECK(differ == 0);
+    }
+  }
+  if (spilled) {
+    CHECK(sirius::test::get_vector_join_pair_stats(con).corpus_moved > before.corpus_moved);
+    WARN("corpus bytes read back from disk: " << sirius::vss::spilled_read_timers().bytes.load() -
+                                                   disk_before);
+  }
+}
+
 TEST_CASE("a routed threshold self-join over few deleted or NULL rows gives the rule's pairs",
           "[vss][kmeans][approx][scan_bounded][isolated_context]")
 {
@@ -10952,6 +11134,86 @@ TEST_CASE("a routed threshold self-join over few deleted or NULL rows gives the 
         CHECK(counted.rows == general_count.rows);
       }
     }
+  }
+}
+
+TEST_CASE("the general+routes preset runs a join it does not serve as the general mode",
+          "[vss][kmeans][approx][scan_bounded][isolated_context]")
+{
+  // Carried routing serves a threshold or top-k L2 self-join over one scanned table. A two-table
+  // threshold join, a two-table top-k join, a cosine self-join and a self-join whose probe is a
+  // filtered relation run as without it: the same tier and the same answer as the general preset.
+  scoped_env vars;
+  vars.set("SIRIUS_VECTOR_JOIN_PHASE_DEBUG", "1");
+  sirius::test::scratch_dir scratch{"routes_unserved"};
+  sirius::test::shared_test_env env(write_block_rows_yaml(scratch, 4000000000, 4000000000, ""));
+  auto con = env.make_connection();
+  ok_rows(con, "ATTACH " + scratch.file_literal("routes_unserved.db") + " AS rtu;");
+  ok_rows(con, "USE rtu;");
+  constexpr int dim = 64;
+  auto const corpus = rotated_rows(3000, dim, 621);
+  auto const probe  = rotated_rows(800, dim, 622, 1000000, &corpus);
+  write_rows_table(con, scratch, "rtu_corpus", corpus);
+  write_rows_table(con, scratch, "rtu_probe", probe);
+  ok_rows(con, "CHECKPOINT;");
+  fit_clustering(con, scratch, "rtu", spaced_rows(corpus, 16));
+  std::vector<double> kths;
+  for (auto const& row : reference_kth(corpus, probe, 10)) {
+    kths.push_back(row.kth);
+  }
+  std::nth_element(kths.begin(), kths.begin() + kths.size() / 2, kths.end());
+  auto const eps = kths[kths.size() / 2];
+  auto const approx =
+    std::string(", search_mode => 'approx', clustering => 'rtu_c', n_probes => 4");
+  struct join_case {
+    std::string name, sql;
+  };
+  auto const knn = [&](std::string const& left, std::string const& right, std::string const& how) {
+    return "SELECT left_id, right_id, distance FROM sirius_knn_join('" + left + "','vec','" +
+           right +
+           "','vec', probe_source => 'scan', build_source => 'scan', left_output_columns => "
+           "['id'], "
+           "right_output_columns => ['id'], " +
+           how + approx + ");";
+  };
+  std::vector<join_case> const cases{
+    {"two-table threshold",
+     "SELECT left_id, right_id, distance FROM " +
+       threshold_scan_join("rtu_probe", "rtu_corpus", eps, ", metric => 'l2'" + approx) + ";"},
+    {"two-table top-k", knn("rtu_probe", "rtu_corpus", "k => 10, metric => 'l2'")},
+    {"cosine self-join",
+     knn("rtu_corpus",
+         "rtu_corpus",
+         "join_mode => 'threshold', k => 1, eps => 0.05, metric => 'cosine', output_type => "
+         "'distance'")},
+    {"self-join of a filtered probe",
+     "SELECT left_id, right_id, distance FROM sirius_knn_join_rel((SELECT id, vec FROM rtu_corpus "
+     "WHERE id % 2 = 1), 'vec', 'rtu_corpus', 'vec', build_source => 'scan', join_mode => "
+     "'threshold', k => 1, eps => " +
+       std::to_string(eps) +
+       ", left_output_columns => ['id'], right_output_columns => ['id'], metric => 'l2'" + approx +
+       ");"}};
+  for (auto const& c : cases) {
+    INFO(c.name);
+    tier_answer general;
+    {
+      auto const preset = preset_env("general");
+      general           = try_with_log(con, c.sql);
+    }
+    INFO("general error: " << general.error);
+    REQUIRE(general.error.empty());
+    REQUIRE(general.rows.size() > 0u);
+    tier_answer routed;
+    {
+      auto const preset = preset_env("general+routes");
+      routed            = try_with_log(con, c.sql);
+    }
+    INFO("general tier: " << general.tier() << "; routed tier: " << routed.tier()
+                          << "; routed error: " << routed.error);
+    REQUIRE(routed.error.empty());
+    CHECK(routed.tier() == general.tier());
+    CHECK(routed.tier().find("routing") == std::string::npos);
+    CHECK(routed.rows == general.rows);
   }
 }
 
