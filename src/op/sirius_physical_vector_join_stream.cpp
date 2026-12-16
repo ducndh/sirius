@@ -2060,17 +2060,20 @@ vss::threshold_join_result threshold_search(raft::device_resources const& res,
                                             bool count_only            = false,
                                             screen_gate* gate          = nullptr)
 {
-  if (!gemm_search_enabled()) {
-    return vss::brute_force_threshold(res, dataset, queries, eps, metric, mr);
-  }
+  // An L2 radius is decided by the copy path whichever search finds its pairs, as the half tier
+  // decides it.
+  auto const plain = [&] {
+    return metric == cuvs::distance::DistanceType::L2SqrtUnexpanded
+             ? vss::copy_path_threshold(res, dataset, queries, eps, metric, mr, count_only)
+             : vss::brute_force_threshold(res, dataset, queries, eps, metric, mr);
+  };
+  if (!gemm_search_enabled()) { return plain(); }
   if (vss::gemm_search_supports(metric)) {
     return queries.extent(0) >= min_gemm_rows
              ? vss::gemm_threshold(res, dataset, queries, eps, metric, mr, count_only)
              : vss::brute_force_threshold(res, dataset, queries, eps, metric, mr);
   }
-  if (gate != nullptr && !gate->open()) {
-    return vss::brute_force_threshold(res, dataset, queries, eps, metric, mr);
-  }
+  if (gate != nullptr && !gate->open()) { return plain(); }
   bool worthwhile = true;
   auto edges =
     vss::exact_threshold(res, dataset, queries, eps, metric, mr, count_only, &worthwhile);
@@ -7923,11 +7926,13 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     // sweep 0's codes as for the filter's, in all of its kernels, with N = |q^| + max|x^|:
     //  1. A product of two halves has at most 22 significant bits and is at least 2^-48: exact in
     //     FP32, with no denormal.
-    //  2. Any summation tree over d terms has depth at most d - 1, so a dot's error is at most
-    //     1.001 d u |q^| |x^|, u = 2^-24, whatever the order.
+    //  2. The tensor cores do not round each addition as IEEE does: a step aligns 8 products and
+    //     the running sum to the largest exponent, keeps 24 fractional bits by truncation toward
+    //     zero and rounds toward zero, so a dot's error is at most 1.25 d u |q^| |x^|, u = 2^-24
+    //     (1.123 d u is the worst measured on sm_86).
     //  3. c doubles that, adds the two FP32 norms' errors and the last additions: at most
-    //     (d/2 + d/32 + 8) u N^2 with 4 |q^| |x^| <= N^2, inside eta_r = 2 d u N^2. Clamping at 0
-    //     only raises c. So |q^ - x^|^2 <= c + eta_r, with room left of about 1.47 d u N^2.
+    //     (5d/8 + d/32 + 8) u N^2 with 4 |q^| |x^| <= N^2, inside eta_r = 2 d u N^2. Clamping at 0
+    //     only raises c. So |q^ - x^|^2 <= c + eta_r, with room left of about 1.34 d u N^2.
     //  4. |q - x| <= |q^ - x^| + e_r + e by the triangle inequality.
     //  5. The re-score is at most |q - x|^2 (1 + (d/32 + 7) u), one lane's FMA chain, 5 shuffle
     //     additions and the subtraction, which 2^-20 and the room in (3) cover for d >= 16.

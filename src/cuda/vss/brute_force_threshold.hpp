@@ -131,8 +131,45 @@ threshold_join_result screened_threshold(
   bool count_only                   = false,
   bool* screen_worthwhile           = nullptr);
 
+/**
+ * @brief The edge list of an L2 radius search (@p metric L2SqrtUnexpanded) decided as the half
+ * tier decides it: a pair is in when sqrtf(D) <= @p eps, D the FP32 sum of (q_c - x_c)^2 that
+ * exact_distances computes (the copy path), and its distance is sqrtf(D).
+ *
+ * @ref brute_force_threshold searches the radius @ref copy_path_search_radius returns, which keeps
+ * every such pair; the copy path re-scores what it keeps, then decides and reports. Edge order is
+ * unspecified. With @p count_only the columns come back null and only n_edges is set.
+ */
+threshold_join_result copy_path_threshold(
+  raft::device_resources const& res,
+  dataset_matrix_view dataset,
+  dataset_matrix_view queries,
+  float eps,
+  cuvs::distance::DistanceType metric,
+  rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref(),
+  bool count_only                   = false);
+
+/**
+ * @brief A radius that every FP32 sum of the @p dim squared differences of a pair the copy path
+ * puts within @p eps is within, whatever the sum's order, after an FP32 square root.
+ *
+ * Both sums add the same terms p_c = t_c^2, t_c = fl(q_c - x_c) one subtraction (its sign does not
+ * matter), and every term is >= 0. Each rounding is fl(z) = z (1 + e) + f, |e| <= u = 2^-24, |f| <
+ * 2^-126 even when results are flushed to zero; a flushed operand changes only a term below 2^-198.
+ * A term passes at most h roundings on its way to the result, and there are at most 2 dim
+ * roundings, so |D - S| <= g_h S + 4 dim 2^-126 (1 + g_h) for S the exact sum and g_h = h u /
+ * (1 - h u). The copy path has h <= ceil(dim / 32) + 5 (one lane's chain,
+ * five shuffle additions); any order has h <= dim (dim - 1 additions and the product's rounding).
+ * From D_cp <= T, T = squared_radius_limit(eps), follow S and then any other sum's upper bound; its
+ * square root, widened by 2^-20 for a square root up to four ulps off and the double arithmetic
+ * here, and rounded up, is the radius. Infinite when that sum's bound passes FLT_MAX; eps itself
+ * when nothing can be within.
+ */
+float copy_path_search_radius(float eps, int64_t dim);
+
 /// An exact radius search: @ref screened_threshold where the screen applies
-/// (@ref exact_screen_applies), else @ref brute_force_threshold.
+/// (@ref exact_screen_applies), else @ref copy_path_threshold for an L2 radius and
+/// @ref brute_force_threshold for the rest.
 threshold_join_result exact_threshold(
   raft::device_resources const& res,
   dataset_matrix_view dataset,

@@ -23,6 +23,7 @@
 #include <cuda/vss/cudf_raft_interop.hpp>
 
 #include <vss/bound_gemm.hpp>
+#include <vss/half_tier.hpp>
 
 // cudf
 #include <cudf/column/column.hpp>
@@ -41,7 +42,6 @@
 #include <rmm/mr/cuda_memory_resource.hpp>
 
 #include <cuda/memory_resource>
-
 #include <cuda_runtime_api.h>
 
 #include <cuvs/distance/distance.hpp>
@@ -49,6 +49,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <map>
 #include <memory>
@@ -1017,4 +1018,188 @@ TEST_CASE("exact_topk through the screen equals one through the differences", "[
     apart += std::fabs(ad[i] - bd[i]) > 1e-5f * std::max(ad[i], 1.f);
   }
   CHECK(apart == 0);
+}
+
+namespace {
+
+/// The squared distance exact_distances computes: lane l adds (q_c - x_c)^2 for c = l, l + 32, ...
+/// by FMA, then lane l adds lane l ^ o's sum for o = 16, 8, 4, 2, 1; lane 0's sum.
+float copy_path_squared(float const* q, float const* x, std::int64_t d)
+{
+  float lane[32] = {};
+  for (std::int64_t c = 0; c < d; ++c) {
+    float const t = q[c] - x[c];
+    lane[c % 32]  = std::fmaf(t, t, lane[c % 32]);
+  }
+  for (int o = 16; o > 0; o /= 2) {
+    float next[32];
+    for (int l = 0; l < 32; ++l) {
+      next[l] = lane[l] + lane[l ^ o];
+    }
+    std::copy(next, next + 32, lane);
+  }
+  return lane[0];
+}
+
+/// Corpus rows far apart, and beside each a probe row whose copy-path squared distance to it is
+/// within about 12 FP32 ulps of T = squared_radius_limit(eps), on either side.
+std::pair<host_rows, host_rows> near_radius_rows(
+  std::int64_t rows, std::int64_t d, float centre, float eps, unsigned seed)
+{
+  std::mt19937 gen(seed);
+  std::normal_distribution<double> normal(0.0, 1.0);
+  std::uniform_int_distribution<int> step(-6, 6);
+  auto const limit = sirius::vss::half_tier::squared_radius_limit(eps);
+  auto const apart = 10.0 * eps / std::sqrt(static_cast<double>(d));
+  host_rows x(static_cast<std::size_t>(rows * d)), q(x.size());
+  std::vector<double> g(static_cast<std::size_t>(d));
+  for (std::int64_t i = 0; i < rows; ++i) {
+    float* xi  = x.data() + i * d;
+    float* qi  = q.data() + i * d;
+    double len = 0;
+    for (std::int64_t c = 0; c < d; ++c) {
+      xi[c] = static_cast<float>(centre + apart * normal(gen));
+      g[c]  = normal(gen);
+      len += g[c] * g[c];
+    }
+    len            = std::sqrt(len);
+    auto const put = [&](double s) {
+      for (std::int64_t c = 0; c < d; ++c) {
+        qi[c] = static_cast<float>(xi[c] + s * g[c] / len);
+      }
+      return copy_path_squared(qi, xi, d);
+    };
+    double lo = 0.5 * eps, hi = 1.5 * eps;
+    for (int it = 0; it < 80; ++it) {
+      auto const mid                = 0.5 * (lo + hi);
+      (put(mid) <= limit ? lo : hi) = mid;
+    }
+    put(lo * (1.0 + step(gen) * std::ldexp(1.0, -23)));
+  }
+  return {std::move(x), std::move(q)};
+}
+
+using pair_set = std::map<std::pair<std::int64_t, std::int64_t>, float>;
+
+pair_set pairs_of(threshold_join_result const& r)
+{
+  pair_set out;
+  if (r.n_edges == 0) { return out; }
+  auto const q = to_host<int64_t>(r.query_rows->view());
+  auto const c = to_host<int64_t>(r.neighbors->view());
+  auto const v = to_host<float>(r.distances->view());
+  REQUIRE(q.size() == static_cast<std::size_t>(r.n_edges));
+  for (std::size_t i = 0; i < q.size(); ++i) {
+    out[{q[i], c[i]}] = v[i];
+  }
+  REQUIRE(out.size() == q.size());
+  return out;
+}
+
+/// Every pair sqrtf(copy_path_squared) puts within @p eps, with that distance.
+pair_set copy_path_pairs(host_rows const& queries,
+                         host_rows const& dataset,
+                         std::int64_t d,
+                         float eps)
+{
+  pair_set out;
+  auto const m = static_cast<std::int64_t>(queries.size()) / d;
+  auto const n = static_cast<std::int64_t>(dataset.size()) / d;
+  for (std::int64_t i = 0; i < m; ++i) {
+    for (std::int64_t j = 0; j < n; ++j) {
+      auto const v =
+        std::sqrt(copy_path_squared(queries.data() + i * d, dataset.data() + j * d, d));
+      if (v <= eps) { out[{i, j}] = v; }
+    }
+  }
+  return out;
+}
+
+std::int64_t differences(pair_set const& a, pair_set const& b)
+{
+  std::int64_t n = 0;
+  for (auto const& [k, v] : a) {
+    auto const it = b.find(k);
+    n += it == b.end() || std::memcmp(&it->second, &v, sizeof v) != 0;
+  }
+  for (auto const& [k, v] : b) {
+    n += a.find(k) == a.end();
+  }
+  return n;
+}
+
+}  // namespace
+
+TEST_CASE(
+  "an L2 radius search keeps the pairs the copy path puts within it and their copy-path distances",
+  "[vss]")
+{
+  raft::device_resources res;
+  auto mr = cudf::get_current_device_resource_ref();
+  struct shape {
+    std::int64_t d, rows;
+    float centre;
+  };
+  auto const sh  = GENERATE(shape{64, 400, 0.f},
+                            shape{64, 400, 3000.f},
+                            shape{100, 400, 0.f},
+                            shape{100, 400, 3000.f},
+                            shape{768, 300, 0.f},
+                            shape{768, 300, 3000.f},
+                            shape{4096, 60, 3000.f},
+                            shape{64, 2300, 0.f});
+  auto const eps = 10.f;
+  INFO("d " << sh.d << " centre " << sh.centre);
+  auto const [x, q] =
+    near_radius_rows(sh.rows, sh.d, sh.centre, eps, 11 + static_cast<unsigned>(sh.d));
+  host_rows both(x);
+  both.insert(both.end(), q.begin(), q.end());
+  for (bool const self : {false, true}) {
+    INFO("self " << self);
+    auto const& probe = self ? both : q;
+    auto const& rows  = self ? both : x;
+    auto qc           = device_rows(probe, sh.d);
+    auto xc           = device_rows(rows, sh.d);
+    auto qv           = list_column_as_dataset_view(qc->view(), sh.d);
+    auto xv           = list_column_as_dataset_view(xc->view(), sh.d);
+    auto const want   = copy_path_pairs(probe, rows, sh.d, eps);
+    auto const cp =
+      sirius::vss::copy_path_threshold(res, xv, qv, eps, Metric::L2SqrtUnexpanded, mr);
+    auto const exact = sirius::vss::exact_threshold(res, xv, qv, eps, Metric::L2SqrtUnexpanded, mr);
+    auto const cuvs  = brute_force_threshold(res, xv, qv, eps, Metric::L2SqrtUnexpanded, mr);
+    auto const count = sirius::vss::copy_path_threshold(
+      res, xv, qv, eps, Metric::L2SqrtUnexpanded, mr, /*count_only=*/true);
+    raft::resource::sync_stream(res);
+    CHECK(want.size() >= static_cast<std::size_t>(sh.rows / 4));
+    CHECK(differences(pairs_of(cp), want) == 0);
+    CHECK(differences(pairs_of(exact), want) == 0);
+    CHECK(count.n_edges == static_cast<std::int64_t>(want.size()));
+    // cuVS's own order decides some of these pairs the other way, or the rows would not test it.
+    if (sh.d == 64) { CHECK(differences(pairs_of(cuvs), want) > 0); }
+  }
+}
+
+TEST_CASE("copy_path_search_radius widens the radius by the summation bound and no more", "[vss]")
+{
+  using sirius::vss::copy_path_search_radius;
+  CHECK(std::isnan(copy_path_search_radius(std::nanf(""), 64)));
+  CHECK(copy_path_search_radius(-1.f, 64) == -1.f);
+  CHECK(std::isinf(copy_path_search_radius(std::numeric_limits<float>::infinity(), 64)));
+  // eps^2 within the bound of FLT_MAX: a sum there may overflow to inf.
+  CHECK(std::isinf(copy_path_search_radius(1.844674e19f, 64)));
+  CHECK(std::isfinite(copy_path_search_radius(1e19f, 64)));
+  for (std::int64_t const d : {1, 64, 100, 768, 4096}) {
+    for (float const eps : {1e-30f, 1e-3f, 1.f, 670.4998779296875f, 1e15f}) {
+      auto const r = copy_path_search_radius(eps, d);
+      INFO("d " << d << " eps " << eps);
+      CHECK(r > eps);
+      // Where eps^2 is far above the underflow term: about half the two sums' relative bounds,
+      // (d + 2 (d / 32 + 6)) u, plus the 2^-20 margin.
+      if (eps >= 1e-3f) {
+        auto const u = std::ldexp(1.0, -24);
+        CHECK(static_cast<double>(r) <=
+              eps * (1.0 + 0.5 * (d + d / 16.0 + 12) * u * 1.01 + std::ldexp(1.0, -19)));
+      }
+    }
+  }
 }
