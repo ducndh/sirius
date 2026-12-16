@@ -458,8 +458,9 @@ void gpu_pipeline_executor::process_task(
         // Counted until the task is done with its memory: its reservation goes back when
         // execute() returns or throws.
         tasks_in_flight_count const in_flight{std::move(tasks_in_flight)};
+        // Bound to the registry, not this executor: threads the task starts may copy it.
         parallel::memory_room::stop_scope const stop_waits{
-          [this, query_id] { return !_query_lifecycle.accepts_work(query_id); }};
+          [&lc = _query_lifecycle, query_id] { return !lc.accepts_work(query_id); }};
         try {
           try {
             if (completion) completion->record_task_started();
