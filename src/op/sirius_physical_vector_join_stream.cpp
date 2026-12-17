@@ -7619,8 +7619,6 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     if (which == 1 && st.probe_rows_on_host && !plan.first_met && routed_queries) {
       routed_queries.reset();
     }
-    auto const& edge_begin    = s.routed->edge_begin;
-    auto const& nearest_edges = s.routed->nearest_edges;
     stretches.clear();
     if (!building_for_pairs) { stage_first_of_pass(); }
     // Over a scanned corpus both sweeps stage the same chunks the same way, and sweep 1's are known
@@ -7632,156 +7630,173 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
                            across
                          ? &s.needed_chunks
                          : nullptr);
-    if (sweep == 0 && plan.seed) {
-      s.probe.bound.emplace(static_cast<std::size_t>(n_left), stream, mr);
-      if (plan.lists_on_host || plan.list_no_seed) {
-        vss::fill_bound(
-          s.probe.bound->data(), n_left, std::numeric_limits<float>::infinity(), stream);
-        if (plan.rescore) {
-          s.probe.code_limit.emplace(static_cast<std::size_t>(n_left), stream, mr);
-          refresh_code_limit(s.probe.bound->data());
-        }
-      } else {
-        seed_bound();
-      }
-      w.buffer.candidates.emplace(
-        std::max<std::int64_t>({std::int64_t{1} << 22,
-                                4 * n_left * k_join,
-                                plan.list_no_seed ? n_left * plan.running_bound_rows * 5 / 4 : 0}),
-        stream,
-        mr);
-    }
-    if (sweep == 1) {
-      if (plan.seed) {
-        check_group();
-        flush();
-      }
-      if (dbg && plan.seed) {
-        std::string per_stretch;
-        for (auto const p : w.stretch_pairs) {
-          per_stretch += " " + std::to_string(p);
-        }
-        std::fprintf(stderr,
-                     "[vecjoin-phase] sweep 0: %lld pairs passed, %lld merges, %zu stretches:%s\n",
-                     static_cast<long long>(w.bounded_emitted),
-                     static_cast<long long>(w.bounded_merges),
-                     w.stretch_pairs.size(),
-                     per_stretch.c_str());
-      }
-      phase("nearest-cluster sweep");
-      s.probe.bound.emplace(static_cast<std::size_t>(n_left), stream, mr);
-      if (radius_join) {
-        auto const filter_bound = plan.scan_f16             ? half_radius_filter_bound()
-                                  : plan.f16_bounded && !ip ? half_lists_filter_bound()
-                                                            : plan.radius_bound;
-        vss::fill_bound(s.probe.bound->data(), n_left, filter_bound, stream);
-      } else if (plan.first_met) {
-        // No sweep came before: each row is bounded as the read reaches its first cluster.
-        vss::fill_bound(
-          s.probe.bound->data(), n_left, std::numeric_limits<float>::infinity(), stream);
-      } else if (plan.rescore && !plan.seed) {
-        // A scanned corpus re-scored sweep 0's answers chunk by chunk, while each was staged.
-        if (_lists != nullptr && !plan.sweep0_bound_from_codes) {
-          vss::exact_distances(s.search_queries.data_handle(),
-                               nullptr,
-                               k_join,
-                               st.acc_neighbors->view().data<std::int64_t>(),
-                               st.acc_distances->mutable_view().data<float>(),
-                               n_left * k_join,
-                               exact_source,
-                               dim,
-                               stream,
-                               mr,
-                               nullptr,
-                               0.f,
-                               ip);
-        }
-        vss::row_max_bound(
-          st.acc_distances->view().data<float>(), n_left, k_join, s.probe.bound->data(), stream);
-        if (plan.sweep0_bound_from_codes) {
-          vss::float16_seed_upper_bound(s.probe.bound->data(),
-                                        s.probe.sqf->data(),
-                                        s.probe.half_error->data(),
-                                        _lists->half_error,
-                                        _lists->max_row_norm,
-                                        dim,
-                                        n_left,
-                                        stream,
-                                        false);
-        }
-        vss::fill_misses(st.acc_distances->mutable_view().data<float>(),
-                         st.acc_neighbors->mutable_view().data<std::int64_t>(),
-                         n_left * k_join,
-                         stream);
-      } else {
-        vss::kth_distance_bound(
-          st.acc_distances->view().data<float>(), n_left, k_join, s.probe.bound->data(), stream);
-      }
+    if (sweep == 0 && plan.seed) { start_seeded_sweep0(); }
+    if (sweep == 1) { start_sweep1(); }
+    if (grouped_sweep0) { search_nearest_grouped(); }
+  }
+
+  /// Sweep 0's starting bound when it is seeded: infinite for lists on the host and a single list
+  /// without a seed (their first piece serves as the sample), the seed's otherwise; and the
+  /// candidate buffer.
+  void start_seeded_sweep0()
+  {
+    s.probe.bound.emplace(static_cast<std::size_t>(n_left), stream, mr);
+    if (plan.lists_on_host || plan.list_no_seed) {
+      vss::fill_bound(
+        s.probe.bound->data(), n_left, std::numeric_limits<float>::infinity(), stream);
       if (plan.rescore) {
         s.probe.code_limit.emplace(static_cast<std::size_t>(n_left), stream, mr);
         refresh_code_limit(s.probe.bound->data());
       }
-      if (plan.skip_certain) {
-        s.probe.certain_limit.emplace(static_cast<std::size_t>(n_left), stream, mr);
-        // A pair skips its re-score only when its code distance proves D <= b (1 - 2 rho), rho
-        // the re-score's relative error: its FP32 distance is then below b, so the join returns
-        // exactly the pairs whose FP32 distance is within the radius.
-        auto const rho = 1.01 * (static_cast<double>((dim + 31) / 32) + 7) * 0x1p-24;
-        rmm::device_uvector<float> strict(static_cast<std::size_t>(n_left), stream, mr);
-        vss::fill_bound(
-          strict.data(), n_left, static_cast<float>(plan.radius_bound * (1 - 2 * rho)), stream);
-        code_limits(strict.data(), s.probe.certain_limit->data(), true);
-      }
-      // A radius join's buffer only has to amortize the flush that appends it to the result.
-      if (!building_for_pairs) {
-        w.buffer.candidates.emplace(
-          radius_join ? std::int64_t{1} << 22
-                      : std::max<std::int64_t>(std::int64_t{1} << 22, 4 * n_left * k_join),
-          stream,
-          mr);
-      }
+    } else {
+      seed_bound();
     }
-    if (grouped_sweep0) {
-      // Each cluster is contiguous in the device lists, so one task group covers it whole.
-      std::vector<vss::nearest_task> tasks;
-      auto const& offsets = _lists->offsets;
-      for (std::size_t c = 0; c + 1 < offsets.size(); ++c) {
-        auto const nearest = static_cast<std::int64_t>(nearest_edges[c]);
-        auto const n_rows  = offsets[c + 1] - offsets[c];
-        if (nearest == 0 || n_rows == 0) { continue; }
-        for (std::int64_t e = 0; e < nearest; e += vss::kNearestTaskProbes) {
-          tasks.push_back({offsets[c],
-                           n_rows,
-                           edge_begin[c] + e,
-                           static_cast<std::int32_t>(
-                             std::min<std::int64_t>(vss::kNearestTaskProbes, nearest - e)),
-                           offsets[c]});
-        }
-        w.scanned_pairs += n_rows * nearest;
-      }
-      rmm::device_uvector<vss::nearest_task> device_tasks(tasks.size(), stream, mr);
-      // From a pageable vector, so the copy has completed when the call returns.
-      CUDF_CUDA_TRY(cudaMemcpyAsync(device_tasks.data(),
-                                    tasks.data(),
-                                    tasks.size() * sizeof(vss::nearest_task),
-                                    cudaMemcpyHostToDevice,
-                                    stream.get()));
-      bool const f16 = !plan.int8_search;
-      vss::nearest_cluster_topk(
-        device_tasks.data(),
-        static_cast<std::int64_t>(tasks.size()),
-        f16,
-        _lists->device_vectors->data(),
-        static_cast<std::int64_t>(_lists->row_bytes()),
-        f16 ? static_cast<void const*>(_lists->row_sq_f32->data()) : _lists->row_sq->data(),
-        s.routed_rows,
-        f16 ? static_cast<void const*>(s.probe.f16->data()) : s.probe.i8->data(),
-        f16 ? static_cast<void const*>(s.probe.sqf->data()) : s.probe.sq->data(),
-        k_join,
-        st.acc_distances->mutable_view().data<float>(),
-        st.acc_neighbors->mutable_view().data<std::int64_t>(),
-        stream);
+    w.buffer.candidates.emplace(
+      std::max<std::int64_t>({std::int64_t{1} << 22,
+                              4 * n_left * k_join,
+                              plan.list_no_seed ? n_left * plan.running_bound_rows * 5 / 4 : 0}),
+      stream,
+      mr);
+  }
+
+  /// Merges what a seeded sweep 0 left, then sets sweep 1's starting bound, from sweep 0's answers
+  /// or the radius, the limits made from it, and the candidate buffer.
+  void start_sweep1()
+  {
+    if (plan.seed) {
+      check_group();
+      flush();
     }
+    if (dbg && plan.seed) {
+      std::string per_stretch;
+      for (auto const p : w.stretch_pairs) {
+        per_stretch += " " + std::to_string(p);
+      }
+      std::fprintf(stderr,
+                   "[vecjoin-phase] sweep 0: %lld pairs passed, %lld merges, %zu stretches:%s\n",
+                   static_cast<long long>(w.bounded_emitted),
+                   static_cast<long long>(w.bounded_merges),
+                   w.stretch_pairs.size(),
+                   per_stretch.c_str());
+    }
+    phase("nearest-cluster sweep");
+    s.probe.bound.emplace(static_cast<std::size_t>(n_left), stream, mr);
+    if (radius_join) {
+      auto const filter_bound = plan.scan_f16             ? half_radius_filter_bound()
+                                : plan.f16_bounded && !ip ? half_lists_filter_bound()
+                                                          : plan.radius_bound;
+      vss::fill_bound(s.probe.bound->data(), n_left, filter_bound, stream);
+    } else if (plan.first_met) {
+      // No sweep came before: each row is bounded as the read reaches its first cluster.
+      vss::fill_bound(
+        s.probe.bound->data(), n_left, std::numeric_limits<float>::infinity(), stream);
+    } else if (plan.rescore && !plan.seed) {
+      // A scanned corpus re-scored sweep 0's answers chunk by chunk, while each was staged.
+      if (_lists != nullptr && !plan.sweep0_bound_from_codes) {
+        vss::exact_distances(s.search_queries.data_handle(),
+                             nullptr,
+                             k_join,
+                             st.acc_neighbors->view().data<std::int64_t>(),
+                             st.acc_distances->mutable_view().data<float>(),
+                             n_left * k_join,
+                             exact_source,
+                             dim,
+                             stream,
+                             mr,
+                             nullptr,
+                             0.f,
+                             ip);
+      }
+      vss::row_max_bound(
+        st.acc_distances->view().data<float>(), n_left, k_join, s.probe.bound->data(), stream);
+      if (plan.sweep0_bound_from_codes) {
+        vss::float16_seed_upper_bound(s.probe.bound->data(),
+                                      s.probe.sqf->data(),
+                                      s.probe.half_error->data(),
+                                      _lists->half_error,
+                                      _lists->max_row_norm,
+                                      dim,
+                                      n_left,
+                                      stream,
+                                      false);
+      }
+      vss::fill_misses(st.acc_distances->mutable_view().data<float>(),
+                       st.acc_neighbors->mutable_view().data<std::int64_t>(),
+                       n_left * k_join,
+                       stream);
+    } else {
+      vss::kth_distance_bound(
+        st.acc_distances->view().data<float>(), n_left, k_join, s.probe.bound->data(), stream);
+    }
+    if (plan.rescore) {
+      s.probe.code_limit.emplace(static_cast<std::size_t>(n_left), stream, mr);
+      refresh_code_limit(s.probe.bound->data());
+    }
+    if (plan.skip_certain) {
+      s.probe.certain_limit.emplace(static_cast<std::size_t>(n_left), stream, mr);
+      // A pair skips its re-score only when its code distance proves D <= b (1 - 2 rho), rho
+      // the re-score's relative error: its FP32 distance is then below b, so the join returns
+      // exactly the pairs whose FP32 distance is within the radius.
+      auto const rho = 1.01 * (static_cast<double>((dim + 31) / 32) + 7) * 0x1p-24;
+      rmm::device_uvector<float> strict(static_cast<std::size_t>(n_left), stream, mr);
+      vss::fill_bound(
+        strict.data(), n_left, static_cast<float>(plan.radius_bound * (1 - 2 * rho)), stream);
+      code_limits(strict.data(), s.probe.certain_limit->data(), true);
+    }
+    // A radius join's buffer only has to amortize the flush that appends it to the result.
+    if (!building_for_pairs) {
+      w.buffer.candidates.emplace(
+        radius_join ? std::int64_t{1} << 22
+                    : std::max<std::int64_t>(std::int64_t{1} << 22, 4 * n_left * k_join),
+        stream,
+        mr);
+    }
+  }
+
+  /// Sweep 0 over device lists as one grouped ranking of each row's nearest cluster.
+  void search_nearest_grouped()
+  {
+    auto const& edge_begin    = s.routed->edge_begin;
+    auto const& nearest_edges = s.routed->nearest_edges;
+    // Each cluster is contiguous in the device lists, so one task group covers it whole.
+    std::vector<vss::nearest_task> tasks;
+    auto const& offsets = _lists->offsets;
+    for (std::size_t c = 0; c + 1 < offsets.size(); ++c) {
+      auto const nearest = static_cast<std::int64_t>(nearest_edges[c]);
+      auto const n_rows  = offsets[c + 1] - offsets[c];
+      if (nearest == 0 || n_rows == 0) { continue; }
+      for (std::int64_t e = 0; e < nearest; e += vss::kNearestTaskProbes) {
+        tasks.push_back(
+          {offsets[c],
+           n_rows,
+           edge_begin[c] + e,
+           static_cast<std::int32_t>(std::min<std::int64_t>(vss::kNearestTaskProbes, nearest - e)),
+           offsets[c]});
+      }
+      w.scanned_pairs += n_rows * nearest;
+    }
+    rmm::device_uvector<vss::nearest_task> device_tasks(tasks.size(), stream, mr);
+    // From a pageable vector, so the copy has completed when the call returns.
+    CUDF_CUDA_TRY(cudaMemcpyAsync(device_tasks.data(),
+                                  tasks.data(),
+                                  tasks.size() * sizeof(vss::nearest_task),
+                                  cudaMemcpyHostToDevice,
+                                  stream.get()));
+    bool const f16 = !plan.int8_search;
+    vss::nearest_cluster_topk(
+      device_tasks.data(),
+      static_cast<std::int64_t>(tasks.size()),
+      f16,
+      _lists->device_vectors->data(),
+      static_cast<std::int64_t>(_lists->row_bytes()),
+      f16 ? static_cast<void const*>(_lists->row_sq_f32->data()) : _lists->row_sq->data(),
+      s.routed_rows,
+      f16 ? static_cast<void const*>(s.probe.f16->data()) : s.probe.i8->data(),
+      f16 ? static_cast<void const*>(s.probe.sqf->data()) : s.probe.sq->data(),
+      k_join,
+      st.acc_distances->mutable_view().data<float>(),
+      st.acc_neighbors->mutable_view().data<std::int64_t>(),
+      stream);
   }
 
   [[nodiscard]] static std::int64_t first_met_key(std::size_t chunk, std::size_t run)
