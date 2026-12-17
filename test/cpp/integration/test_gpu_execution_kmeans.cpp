@@ -11588,7 +11588,9 @@ TEST_CASE("a threshold join over a general half-tier corpus spilled to disk retu
           "[vss][kmeans][approx][scan_bounded][isolated_context]")
 {
   // As above, with the corpus's batches spilled past a 10 MB device share and a 200 KB host share
-  // to disk, read back by every probe block of 700 rows.
+  // to disk, read back by every probe block of 700 rows. The shares send the corpus to disk; the
+  // host pool is large enough that the result's copy to the host is not left without room by the
+  // join's own pairs.
   scoped_env vars;
   vars.set("SIRIUS_VECTOR_JOIN_PHASE_DEBUG", "1");
   vars.set("SIRIUS_VSS_PROBE_BLOCK_ROWS", "700");
@@ -11597,10 +11599,10 @@ TEST_CASE("a threshold join over a general half-tier corpus spilled to disk retu
   std::filesystem::create_directories(disk);
   auto const yaml = write_block_rows_yaml(scratch,
                                           1000000000,
-                                          100000000,
+                                          1000000000,
                                           disk.string(),
-                                          "      downgrade_trigger_fraction: 0.002\n"
-                                          "      downgrade_stop_fraction: 0.001\n");
+                                          "      downgrade_trigger_fraction: 0.0002\n"
+                                          "      downgrade_stop_fraction: 0.0001\n");
   {
     // The device's own share: the corpus scan's batches leave it as soon as they idle.
     std::ifstream in(yaml);
@@ -11622,10 +11624,11 @@ TEST_CASE("a threshold join over a general half-tier corpus spilled to disk retu
   CHECK(after.corpus_moved > before.corpus_moved);
   // Each of the 14 joins of a data set ran in at least two probe blocks (in pair tasks or not),
   // each staging the corpus again. Whether a batch is on disk when a block reads it is up to the
-  // monitor's timing.
+  // monitor's timing; over the data sets some are, and their bytes come back from disk.
   CHECK(sirius::test::get_vector_join_block_stats(con).attempts + after.blocks_built - blocks >= 28);
-  WARN("corpus bytes read back from disk: "
-       << sirius::vss::spilled_read_timers().bytes.load() - disk_before);
+  auto const read_back = sirius::vss::spilled_read_timers().bytes.load() - disk_before;
+  INFO("corpus bytes read back from disk: " << read_back);
+  CHECK(read_back > 0);
 }
 
 TEST_CASE(
