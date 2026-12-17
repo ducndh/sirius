@@ -35,6 +35,7 @@
 #include "op/sirius_physical_passthrough_sink.hpp"
 #include "op/vector_join_candidate_buffer.hpp"
 #include "op/vector_join_chunk_sources.hpp"
+#include "op/vector_join_chunk_walk.hpp"
 #include "op/vector_join_probe_codes.hpp"
 #include "op/vector_join_search_plan.hpp"
 #include "pipeline/batch_lock_utils.hpp"
@@ -669,54 +670,6 @@ void ensure_device_headroom(duckdb::SiriusContext* ctx,
     .request_downgrade([&space, bytes]() { return space.get_available_memory() >= bytes; })
     .get();
 }
-
-/// Read locks on borrowed build-side batches, each held only until the searches that read it
-/// have finished on the compute stream. A borrow costs no device memory, but a locked batch
-/// cannot be spilled, so holding every borrow to the end of the task pinned the whole corpus on
-/// the device: past the pool size the first spilled chunk found no room to be copied back.
-/// Keeping the last few in flight is what lets a corpus larger than the pool stream at all.
-class borrow_window {
- public:
-  explicit borrow_window(::cuda::stream_ref stream) : _stream(stream) {}
-  borrow_window(const borrow_window&)            = delete;
-  borrow_window& operator=(const borrow_window&) = delete;
-  ~borrow_window()
-  {
-    while (!_held.empty()) {
-      release_front();
-    }
-  }
-
-  void hold(cucascade::read_only_data_batch reader)
-  {
-    cudaEvent_t done = nullptr;
-    CUDF_CUDA_TRY(cudaEventCreateWithFlags(&done, cudaEventDisableTiming));
-    CUDF_CUDA_TRY(cudaEventRecord(done, _stream.get()));
-    _held.push_back(held{done, std::move(reader)});
-    while (_held.size() > kInFlight) {
-      release_front();
-    }
-  }
-
- private:
-  // The chunk being searched and the one before it: deeper than that only delays the spill.
-  static constexpr std::size_t kInFlight = 2;
-  struct held {
-    cudaEvent_t done;
-    cucascade::read_only_data_batch reader;
-  };
-
-  void release_front()
-  {
-    auto& front = _held.front();
-    cudaEventSynchronize(front.done);
-    cudaEventDestroy(front.done);
-    _held.pop_front();
-  }
-
-  ::cuda::stream_ref _stream;
-  std::deque<held> _held;
-};
 
 /// A block task's vector_join_account as it runs: the stage the task thread is in, and the
 /// filter kernels' events until their stream has been synchronized past them.
