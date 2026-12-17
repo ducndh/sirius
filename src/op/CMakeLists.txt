@@ -114,6 +114,7 @@ target_sources(
           sirius_physical_vector_join_materialize.cpp
           sirius_physical_vector_cluster_label.cpp
           sirius_physical_vector_join_stream.cpp
+          vector_join_chunk_sources.cpp
           sirius_physical_vector_join_index.cpp
           sirius_physical_ungrouped_aggregate.cpp
           sirius_physical_union.cpp
