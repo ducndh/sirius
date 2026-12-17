@@ -26,6 +26,7 @@
 #include "downgrade/memory_room.hpp"
 #include "duckdb/common/exception.hpp"
 #include "memory/defragmenter_oom_policy.hpp"
+#include "memory/device_transfer.hpp"
 #include "memory/sirius_memory_reservation_manager.hpp"
 #include "op/scan/duckdb_native_gpu_ingestible.hpp"
 #include "op/scan/sirius_gpu_scan_operator.hpp"
@@ -148,6 +149,24 @@ constexpr double kBlockRowsHostShare = 0.6;
 /// (half_radius_flush()): its verdicts and the pairs it takes out, 41 bytes a candidate, stay
 /// within the flush margin.
 constexpr std::int64_t kHalfRadiusFlushPiece = std::int64_t{1} << 20;
+
+/// A pair task's threshold pairs found no room in the host pool, which takes them outside any
+/// reservation. Thrown in place of the pool's out-of-memory, which the engine would take for the
+/// device's and retry the same task at the same size.
+struct pair_host_shortfall : std::runtime_error {
+  using std::runtime_error::runtime_error;
+};
+
+/// SIRIUS_VSS_PAIR_HOST_BOUND=0 turns the bound off: the host pool's out-of-memory goes to the
+/// engine as it is.
+bool pair_host_bound_enabled()
+{
+  static bool const on = [] {
+    auto const* v = std::getenv("SIRIUS_VSS_PAIR_HOST_BOUND");
+    return v == nullptr || std::string_view{v} != "0";
+  }();
+  return on;
+}
 
 /// Merged candidates a top-k flush over half-rounded rows decides and logs at a time
 /// (keep_half_contenders()), at the same 41 bytes a candidate.
@@ -4798,6 +4817,7 @@ class sirius_physical_vector_join_stream::block_task {
   }
 
   void account_with(block_account* account) { acct = account; }
+  void bound_pairs_from_start(bool on) { bound_pairs = on; }
 
   // Held for the whole task: every corpus chunk is searched against this probe chunk. A copy
   // staged back from the host is freed on the compute stream (the chunk sources rebind it), so
@@ -5318,6 +5338,19 @@ class sirius_physical_vector_join_stream::block_task {
     // of the device would move answers that fit, which costs a copy each way.
     if (auto const* env = std::getenv("SIRIUS_VSS_RADIUS_FLUSH_PAIRS")) {
       flush_pairs = std::max<std::int64_t>(1, std::atoll(env));
+    } else if (bound_pairs && host_space != nullptr) {
+      flush_is_bound = true;
+      // Unbounded, a pair task asks whether to stop only between groups of runs, which can close
+      // into more pairs than the device holds, each piece past that going to the host until the
+      // task returns. Bounded, it asks after every part of a run of at most this many candidates
+      // and settles at most this many open pairs at once, so between two checks it holds at most
+      // three times as many pairs of 16 bytes: over the block tasks at once, three sixteenths of
+      // the smaller of the two spaces, but never under 2^20 pairs a task.
+      flush_pairs =
+        std::max<std::int64_t>(std::int64_t{1} << 20,
+                               static_cast<std::int64_t>(std::min(host_space->get_max_memory(),
+                                                                  mem_space->get_max_memory()) /
+                                                         16 / 16 / scanned_block_tasks()));
     }
     max_pairs =
       static_cast<std::int64_t>(((host_space != nullptr ? host_space->get_max_memory() : 0) +
@@ -6013,7 +6046,10 @@ class sirius_physical_vector_join_stream::block_task {
   {
     if (count_only) { return false; }
     if (!found.offloaded.empty()) { return true; }
-    if (flush_pairs) { return found.held > *flush_pairs; }
+    // The bound taken once a pair task found the host short only adds to the device's rule.
+    if (flush_pairs && (!bound_pairs || found.held > *flush_pairs)) {
+      return found.held > *flush_pairs;
+    }
     if (found.held < (std::int64_t{1} << 20)) { return false; }
     auto const held_bytes = static_cast<std::size_t>(found.held) * 16;
     return held_bytes > mem_space->get_max_memory() / 8 ||
@@ -6153,9 +6189,11 @@ class sirius_physical_vector_join_stream::block_task {
              : static_cast<float>(_request.eps);
   }
 
+  /// The bound a pair task takes once one found the host pool short only ends it sooner
+  /// (holds_enough_to_stop()): it moves no pairs to the host that the device's rule would not.
   [[nodiscard]] bool must_flush()
   {
-    if (flush_pairs) { return found.held > *flush_pairs; }
+    if (flush_pairs && !flush_is_bound) { return found.held > *flush_pairs; }
     if (found.held < (std::int64_t{1} << 20)) { return false; }
     auto const held_bytes = static_cast<std::size_t>(found.held) * 16;
     return held_bytes + next_search_room > mem_space->get_available_memory(stream);
@@ -6168,8 +6206,13 @@ class sirius_physical_vector_join_stream::block_task {
       for (auto& [chunk, table] : pairs_by_probe_chunk()) {
         auto piece =
           sirius::make_data_batch(std::move(table), *mem_space, stream, _op.batch_telemetry());
-        piece->to_mutable().convert_to<cucascade::host_data_representation>(
-          sirius::converter_registry::get(), host_space, stream);
+        try {
+          piece->to_mutable().convert_to<cucascade::host_data_representation>(
+            sirius::converter_registry::get(), host_space, stream);
+        } catch (std::bad_alloc const& e) {
+          if (!pair_host_bound_enabled()) { throw; }
+          throw pair_host_shortfall(e.what());
+        }
         found.offloaded.push_back(std::move(piece));
         found.offloaded_chunks.push_back(chunk);
       }
@@ -6203,7 +6246,8 @@ class sirius_physical_vector_join_stream::block_task {
         "can hold as output (~" + std::to_string(max_pairs) + "); tighten the threshold or join " +
         "fewer probe rows at a time");
     }
-    if (host_space != nullptr && !count_only && (!may_stop || flush_pairs) && must_flush()) {
+    if (host_space != nullptr && !count_only && (!may_stop || (flush_pairs && !flush_is_bound)) &&
+        must_flush()) {
       flush_radius();
     }
   }
@@ -6332,6 +6376,10 @@ class sirius_physical_vector_join_stream::block_task {
   /// SIRIUS_VSS_RADIUS_FLUSH_PAIRS: the pairs held past which they leave, in place of the budget.
   /// The filter's candidates are then also decided once that many wait.
   std::optional<std::int64_t> flush_pairs;
+  /// Set for a pair task once a pair task of the join found the host pool short.
+  bool bound_pairs{false};
+  /// flush_pairs holds that bound, not SIRIUS_VSS_RADIUS_FLUSH_PAIRS.
+  bool flush_is_bound{false};
   std::size_t next_search_room;
   std::int64_t max_pairs{0};
   // Under pair tasks, this task's place in the schedule.
@@ -6383,7 +6431,9 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       w(own),
       dbg(std::getenv("SIRIUS_VECTOR_JOIN_PHASE_DEBUG") != nullptr),
       off_walk_switch(settle_off_walk_enabled()),
-      log_pairs(read_half_radius_log_pairs()),
+      log_pairs(bound_pairs && flush_pairs
+                  ? std::min(read_half_radius_log_pairs(), static_cast<std::size_t>(*flush_pairs))
+                  : read_half_radius_log_pairs()),
       phase_t0(std::chrono::steady_clock::now()),
       stage_on(stream),
       borrowed{stream}
@@ -11235,6 +11285,35 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
           }
           continue;
         }
+        if (pair_step != nullptr && bound_pairs && flush_pairs) {
+          // A bounded pair task reads a run's rows a part at a time: one run can close into more
+          // pairs than the host pool holds, so it may stop between parts, as between runs.
+          auto const part = std::max<std::int64_t>(1, *flush_pairs / std::max<std::int64_t>(1, m));
+          auto const from = run == first_run ? std::min(pair_at.row, slice_rows) : 0;
+          for (std::int64_t o = from; o < slice_rows;) {
+            if (o > from) {
+              check_group();
+              if (holds_enough_to_stop()) {
+                stopped_at = rest_of_chunk(run, o, pair_at.call_rows);
+                break;
+              }
+            }
+            auto const n = std::min(slice_rows - o, part);
+            auto piece   = sl;
+            piece.x      = static_cast<std::byte const*>(sl.x) + o * dim * (s.f16_bounded ? 2 : 1);
+            piece.x_sq   = static_cast<std::byte const*>(sl.x_sq) + o * 4;
+            piece.n      = n;
+            piece.id_base += o;
+            if (piece.id_map != nullptr) { piece.id_map += o; }
+            launch_bounded(piece);
+            ++w.bounded_launches;
+            w.bounded_padded += ((n + 127) / 128) * ((m + 127) / 128);
+            group.push_back(piece);
+            o += n;
+          }
+          if (stopped_at) { break; }
+          continue;
+        }
         if (s.running_bound_rows > 0) {
           for (std::int64_t o = 0; o < slice_rows;) {
             auto const n = std::min(slice_rows - o, w.running_piece - w.since_merge);
@@ -12736,32 +12815,10 @@ std::unique_ptr<operator_data> sirius_physical_vector_join_stream::run_pair_step
   std::optional<vss::pair_schedule::step> rest;
   std::unique_ptr<operator_data> answer;
   block_state::open_pairs left_open;
-  try {
-    found_pairs found;
-    block_task task{*this, *state, found, input, space, stream};
-    task.account_with(account.get());
-    task.prepare_answer();
-    if (_centroids != nullptr) {
-      block_state::search_run run{_host_pair_blocks};
-      {
-        clustered_search search{task, run};
-        rest = search.run_pair();
-      }
-      if (rest) {
-        left_open = {std::move(run.half_rows),
-                     std::move(run.half_ids),
-                     std::move(run.half_distances),
-                     std::move(run.half_exact)};
-      }
-    } else {
-      rest = task.search_pair();
-    }
-    inject_pair_oom();
-    answer = task.pair_answer();
-    stream.sync();
-  } catch (rmm::out_of_memory const&) {
-    // As for a block task (note_block_out_of_memory()): an attempt that held chunks read ahead is
-    // retried without reading ahead.
+  bool bounded = _pairs_bounded.load();
+  // As for a block task (note_block_out_of_memory()): an attempt that held chunks read ahead when
+  // it ran short, of either memory, runs again without reading ahead.
+  auto const read_ahead_off_if_held = [&] {
     std::lock_guard<std::mutex> lg(_op_mutex);
     auto& block = _blocks[step.block];
     if (std::exchange(block.read_ahead_held, false) && !block.read_ahead_off) {
@@ -12771,7 +12828,63 @@ std::unique_ptr<operator_data> sirius_physical_vector_join_stream::run_pair_step
           duckdb::SiriusContext::vector_join_block_event::read_ahead_retry);
       }
     }
-    throw;
+  };
+  for (;;) {
+    try {
+      found_pairs found;
+      block_task task{*this, *state, found, input, space, stream};
+      task.account_with(account.get());
+      task.bound_pairs_from_start(bounded);
+      task.prepare_answer();
+      if (_centroids != nullptr) {
+        block_state::search_run run{_host_pair_blocks};
+        {
+          clustered_search search{task, run};
+          rest = search.run_pair();
+        }
+        if (rest) {
+          left_open = {std::move(run.half_rows),
+                       std::move(run.half_ids),
+                       std::move(run.half_distances),
+                       std::move(run.half_exact)};
+        }
+      } else {
+        rest = task.search_pair();
+      }
+      inject_pair_oom();
+      answer = task.pair_answer();
+      stream.sync();
+      break;
+    } catch (pair_host_shortfall const& e) {
+      // What the task held went back as it unwound; its kernels may still read what it staged.
+      stream.synchronize_no_throw();
+      read_ahead_off_if_held();
+      _pairs_bounded = true;
+      if (!bounded) {
+        bounded = true;
+        SIRIUS_LOG_WARN(
+          "[sirius_physical_vector_join_stream] a pair task of probe block {} found no room in the "
+          "host pool for its threshold pairs ({}): it runs again with its pairs bounded",
+          step.block,
+          e.what());
+        if (std::getenv("SIRIUS_VECTOR_JOIN_PHASE_DEBUG") != nullptr) {
+          std::fprintf(stderr,
+                       "[vecjoin-phase] a pair task of probe block %lld found no room in the host "
+                       "pool for its pairs: it runs again with its pairs bounded\n",
+                       static_cast<long long>(step.block));
+        }
+        continue;
+      }
+      // Bounded and still short, the pool is held by what other tasks may let go: the engine runs
+      // the task again later, its GPU reservation as it was, as many times as it retries any.
+      throw memory::host_staging_out_of_memory(std::format(
+        "[sirius_physical_vector_join_stream] no room in the host pool for a bounded pair task's "
+        "threshold pairs ({}): a larger host pool or a tighter threshold leaves more",
+        e.what()));
+    } catch (rmm::out_of_memory const&) {
+      read_ahead_off_if_held();
+      throw;
+    }
   }
   // From here on the pairs are this task's output: a retry resumes after this operator, so the
   // schedule moves on exactly once for them. Nothing below can run out of memory.

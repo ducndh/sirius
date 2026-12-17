@@ -567,6 +567,24 @@ std::unique_ptr<op::operator_data> gpu_pipeline_task::compute_task(::cuda::strea
         operators.size(),
         _allocator,
         _global_state->cast<gpu_pipeline_task_global_state>().get_host_staging_space());
+    } catch (const memory::host_staging_out_of_memory& oom) {
+      // As in prepare_for_processing: HOST memory ran out, not this task's GPU memory, so the
+      // retry floor and the memory history stay as they are.
+      SIRIUS_LOG_WARN(
+        "Pipeline {}: HOST memory exhausted at operator {} (id={}, index {}/{}), reservation {} "
+        "bytes, rescheduling task {}: {}",
+        pipeline->get_pipeline_id(),
+        op.get_name(),
+        op.get_operator_id(),
+        i,
+        operators.size(),
+        _local_state->cast<gpu_pipeline_task_local_state>().get_reservation_bytes(),
+        get_task_id(),
+        oom.what());
+      throw oom_reschedule_exception(std::move(operator_input_output_data),
+                                     i,
+                                     "HOST memory exhausted at operator " + op.get_name() +
+                                       " (index " + std::to_string(i) + "): " + oom.what());
     } catch (const rmm::out_of_memory& oom) {
       auto peak_bytes = _allocator ? _allocator->get_peak_allocated_bytes(stream) : 0;
       // Subtract the peak allocated bytes to the input data to get the peak allocated bytes for the

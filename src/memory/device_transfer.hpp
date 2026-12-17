@@ -40,11 +40,12 @@ enum class device_transfer_route { none, local, peer_copy, host_staging };
 enum class device_transfer_policy { automatic, force_host_staging };
 
 /**
- * @brief The pinned HOST memory a staged copy needs could not be allocated
+ * @brief The pinned HOST memory a staged copy, or a move of device data to the host, needs could
+ * not be allocated
  *
  * It is an rmm::out_of_memory, so a caller that retries on out-of-memory still retries. The
- * memory that ran out is the staging HOST space, not either GPU, so a caller that sizes GPU
- * reservations from out-of-memory failures should not grow them for this one.
+ * memory that ran out is HOST memory, not either GPU's, so a caller that sizes GPU reservations
+ * from out-of-memory failures should not grow them for this one.
  */
 class host_staging_out_of_memory : public rmm::out_of_memory {
  public:

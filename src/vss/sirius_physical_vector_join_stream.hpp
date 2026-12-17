@@ -1064,6 +1064,9 @@ class sirius_physical_vector_join_stream : public sirius_physical_partition_cons
   /// Whether the blocks were planned to settle beside the next block's walk; tasks read it after
   /// the plan.
   std::atomic<bool> _topk_overlap_in_plan{false};
+  /// Set once a pair task found no room in the host pool for its threshold pairs: every pair task
+  /// after it bounds the pairs it holds between stop checks (block_task::prepare_answer()).
+  std::atomic<bool> _pairs_bounded{false};
   std::int64_t _widest_block_rows{0};
   /// The device bytes the materialize stage keeps for a scanned corpus's output columns, which the
   /// blocks are planned beside.

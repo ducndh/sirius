@@ -1642,6 +1642,43 @@ TEST_CASE("gpu_pipeline_task prepare HOST staging OOM retries without growing th
   }
 }
 
+// An operator that runs out of pinned HOST memory is retried, as one that runs out of GPU memory
+// is, without growing the task's GPU reservation or recording a failure.
+TEST_CASE("gpu_pipeline_task operator HOST OOM retries without growing the GPU reservation",
+          "[gpu_pipeline_task][history]")
+{
+  pipeline_task_history_fixture f;
+  if (!f.setup()) {
+    WARN("Skipping test — no GPU available");
+    return;
+  }
+  auto const host = GENERATE(true, false);
+  CAPTURE(host);
+  rmm::cuda_stream stream, stream_data_init;
+  auto ctx                = create_pipeline_context();
+  ctx.stub_op->on_execute = [host](
+                              sirius::op::operator_data const&,
+                              ::cuda::stream_ref) -> std::unique_ptr<sirius::op::operator_data> {
+    if (host) { throw sirius::memory::host_staging_out_of_memory("injected HOST pool shortage"); }
+    throw rmm::out_of_memory("injected GPU OOM");
+  };
+  auto global_state = std::make_shared<sirius::pipeline::sirius_pipeline_task_global_state>(
+    ctx.pipeline, sirius::test::make_test_telemetry_context());
+  auto task = create_pipeline_task(
+    f, global_state, f.create_host_data_batch(1024, stream_data_init), 1ULL << 20, /*task_id=*/1);
+  auto* const local =
+    dynamic_cast<sirius::pipeline::gpu_pipeline_task_local_state*>(task->local_state());
+  REQUIRE(local != nullptr);
+  auto const history_before = global_state->get_memory_history().size();
+  REQUIRE_THROWS_AS(task->execute(stream), sirius::pipeline::oom_reschedule_exception);
+  if (host) {
+    CHECK(local->get_retry_reservation_floor() == 0);
+    CHECK(global_state->get_memory_history().size() == history_before);
+  } else {
+    CHECK(local->get_retry_reservation_floor() > 0);
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Test: OOM during operator execute records to pipeline memory history.
 //

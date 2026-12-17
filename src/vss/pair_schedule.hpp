@@ -43,7 +43,9 @@ class pair_schedule {
     std::size_t block{0};
     std::size_t chunk{0};  ///< among the chunks the block's pair tasks cover, in the order they do
     std::size_t run{0};    ///< cluster run of that chunk to start from; 0 without clusters
-    std::int64_t row{0};   ///< probe row to start from, in that run or in the block
+    /// Probe row to start from, in that run or in the block; for a pair task whose pairs are
+    /// bounded, the row of the run's corpus slice to start from instead.
+    std::int64_t row{0};
     /// Probe rows to search at once if an earlier part of this chunk found out; 0 if none has.
     std::int64_t call_rows{0};
   };
