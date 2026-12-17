@@ -6204,7 +6204,10 @@ class sirius_physical_vector_join_stream::block_task {
     if (flush_pairs && !flush_is_bound) { return found.held > *flush_pairs; }
     if (found.held < (std::int64_t{1} << 20)) { return false; }
     auto const held_bytes = static_cast<std::size_t>(found.held) * 16;
-    return held_bytes + next_search_room > mem_space->get_available_memory(stream);
+    // A pair task's flush first splits its pairs by probe chunk (pairs_by_probe_chunk()): a copy
+    // of them and each pair's chunk beside the pairs, so it needs twice what they hold.
+    auto const flush_room = pair_step != nullptr ? 2 * held_bytes : held_bytes;
+    return flush_room + next_search_room > mem_space->get_available_memory(stream);
   }
 
   void flush_radius()

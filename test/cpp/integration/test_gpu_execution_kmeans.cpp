@@ -9124,6 +9124,70 @@ TEST_CASE("a routed threshold self-join whose pair task finds the host pool shor
   CHECK(bounded.rows == reference.rows);
 }
 
+TEST_CASE("a routed threshold self-join's pair task flushes its pairs while their split fits",
+          "[vss][kmeans][approx][pair_tasks][isolated_context]")
+{
+  // As above, one probe block of the whole corpus in pair tasks, whose groups of runs close more
+  // pairs than the device holds, but over a host pool that holds them all: the pieces leave by the
+  // device's rule. Each is split by probe chunk on the device before it goes, which takes twice
+  // what the pairs hold; a task with the whole device that flushes past what its split can take
+  // runs out of memory at the same pairs on every retry.
+  scoped_env vars;
+  auto const preset = sirius::vss::preset_switches("general+routes");
+  REQUIRE(preset.has_value());
+  for (auto const& [name, value] : *preset) {
+    vars.set(name.data(), std::string(value));
+  }
+  vars.set("SIRIUS_VECTOR_JOIN_PHASE_DEBUG", "1");
+  sirius::test::scratch_dir scratch{"pair_split_room"};
+  auto const disk = scratch.path() / "disk";
+  std::filesystem::create_directories(disk);
+  sirius::test::shared_test_env env(
+    write_block_rows_yaml(scratch, 800000000, 4000000000, disk.string()));
+  auto con = env.make_connection();
+  // Two corpus chunks, so the block's pairs split by probe chunk and a chunk's runs close more
+  // pairs than the device holds.
+  ok_rows(con,
+          "ATTACH " + scratch.file_literal("pair_split_room.db") +
+            " AS psr (ROW_GROUP_SIZE 61440, STORAGE_VERSION 'v1.4.0');");
+  ok_rows(con, "USE psr;");
+  constexpr int kRows = 120000;
+  auto const corpus   = rotated_rows(kRows, 64, 913);
+  write_rows_table(con, scratch, "psr_corpus", corpus);
+  fit_clustering(con, scratch, "psr", spaced_rows(corpus, 128));
+  std::vector<double> kths;
+  for (auto const& row : reference_kth(corpus, spaced_rows(corpus, 200), 600)) {
+    kths.push_back(row.kth);
+  }
+  std::nth_element(kths.begin(), kths.begin() + kths.size() / 2, kths.end());
+  auto const eps = kths[kths.size() / 2];
+  auto const sql =
+    "SELECT count(*), round(sum(distance), 2) FROM " +
+    threshold_scan_join("psr_corpus",
+                        "psr_corpus",
+                        eps,
+                        ", metric => 'l2', search_mode => 'approx', clustering => 'psr_c', "
+                        "n_probes => 8") +
+    ";";
+  tier_answer reference;
+  {
+    scoped_env small;
+    small.set("SIRIUS_VSS_PROBE_BLOCK_ROWS", "8000");
+    reference = try_with_log(con, sql);
+  }
+  INFO(reference.error);
+  REQUIRE(reference.error.empty());
+  REQUIRE(std::stoll(reference.rows.at(0).at(0)) * 16 > 800000000LL);
+
+  scoped_env whole;
+  whole.set("SIRIUS_VSS_PROBE_BLOCK_ROWS", std::to_string(kRows));
+  auto const flushed = try_with_log(con, sql);
+  INFO(flushed.error);
+  REQUIRE(flushed.error.empty());
+  CHECK(flushed.log.find("found no room in the host pool") == std::string::npos);
+  CHECK(flushed.rows == reference.rows);
+}
+
 TEST_CASE("a general half-tier self-join with and without carried routes answers as the FP32 tier",
           "[vss][kmeans][approx][scan_bounded][isolated_context]")
 {
