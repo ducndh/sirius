@@ -217,6 +217,33 @@ TEST_CASE("fp32_row_reader reads rows kept beside the corpus from the side batch
     CHECK(row_of(out, 3) == row_values(2, 0, 0));
     CHECK(row_of(out, 4) == row_values(2, 0, 5));
   }
+  SECTION("planned, then read by part")
+  {
+    // In place order: the table's rows, then the side's.
+    fp32_row_reader::read_plan plan;
+    for (std::int64_t const id : {3, 1, 2, 4, 0}) {
+      reader.add(plan, id);
+    }
+    CHECK(plan.rows() == 5);
+    CHECK(plan.table_rowids == std::vector<std::int64_t>{3, 40});
+    REQUIRE(plan.refs.size() == 3);
+    CHECK(plan.refs[0].chunk == 1);
+    CHECK(plan.refs[0].row == 1);
+    CHECK(plan.refs[2].row == 5);
+    std::vector<float> out(plan.rows() * dim);
+    CHECK(reader.read_table(plan, out.data()) == 0.25);
+    CHECK(reader.read_batches(plan, out.data() + 2 * dim, {}, mr) == 0.5);
+    CHECK(row_of(out, 0) == row_values(9, 0, 3));
+    CHECK(row_of(out, 1) == row_values(9, 0, 40));
+    CHECK(row_of(out, 2) == row_values(2, 1, 1));
+    CHECK(row_of(out, 4) == row_values(2, 0, 5));
+    // A table row after a side row is out of place order.
+    fp32_row_reader::read_plan out_of_order;
+    reader.add(out_of_order, 0);
+    CHECK_THROWS_AS(reader.add(out_of_order, 1), std::logic_error);
+    plan.clear();
+    CHECK(plan.rows() == 0);
+  }
   SECTION("a whole corpus chunk")
   {
     std::vector<float> out(4 * dim);

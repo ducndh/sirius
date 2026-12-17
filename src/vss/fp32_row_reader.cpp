@@ -37,76 +37,94 @@ fp32_row_reader::read_times fp32_row_reader::read(std::vector<std::int64_t> cons
                                                   rmm::device_async_resource_ref mr) const
 {
   auto const row_floats = _from.dim;
-  bool const beside     = _from.row_place != nullptr;
   std::vector<std::size_t> order(ids.size());
   std::iota(order.begin(), order.end(), std::size_t{0});
   auto const by_place = [&](std::size_t a, std::size_t b) { return place(ids[a]) < place(ids[b]); };
   if (!std::is_sorted(order.begin(), order.end(), by_place)) {
     std::sort(order.begin(), order.end(), by_place);
   }
-  std::vector<std::int64_t> table_rowids;
-  std::vector<std::size_t> table_at;
-  std::vector<op::vector_chunk_source::chunk_row> refs;
-  std::vector<std::size_t> refs_at;
+  read_plan plan;
+  std::vector<std::size_t> table_at, refs_at;
   for (auto const i : order) {
-    auto const id = ids[i];
-    auto const at = place(id);
-    if (in_table(at)) {
-      table_rowids.push_back(table_rows::rowid_of(at));
-      table_at.push_back(i);
-    } else if (beside) {
-      if (_from.side == nullptr) {
-        throw std::logic_error(
-          "[sirius_physical_vector_join_stream] no FP32 rows were kept beside the corpus");
-      }
-      auto const number = static_cast<std::size_t>(at >> 32);
-      if (number >= _from.side_chunk->size() || (*_from.side_chunk)[number] < 0) {
-        throw std::runtime_error("[sirius_physical_vector_join_stream] corpus row " +
-                                 std::to_string(id) +
-                                 " points at a batch of FP32 rows that was never stored");
-      }
-      refs.push_back(
-        {static_cast<std::size_t>((*_from.side_chunk)[number]), at & std::int64_t{0xffffffff}});
-      refs_at.push_back(i);
-    } else {
-      auto const& chunk_base = *_from.chunk_row_base;
-      auto const chunk       = static_cast<std::size_t>(
-        std::upper_bound(chunk_base.begin(), chunk_base.end(), id) - chunk_base.begin() - 1);
-      refs.push_back({chunk, id - chunk_base[chunk]});
-      refs_at.push_back(i);
-    }
+    auto const in_table_before = plan.table_rowids.size();
+    add(plan, ids[i]);
+    (plan.table_rowids.size() > in_table_before ? table_at : refs_at).push_back(i);
   }
-  auto const read_refs = [&](float* to) {
-    return beside ? _from.side->read_rows(0, refs, to, stream, mr)
-                  : _from.corpus->read_rows(_from.corpus_column.value(), refs, to, stream, mr);
-  };
   read_times times;
-  times.table_rows = table_rowids.size();
+  times.table_rows = plan.table_rowids.size();
   // Rows asked for in the order they are read in (table rows first, then the batches') land in
   // place.
   if (std::is_sorted(order.begin(), order.end())) {
-    if (!table_rowids.empty()) { times.table_seconds = _from.table(table_rowids, out); }
+    if (!plan.table_rowids.empty()) { times.table_seconds = read_table(plan, out); }
     times.seconds = times.table_seconds;
-    if (!refs.empty()) { times.seconds += read_refs(out + table_rowids.size() * row_floats); }
+    if (!plan.refs.empty()) {
+      times.seconds += read_batches(plan, out + plan.table_rowids.size() * row_floats, stream, mr);
+    }
     return times;
   }
   std::vector<float> rows;
-  if (!table_rowids.empty()) {
-    rows.resize(table_rowids.size() * row_floats);
-    times.table_seconds = _from.table(table_rowids, rows.data());
+  if (!plan.table_rowids.empty()) {
+    rows.resize(plan.table_rowids.size() * row_floats);
+    times.table_seconds = read_table(plan, rows.data());
     for (std::size_t r = 0; r < table_at.size(); ++r) {
       std::copy_n(rows.data() + r * row_floats, row_floats, out + table_at[r] * row_floats);
     }
   }
   times.seconds = times.table_seconds;
-  if (!refs.empty()) {
-    rows.resize(refs.size() * row_floats);
-    times.seconds += read_refs(rows.data());
+  if (!plan.refs.empty()) {
+    rows.resize(plan.refs.size() * row_floats);
+    times.seconds += read_batches(plan, rows.data(), stream, mr);
     for (std::size_t r = 0; r < refs_at.size(); ++r) {
       std::copy_n(rows.data() + r * row_floats, row_floats, out + refs_at[r] * row_floats);
     }
   }
   return times;
+}
+
+void fp32_row_reader::add(read_plan& plan, std::int64_t id) const
+{
+  auto const at = place(id);
+  if (in_table(at)) {
+    if (!plan.refs.empty()) {
+      throw std::logic_error(
+        "[sirius_physical_vector_join_stream] a row read from the table sorted after one kept "
+        "beside the corpus");
+    }
+    plan.table_rowids.push_back(table_rows::rowid_of(at));
+  } else if (_from.row_place != nullptr) {
+    if (_from.side == nullptr) {
+      throw std::logic_error(
+        "[sirius_physical_vector_join_stream] no FP32 rows were kept beside the corpus");
+    }
+    auto const number = static_cast<std::size_t>(at >> 32);
+    if (number >= _from.side_chunk->size() || (*_from.side_chunk)[number] < 0) {
+      throw std::runtime_error("[sirius_physical_vector_join_stream] corpus row " +
+                               std::to_string(id) +
+                               " points at a batch of FP32 rows that was never stored");
+    }
+    plan.refs.push_back(
+      {static_cast<std::size_t>((*_from.side_chunk)[number]), at & std::int64_t{0xffffffff}});
+  } else {
+    auto const& chunk_base = *_from.chunk_row_base;
+    auto const chunk       = static_cast<std::size_t>(
+      std::upper_bound(chunk_base.begin(), chunk_base.end(), id) - chunk_base.begin() - 1);
+    plan.refs.push_back({chunk, id - chunk_base[chunk]});
+  }
+}
+
+double fp32_row_reader::read_table(read_plan const& plan, float* out) const
+{
+  return _from.table(plan.table_rowids, out);
+}
+
+double fp32_row_reader::read_batches(read_plan const& plan,
+                                     float* out,
+                                     rmm::cuda_stream_view stream,
+                                     rmm::device_async_resource_ref mr) const
+{
+  return _from.row_place != nullptr
+           ? _from.side->read_rows(0, plan.refs, out, stream, mr)
+           : _from.corpus->read_rows(_from.corpus_column.value(), plan.refs, out, stream, mr);
 }
 
 void fp32_row_reader::read_chunk(std::size_t chunk,

@@ -31,6 +31,12 @@ class vector_chunk_source;
 
 namespace sirius::vss {
 
+/// Row @c row of a chunk source's chunk @c chunk (op::vector_chunk_source::chunk_row).
+struct chunk_row {
+  std::size_t chunk{0};
+  std::int64_t row{0};
+};
+
 /**
  * @brief Reads the FP32 rows of a corpus stored in half precision, by corpus row id, from wherever
  * each one is kept.
@@ -87,6 +93,33 @@ class fp32_row_reader {
                   float* out,
                   rmm::cuda_stream_view stream,
                   rmm::device_async_resource_ref mr) const;
+
+  /// The rows one read takes, by where they are: the stored table's row ids, then the batches'.
+  /// Holds its rows by value: nothing it refers to changes while a read of it runs.
+  struct read_plan {
+    std::vector<std::int64_t> table_rowids;
+    std::vector<chunk_row> refs;
+    [[nodiscard]] std::size_t rows() const { return table_rowids.size() + refs.size(); }
+    void clear()
+    {
+      table_rowids.clear();
+      refs.clear();
+    }
+  };
+
+  /// Adds corpus row @p id to @p plan, after the rows in it. Rows are added in place order, so the
+  /// table's come first.
+  void add(read_plan& plan, std::int64_t id) const;
+
+  /// @p plan's table rows into @p out, row after row; the seconds it took. Reads the stored table
+  /// alone, so it can run on another thread.
+  [[nodiscard]] double read_table(read_plan const& plan, float* out) const;
+
+  /// @p plan's batch rows into @p out, row after row, on @p stream; the seconds it took.
+  [[nodiscard]] double read_batches(read_plan const& plan,
+                                    float* out,
+                                    rmm::cuda_stream_view stream,
+                                    rmm::device_async_resource_ref mr) const;
 
   /// The FP32 rows of corpus chunk @p chunk's @p rows rows into @p out, in row order. Needs the
   /// rows' places (FP32 rows kept beside the corpus).

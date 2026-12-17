@@ -285,10 +285,7 @@ class vector_chunk_source {
   [[nodiscard]] virtual std::size_t chunk_bytes(std::size_t i) const = 0;
 
   /// Row @c row of chunk @c chunk.
-  struct chunk_row {
-    std::size_t chunk{0};
-    std::int64_t row{0};
-  };
+  using chunk_row = vss::chunk_row;
 
   /// Copies single rows of FLOAT list column @p column of the chunks' batches to host memory:
   /// out[i * dim ...] receives @p rows[i], which are ordered by chunk. For a source whose chunks
