@@ -2069,8 +2069,8 @@ void sirius_physical_vector_join_stream::on_finalize_operator()
   }
   _corpus_key.reset();
   _layout_key.reset();
-  _layout_key_host    = {};
-  _probe_row_base     = {};
+  vss::free_storage(_layout_key_host);
+  vss::free_storage(_probe_row_base);
   _earlier_keys_built = false;
   // The probe and corpus batches were only ever borrowed by id (every probe task reads the same
   // corpus); the materialize stage holds its own references to the probe batches it still needs.
@@ -6993,14 +6993,14 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       lane_bytes += (crowded_of[t].capacity() + unread_of[t].capacity()) * sizeof(std::uint32_t);
       crowded.insert(crowded.end(), crowded_of[t].begin(), crowded_of[t].end());
       unread.insert(unread.end(), unread_of[t].begin(), unread_of[t].end());
-      crowded_of[t] = {};
-      unread_of[t]  = {};
+      vss::free_storage(crowded_of[t]);
+      vss::free_storage(unread_of[t]);
     }
     note_crowded_bytes(lane_bytes + (crowded.capacity() + unread.capacity()) * sizeof(std::uint32_t));
     if (crowded.empty()) { return; }
     std::vector<std::uint32_t> dropped;
     read_crowded(crowded, unread, dropped);
-    unread = {};
+    vss::free_storage(unread);
     // The crowded pairs grouped by row, rows in order; each row's then sorted as below.
     auto const n = static_cast<std::size_t>(n_left);
     std::vector<std::uint32_t> start(n + 1, 0);
@@ -7024,7 +7024,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     note_crowded_bytes((start.capacity() + grouped.capacity() + crowded.capacity()) *
                          sizeof(std::uint32_t) +
                        keep.capacity());
-    crowded = {};
+    vss::free_storage(crowded);
     std::vector<std::size_t> settled_of(lanes, 0);
     vss::contender_log::over_ranges(
       n,
@@ -9805,10 +9805,10 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     }
     if (!last) { return; }
     report_half_radius();
-    w.log.rows      = {};
-    w.log.ids       = {};
-    w.log.distances = {};
-    w.log.exact     = {};
+    vss::free_storage(w.log.rows);
+    vss::free_storage(w.log.ids);
+    vss::free_storage(w.log.distances);
+    vss::free_storage(w.log.exact);
   }
 
   /// The settled pairs of @p log within the radius, with the distances the answer reports.

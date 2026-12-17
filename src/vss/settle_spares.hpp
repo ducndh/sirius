@@ -38,6 +38,13 @@ struct half_host_bytes {
   std::atomic<std::size_t> pinned_each{0};
 };
 
+/// Empties @p v and frees its storage; assigning {} to a vector keeps its capacity.
+template <typename T>
+void free_storage(std::vector<T>& v)
+{
+  std::vector<T>().swap(v);
+}
+
 /// Raises @p most to @p value when it is below it.
 void raise_to(std::atomic<std::size_t>& most, std::size_t value);
 

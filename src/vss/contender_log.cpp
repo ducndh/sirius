@@ -147,10 +147,10 @@ void contender_log::release(settle_spares& spares, half_host_bytes& host, std::s
 {
   raise_to(host.log_largest, bytes());
   if (rows.capacity() == 0) {
-    rows      = {};
-    ids       = {};
-    distances = {};
-    exact     = {};
+    free_storage(rows);
+    free_storage(ids);
+    free_storage(distances);
+    free_storage(exact);
     return;
   }
   rows.clear();

@@ -557,7 +557,7 @@ double table_rows::read(std::vector<std::int64_t> const& rowids, float* out) con
     pieces.reserve(total);
     for (auto& p : planned) {
       std::move(p.begin(), p.end(), std::back_inserter(pieces));
-      p = {};
+      std::vector<piece>().swap(p);
     }
   }
   auto const by_offset = [](piece const& a, piece const& b) { return a.offset < b.offset; };

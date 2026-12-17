@@ -109,11 +109,13 @@ TEST_CASE("contender_log grows from a finished block's log and gives its storage
   CHECK(kept_bytes >= 1000 * (4 + 8 + 4 + 1));
   CHECK(host.log_largest == kept_bytes);
 
-  // A full set of spares does not take the next log, which is left empty.
+  // A full set of spares does not take the next log, whose storage is freed.
   auto second = log_of(10);
   second.release(spares, host, 1);
-  CHECK(second.rows.empty());
-  CHECK(second.ids.empty());
+  CHECK(second.rows.capacity() == 0);
+  CHECK(second.ids.capacity() == 0);
+  CHECK(second.distances.capacity() == 0);
+  CHECK(second.exact.capacity() == 0);
   CHECK(host.spares_bytes == kept_bytes);
   CHECK(host.spares_peak_count == 1);
 
@@ -132,6 +134,7 @@ TEST_CASE("contender_log grows from a finished block's log and gives its storage
   auto burst        = log_of(1000);
   burst.limit_pairs = 10;
   burst.release(spares, host, 4);
+  CHECK(burst.rows.capacity() == 0);
   CHECK(spares.clear() == 0);
 }
 

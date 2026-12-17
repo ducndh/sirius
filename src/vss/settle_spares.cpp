@@ -57,10 +57,10 @@ void settle_spares::give_log(log_vectors from, std::size_t most_kept, bool overs
     raise_to(_host.spares_peak, _host.spares_bytes.load());
     raise_to(_host.spares_peak_count, _logs.size());
   }
-  from.rows      = {};
-  from.ids       = {};
-  from.distances = {};
-  from.exact     = {};
+  free_storage(from.rows);
+  free_storage(from.ids);
+  free_storage(from.distances);
+  free_storage(from.exact);
 }
 
 std::shared_ptr<void> settle_spares::take_pinned()
