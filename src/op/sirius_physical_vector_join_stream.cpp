@@ -4988,43 +4988,22 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     int8_bound.f16_no_seed_setting    = std::getenv("SIRIUS_VSS_F16_NO_SEED");
     int8_bound.available_device_bytes = [&] { return mem_space->get_available_memory(stream); };
     bool const seedable               = plan_int8_bound(s.plan, lists, int8_bound);
-    // FLOAT16 lists that kept their FP32 rows get the same two sweeps with the half-precision
-    // GEMM, and an exact answer: sweep 0's nearest-cluster answers are re-scored in FP32 only to
-    // give each row a bound (their largest distance) and then dropped, and sweep 1 searches every
-    // routed cluster, nearest one included, keeping pairs whose FP16 distance is within the bound
-    // plus the FP16 rounding slack. What passes is re-scored in FP32 before it is merged, and ids
-    // stay layout rows until the end, where the re-scoring needs them.
-    // A scanned corpus has no lists, but every chunk it stages can be coded on the device and
-    // searched the same way: sweep 0 ranks each row's nearest cluster in FP32 and re-scores that
-    // answer exactly, so its largest distance bounds the row; sweep 1 codes each staged chunk to
-    // FLOAT16 and filters every routed cluster under the bound, re-scoring what passes from the
-    // chunk's FP32 rows before the chunk is released. Deep10M self-join (k 10, 32 probes) spent 82
-    // % of its GPU time in the FP32 GEMM and the top-k selection of the ranked search this
-    // replaces. With one probe sweep 0 is the whole search already, and sweep 1 would only repeat
-    // it.
-    // A radius join takes it only over a corpus stored in half precision, whose rows it allows
-    // for (half_radius_flush()); over FP32 rows it keeps the exact radius search. Its radius is
-    // every row's bound and it runs sweep 1 alone, so one probe takes it too.
-    // A corpus row past half's range (an infinite rounding error on record) leaves a search over
-    // half-rounded rows nothing to filter or rank it with: the block searches the FP32 rows, as
-    // for a probe row past that range below.
-    bool const corpus_in_f16_range =
-      std::all_of(_op._half_chunk_error.begin(), _op._half_chunk_error.end(), [](float e) {
-        return e < std::numeric_limits<float>::infinity();
-      });
+    f16_bound_inputs f16_bound;
+    f16_bound.dim           = dim;
+    f16_bound.l2            = l2;
+    f16_bound.inner_product = ip;
+    f16_bound.radius_join   = radius_join;
     bool const half_radius =
       radius_join && _op._half_error_column.has_value() && !keyed && !best_only;
-    bool const scan_f16_shape = _lists == nullptr && !plan.int8_search && gemm_search_enabled() &&
-                                bound_gemm_enabled && l2 && corpus_in_f16_range &&
-                                (!radius_join || half_radius) && st.earlier_cut == nullptr &&
-                                (plan.n_probes > 1 || radius_join) &&
-                                vss::bound_filter_f16_supports(dim) && scan_bounded_enabled();
-    bool const f16_lists_shape =
-      !plan.int8_search && gemm_search_enabled() && _lists != nullptr &&
-      _lists->encoding == vss::list_encoding::float16 && _lists->has_exact_rows() &&
-      (plan.search_metric == cuvs::distance::DistanceType::L2Expanded ||
-       plan.search_metric == cuvs::distance::DistanceType::L2SqrtExpanded || ip) &&
-      vss::bound_filter_f16_supports(dim) && bound_gemm_enabled;
+    f16_bound.half_radius      = half_radius;
+    f16_bound.cut_by_earlier   = st.earlier_cut != nullptr;
+    f16_bound.gemm_search      = gemm_search_enabled();
+    f16_bound.bound_gemm       = bound_gemm_enabled;
+    f16_bound.scan_bounded     = scan_bounded_enabled();
+    f16_bound.chunk_errors     = _op._half_chunk_error;
+    auto const f16_shapes      = plan_f16_shapes(plan, lists, f16_bound);
+    bool const scan_f16_shape  = f16_shapes.scan;
+    bool const f16_lists_shape = f16_shapes.lists;
     // The probe is rounded like the rows, with its rounded norms and its own rounding error. A
     // probe row past half's range (a component of 65520 or more becomes infinite) would make its
     // pairs' filter values infinite or NaN, which no limit admits: its true pairs would be dropped
@@ -5037,8 +5016,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     if (probe_in_f16_range && s.probe.half_error && _op._route_column) {
       use_recorded_probe_errors();
     }
-    s.plan.scan_f16    = scan_f16_shape && probe_in_f16_range;
-    s.plan.f16_bounded = plan.scan_f16 || (f16_lists_shape && probe_in_f16_range);
+    plan_f16_bound(s.plan, f16_shapes, probe_in_f16_range);
     if (_op._half_error_column) {
       // The corpus's vector column holds the rows' half copies. Only the bounded search over a
       // scanned corpus allows for what they lost; any other would score the copies as the rows.
@@ -5140,77 +5118,35 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     if (plan.f16_bounded && _lists != nullptr && _lists->tier == cucascade::memory::Tier::GPU &&
         _lists->offsets.size() > 2 && plan.running_bound_rows == 0 && !radius_join && !ip &&
         seed_enabled && s.probe.f16) {
-      auto const* sw = std::getenv("SIRIUS_VSS_SWEEP0");
-      std::string_view const how{sw == nullptr ? "auto" : sw};
-      auto const floor    = std::max<std::int64_t>(64, 8 * k_join);
-      double seed_macs    = 0;
-      std::int64_t slices = 0;
-      for (std::size_t c = 0; c + 1 < _lists->offsets.size(); ++c) {
-        auto const rows = nearest_edges[c];
-        if (rows == 0) { continue; }
-        auto const size   = _lists->offsets[c + 1] - _lists->offsets[c];
-        auto const sample = std::min<std::int64_t>(
-          size,
-          std::clamp<std::int64_t>(
-            size / 4, floor, std::max<std::int64_t>(floor, vss::kSeedSample)));
-        seed_macs += static_cast<double>(rows) * static_cast<double>(sample) * dim;
-        ++slices;
-      }
-      auto const* t          = std::getenv("SIRIUS_VSS_SWEEP0_SLICE_MACS");
-      double const threshold = t != nullptr ? std::atof(t) : kSweep0RankedSliceMacs;
-      s.plan.ranked_sweep0 =
-        how == "ranked" ||
-        (how != "seed" && slices > 0 && seed_macs >= threshold * static_cast<double>(slices));
+      auto const* sw       = std::getenv("SIRIUS_VSS_SWEEP0");
+      auto const rule      = rank_sweep0(_lists->offsets,
+                                    nearest_edges,
+                                    k_join,
+                                    dim,
+                                    sw,
+                                    std::getenv("SIRIUS_VSS_SWEEP0_SLICE_MACS"),
+                                    kSweep0RankedSliceMacs);
+      s.plan.ranked_sweep0 = rule.ranked;
       if (dbg) {
         std::fprintf(stderr,
                      "[vecjoin-phase] sweep-0 rule: %lld probe rows over %lld nearest slices, "
                      "seed work %.3g MACs a slice (ranked from %.3g, SIRIUS_VSS_SWEEP0=%s): %s\n",
                      static_cast<long long>(n_left),
-                     static_cast<long long>(slices),
-                     slices > 0 ? seed_macs / static_cast<double>(slices) : 0.0,
-                     threshold,
-                     std::string(how).c_str(),
+                     static_cast<long long>(rule.slices),
+                     rule.slices > 0 ? rule.seed_macs / static_cast<double>(rule.slices) : 0.0,
+                     rule.threshold,
+                     sw == nullptr ? "auto" : sw,
                      plan.ranked_sweep0 ? "ranked" : "seed");
       }
     }
-    bool const seed_f16 =
-      plan.f16_bounded && _lists != nullptr && !radius_join &&
-      (_lists->tier == cucascade::memory::Tier::GPU || plan.running_bound_rows > 0) &&
-      seed_enabled && !plan.ranked_sweep0;
-    s.plan.seed = (plan.bounded && seedable) || seed_f16;
-    // Unseeded, sweep 0 ranks each row's nearest cluster on the half-precision tensor cores from
-    // the stored rows; only the bound it leaves is used.
-    // SIRIUS_VSS_F16_GEMM=0 widens the rows and ranks them with the FP32 GEMM instead.
-    // An inner-product join keeps to the searches it was verified on: the seed, the bounded
-    // filter, and the FP32 GEMM ranking of an unseeded sweep 0.
-    s.plan.f16_sweep0 = plan.f16_bounded && !plan.scan_f16 && !plan.seed && !ip && [] {
-      auto const* v = std::getenv("SIRIUS_VSS_F16_GEMM");
-      return v == nullptr || std::string_view{v} != "0";
-    }();
-    // That bound comes from the codes alone, with no FP32 read, across PCIe when the rows are in
-    // host memory. Row r's k pairs of sweep 0 are distinct, and the largest of their codes is
-    // c_(k), so all k have c(r, s) <= c_(k), hence delta(r, s) <= U_r(c_(k)) (the lemma above
-    // gap_trim), which therefore bounds delta*_r and may stand as b_r wherever their re-scored k-th
-    // did. It is never below that k-th, so what a re-scored bound keeps it keeps too. U_r holds for
-    // sweep 0's codes as for the filter's, in all of its kernels, with N = |q^| + max|x^|:
-    //  1. A product of two halves has at most 22 significant bits and is at least 2^-48: exact in
-    //     FP32, with no denormal.
-    //  2. The tensor cores do not round each addition as IEEE does: a step aligns 8 products and
-    //     the running sum to the largest exponent, keeps 24 fractional bits by truncation toward
-    //     zero and rounds toward zero, so a dot's error is at most 1.25 d u |q^| |x^|, u = 2^-24
-    //     (1.123 d u is the worst measured on sm_86).
-    //  3. c doubles that, adds the two FP32 norms' errors and the last additions: at most
-    //     (5d/8 + d/32 + 8) u N^2 with 4 |q^| |x^| <= N^2, inside eta_r = 2 d u N^2. Clamping at 0
-    //     only raises c. So |q^ - x^|^2 <= c + eta_r, with room left of about 1.34 d u N^2.
-    //  4. |q - x| <= |q^ - x^| + e_r + e by the triangle inequality.
-    //  5. The re-score is at most |q - x|^2 (1 + (d/32 + 7) u), one lane's FMA chain, 5 shuffle
-    //     additions and the subtraction, which 2^-20 and the room in (3) cover for d >= 16.
-    // A row with a miss in sweep 0 has an infinite c_(k), which stays infinite.
-    // SIRIUS_VSS_SWEEP0_CODE_BOUND=0 re-scores the k pairs instead.
-    s.plan.sweep0_bound_from_codes = plan.f16_sweep0 && !radius_join && [] {
-      auto const* v = std::getenv("SIRIUS_VSS_SWEEP0_CODE_BOUND");
-      return v == nullptr || std::string_view{v} != "0";
-    }();
+    sweep0_inputs sweep0;
+    sweep0.radius_join        = radius_join;
+    sweep0.inner_product      = ip;
+    sweep0.seed_enabled       = seed_enabled;
+    sweep0.int8_seedable      = seedable;
+    sweep0.f16_gemm_setting   = std::getenv("SIRIUS_VSS_F16_GEMM");
+    sweep0.code_bound_setting = std::getenv("SIRIUS_VSS_SWEEP0_CODE_BOUND");
+    plan_sweep0(s.plan, lists, sweep0);
     if (plan.f16_sweep0 && !building_for_pairs) {
       routed_f16.emplace(static_cast<std::size_t>(s.max_routed * dim), stream, mr);
       routed_sqf.emplace(static_cast<std::size_t>(s.max_routed), stream, mr);

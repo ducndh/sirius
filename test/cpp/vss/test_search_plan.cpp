@@ -21,8 +21,10 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <stdexcept>
 #include <tuple>
+#include <vector>
 
 using sirius::op::search_plan;
 
@@ -300,4 +302,116 @@ TEST_CASE("search_plan bounds the INT8 search and runs a single list without a s
   CHECK(sirius::op::plan_int8_bound(codes, byte_lists(list_encoding::int8, 1), in));
   CHECK_FALSE(codes.list_no_seed);
   CHECK(codes.running_bound_rows == 300);
+}
+
+TEST_CASE("search_plan takes the FP16 bounded search over scanned chunks in half's range",
+          "[vss][vector_join][search_plan]")
+{
+  using sirius::vss::list_encoding;
+  std::vector<float> errors{0.f, 1e-3f};
+  sirius::op::f16_bound_inputs in;
+  in.dim          = 96;
+  in.l2           = true;
+  in.gemm_search  = true;
+  in.bound_gemm   = true;
+  in.scan_bounded = true;
+  in.chunk_errors = errors;
+  search_plan plan;
+  plan.n_probes = 8;
+  auto shapes   = sirius::op::plan_f16_shapes(plan, sirius::op::lists_shape{}, in);
+  CHECK(shapes.scan);
+  CHECK_FALSE(shapes.lists);
+  sirius::op::plan_f16_bound(plan, shapes, true);
+  CHECK(plan.scan_f16);
+  CHECK(plan.f16_bounded);
+  sirius::op::plan_f16_bound(plan, shapes, /*probe_in_f16_range=*/false);
+  CHECK_FALSE(plan.scan_f16);
+  CHECK_FALSE(plan.f16_bounded);
+
+  plan.n_probes = 1;
+  CHECK_FALSE(sirius::op::plan_f16_shapes(plan, sirius::op::lists_shape{}, in).scan);
+  in.radius_join = true;
+  CHECK_FALSE(sirius::op::plan_f16_shapes(plan, sirius::op::lists_shape{}, in).scan);
+  in.half_radius = true;
+  CHECK(sirius::op::plan_f16_shapes(plan, sirius::op::lists_shape{}, in).scan);
+  errors[1] = std::numeric_limits<float>::infinity();
+  CHECK_FALSE(sirius::op::plan_f16_shapes(plan, sirius::op::lists_shape{}, in).scan);
+  errors[1] = 0.f;
+  in.dim    = 100;
+  CHECK_FALSE(sirius::op::plan_f16_shapes(plan, sirius::op::lists_shape{}, in).scan);
+
+  in.dim           = 96;
+  in.radius_join   = false;
+  in.l2            = false;
+  in.inner_product = true;
+  auto lists       = byte_lists(list_encoding::float16, 16);
+  shapes           = sirius::op::plan_f16_shapes(plan, lists, in);
+  CHECK(shapes.lists);
+  CHECK_FALSE(shapes.scan);
+  lists.exact_rows = false;
+  CHECK_FALSE(sirius::op::plan_f16_shapes(plan, lists, in).lists);
+}
+
+TEST_CASE("search_plan ranks sweep 0 once the seed's work a slice reaches the threshold",
+          "[vss][vector_join][search_plan]")
+{
+  std::vector<std::int64_t> offsets{0, 4'000, 4'000, 104'000};
+  std::vector<std::int64_t> nearest{10, 5, 0};
+  // Sampled: 1,000 rows of the first list (a quarter of it), none of the empty one.
+  auto const rule = sirius::op::rank_sweep0(offsets, nearest, 10, 128, nullptr, nullptr, 1e6);
+  CHECK(rule.slices == 2);
+  CHECK(rule.seed_macs == 10.0 * 1'000 * 128 + 5.0 * 0 * 128);
+  CHECK(rule.threshold == 1e6);
+  CHECK(rule.ranked == (rule.seed_macs >= 2e6));
+  CHECK(sirius::op::rank_sweep0(offsets, nearest, 10, 128, nullptr, "1", 1e6).ranked);
+  CHECK_FALSE(sirius::op::rank_sweep0(offsets, nearest, 10, 128, "seed", "1", 1e6).ranked);
+  CHECK(sirius::op::rank_sweep0(offsets, nearest, 10, 128, "ranked", nullptr, 1e30).ranked);
+  std::vector<std::int64_t> none{0, 0, 0};
+  CHECK_FALSE(sirius::op::rank_sweep0(offsets, none, 10, 128, nullptr, "0", 1e6).ranked);
+}
+
+TEST_CASE("search_plan seeds sweep 0 or ranks it on the half tensor cores with a code bound",
+          "[vss][vector_join][search_plan]")
+{
+  using sirius::vss::list_encoding;
+  auto lists = byte_lists(list_encoding::float16, 16);
+  sirius::op::sweep0_inputs in;
+  in.seed_enabled = true;
+  search_plan plan;
+  plan.f16_bounded = true;
+  sirius::op::plan_sweep0(plan, lists, in);
+  CHECK(plan.seed);
+  CHECK_FALSE(plan.f16_sweep0);
+  CHECK_FALSE(plan.sweep0_bound_from_codes);
+
+  plan.ranked_sweep0 = true;
+  sirius::op::plan_sweep0(plan, lists, in);
+  CHECK_FALSE(plan.seed);
+  CHECK(plan.f16_sweep0);
+  CHECK(plan.sweep0_bound_from_codes);
+  in.code_bound_setting = "0";
+  sirius::op::plan_sweep0(plan, lists, in);
+  CHECK_FALSE(plan.sweep0_bound_from_codes);
+  in.f16_gemm_setting = "0";
+  sirius::op::plan_sweep0(plan, lists, in);
+  CHECK_FALSE(plan.f16_sweep0);
+
+  search_plan host;
+  host.f16_bounded = true;
+  lists.on_device  = false;
+  in               = sirius::op::sweep0_inputs{};
+  in.seed_enabled  = true;
+  sirius::op::plan_sweep0(host, lists, in);
+  CHECK_FALSE(host.seed);
+  CHECK(host.f16_sweep0);
+  host.running_bound_rows = 64;
+  sirius::op::plan_sweep0(host, lists, in);
+  CHECK(host.seed);
+
+  search_plan int8;
+  int8.bounded     = true;
+  in.int8_seedable = true;
+  sirius::op::plan_sweep0(int8, lists, in);
+  CHECK(int8.seed);
+  CHECK_FALSE(int8.f16_sweep0);
 }

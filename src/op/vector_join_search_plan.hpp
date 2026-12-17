@@ -23,6 +23,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <span>
 
 namespace sirius::op {
 
@@ -147,6 +148,70 @@ struct int8_bound_inputs {
 [[nodiscard]] bool plan_int8_bound(search_plan& plan,
                                    lists_shape const& lists,
                                    int8_bound_inputs const& in);
+
+/// What decides whether the FP16 bounded search takes a block, beside the plan and the lists.
+struct f16_bound_inputs {
+  std::int64_t dim{0};
+  bool l2{false};
+  bool inner_product{false};
+  bool radius_join{false};
+  /// A radius join over a corpus stored in half precision, which allows for the rows' rounding.
+  bool half_radius{false};
+  bool cut_by_earlier{false};
+  bool gemm_search{false};
+  bool bound_gemm{false};
+  /// SIRIUS_VSS_SCAN_BOUNDED.
+  bool scan_bounded{false};
+  /// Each scanned chunk's largest rounding error in half precision; infinite for a row past
+  /// half's range.
+  std::span<float const> chunk_errors;
+};
+/// The shapes of the FP16 bounded search a block may take, before the probe is rounded.
+struct f16_bound_shapes {
+  /// Over a scanned corpus, coding each staged chunk.
+  bool scan{false};
+  /// Over FLOAT16 lists that kept their FP32 rows.
+  bool lists{false};
+};
+/// Which FP16 bounded search the block's form allows, from int8_search and n_probes.
+[[nodiscard]] f16_bound_shapes plan_f16_shapes(search_plan const& plan,
+                                               lists_shape const& lists,
+                                               f16_bound_inputs const& in);
+/// scan_f16 and f16_bounded, once the probe's rounding has said whether it is in half's range.
+void plan_f16_bound(search_plan& plan, f16_bound_shapes shapes, bool probe_in_f16_range);
+
+/// What the ranked-or-seeded rule for sweep 0 over FLOAT16 lists on the device found.
+struct sweep0_rule {
+  bool ranked{false};
+  /// The nearest-cluster slices, the seed's work a slice and the threshold it was held to.
+  std::int64_t slices{0};
+  double seed_macs{0};
+  double threshold{0};
+};
+/// Whether sweep 0 ranks each row's nearest cluster rather than seeding it, from the probe rows
+/// each list is nearest to (@p nearest_rows) and the lists' @p offsets. @p how is
+/// SIRIUS_VSS_SWEEP0 (null for auto), @p threshold_setting SIRIUS_VSS_SWEEP0_SLICE_MACS.
+[[nodiscard]] sweep0_rule rank_sweep0(std::span<std::int64_t const> offsets,
+                                      std::span<std::int64_t const> nearest_rows,
+                                      std::int64_t k,
+                                      std::int64_t dim,
+                                      char const* how,
+                                      char const* threshold_setting,
+                                      double default_threshold);
+
+/// What sweep 0's form is chosen from beside the plan and the lists.
+struct sweep0_inputs {
+  bool radius_join{false};
+  bool inner_product{false};
+  bool seed_enabled{false};
+  /// The INT8 search's sweep 0 may be seeded (plan_int8_bound()).
+  bool int8_seedable{false};
+  char const* f16_gemm_setting{nullptr};
+  char const* code_bound_setting{nullptr};
+};
+/// seed, f16_sweep0 and sweep0_bound_from_codes, from f16_bounded, scan_f16, bounded,
+/// running_bound_rows and ranked_sweep0.
+void plan_sweep0(search_plan& plan, lists_shape const& lists, sweep0_inputs const& in);
 
 /// rescore and skip_certain, from codes_int8, f16_bounded and half_intervals.
 void plan_rescore(
