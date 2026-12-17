@@ -17,6 +17,7 @@
 #pragma once
 
 #include "vss/bound_gemm.hpp"
+#include "vss/cluster_lists.hpp"
 #include "vss/sirius_physical_vector_join_stream.hpp"
 
 #include <rmm/cuda_stream_view.hpp>
@@ -156,6 +157,35 @@ struct candidate_buffer {
                       rmm::cuda_stream_view stream);
   /// The buffer's first @p n pairs, copied back from the host, are pending and counted as passed.
   void hold_back(std::int64_t n, rmm::cuda_stream_view stream);
+
+  // The trims of the pending pairs by their codes, for the @p n_rows probe rows of a top-k join at
+  // @p k. @p terms are the codes' bound terms (probe_codes::terms()).
+
+  /// Each row's B_r into gap_limit: the smallest of @p bound, its @p k-th distance in
+  /// @p acc_distances and the bound the pending pairs' codes give with those accumulated.
+  void bound_from_codes(float const* acc_distances,
+                        std::int64_t n_rows,
+                        std::int64_t k,
+                        float const* bound,
+                        vss::code_bound_terms const& terms,
+                        rmm::cuda_stream_view stream,
+                        rmm::device_async_resource_ref mr);
+  /// Merges the pending pairs' codes into moved_codes, each row's k smallest of all moved, and
+  /// lowers @p bound to the bound they give.
+  void merge_moved_codes(std::int64_t n_rows,
+                         std::int64_t k,
+                         float* bound,
+                         vss::code_bound_terms const& terms,
+                         rmm::cuda_stream_view stream,
+                         rmm::device_async_resource_ref mr);
+  /// Keeps the pending pairs whose code is within their row's @p limit, compacted to the front,
+  /// counting what it trims into @p stats when given.
+  void keep_within(float const* limit,
+                   std::int64_t n_rows,
+                   std::int64_t k,
+                   vss::gap_rescore_stats* stats,
+                   rmm::cuda_stream_view stream,
+                   rmm::device_async_resource_ref mr);
 };
 
 }  // namespace sirius::op

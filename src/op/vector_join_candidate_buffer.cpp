@@ -118,4 +118,64 @@ void candidate_buffer::hold_back(std::int64_t n, rmm::cuda_stream_view stream)
   rollback(stream);
 }
 
+void candidate_buffer::bound_from_codes(float const* acc_distances,
+                                        std::int64_t n_rows,
+                                        std::int64_t k,
+                                        float const* bound,
+                                        vss::code_bound_terms const& terms,
+                                        rmm::cuda_stream_view stream,
+                                        rmm::device_async_resource_ref mr)
+{
+  if (!gap_limit) { gap_limit.emplace(static_cast<std::size_t>(n_rows), stream, mr); }
+  vss::gap_rescore_bound(candidates->rows.data(),
+                         candidates->distances.data(),
+                         pending,
+                         acc_distances,
+                         n_rows,
+                         k,
+                         bound,
+                         terms,
+                         gap_limit->data(),
+                         stream,
+                         mr);
+}
+
+void candidate_buffer::merge_moved_codes(std::int64_t n_rows,
+                                         std::int64_t k,
+                                         float* bound,
+                                         vss::code_bound_terms const& terms,
+                                         rmm::cuda_stream_view stream,
+                                         rmm::device_async_resource_ref mr)
+{
+  vss::code_topk_merge(candidates->rows.data(),
+                       candidates->distances.data(),
+                       pending,
+                       moved_codes->data(),
+                       n_rows,
+                       k,
+                       bound,
+                       terms,
+                       stream,
+                       mr);
+}
+
+void candidate_buffer::keep_within(float const* limit,
+                                   std::int64_t n_rows,
+                                   std::int64_t k,
+                                   vss::gap_rescore_stats* stats,
+                                   rmm::cuda_stream_view stream,
+                                   rmm::device_async_resource_ref mr)
+{
+  pending = vss::keep_within_row_limit(candidates->rows.data(),
+                                       candidates->ids.data(),
+                                       candidates->distances.data(),
+                                       pending,
+                                       limit,
+                                       n_rows,
+                                       k,
+                                       stats,
+                                       stream,
+                                       mr);
+}
+
 }  // namespace sirius::op

@@ -5464,32 +5464,21 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     if (!plan.gap_rescore || w.buffer.pending == 0) { return; }
     account_scope const in_stage{acct, in_sweep(vector_join_account::rescore_trim), true};
     auto const t0 = debug_mark();
-    if (!w.buffer.gap_limit) {
-      w.buffer.gap_limit.emplace(static_cast<std::size_t>(n_left), stream, mr);
-    }
-    vss::gap_rescore_bound(w.buffer.candidates->rows.data(),
-                           w.buffer.candidates->distances.data(),
-                           w.buffer.pending,
-                           st.acc_distances->view().data<float>(),
-                           n_left,
-                           k_join,
-                           s.probe.bound->data(),
-                           code_terms(),
-                           w.buffer.gap_limit->data(),
-                           stream,
-                           mr);
+    w.buffer.bound_from_codes(st.acc_distances->view().data<float>(),
+                              n_left,
+                              k_join,
+                              s.probe.bound->data(),
+                              code_terms(),
+                              stream,
+                              mr);
     // In place: each row's limit is computed from its own bound alone.
     code_limits(w.buffer.gap_limit->data(), w.buffer.gap_limit->data(), false);
-    w.buffer.pending = vss::keep_within_row_limit(w.buffer.candidates->rows.data(),
-                                                  w.buffer.candidates->ids.data(),
-                                                  w.buffer.candidates->distances.data(),
-                                                  w.buffer.pending,
-                                                  w.buffer.gap_limit->data(),
-                                                  n_left,
-                                                  k_join,
-                                                  plan.gap_stats_on ? &w.gap_stats : nullptr,
-                                                  stream,
-                                                  mr);
+    w.buffer.keep_within(w.buffer.gap_limit->data(),
+                         n_left,
+                         k_join,
+                         plan.gap_stats_on ? &w.gap_stats : nullptr,
+                         stream,
+                         mr);
     if (dbg) { w.trim_seconds += std::chrono::duration<double>(debug_mark() - t0).count(); }
   }
 
@@ -6954,36 +6943,20 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     auto const t0          = debug_mark();
     auto const held_before = w.buffer.pending;
     w.bounded_emitted += w.buffer.pending - w.buffer.pairs_back;
-    if (!w.buffer.gap_limit) {
-      w.buffer.gap_limit.emplace(static_cast<std::size_t>(n_left), stream, mr);
-    }
-    vss::gap_rescore_bound(w.buffer.candidates->rows.data(),
-                           w.buffer.candidates->distances.data(),
-                           w.buffer.pending,
-                           st.acc_distances->view().data<float>(),
-                           n_left,
-                           k_join,
-                           s.probe.bound->data(),
-                           code_terms(),
-                           w.buffer.gap_limit->data(),
-                           stream,
-                           mr);
+    w.buffer.bound_from_codes(st.acc_distances->view().data<float>(),
+                              n_left,
+                              k_join,
+                              s.probe.bound->data(),
+                              code_terms(),
+                              stream,
+                              mr);
     CUDF_CUDA_TRY(cudaMemcpyAsync(s.probe.bound->data(),
                                   w.buffer.gap_limit->data(),
                                   static_cast<std::size_t>(n_left) * sizeof(float),
                                   cudaMemcpyDeviceToDevice,
                                   stream.get()));
     refresh_code_limit(s.probe.bound->data());
-    w.buffer.pending    = vss::keep_within_row_limit(w.buffer.candidates->rows.data(),
-                                                  w.buffer.candidates->ids.data(),
-                                                  w.buffer.candidates->distances.data(),
-                                                  w.buffer.pending,
-                                                  code_limit_data(),
-                                                  n_left,
-                                                  k_join,
-                                                  nullptr,
-                                                  stream,
-                                                  mr);
+    w.buffer.keep_within(code_limit_data(), n_left, k_join, nullptr, stream, mr);
     w.buffer.pairs_back = w.buffer.pending;
     w.buffer.rollback(stream);
     if (dbg) {
@@ -7027,27 +7000,9 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
                       std::numeric_limits<float>::infinity(),
                       stream);
     }
-    vss::code_topk_merge(w.buffer.candidates->rows.data(),
-                         w.buffer.candidates->distances.data(),
-                         w.buffer.pending,
-                         w.buffer.moved_codes->data(),
-                         n_left,
-                         k_join,
-                         s.probe.bound->data(),
-                         code_terms(),
-                         stream,
-                         mr);
+    w.buffer.merge_moved_codes(n_left, k_join, s.probe.bound->data(), code_terms(), stream, mr);
     refresh_code_limit(s.probe.bound->data());
-    w.buffer.pending = vss::keep_within_row_limit(w.buffer.candidates->rows.data(),
-                                                  w.buffer.candidates->ids.data(),
-                                                  w.buffer.candidates->distances.data(),
-                                                  w.buffer.pending,
-                                                  code_limit_data(),
-                                                  n_left,
-                                                  k_join,
-                                                  nullptr,
-                                                  stream,
-                                                  mr);
+    w.buffer.keep_within(code_limit_data(), n_left, k_join, nullptr, stream, mr);
     if (!w.buffer.host_pairs.reserve(w.buffer.pending, plan.pair_budget)) {
       w.buffer.pairs_back = w.buffer.pending;
       auto const need     = flush_bytes(w.buffer.pending);
