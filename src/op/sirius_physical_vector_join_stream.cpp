@@ -5897,14 +5897,6 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     return std::max(settle_piece_rows(), std::size_t{1} << 20);
   }
 
-  /// A log of open pairs: the task's own (w.half_*) or one being settled off the walk.
-  struct half_log_ref {
-    std::vector<std::int32_t>& rows;
-    std::vector<std::int64_t>& ids;
-    std::vector<float>& distances;
-    std::vector<std::uint8_t>& exact;
-  };
-
   /// Settling beside the next walk: raises the most the stream has held past what it held at the
   /// swap to what it holds now.
   void note_settle_growth(rmm::cuda_stream_view on)
@@ -5919,13 +5911,13 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
 
   void read_exact(std::vector<std::uint32_t>& pairs)
   {
-    read_exact_on(pairs, {w.log.rows, w.log.ids, w.log.distances, w.log.exact}, stream, nullptr);
+    read_exact_on(pairs, w.log.vectors(), stream, nullptr);
   }
 
   /// read_exact() over @p log, on stream @p on; with @p pre, in those buffers instead of buffers
   /// allocated per piece.
   void read_exact_on(std::vector<std::uint32_t>& pairs,
-                     half_log_ref log,
+                     vss::log_vectors log,
                      rmm::cuda_stream_view on,
                      settle_buffers* pre)
   {
@@ -9201,7 +9193,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       std::vector<std::int32_t> rows;
       std::vector<std::int64_t> ids;
       std::vector<float> dist;
-      select_settled({w.log.rows, w.log.ids, w.log.distances, w.log.exact}, rows, ids, dist);
+      select_settled(w.log.vectors(), rows, ids, dist);
       w.log.rows.clear();
       w.log.ids.clear();
       w.log.distances.clear();
@@ -9218,7 +9210,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   }
 
   /// The settled pairs of @p log within the radius, with the distances the answer reports.
-  void select_settled(half_log_ref log,
+  void select_settled(vss::log_vectors log,
                       std::vector<std::int32_t>& rows,
                       std::vector<std::int64_t>& ids,
                       std::vector<float>& dist) const
@@ -9316,7 +9308,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     }
     std::vector<std::uint32_t> pairs(job.rows.size());
     std::iota(pairs.begin(), pairs.end(), 0u);
-    half_log_ref const log{job.rows, job.ids, job.distances, job.exact};
+    vss::log_vectors const log{job.rows, job.ids, job.distances, job.exact};
     read_exact_on(pairs, log, settle_off.stream(), &settle_off.buffers());
     select_settled(log, job.kept_rows, job.kept_ids, job.kept_distances);
     job.seconds = since(from);
@@ -9332,7 +9324,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       auto const from = std::chrono::steady_clock::now();
       std::vector<std::uint32_t> pairs(job.rows.size());
       std::iota(pairs.begin(), pairs.end(), 0u);
-      half_log_ref const log{job.rows, job.ids, job.distances, job.exact};
+      vss::log_vectors const log{job.rows, job.ids, job.distances, job.exact};
       read_exact_on(pairs, log, stream, nullptr);
       select_settled(log, job.kept_rows, job.kept_ids, job.kept_distances);
       job.seconds = since(from);
