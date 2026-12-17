@@ -137,16 +137,8 @@ class sirius_physical_vector_cluster_label : public sirius_physical_operator {
   /// The labeler holds a half-precision copy of a batch's vectors and the candidates of its rows;
   /// a sorted batch is a second copy of it while the input is still held. A batch that keeps its
   /// FP32 rows beside their half copy is half as large again, and so is its sorted copy.
-  [[nodiscard]] std::size_t no_history_peak_memory_estimate(const input_stats& stats) const override
-  {
-    // A rotation's fit: the covariance, its eigensolver's workspace and a piece of centred rows.
-    auto const d       = static_cast<std::size_t>(_dim);
-    auto const fitting = _rotation && !_rotation->fitted() ? std::size_t{8192} * d * 8 + 4 * d * d * 8 : 0;
-    if (_keep_exact && !_exact_side) {
-      return memory::saturating_mul(stats.bytes, _sort_by_label ? 3 : 2) + fitting;
-    }
-    return (_sort_by_label ? memory::saturating_mul(stats.bytes, 2) : stats.bytes) + fitting;
-  }
+  [[nodiscard]] std::size_t no_history_peak_memory_estimate(
+    const input_stats& stats) const override;
 
   std::unique_ptr<operator_data> execute(const operator_data& input_data,
                                          ::cuda::stream_ref stream) override;

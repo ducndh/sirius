@@ -362,6 +362,25 @@ __global__ void narrow_ids_kernel(std::int64_t const* in, std::int64_t n, std::i
 
 }  // namespace
 
+bool routes_lead_with_label(cuvs::distance::DistanceType metric) { return settles_nearest(metric); }
+
+std::size_t nearest_centroid_ids_bytes(std::int64_t rows,
+                                       std::int64_t centroids,
+                                       std::int64_t dim,
+                                       std::int64_t n_probes,
+                                       cuvs::distance::DistanceType metric)
+{
+  if (rows <= 0 || centroids <= 0) { return 0; }
+  auto const edges = static_cast<std::size_t>(rows * n_probes);
+  // cuVS's ranking: its neighbours, their distances and the narrowed ids, without its scratch.
+  if (!settles_nearest(metric)) { return edges * (sizeof(std::int64_t) + 2 * sizeof(float)); }
+  // Cosine ranks unit copies of the rows and the centroids.
+  auto const unit = metric == cuvs::distance::DistanceType::CosineExpanded
+                      ? static_cast<std::size_t>((rows + centroids) * dim) * sizeof(float)
+                      : 0;
+  return unit + gemm_nearest_ids_bytes(rows, centroids, dim, n_probes);
+}
+
 rmm::device_uvector<std::int32_t> nearest_centroid_ids(raft::device_resources const& res,
                                                        dataset_matrix_view queries,
                                                        cudf::column_view const& centroids,

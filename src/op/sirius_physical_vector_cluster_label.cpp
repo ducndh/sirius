@@ -82,6 +82,24 @@ sirius_physical_vector_cluster_label::sirius_physical_vector_cluster_label(
   }
 }
 
+std::size_t sirius_physical_vector_cluster_label::no_history_peak_memory_estimate(
+  const input_stats& stats) const
+{
+  // A rotation's fit: the covariance, its eigensolver's workspace and a piece of centred rows.
+  auto const d = static_cast<std::size_t>(_dim);
+  auto const fitting =
+    _rotation && !_rotation->fitted() ? std::size_t{8192} * d * 8 + 4 * d * d * 8 : 0;
+  auto const kept = _keep_exact && !_exact_side
+                      ? memory::saturating_mul(stats.bytes, _sort_by_label ? 3 : 2)
+                      : (_sort_by_label ? memory::saturating_mul(stats.bytes, 2) : stats.bytes);
+  if (_route_probes <= 0 || d == 0) { return kept + fitting; }
+  // Routing ranks the batch while it is held, at most one row per vector's FP32 values.
+  auto const rows    = static_cast<std::int64_t>(stats.bytes / (d * sizeof(float)));
+  auto const routing = vss::nearest_centroid_ids_bytes(
+    rows, static_cast<std::int64_t>(_centroids->size()), _dim, _route_probes, _metric);
+  return std::max(kept, stats.bytes + routing) + fitting;
+}
+
 std::unique_ptr<operator_data> sirius_physical_vector_cluster_label::execute(
   const operator_data& input_data, ::cuda::stream_ref stream)
 {
@@ -100,6 +118,8 @@ std::unique_ptr<operator_data> sirius_physical_vector_cluster_label::execute(
   raft::device_resources res{task_stream};
   bool handles = false;
   std::optional<vss::centroid_labeler> labeler;
+  // Carried routes put each row's own cluster first, so the labeler is not needed.
+  bool const routes_label = _route_probes > 0 && vss::routes_lead_with_label(_metric);
 
   std::vector<std::shared_ptr<cucascade::data_batch>> output_batches;
   output_batches.reserve(input_batches.size());
@@ -118,7 +138,27 @@ std::unique_ptr<operator_data> sirius_physical_vector_cluster_label::execute(
       handles = true;
     }
     rmm::device_uvector<std::int32_t> ids(rows, task_stream, mr);
-    if (rows > 0) {
+    std::optional<rmm::device_uvector<std::int32_t>> route_ids;
+    if (rows > 0 && routes_label) {
+      auto const vectors = input_view.column(static_cast<cudf::size_type>(_vector_column));
+      route_ids.emplace(vss::nearest_centroid_ids(res,
+                                                  vss::list_column_as_dataset_view(vectors, _dim),
+                                                  _centroids->view(),
+                                                  _dim,
+                                                  _route_probes,
+                                                  _metric,
+                                                  task_stream,
+                                                  mr));
+      auto const pitch = static_cast<std::size_t>(_route_probes) * sizeof(std::int32_t);
+      CUDF_CUDA_TRY(cudaMemcpy2DAsync(ids.data(),
+                                      sizeof(std::int32_t),
+                                      route_ids->data(),
+                                      pitch,
+                                      sizeof(std::int32_t),
+                                      rows,
+                                      cudaMemcpyDeviceToDevice,
+                                      task_stream.value()));
+    } else if (rows > 0) {
       if (!labeler) { labeler.emplace(res, _centroids->view(), _dim, _metric, mr); }
       labeler->label(input_view.column(static_cast<cudf::size_type>(_vector_column)), ids.data());
     }
@@ -312,14 +352,16 @@ std::unique_ptr<operator_data> sirius_physical_vector_cluster_label::execute(
       std::unique_ptr<cudf::column> values;
       if (rows > 0) {
         auto const vectors = input_view.column(static_cast<cudf::size_type>(_vector_column));
-        auto ids           = vss::nearest_centroid_ids(res,
-                                             vss::list_column_as_dataset_view(vectors, _dim),
-                                             _centroids->view(),
-                                             _dim,
-                                             _route_probes,
-                                             _metric,
-                                             task_stream,
-                                             mr);
+        auto ids           = route_ids
+                               ? std::move(*route_ids)
+                               : vss::nearest_centroid_ids(res,
+                                                 vss::list_column_as_dataset_view(vectors, _dim),
+                                                 _centroids->view(),
+                                                 _dim,
+                                                 _route_probes,
+                                                 _metric,
+                                                 task_stream,
+                                                 mr);
         cudf::column const as_ints{std::move(ids), rmm::device_buffer{0, task_stream, mr}, 0};
         values = cudf::cast(as_ints.view(), cudf::data_type{cudf::type_id::FLOAT32}, task_stream, mr);
       } else {

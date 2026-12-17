@@ -32,6 +32,7 @@
 
 #include <cuvs/distance/distance.hpp>
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <vector>
@@ -236,6 +237,18 @@ struct strided_rows {
   cuvs::distance::DistanceType metric,
   rmm::cuda_stream_view stream,
   rmm::device_async_resource_ref mr);
+
+/// Whether @ref nearest_centroid_ids under @p metric puts first the centroid
+/// @ref centroid_labeler labels a row with, so that routing a row also labels it.
+[[nodiscard]] bool routes_lead_with_label(cuvs::distance::DistanceType metric);
+
+/// The device memory @ref nearest_centroid_ids takes for @p rows rows against @p centroids
+/// centroids of @p dim components, its result included.
+[[nodiscard]] std::size_t nearest_centroid_ids_bytes(std::int64_t rows,
+                                                     std::int64_t centroids,
+                                                     std::int64_t dim,
+                                                     std::int64_t n_probes,
+                                                     cuvs::distance::DistanceType metric);
 
 /**
  * @brief Each row's nearest centroid, for the many chunks one list build assigns to one clustering.
