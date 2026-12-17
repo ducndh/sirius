@@ -14,6 +14,7 @@ cosine, exact or approximate over a k-means clustering (`search_mode => 'approx'
 By default, an approximate top-k or threshold L2 join over a scanned corpus (`build_source => 'scan'`, a
 clustering, no `cluster_column`) stores the corpus in half precision with each row's rounding
 error, and the neighbours it returns are those of the FP32 rows, up to ties at the k-th distance.
+Which of several equally distant rows is kept can differ between builds and library versions.
 A pair whose FP32 rows the join reads back reports its FP32 distance. Any other pair reports a
 distance computed from half-precision copies: in a top-k join between the two rows' copies, in a
 threshold join from the FP32 probe row to the corpus row's copy (between the two copies with

@@ -66,7 +66,7 @@ Build for the current GPU only (a `-real` build for one architecture does not ru
 ```bash
 git submodule sync && git submodule update --init --depth 1 duckdb cucascade substrait sirius-duckdb/duckdb sirius-duckdb/extension-ci-tools
 ./third_party_patches/apply.sh          # cuCascade patch (waiter wake-up); git status then shows cucascade modified
-pixi install                            # pixi >= 0.78; on aarch64 pixi picks the linux-aarch64 environment itself
+pixi install                            # pixi 0.84.2 works (0.87 could not parse pixi.toml); aarch64 picks its environment itself
 ulimit -n $(ulimit -Hn); pixi run sccache --stop-server 2>/dev/null
 ARCH=100-real    # compute capability 10.0 (B200/GB200); 10.3 (B300/GB300): 103-real; 100f-real covers both
 CMAKE_BUILD_PARALLEL_LEVEL=64 pixi run bash -c "export CUDAARCHS=$ARCH; make release && make sirius-duckdb" > build.log 2>&1
@@ -84,10 +84,10 @@ Unit gate (needs the GPU to itself):
 ```bash
 ulimit -n $(ulimit -Hn); NVIDIA_TF32_OVERRIDE=0 pixi run build/release/test/cpp/sirius_unittest "[vss],[vector_join]" > gate.log 2>&1; tail -3 gate.log
 ```
-Acceptable: 400 cases: 397 passed, 2 skipped, 1 failed as expected (`[!shouldfail]`), as on our RTX A5000 at this commit (49 minutes there). Four planner-path cases can
+Acceptable: about 500 cases (about an hour on an RTX A5000), all passed except 2 skipped and 2 failed as expected (`[!shouldfail]`). Four planner-path cases can
 fail on a GPU whose measured rates differ from the reference (see the doc's Known issues); rerun those with
-`SIRIUS_VSS_DEVICE_RATES=reference`. On an A100 40 GB (387 cases, the commit before the general default): 383 passed, 2 failed (`exact_per_row.cpp:781`, which passes with
-the reference rates, and the near-tie case at `kmeans.cpp:3347`, which fails in some runs and passes in others). Any other failure: stop and report it with the case name and assertion.
+`SIRIUS_VSS_DEVICE_RATES=reference`. On an A100 40 GB at an earlier commit, 2 cases failed: `exact_per_row.cpp:781`, which passes with
+the reference rates, and the near-tie case in `test_gpu_execution_kmeans.cpp`, which fails in some runs and passes in others. Any other failure: stop and report it with the case name and assertion.
 
 ## 3. Data
 

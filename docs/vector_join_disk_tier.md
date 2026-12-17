@@ -41,7 +41,8 @@ statement, the switches, sizing, and what has and has not been tested.
    rows' FP32 vectors and decides them exactly. The FP32 vectors are read back from the stored
    DuckDB table by row position (no FP32 copy is parked); rows it cannot read that way are parked
    beside the corpus as side batches. The neighbour ids are those of the FP32 tier, up to ties at
-   the k-th distance. A pair the join read reports its FP32 distance; any other pair reports the
+   the k-th distance; which of several equally distant rows is kept can differ between builds and
+   library versions. A pair the join read reports its FP32 distance; any other pair reports the
    distance between the two rows' half copies, within the two rows' rounding errors of the FP32
    one. Which pairs are read depends on when the join prunes its log of open pairs, so a pair's
    reported distance can change between runs; `SIRIUS_VSS_HALF_EXACT_DISTANCES=1` reports the FP32
@@ -62,12 +63,13 @@ statement, the switches, sizing, and what has and has not been tested.
 - One or more NVMe drives for the disk tier, formatted XFS (ext4 serialized DuckDB's parallel
   writes when loading the database). We used one drive for the database and another for the tier.
   One SATA SSD with an ext4 root holding both also ran (see Measured results); the join then waits on reads.
-- `pixi` (https://pixi.sh).
+- `pixi` (https://pixi.sh): 0.84.2 works; 0.87 could not parse this `pixi.toml`.
 
 ## Build
 
 ```bash
-git clone -b vecjoin-disk-general-default https://github.com/ducndh/sirius.git sirius && cd sirius
+git clone https://github.com/sirius-db/sirius.git sirius && cd sirius
+git checkout <the branch that holds the vector join>
 git submodule sync && git submodule update --init --depth 1 duckdb cucascade substrait sirius-duckdb/duckdb sirius-duckdb/extension-ci-tools
 ./third_party_patches/apply.sh           # cuCascade patch, see below; safe to run again
 pixi install
@@ -109,10 +111,11 @@ ulimit -n $(ulimit -Hn)
 NVIDIA_TF32_OVERRIDE=0 pixi run build/release/test/cpp/sirius_unittest "[vss],[vector_join]"
 ```
 
-On an RTX A5000 at this branch's tip: 400 test cases: 397 passed, 2 skipped, 1 failed as expected
-(a known issue tagged `[!shouldfail]`, see Known issues) (49 minutes). Compare
-case counts, not assertion totals: one case's assertion count varies from run to run. On an A100 40 GB, the same cases fail as on the base
-branch (see Known issues): 4 planner-path cases always, and a near-tie case in some runs.
+On an RTX A5000 the gate runs about 500 test cases in about an hour. Every case passes except 2
+skipped and 2 failed as expected (known issues tagged `[!shouldfail]`, see Known issues). Compare
+case counts, not assertion totals: one case's assertion count varies from run to run. On a GPU
+whose measured rates differ from the reference, a few planner-path cases can fail as well (see
+Known issues).
 
 ## Config
 
@@ -532,8 +535,8 @@ memory records and a watchdog), `summarize.py` (the results table), `check_neigh
   that the GPU's measured rates may not pick (`test_gpu_execution_kmeans.cpp` lines 5073, 5178,
   5319; `..._exact_per_row.cpp` line 781). A fifth (`test_gpu_execution_kmeans.cpp` line 3346) has
   one probe row whose two nearest centroids differ by 2.5e-6 relative; it fails in some runs and
-  passes in others. On an A100 40 GB at the commit before the general default (387 cases): 383 passed, 2 failed (line 781, which passes
-  with the reference rates, and the near-tie case, at line 3347 now), 2 skipped; rerun with:
+  passes in others. On an A100 40 GB at an earlier commit, 2 cases failed: line 781, which passes
+  with the reference rates, and the near-tie case. Rerun with:
   `SIRIUS_VSS_DEVICE_RATES=reference NVIDIA_TF32_OVERRIDE=0 pixi run build/release/test/cpp/sirius_unittest "[vss],[vector_join]"`.
 - **Scan batch size and the build.** With `scan_task_batch_size` large enough for a scan batch to
   hold 3 DuckDB row groups (122,880 rows each, ~0.5 GB at 1,024-d FP32), the full-size build took
@@ -552,6 +555,10 @@ memory records and a watchdog), `summarize.py` (the results table), `check_neigh
   them into a new table first. The unit test "a scanned vector join leaves out the rows deleted
   from its table" is tagged `[!shouldfail]` for it: the gate counts it as failed as expected, and
   reports it the day it passes.
+- **A top-k beside a correlated subquery** that has no vector in it runs on DuckDB, not on the GPU:
+  the statement binds its subquery as a delim join, which Sirius does not run. The answer is
+  DuckDB's. The unit test "a top-k rewritten under a correlated subquery keeps DuckDB's answer" is
+  tagged `[!shouldfail]` for it.
 - **A `WHERE` on the join's output** does not run. Write the answer out and filter the file.
 - **Parquet probe tables** fail; load the probe into a DuckDB table.
 - **Storage format and `HALF_FROM_TABLE`.** Only a vector column stored `Uncompressed` or `ALPRD`
