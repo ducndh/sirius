@@ -288,7 +288,7 @@ typename K::Params base_params(cutlass_filter_args const& a)
 
 void bound_filter_f16_cutlass(bound_slice const& s,
                               cutlass_filter_args const& a,
-                              rmm::cuda_stream_view stream)
+                              ::cuda::stream_ref stream)
 {
   using K         = filter_128x256;
   auto const smem = shared_bytes<K>();
@@ -318,7 +318,7 @@ void bound_filter_f16_cutlass_group(bound_slice const* slices,
                                     unsigned blocks,
                                     int walk,
                                     cutlass_filter_args const& a,
-                                    rmm::cuda_stream_view stream)
+                                    ::cuda::stream_ref stream)
 {
   using K         = filter_128x256;
   auto const smem = shared_bytes<K>();

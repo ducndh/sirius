@@ -163,7 +163,7 @@ void project_piece(cublasHandle_t handle,
 bool pca_rotation::fit_once(float const* rows,
                             std::int64_t n,
                             raft::resources const& res,
-                            rmm::cuda_stream_view stream,
+                            ::cuda::stream_ref stream,
                             rmm::device_async_resource_ref mr)
 {
   if (fitted() || _failed.load(std::memory_order_acquire)) { return false; }
@@ -180,7 +180,7 @@ bool pca_rotation::fit_once(float const* rows,
 bool pca_rotation::fit(float const* rows,
                        std::int64_t n,
                        raft::resources const& res,
-                       rmm::cuda_stream_view stream,
+                       ::cuda::stream_ref stream,
                        rmm::device_async_resource_ref mr)
 {
   auto const started = std::chrono::steady_clock::now();
@@ -197,7 +197,7 @@ bool pca_rotation::fit(float const* rows,
   std::vector<double> host_mu(static_cast<std::size_t>(d));
   CUDF_CUDA_TRY(cudaMemcpyAsync(
     host_mu.data(), mu.data(), d * sizeof(double), cudaMemcpyDeviceToHost, stream.get()));
-  stream.synchronize();
+  stream.sync();
   for (auto& v : host_mu) {
     v /= static_cast<double>(m);
   }
@@ -278,7 +278,7 @@ bool pca_rotation::fit(float const* rows,
                                       d * d * sizeof(double),
                                       cudaMemcpyDeviceToHost,
                                       stream.get()));
-        stream.synchronize();
+        stream.sync();
         if (host_info == 0) {
           for (std::int64_t i = 0; i < d; ++i) {
             std::copy_n(vectors.data() + (d - 1 - i) * d, d, host_r.data() + i * d);
@@ -298,7 +298,7 @@ bool pca_rotation::fit(float const* rows,
       auto q = random_rotation_f64_device(d, 0x9e3779b97f4a7c15ull, stream, mr);
       CUDF_CUDA_TRY(cudaMemcpyAsync(
         host_r.data(), q.data(), d * d * sizeof(double), cudaMemcpyDeviceToHost, stream.get()));
-      stream.synchronize();
+      stream.sync();
     }
   }
 
@@ -306,7 +306,7 @@ bool pca_rotation::fit(float const* rows,
   CUDF_CUDA_TRY(cudaMemcpyAsync(
     r.data(), host_r.data(), d * d * sizeof(double), cudaMemcpyHostToDevice, stream.get()));
   auto const defect = rotation_defect(r.data(), d, stream, mr);
-  stream.synchronize();
+  stream.sync();
   auto const u       = std::ldexp(1.0, -53);
   auto const dd      = static_cast<double>(d);
   auto const gamma_d = dd * u / (1 - dd * u);
@@ -326,7 +326,7 @@ bool pca_rotation::fit(float const* rows,
   return true;
 }
 
-pca_rotation::device_basis pca_rotation::to_device(rmm::cuda_stream_view stream,
+pca_rotation::device_basis pca_rotation::to_device(::cuda::stream_ref stream,
                                                    rmm::device_async_resource_ref mr) const
 {
   CUDF_EXPECTS(fitted(), "pca_rotation: used before it was fitted");
@@ -352,7 +352,7 @@ void rotate_prefix_rows(pca_rotation::device_basis const& basis,
                         std::uint16_t* half,
                         prefix_rows_out const& out,
                         raft::resources const& res,
-                        rmm::cuda_stream_view stream,
+                        ::cuda::stream_ref stream,
                         rmm::device_async_resource_ref mr)
 {
   if (rows == 0) { return; }

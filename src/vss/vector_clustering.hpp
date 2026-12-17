@@ -24,7 +24,6 @@
 
 #include <raft/core/device_resources.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
 #include <rmm/device_uvector.hpp>
 #include <rmm/resource_ref.hpp>
 
@@ -180,7 +179,7 @@ struct strided_rows {
 [[nodiscard]] std::unique_ptr<cudf::column> mean_centroid(
   std::vector<cudf::column_view> const& chunks,
   std::int64_t dim,
-  rmm::cuda_stream_view stream,
+  ::cuda::stream_ref stream,
   rmm::device_async_resource_ref mr);
 
 /**
@@ -219,7 +218,7 @@ struct strided_rows {
                                                      assignment_spec const& spec,
                                                      std::int64_t row_id_base,
                                                      cuvs::distance::DistanceType metric,
-                                                     rmm::cuda_stream_view stream,
+                                                     ::cuda::stream_ref stream,
                                                      rmm::device_async_resource_ref mr);
 
 /// The @p n_probes nearest centroids of each row, row-major: the nearest first (others by id
@@ -235,7 +234,7 @@ struct strided_rows {
   std::int64_t dim,
   std::int64_t n_probes,
   cuvs::distance::DistanceType metric,
-  rmm::cuda_stream_view stream,
+  ::cuda::stream_ref stream,
   rmm::device_async_resource_ref mr);
 
 /// Whether @ref nearest_centroid_ids under @p metric puts first the centroid

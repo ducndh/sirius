@@ -16,7 +16,7 @@
 
 #pragma once
 
-#include <rmm/cuda_stream_view.hpp>
+#include <cuda/stream>
 
 #include <cucascade/data/data_batch.hpp>
 #include <cucascade/data/data_repository.hpp>
@@ -44,7 +44,7 @@ namespace sirius::vss {
 /// free, asking the downgrade executor to spill for it if it is not; false if it never is.
 bool make_staging_room(duckdb::SiriusContext* ctx,
                        cucascade::memory::memory_space& space,
-                       rmm::cuda_stream_view stream,
+                       ::cuda::stream_ref stream,
                        std::size_t bytes,
                        std::shared_ptr<cucascade::memory::reservation>& reservation);
 
@@ -63,7 +63,7 @@ class block_host_rows {
                   duckdb::SiriusContext& ctx,
                   std::int64_t rows,
                   std::int64_t dim,
-                  rmm::cuda_stream_view stream);
+                  ::cuda::stream_ref stream);
   ~block_host_rows();
 
   block_host_rows(block_host_rows const&)            = delete;
@@ -107,7 +107,7 @@ class block_host_rows {
   std::int64_t _dim;
   std::size_t _row_bytes;
   std::int64_t _rows_per_part;
-  rmm::cuda_stream_view _stream;
+  ::cuda::stream_ref _stream;
   std::vector<std::shared_ptr<cucascade::data_batch>> _parts;
   /// Parts this block has subscribed to, which keeps the spill sweep off them.
   std::vector<bool> _held;

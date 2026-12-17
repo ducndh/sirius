@@ -58,7 +58,7 @@ using sirius::vss::bound_slice;
 using sirius::vss::f16_prefix_filter;
 using sirius::vss::pca_rotation;
 
-rmm::cuda_stream_view stream() { return cudf::get_default_stream(); }
+::cuda::stream_ref stream() { return cudf::get_default_stream(); }
 
 template <class T>
 rmm::device_uvector<T> to_device(std::vector<T> const& h)

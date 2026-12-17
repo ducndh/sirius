@@ -144,7 +144,7 @@ std::vector<std::uint8_t> clusters_leading_a_row(rmm::device_uvector<int32_t> co
                                                  int64_t n_rows,
                                                  int64_t n_probes,
                                                  int32_t n_clusters,
-                                                 rmm::cuda_stream_view stream,
+                                                 ::cuda::stream_ref stream,
                                                  rmm::device_async_resource_ref mr)
 {
   std::vector<std::uint8_t> led(static_cast<std::size_t>(n_clusters), 0);
@@ -164,7 +164,7 @@ void lead_with_first_in_order(rmm::device_uvector<int32_t>& clusters,
                               int64_t n_rows,
                               int64_t n_probes,
                               std::vector<int32_t> const& order,
-                              rmm::cuda_stream_view stream,
+                              ::cuda::stream_ref stream,
                               rmm::device_async_resource_ref mr)
 {
   if (n_rows == 0 || order.empty()) { return; }
@@ -186,7 +186,7 @@ keyed_edges key_routed_edges(rmm::device_uvector<int32_t> clusters,
                              int64_t n_probes,
                              std::vector<int64_t> const& cluster_rows,
                              int64_t k,
-                             rmm::cuda_stream_view stream,
+                             ::cuda::stream_ref stream,
                              rmm::device_async_resource_ref mr)
 {
   auto const n_edges = n_rows * n_probes;
@@ -246,7 +246,7 @@ keyed_edges key_routed_edges(rmm::device_uvector<int32_t> clusters,
 }
 
 sorted_edges sort_routed_edges(keyed_edges edges,
-                               rmm::cuda_stream_view stream,
+                               ::cuda::stream_ref stream,
                                rmm::device_async_resource_ref mr)
 {
   auto const n_edges    = edges.n_rows * edges.n_probes;

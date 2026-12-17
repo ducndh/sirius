@@ -18,7 +18,7 @@
 
 #include "vss/bound_gemm.hpp"
 
-#include <rmm/cuda_stream_view.hpp>
+#include <cuda/stream>
 
 #include <cstdint>
 
@@ -47,7 +47,7 @@ struct cutlass_filter_args {
 
 void bound_filter_f16_cutlass(bound_slice const& slice,
                               cutlass_filter_args const& args,
-                              rmm::cuda_stream_view stream);
+                              ::cuda::stream_ref stream);
 
 /// Many slices in one launch of @p blocks blocks. Block b is the (b - prefix[s])-th of slice s with
 /// prefix[s] <= b < prefix[s + 1]; a slice takes ceil(m / kCutlassTileM) x
@@ -59,6 +59,6 @@ void bound_filter_f16_cutlass_group(bound_slice const* slices,
                                     unsigned blocks,
                                     int walk,
                                     cutlass_filter_args const& args,
-                                    rmm::cuda_stream_view stream);
+                                    ::cuda::stream_ref stream);
 
 }  // namespace sirius::vss

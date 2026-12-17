@@ -293,7 +293,7 @@ std::optional<spilled_column_layout> spilled_layout(cucascade::read_only_data_ba
 void fill_spilled_column(cucascade::read_only_data_batch const& ro,
                          spilled_column_layout const& layout,
                          rmm::device_buffer& buffer,
-                         rmm::cuda_stream_view stream)
+                         ::cuda::stream_ref stream)
 {
   auto const& path = dynamic_cast<cucascade::disk_data_representation const&>(*ro.get_data())
                        .get_disk_table()
@@ -380,7 +380,7 @@ void widen_half_chunk(std::int32_t const* offsets,
                       std::size_t rows,
                       std::size_t values,
                       rmm::device_buffer& out,
-                      rmm::cuda_stream_view stream)
+                      ::cuda::stream_ref stream)
 {
   auto const layout = widened_layout(rows, values);
   if (rows == 0) {
@@ -542,7 +542,7 @@ class materialized_chunk_source : public vector_chunk_source {
   }
   deferred_vector_chunk stage_deferred(std::size_t i,
                                        cucascade::memory::memory_space& space,
-                                       rmm::cuda_stream_view stream) override
+                                       ::cuda::stream_ref stream) override
   {
     deferred_vector_chunk out;
     out.chunk = resident(i, space, stream, /*own_reservation=*/true, &out.fill);
@@ -553,7 +553,7 @@ class materialized_chunk_source : public vector_chunk_source {
   double read_rows(std::size_t column,
                    std::vector<chunk_row> const& rows,
                    float* out,
-                   rmm::cuda_stream_view stream,
+                   ::cuda::stream_ref stream,
                    rmm::device_async_resource_ref mr) override
   {
     auto const from     = std::chrono::steady_clock::now();
@@ -828,7 +828,7 @@ class materialized_chunk_source : public vector_chunk_source {
 
   staged_vector_chunk resident_untimed(std::size_t i,
                                        cucascade::memory::memory_space& space,
-                                       rmm::cuda_stream_view stream,
+                                       ::cuda::stream_ref stream,
                                        bool own_reservation,
                                        std::function<void()>* defer)
   {
@@ -967,7 +967,7 @@ class materialized_chunk_source : public vector_chunk_source {
   /// with the staged halves released.
   staged_vector_chunk widened(staged_vector_chunk chunk,
                               cucascade::memory::memory_space& space,
-                              rmm::cuda_stream_view stream,
+                              ::cuda::stream_ref stream,
                               bool own_reservation) const
   {
     if (!stored_half(chunk.view)) { return chunk; }
@@ -1032,7 +1032,7 @@ class materialized_chunk_source : public vector_chunk_source {
     const std::shared_ptr<cucascade::data_batch>& batch,
     cucascade::read_only_data_batch ro,
     const cucascade::memory::memory_space& space,
-    rmm::cuda_stream_view stream) const
+    ::cuda::stream_ref stream) const
   {
     std::ignore = cucascade::data_batch::to_idle(std::move(ro));
     auto prepared =

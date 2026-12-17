@@ -625,7 +625,7 @@ TEST_CASE("scatter_rows moves whole rows of any width", "[vss][kmeans]")
 namespace {
 
 rmm::device_uvector<std::int32_t> routing_on_device(std::vector<std::int32_t> const& routing,
-                                                    rmm::cuda_stream_view stream,
+                                                    ::cuda::stream_ref stream,
                                                     rmm::device_async_resource_ref mr)
 {
   rmm::device_uvector<std::int32_t> out(routing.size(), stream, mr);

@@ -142,7 +142,7 @@ class sirius_physical_vector_join_materialize : public sirius_physical_partition
   };
 
   probe_chunk_columns probe_chunk_output_columns(std::size_t partition_idx,
-                                                 rmm::cuda_stream_view stream,
+                                                 ::cuda::stream_ref stream,
                                                  ::cucascade::memory::memory_space& space);
 
   sirius::vss::vector_join_request _request;

@@ -68,7 +68,7 @@ class scoped_stream_reservation {
                             cuvs_index_cache& cache,
                             cucascade::memory::memory_space& space,
                             std::size_t bytes,
-                            rmm::cuda_stream_view stream)
+                            ::cuda::stream_ref stream)
     : _stream(stream)
   {
     auto reservation = cache.reserve_index_memory(bytes, space.get_device_id());
@@ -92,17 +92,17 @@ class scoped_stream_reservation {
   ~scoped_stream_reservation() { _allocator->reset_stream_reservation(_stream); }
 
  private:
-  rmm::cuda_stream_view _stream;
+  ::cuda::stream_ref _stream;
   cucascade::memory::reservation_aware_resource_adaptor* _allocator{nullptr};
 };
 
-void download(void* to, void const* from, std::size_t bytes, rmm::cuda_stream_view stream)
+void download(void* to, void const* from, std::size_t bytes, ::cuda::stream_ref stream)
 {
   CUDF_CUDA_TRY(cudaMemcpyAsync(to, from, bytes, cudaMemcpyDeviceToHost, stream.get()));
   stream.sync();
 }
 
-void upload(void* to, void const* from, std::size_t bytes, rmm::cuda_stream_view stream)
+void upload(void* to, void const* from, std::size_t bytes, ::cuda::stream_ref stream)
 {
   CUDF_CUDA_TRY(cudaMemcpyAsync(to, from, bytes, cudaMemcpyHostToDevice, stream.get()));
   stream.sync();
@@ -116,10 +116,10 @@ void cagra_partitioned_index::search(void const*,
                                      cagra_search_settings const&,
                                      std::uint32_t*,
                                      float*,
-                                     rmm::cuda_stream_view) const
+                                     ::cuda::stream_ref) const
 { throw std::logic_error("[vss] a partitioned CAGRA index is searched through its partitions"); }
 
-void cagra_partitioned_index::copy_graph_to_host(std::uint32_t*, rmm::cuda_stream_view) const
+void cagra_partitioned_index::copy_graph_to_host(std::uint32_t*, ::cuda::stream_ref) const
 { throw std::logic_error("[vss] a partitioned CAGRA index has a graph per partition"); }
 
 std::vector<float> tune_partition_offsets(std::vector<float> const& distances,
@@ -221,7 +221,7 @@ std::shared_ptr<const pinned_index_entry> build_partitioned_cagra_index_for_pin(
   }
 
   rmm::cuda_stream stream_owner;
-  rmm::cuda_stream_view const stream = stream_owner;
+  ::cuda::stream_ref const stream    = stream_owner;
   auto const mr                      = space.get_default_allocator();
   auto const stride                  = cagra_row_stride_bytes(dim, settings.row_type);
   auto index = std::make_unique<cagra_partitioned_index>(n_rows, dim, settings, true);
@@ -354,7 +354,7 @@ std::shared_ptr<const pinned_index_entry> build_partitioned_cagra_index_for_pin(
                       cagra_build_scratch_bytes(part.n_rows, dim, settings);
     peak            = std::max(peak, need);
     rmm::cuda_stream part_stream;
-    rmm::cuda_stream_view const view = part_stream;
+    ::cuda::stream_ref const view = part_stream;
     scoped_stream_reservation const charge(
       std::format("{}: a partition of '{}.{}'", fn, target.table, target.column),
       cache,
@@ -442,7 +442,7 @@ cagra_partition_answers cagra_search_partitions(cagra_partitioned_index const& i
   std::vector<std::vector<std::int64_t>> who(static_cast<std::size_t>(P));  // probe row x rank
   {
     rmm::cuda_stream route_stream;
-    rmm::cuda_stream_view const stream = route_stream;
+    ::cuda::stream_ref const stream = route_stream;
     rmm::device_uvector<float> centers(index.centers.size(), stream, mr);
     rmm::device_uvector<float> offsets(index.offsets.size(), stream, mr);
     upload(centers.data(), index.centers.data(), index.centers.size() * sizeof(float), stream);
@@ -516,7 +516,7 @@ cagra_partition_answers cagra_search_partitions(cagra_partitioned_index const& i
       std::clamp<std::int64_t>(batch_rows, 1024, static_cast<std::int64_t>(slots.size()));
 
     rmm::cuda_stream part_stream;
-    rmm::cuda_stream_view const stream = part_stream;
+    ::cuda::stream_ref const stream = part_stream;
     scoped_stream_reservation const charge(
       "sirius_knn_join: a partition of the index",
       cache,

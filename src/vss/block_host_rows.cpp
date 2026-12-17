@@ -76,7 +76,7 @@ void for_each_block_range(blocks const& allocation,
 
 bool make_staging_room(duckdb::SiriusContext* ctx,
                        cucascade::memory::memory_space& space,
-                       rmm::cuda_stream_view stream,
+                       ::cuda::stream_ref stream,
                        std::size_t bytes,
                        std::shared_ptr<cucascade::memory::reservation>& reservation)
 {
@@ -95,7 +95,7 @@ block_host_rows::block_host_rows(cucascade::shared_data_repository& repository,
                                  duckdb::SiriusContext& ctx,
                                  std::int64_t rows,
                                  std::int64_t dim,
-                                 rmm::cuda_stream_view stream)
+                                 ::cuda::stream_ref stream)
   : _repository(repository),
     _host_space(host_space),
     _ctx(ctx),
@@ -120,7 +120,7 @@ block_host_rows::block_host_rows(cucascade::shared_data_repository& repository,
 block_host_rows::~block_host_rows()
 {
   // A task that failed with a batch half written may have copies running into its blocks.
-  if (_open) { _stream.synchronize_no_throw(); }
+  if (_open) { std::ignore = cudaStreamSynchronize(_stream.get()); }
   release_holds();
   for (auto const& part : _parts) {
     try {

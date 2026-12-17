@@ -84,7 +84,7 @@ double settle_group_reads::table_rows(std::size_t i, double& waited)
 void off_walk_settler::make_buffers(std::size_t corpus_floats,
                                     std::size_t pairs,
                                     std::size_t probe_floats,
-                                    rmm::cuda_stream_view on,
+                                    ::cuda::stream_ref on,
                                     rmm::device_async_resource_ref mr)
 {
   if (_buffers) { return; }

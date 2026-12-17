@@ -109,7 +109,7 @@ duckdb::vector<sirius::logical_type> types_at(duckdb::vector<sirius::logical_typ
 /// ranking L2 between unit rows, |q^ - x^|^2 = 2 (1 - cos) (halve_distances turns it back).
 vss::dataset_matrix_view unit_rows_of(vss::dataset_matrix_view rows,
                                       std::optional<rmm::device_uvector<float>>& out,
-                                      rmm::cuda_stream_view stream,
+                                      ::cuda::stream_ref stream,
                                       rmm::device_async_resource_ref mr)
 {
   auto const n   = rows.extent(0);
@@ -120,7 +120,7 @@ vss::dataset_matrix_view unit_rows_of(vss::dataset_matrix_view rows,
 }
 
 /// A squared distance between unit rows, halved: the cosine distance 1 - cos.
-void halve_distances(cudf::column& distances, rmm::cuda_stream_view stream)
+void halve_distances(cudf::column& distances, ::cuda::stream_ref stream)
 {
   vss::scale_in_place(distances.mutable_view().data<float>(), distances.size(), 0.5f, stream);
 }

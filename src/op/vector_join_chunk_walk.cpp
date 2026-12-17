@@ -26,7 +26,7 @@ namespace sirius::op {
 void chunk_walk::stage_on_own_stream()
 {
   _staging_stream.emplace();
-  _stage_on = _staging_stream->view();
+  _stage_on = ::cuda::stream_ref{_staging_stream->value()};
 }
 
 void chunk_walk::synchronize_staging() const

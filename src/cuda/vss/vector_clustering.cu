@@ -218,7 +218,7 @@ std::unique_ptr<cudf::column> train_centroids(std::vector<cudf::column_view> con
 
 std::unique_ptr<cudf::column> mean_centroid(std::vector<cudf::column_view> const& chunks,
                                             std::int64_t dim,
-                                            rmm::cuda_stream_view stream,
+                                            ::cuda::stream_ref stream,
                                             rmm::device_async_resource_ref mr)
 {
   if (dim <= 0) { throw std::invalid_argument("mean_centroid: dim must be >= 1"); }
@@ -256,8 +256,11 @@ std::unique_ptr<cudf::column> mean_centroid(std::vector<cudf::column_view> const
   cudf::numeric_scalar<std::int32_t> const zero(0, true, stream);
   cudf::numeric_scalar<std::int32_t> const width(static_cast<std::int32_t>(dim), true, stream);
   auto offsets = cudf::sequence(2, zero, width, stream, mr);
-  auto out =
-    cudf::make_lists_column(1, std::move(offsets), std::move(values), 0, rmm::device_buffer{});
+  auto out     = cudf::make_lists_column(1,
+                                     std::move(offsets),
+                                     std::move(values),
+                                     0,
+                                     cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
   stream.sync();  // `mean` is read by the copy above
   return out;
 }
@@ -324,7 +327,7 @@ rmm::device_uvector<std::int32_t> settled_nearest_ids(raft::device_resources con
                                                       dataset_matrix_view queries,
                                                       std::int64_t k,
                                                       cuvs::distance::DistanceType metric,
-                                                      rmm::cuda_stream_view stream,
+                                                      ::cuda::stream_ref stream,
                                                       rmm::device_async_resource_ref mr)
 {
   if (metric != cuvs::distance::DistanceType::CosineExpanded) {
@@ -387,7 +390,7 @@ rmm::device_uvector<std::int32_t> nearest_centroid_ids(raft::device_resources co
                                                        std::int64_t dim,
                                                        std::int64_t n_probes,
                                                        cuvs::distance::DistanceType metric,
-                                                       rmm::cuda_stream_view stream,
+                                                       ::cuda::stream_ref stream,
                                                        rmm::device_async_resource_ref mr)
 {
   auto const centers = list_column_as_dataset_view(centroids, dim);
@@ -433,7 +436,7 @@ cluster_assignment assign_to_centroids(raft::device_resources const& res,
                                        assignment_spec const& spec,
                                        std::int64_t row_id_base,
                                        cuvs::distance::DistanceType metric,
-                                       rmm::cuda_stream_view stream,
+                                       ::cuda::stream_ref stream,
                                        rmm::device_async_resource_ref mr)
 {
   auto const centers    = list_column_as_dataset_view(centroids, dim);

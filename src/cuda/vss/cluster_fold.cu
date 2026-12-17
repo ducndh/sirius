@@ -1129,7 +1129,7 @@ void scatter_rows(std::byte const* src,
 void count_tiny_nonzero(float const* values,
                         int64_t n,
                         unsigned long long* out,
-                        rmm::cuda_stream_view stream)
+                        ::cuda::stream_ref stream)
 {
   if (n == 0) { return; }
   count_tiny_nonzero_kernel<<<std::min(grid_for(n), 4096), kBlock, 0, stream.get()>>>(
@@ -1416,7 +1416,7 @@ void launch_dgemm(double const* a,
                   int64_t base_pitch,
                   double* out,
                   int64_t out_pitch,
-                  rmm::cuda_stream_view stream)
+                  ::cuda::stream_ref stream)
 {
   if (rows == 0 || cols == 0) { return; }
   dim3 const grid(static_cast<unsigned>((rows + kDgemmTile - 1) / kDgemmTile),
@@ -1461,7 +1461,7 @@ bool invert_cholesky(std::vector<double>& g, int64_t n, double floor)
 
 orthogonality_defect defect_of_rows(double const* q,
                                     int64_t d,
-                                    rmm::cuda_stream_view stream,
+                                    ::cuda::stream_ref stream,
                                     rmm::device_async_resource_ref mr)
 {
   rmm::device_uvector<double> g(static_cast<std::size_t>(d * d), stream, mr);
@@ -1487,7 +1487,7 @@ orthogonality_defect defect_of_rows(double const* q,
 
 rmm::device_uvector<double> random_rotation_f64_device(int64_t d,
                                                        std::uint64_t seed,
-                                                       rmm::cuda_stream_view stream,
+                                                       ::cuda::stream_ref stream,
                                                        rmm::device_async_resource_ref mr)
 {
   CUDF_EXPECTS(d > 0, "random_rotation_device: width must be positive");
@@ -1539,7 +1539,7 @@ rmm::device_uvector<double> random_rotation_f64_device(int64_t d,
   return q;
 }
 
-void narrow_rotation(double const* q, int64_t d, float* out, rmm::cuda_stream_view stream)
+void narrow_rotation(double const* q, int64_t d, float* out, ::cuda::stream_ref stream)
 {
   narrow_doubles_kernel<<<std::min(grid_for(d * d), 65535), kBlock, 0, stream.get()>>>(
     q, d * d, out);
@@ -1548,13 +1548,13 @@ void narrow_rotation(double const* q, int64_t d, float* out, rmm::cuda_stream_vi
 
 orthogonality_defect rotation_defect(double const* q,
                                      int64_t d,
-                                     rmm::cuda_stream_view stream,
+                                     ::cuda::stream_ref stream,
                                      rmm::device_async_resource_ref mr)
 { return defect_of_rows(q, d, stream, mr); }
 
 orthogonality_defect rotation_defect(float const* q,
                                      int64_t d,
-                                     rmm::cuda_stream_view stream,
+                                     ::cuda::stream_ref stream,
                                      rmm::device_async_resource_ref mr)
 {
   rmm::device_uvector<double> wide(static_cast<std::size_t>(d * d), stream, mr);
@@ -1741,7 +1741,7 @@ void structured_rotate_rows(float const* x,
                             int64_t d,
                             std::uint32_t const* signs,
                             float* out,
-                            rmm::cuda_stream_view stream)
+                            ::cuda::stream_ref stream)
 {
   if (rows == 0) { return; }
   CUDF_EXPECTS(structured_rotation_supports(d), "structured_rotate_rows: unsupported width");
@@ -2043,7 +2043,7 @@ void apply_code_rotation(code_rotation_ref rotation,
                          int64_t rows,
                          int64_t d,
                          float* out,
-                         rmm::cuda_stream_view stream)
+                         ::cuda::stream_ref stream)
 {
   if (rotation.structured) {
     structured_rotate_rows(
@@ -2186,7 +2186,7 @@ void gap_rescore_bound(int32_t const* rows,
                        float const* bound,
                        code_bound_terms const& terms,
                        float* out,
-                       rmm::cuda_stream_view stream,
+                       ::cuda::stream_ref stream,
                        rmm::device_async_resource_ref mr)
 {
   if (n_rows == 0) { return; }
@@ -2251,7 +2251,7 @@ void code_topk_merge(int32_t const* rows,
                      int64_t k,
                      float* bound,
                      code_bound_terms const& terms,
-                     rmm::cuda_stream_view stream,
+                     ::cuda::stream_ref stream,
                      rmm::device_async_resource_ref mr)
 {
   if (n_rows == 0 || n == 0) { return; }
@@ -2294,7 +2294,7 @@ int64_t keep_within_row_limit(int32_t* rows,
                               int64_t n_rows,
                               int64_t k,
                               gap_rescore_stats* stats,
-                              rmm::cuda_stream_view stream,
+                              ::cuda::stream_ref stream,
                               rmm::device_async_resource_ref mr,
                               int64_t piece_pairs)
 {
@@ -2476,7 +2476,7 @@ void half_interval_upper(float* d,
                          float error,
                          float widening,
                          int64_t n,
-                         rmm::cuda_stream_view stream,
+                         ::cuda::stream_ref stream,
                          int32_t const* rows,
                          float const* probe_error)
 {
@@ -2498,7 +2498,7 @@ void half_verdicts(float const* d,
                    bool open_in,
                    uint8_t* verdict,
                    int64_t n,
-                   rmm::cuda_stream_view stream)
+                   ::cuda::stream_ref stream)
 {
   if (n == 0) { return; }
   auto const grid = std::min(grid_for(n), 65535);
@@ -2518,7 +2518,7 @@ void half_verdicts(float const* d,
 }
 
 void scatter_floats(
-  float* dst, int32_t const* at, float const* values, int64_t m, rmm::cuda_stream_view stream)
+  float* dst, int32_t const* at, float const* values, int64_t m, ::cuda::stream_ref stream)
 {
   if (m == 0) { return; }
   auto const grid = std::min(grid_for(m), 65535);

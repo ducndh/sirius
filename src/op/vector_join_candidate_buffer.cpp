@@ -25,14 +25,14 @@
 namespace sirius::op {
 
 void candidate_buffer::remake(std::int64_t capacity,
-                              rmm::cuda_stream_view stream,
+                              ::cuda::stream_ref stream,
                               rmm::device_async_resource_ref mr)
 {
   candidates.reset();
   candidates.emplace(capacity, stream, mr);
 }
 
-std::int64_t candidate_buffer::read_count(rmm::cuda_stream_view stream) const
+std::int64_t candidate_buffer::read_count(::cuda::stream_ref stream) const
 {
   unsigned long long total = 0;
   CUDF_CUDA_TRY(cudaMemcpyAsync(
@@ -41,21 +41,21 @@ std::int64_t candidate_buffer::read_count(rmm::cuda_stream_view stream) const
   return static_cast<std::int64_t>(total);
 }
 
-void candidate_buffer::rollback(rmm::cuda_stream_view stream)
+void candidate_buffer::rollback(::cuda::stream_ref stream)
 {
   auto const keep = static_cast<unsigned long long>(pending);
   CUDF_CUDA_TRY(cudaMemcpyAsync(
     candidates->count.data(), &keep, sizeof(keep), cudaMemcpyHostToDevice, stream.get()));
 }
 
-void candidate_buffer::clear(rmm::cuda_stream_view stream)
+void candidate_buffer::clear(::cuda::stream_ref stream)
 {
   CUDF_CUDA_TRY(
     cudaMemsetAsync(candidates->count.data(), 0, sizeof(unsigned long long), stream.get()));
   pending = 0;
 }
 
-std::int64_t candidate_buffer::move_pending_to_host(rmm::cuda_stream_view stream)
+std::int64_t candidate_buffer::move_pending_to_host(::cuda::stream_ref stream)
 {
   for (std::int64_t at = 0; at < pending;) {
     auto& block      = host_pairs.tail();
@@ -90,7 +90,7 @@ void candidate_buffer::copy_from_host(host_pair_block const& block,
                                       std::int64_t at,
                                       std::int64_t n,
                                       std::int64_t to,
-                                      rmm::cuda_stream_view stream)
+                                      ::cuda::stream_ref stream)
 {
   auto const count = static_cast<std::size_t>(n);
   CUDF_CUDA_TRY(cudaMemcpyAsync(candidates->rows.data() + to,
@@ -111,7 +111,7 @@ void candidate_buffer::copy_from_host(host_pair_block const& block,
   stream.sync();
 }
 
-void candidate_buffer::hold_back(std::int64_t n, rmm::cuda_stream_view stream)
+void candidate_buffer::hold_back(std::int64_t n, ::cuda::stream_ref stream)
 {
   pending    = n;
   pairs_back = n;
@@ -123,7 +123,7 @@ void candidate_buffer::bound_from_codes(float const* acc_distances,
                                         std::int64_t k,
                                         float const* bound,
                                         vss::code_bound_terms const& terms,
-                                        rmm::cuda_stream_view stream,
+                                        ::cuda::stream_ref stream,
                                         rmm::device_async_resource_ref mr)
 {
   if (!gap_limit) { gap_limit.emplace(static_cast<std::size_t>(n_rows), stream, mr); }
@@ -144,7 +144,7 @@ void candidate_buffer::merge_moved_codes(std::int64_t n_rows,
                                          std::int64_t k,
                                          float* bound,
                                          vss::code_bound_terms const& terms,
-                                         rmm::cuda_stream_view stream,
+                                         ::cuda::stream_ref stream,
                                          rmm::device_async_resource_ref mr)
 {
   vss::code_topk_merge(candidates->rows.data(),
@@ -163,7 +163,7 @@ void candidate_buffer::keep_within(float const* limit,
                                    std::int64_t n_rows,
                                    std::int64_t k,
                                    vss::gap_rescore_stats* stats,
-                                   rmm::cuda_stream_view stream,
+                                   ::cuda::stream_ref stream,
                                    rmm::device_async_resource_ref mr)
 {
   pending = vss::keep_within_row_limit(candidates->rows.data(),

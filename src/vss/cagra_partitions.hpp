@@ -19,7 +19,7 @@
 #include "cuda/vss/cagra_index.hpp"
 #include "vss/cagra_join_index.hpp"
 
-#include <rmm/cuda_stream_view.hpp>
+#include <cuda/stream>
 
 #include <cstddef>
 #include <cstdint>
@@ -66,8 +66,8 @@ class cagra_partitioned_index final : public cagra_index {
               cagra_search_settings const&,
               std::uint32_t*,
               float*,
-              rmm::cuda_stream_view) const override;
-  void copy_graph_to_host(std::uint32_t*, rmm::cuda_stream_view) const override;
+              ::cuda::stream_ref) const override;
+  void copy_graph_to_host(std::uint32_t*, ::cuda::stream_ref) const override;
 
   std::vector<partition> partitions;
   std::vector<float> centers;  ///< [P, dim]

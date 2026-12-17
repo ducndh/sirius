@@ -33,7 +33,7 @@ bool fp32_row_reader::in_table(std::int64_t place) const
 
 fp32_row_reader::read_times fp32_row_reader::read(std::vector<std::int64_t> const& ids,
                                                   float* out,
-                                                  rmm::cuda_stream_view stream,
+                                                  ::cuda::stream_ref stream,
                                                   rmm::device_async_resource_ref mr) const
 {
   auto const row_floats = _from.dim;
@@ -119,7 +119,7 @@ double fp32_row_reader::read_table(read_plan const& plan, float* out) const
 
 double fp32_row_reader::read_batches(read_plan const& plan,
                                      float* out,
-                                     rmm::cuda_stream_view stream,
+                                     ::cuda::stream_ref stream,
                                      rmm::device_async_resource_ref mr) const
 {
   return _from.row_place != nullptr
@@ -130,7 +130,7 @@ double fp32_row_reader::read_batches(read_plan const& plan,
 void fp32_row_reader::read_chunk(std::size_t chunk,
                                  std::size_t rows,
                                  float* out,
-                                 rmm::cuda_stream_view stream,
+                                 ::cuda::stream_ref stream,
                                  rmm::device_async_resource_ref mr) const
 {
   auto const first = _from.chunk_row_base->at(chunk);

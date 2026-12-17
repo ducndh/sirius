@@ -38,7 +38,7 @@ void code_limits(vss::code_bound_terms const& terms,
                  std::int64_t n,
                  float* limit,
                  bool lower,
-                 rmm::cuda_stream_view stream)
+                 ::cuda::stream_ref stream)
 {
   if (terms.int8) {
     vss::int8_code_limit(
@@ -60,7 +60,7 @@ void code_limits(vss::code_bound_terms const& terms,
 
 bool rows_hold_bytes(float const* values,
                      std::int64_t n_values,
-                     rmm::cuda_stream_view stream,
+                     ::cuda::stream_ref stream,
                      rmm::device_async_resource_ref mr)
 {
   rmm::device_uvector<unsigned long long> non_bytes(1, stream, mr);
@@ -78,7 +78,7 @@ bool rows_hold_bytes(float const* values,
 
 void probe_codes::allocate_int8(std::int64_t n,
                                 std::int64_t dim,
-                                rmm::cuda_stream_view stream,
+                                ::cuda::stream_ref stream,
                                 rmm::device_async_resource_ref mr)
 {
   i8.emplace(static_cast<std::size_t>(n * dim), stream, mr);
@@ -89,7 +89,7 @@ void probe_codes::code_int8(float const* rows,
                             std::int64_t n,
                             std::int64_t dim,
                             int8_list_codes const* lists,
-                            rmm::cuda_stream_view stream,
+                            ::cuda::stream_ref stream,
                             rmm::device_async_resource_ref mr)
 {
   if (lists != nullptr) {
@@ -107,7 +107,7 @@ void probe_codes::code_int8(float const* rows,
       unsigned long long n_tiny = 0;
       CUDF_CUDA_TRY(cudaMemcpyAsync(
         &n_tiny, tiny.data(), sizeof(n_tiny), cudaMemcpyDeviceToHost, stream.get()));
-      stream.synchronize();
+      stream.sync();
       if (n_tiny != 0) {
         throw std::invalid_argument(
           "INT8 lists: " + std::to_string(n_tiny) +
@@ -132,7 +132,7 @@ void probe_codes::code_int8(float const* rows,
 }
 
 bool probe_codes::code_f16(probe_rows const& rows,
-                           rmm::cuda_stream_view stream,
+                           ::cuda::stream_ref stream,
                            rmm::device_async_resource_ref mr)
 {
   auto const n   = rows.n;
@@ -193,7 +193,7 @@ bool probe_codes::code_f16(probe_rows const& rows,
 
 void probe_codes::use_recorded_errors(std::vector<std::int64_t> const& corpus_rows,
                                       std::vector<float> const& row_error,
-                                      rmm::cuda_stream_view stream)
+                                      ::cuda::stream_ref stream)
 {
   std::vector<float> error(corpus_rows.size());
   float largest = 0.f;
@@ -231,7 +231,7 @@ vss::code_bound_terms probe_codes::terms(row_codes const& rows) const
 }
 
 void probe_codes::prefix_limits(
-  float const* bound, float row_error, float row_norm, std::int64_t n, rmm::cuda_stream_view stream)
+  float const* bound, float row_error, float row_norm, std::int64_t n, ::cuda::stream_ref stream)
 {
   if (!prefix_filter || prefix_filter->corpus_prefix_rows() == nullptr) { return; }
   vss::float16_bound_limit(bound,
@@ -249,7 +249,7 @@ void probe_codes::start_prefix_filter(vss::pca_rotation const* rotation,
                                       probe_rows const& rows,
                                       raft::resources const& res,
                                       double& seconds,
-                                      rmm::cuda_stream_view stream,
+                                      ::cuda::stream_ref stream,
                                       rmm::device_async_resource_ref mr)
 {
   auto const n   = rows.n;

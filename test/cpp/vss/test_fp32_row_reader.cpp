@@ -62,7 +62,7 @@ class stub_source : public vector_chunk_source {
   double read_rows(std::size_t column,
                    std::vector<chunk_row> const& rows,
                    float* out,
-                   rmm::cuda_stream_view,
+                   ::cuda::stream_ref,
                    rmm::device_async_resource_ref) override
   {
     columns.push_back(column);

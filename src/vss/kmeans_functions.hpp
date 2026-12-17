@@ -19,7 +19,7 @@
 #include "duckdb_table_identity.hpp"
 #include "vss/vector_clustering.hpp"
 
-#include <rmm/cuda_stream_view.hpp>
+#include <cuda/stream>
 
 #include <cstdint>
 #include <functional>
@@ -107,7 +107,7 @@ kmeans_fit_result fit_centroids_on_rows(duckdb::SiriusContext& ctx,
                                         std::vector<float> const& rows,
                                         std::int64_t n_rows,
                                         std::int64_t table_rows,
-                                        rmm::cuda_stream_view stream,
+                                        ::cuda::stream_ref stream,
                                         std::unique_ptr<cudf::column>& centroids,
                                         std::function<bool()> const& cancelled = {});
 

@@ -14,8 +14,7 @@
  * limitations under the License.
  */
 
-#include <rmm/cuda_stream_view.hpp>
-
+#include <cuda/stream>
 #include <cuda_runtime_api.h>
 
 #include <catch.hpp>
@@ -61,7 +60,7 @@ std::vector<std::uint8_t> read_back(int fd, std::size_t offset, std::size_t size
 {
   void* d = nullptr;
   REQUIRE(cudaMalloc(&d, size == 0 ? 1 : size) == cudaSuccess);
-  auto const stream = rmm::cuda_stream_view{};
+  auto const stream = ::cuda::stream_ref{};
   sirius::vss::copy_file_to_device(fd, offset, size, d, stream, "test");
   std::vector<std::uint8_t> out(size);
   if (size > 0) { REQUIRE(cudaMemcpy(out.data(), d, size, cudaMemcpyDeviceToHost) == cudaSuccess); }
@@ -109,7 +108,7 @@ void check_failures(std::filesystem::path const& dir)
   temp_file const f{dir, n};
   void* d = nullptr;
   REQUIRE(cudaMalloc(&d, n + (std::size_t{8} << 20)) == cudaSuccess);
-  auto const stream = rmm::cuda_stream_view{};
+  auto const stream = ::cuda::stream_ref{};
   auto const fd     = ::open(f.path.c_str(), O_RDONLY);
   REQUIRE(fd >= 0);
   INFO("dir " << dir);
@@ -149,7 +148,7 @@ void check_queued_work(std::filesystem::path const& dir)
             [](void*) { std::this_thread::sleep_for(std::chrono::milliseconds(100)); },
             nullptr) == cudaSuccess);
   REQUIRE(cudaMemsetAsync(d, 0xAB, n, stream) == cudaSuccess);
-  sirius::vss::copy_file_to_device(fd, 0, n, d, rmm::cuda_stream_view{stream}, "test");
+  sirius::vss::copy_file_to_device(fd, 0, n, d, ::cuda::stream_ref{stream}, "test");
   std::vector<std::uint8_t> got(n);
   REQUIRE(cudaMemcpy(got.data(), d, n, cudaMemcpyDeviceToHost) == cudaSuccess);
   CHECK(std::equal(got.begin(), got.end(), f.bytes.begin()));

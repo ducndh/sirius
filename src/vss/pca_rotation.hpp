@@ -18,9 +18,10 @@
 
 #include <raft/core/resources.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
 #include <rmm/device_uvector.hpp>
 #include <rmm/resource_ref.hpp>
+
+#include <cuda/stream>
 
 #include <atomic>
 #include <cstdint>
@@ -94,7 +95,7 @@ class pca_rotation {
   bool fit_once(float const* rows,
                 std::int64_t n,
                 raft::resources const& res,
-                rmm::cuda_stream_view stream,
+                ::cuda::stream_ref stream,
                 rmm::device_async_resource_ref mr);
 
   /// mu and P (R's first prefix() rows, row-major) on the device, for one user's stream.
@@ -106,14 +107,14 @@ class pca_rotation {
     std::int64_t dim;
     std::int64_t prefix;
   };
-  [[nodiscard]] device_basis to_device(rmm::cuda_stream_view stream,
+  [[nodiscard]] device_basis to_device(::cuda::stream_ref stream,
                                        rmm::device_async_resource_ref mr) const;
 
  private:
   bool fit(float const* rows,
            std::int64_t n,
            raft::resources const& res,
-           rmm::cuda_stream_view stream,
+           ::cuda::stream_ref stream,
            rmm::device_async_resource_ref mr);
 
   std::int64_t _dim;
@@ -152,7 +153,7 @@ void rotate_prefix_rows(pca_rotation::device_basis const& basis,
                         std::uint16_t* half,
                         prefix_rows_out const& out,
                         raft::resources const& res,
-                        rmm::cuda_stream_view stream,
+                        ::cuda::stream_ref stream,
                         rmm::device_async_resource_ref mr);
 
 }  // namespace sirius::vss

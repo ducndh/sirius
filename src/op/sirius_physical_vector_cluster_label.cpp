@@ -34,6 +34,7 @@
 #include <cudf/cudf_utils.hpp>
 #include <cudf/filling.hpp>
 #include <cudf/lists/lists_column_view.hpp>
+#include <cudf/null_mask.hpp>
 #include <cudf/scalar/scalar.hpp>
 #include <cudf/sorting.hpp>
 #include <cudf/table/table_view.hpp>
@@ -41,10 +42,10 @@
 
 #include <raft/core/device_resources.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
 #include <rmm/device_buffer.hpp>
 #include <rmm/device_uvector.hpp>
 
+#include <cuda/stream>
 #include <cuda_runtime_api.h>
 
 #include <cucascade/data/data_batch.hpp>
@@ -111,7 +112,7 @@ std::unique_ptr<operator_data> sirius_physical_vector_cluster_label::execute(
   }
   auto& input        = dynamic_cast<const pipelineable_operator_data&>(input_data);
   auto input_batches = input.get_read_only_batches();
-  rmm::cuda_stream_view const task_stream{stream.get()};
+  ::cuda::stream_ref const task_stream{stream.get()};
 
   // Built here, on the task's thread and stream: device memory is accounted to the thread that
   // allocates it, and the handle's workspace is tied to the stream.
@@ -157,14 +158,14 @@ std::unique_ptr<operator_data> sirius_physical_vector_cluster_label::execute(
                                       sizeof(std::int32_t),
                                       rows,
                                       cudaMemcpyDeviceToDevice,
-                                      task_stream.value()));
+                                      task_stream.get()));
     } else if (rows > 0) {
       if (!labeler) { labeler.emplace(res, _centroids->view(), _dim, _metric, mr); }
       labeler->label(input_view.column(static_cast<cudf::size_type>(_vector_column)), ids.data());
     }
     auto const label_bytes = rows * sizeof(std::int32_t);
-    std::shared_ptr<cudf::column> labels =
-      std::make_shared<cudf::column>(std::move(ids), rmm::device_buffer{0, task_stream, mr}, 0);
+    std::shared_ptr<cudf::column> labels = std::make_shared<cudf::column>(
+      std::move(ids), cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, task_stream, mr), 0);
 
     // The vectors in half precision, when asked for: the same list offsets over an INT16 child of
     // half bits.
@@ -232,10 +233,14 @@ std::unique_ptr<operator_data> sirius_physical_vector_cluster_label::execute(
         vss::mark_rows_past_half_range(
           norms.data(), errors.data(), static_cast<std::int64_t>(rows), task_stream);
         half_errors = std::make_shared<cudf::column>(
-          std::move(errors), rmm::device_buffer{0, task_stream, mr}, 0);
+          std::move(errors),
+          cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, task_stream, mr),
+          0);
       }
       half_values = std::make_shared<cudf::column>(
-        std::move(half), rmm::device_buffer{0, task_stream, mr}, 0);
+        std::move(half),
+        cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, task_stream, mr),
+        0);
       half_vectors.emplace(cudf::data_type{cudf::type_id::LIST},
                            vectors.size(),
                            nullptr,
@@ -250,9 +255,13 @@ std::unique_ptr<operator_data> sirius_physical_vector_cluster_label::execute(
       CUDF_CUDA_TRY(
         cudaMemsetAsync(first_offset.data(), 0, sizeof(std::int32_t), task_stream.get()));
       half_offsets = std::make_shared<cudf::column>(
-        std::move(first_offset), rmm::device_buffer{0, task_stream, mr}, 0);
+        std::move(first_offset),
+        cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, task_stream, mr),
+        0);
       half_values = std::make_shared<cudf::column>(
-        rmm::device_uvector<std::int16_t>(0, task_stream, mr), rmm::device_buffer{0, task_stream, mr}, 0);
+        rmm::device_uvector<std::int16_t>(0, task_stream, mr),
+        cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, task_stream, mr),
+        0);
       half_vectors.emplace(cudf::data_type{cudf::type_id::LIST},
                            0,
                            nullptr,
@@ -280,7 +289,9 @@ std::unique_ptr<operator_data> sirius_physical_vector_cluster_label::execute(
     if (_keep_exact) {
       if (!half_errors) {
         half_errors = std::make_shared<cudf::column>(
-          rmm::device_uvector<float>(0, task_stream, mr), rmm::device_buffer{0, task_stream, mr}, 0);
+          rmm::device_uvector<float>(0, task_stream, mr),
+          cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, task_stream, mr),
+          0);
       }
       if (_exact_side) {
         if (!_sort_by_label) {
@@ -304,7 +315,7 @@ std::unique_ptr<operator_data> sirius_physical_vector_cluster_label::execute(
                                         rows * sizeof(std::int64_t),
                                         cudaMemcpyDeviceToHost,
                                         task_stream.get()));
-          task_stream.synchronize();
+          task_stream.sync();
           in_table = true;
           for (std::size_t first = 0; in_table && first < rows;) {
             auto last = first;
@@ -362,7 +373,10 @@ std::unique_ptr<operator_data> sirius_physical_vector_cluster_label::execute(
                                                  _metric,
                                                  task_stream,
                                                  mr);
-        cudf::column const as_ints{std::move(ids), rmm::device_buffer{0, task_stream, mr}, 0};
+        cudf::column const as_ints{
+          std::move(ids),
+          cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, task_stream, mr),
+          0};
         values = cudf::cast(as_ints.view(), cudf::data_type{cudf::type_id::FLOAT32}, task_stream, mr);
       } else {
         values = cudf::make_empty_column(cudf::data_type{cudf::type_id::FLOAT32});
@@ -370,11 +384,12 @@ std::unique_ptr<operator_data> sirius_physical_vector_cluster_label::execute(
       cudf::numeric_scalar<std::int32_t> const zero{0, true, task_stream, mr};
       cudf::numeric_scalar<std::int32_t> const step{probes, true, task_stream, mr};
       auto offsets = cudf::sequence(static_cast<cudf::size_type>(rows) + 1, zero, step, task_stream, mr);
-      routes       = cudf::make_lists_column(static_cast<cudf::size_type>(rows),
-                                       std::move(offsets),
-                                       std::move(values),
-                                       0,
-                                       rmm::device_buffer{0, task_stream, mr});
+      routes       = cudf::make_lists_column(
+        static_cast<cudf::size_type>(rows),
+        std::move(offsets),
+        std::move(values),
+        0,
+        cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, task_stream, mr));
       cols.push_back(routes->view());
     }
     cudf::table_view out_view(cols);

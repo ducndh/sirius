@@ -39,16 +39,16 @@
 #include <cudf/types.hpp>
 
 #include <rmm/aligned.hpp>
-#include <rmm/cuda_stream_view.hpp>
 #include <rmm/device_buffer.hpp>
 #include <rmm/resource_ref.hpp>
+
+#include <cuda/stream>
+#include <nvtx3/nvtx3.hpp>
 
 #include <cucascade/cudf/host_data_representation.hpp>
 #include <cucascade/data/data_batch.hpp>
 #include <cucascade/memory/memory_reservation.hpp>
 #include <cucascade/memory/memory_space.hpp>
-#include <nvtx3/nvtx3.hpp>
-
 #include <sys/syscall.h>
 #include <unistd.h>
 
@@ -95,7 +95,7 @@ bool chunk_read_ahead_on();
 class gathered_exact_chunk_source : public vector_chunk_source {
  public:
   using reader = std::function<void(
-    std::size_t chunk, float* out, rmm::cuda_stream_view, rmm::device_async_resource_ref)>;
+    std::size_t chunk, float* out, ::cuda::stream_ref, rmm::device_async_resource_ref)>;
   gathered_exact_chunk_source(vector_chunk_source const& half, std::int64_t dim, reader read)
     : _half(half), _dim(static_cast<std::size_t>(dim)), _read(std::move(read))
   {
@@ -130,7 +130,7 @@ class gathered_exact_chunk_source : public vector_chunk_source {
 
   staged_vector_chunk gather(std::size_t i,
                              cucascade::memory::memory_space& space,
-                             rmm::cuda_stream_view stream,
+                             ::cuda::stream_ref stream,
                              bool own_reservation)
   {
     auto const rows = chunk_rows(i);
@@ -154,13 +154,13 @@ class gathered_exact_chunk_source : public vector_chunk_source {
     auto* const base = static_cast<std::byte*>(out.buffer->data());
     // From pageable vectors: each copy has completed when its call returns.
     CUDF_CUDA_TRY(cudaMemcpyAsync(
-      base, values.data(), values.size() * sizeof(float), cudaMemcpyHostToDevice, stream.value()));
+      base, values.data(), values.size() * sizeof(float), cudaMemcpyHostToDevice, stream.get()));
     CUDF_CUDA_TRY(cudaMemcpyAsync(base + values_bytes(i),
                                   offsets.data(),
                                   offsets.size() * sizeof(std::int32_t),
                                   cudaMemcpyHostToDevice,
-                                  stream.value()));
-    stream.synchronize();
+                                  stream.get()));
+    stream.sync();
     cudf::column_view const offsets_view(cudf::data_type{cudf::type_id::INT32},
                                          static_cast<cudf::size_type>(rows + 1),
                                          base + values_bytes(i),
@@ -273,7 +273,7 @@ class source_chunk_source : public vector_chunk_source {
  private:
   staged_vector_chunk read(std::size_t i,
                            cucascade::memory::memory_space& space,
-                           rmm::cuda_stream_view stream)
+                           ::cuda::stream_ref stream)
   {
     // SIRIUS_VSS_TEST_PROBE_READ_OOM=1 (tests only): every split read runs out of device memory.
     if (auto const* oom = std::getenv("SIRIUS_VSS_TEST_PROBE_READ_OOM");
@@ -282,7 +282,7 @@ class source_chunk_source : public vector_chunk_source {
     }
     auto const start = std::chrono::steady_clock::now();
     auto const& split = _splits[i];
-    auto batch        = _scan.read_deferred(split, space, ::cuda::stream_ref{stream.value()});
+    auto batch        = _scan.read_deferred(split, space, ::cuda::stream_ref{stream.get()});
     auto const table  = sirius::get_cudf_table_view(*batch);
     if (static_cast<std::size_t>(table.num_rows()) != split.rows ||
         table.num_columns() < static_cast<cudf::size_type>(1 + _output_columns)) {
@@ -308,7 +308,7 @@ class source_chunk_source : public vector_chunk_source {
             stream);
         }
       }
-      stream.synchronize();
+      stream.sync();
       _columns->put(i, kept);
     }
     staged_vector_chunk out;
@@ -391,7 +391,7 @@ class cluster_lists_chunk_source : public vector_chunk_source {
  private:
   staged_vector_chunk staged_chunk(std::size_t i,
                                    cucascade::memory::memory_space& space,
-                                   rmm::cuda_stream_view stream,
+                                   ::cuda::stream_ref stream,
                                    bool own_reservation)
   {
     auto const rows    = static_cast<std::int64_t>(chunk_rows(i));

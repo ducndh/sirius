@@ -1579,15 +1579,11 @@ void bound_filter_int8(int8_t const* x,
 }
 
 f16_prefix_filter::f16_prefix_filter(int64_t width,
-                                     rmm::cuda_stream_view stream,
+                                     ::cuda::stream_ref stream,
                                      rmm::device_async_resource_ref mr,
                                      int64_t min_pairs,
                                      int64_t scratch_pairs)
-  : _width(width),
-    _min_pairs(min_pairs),
-    _scratch_pairs(scratch_pairs),
-    _stream(stream),
-    _mr(mr)
+  : _width(width), _min_pairs(min_pairs), _scratch_pairs(scratch_pairs), _stream(stream), _mr(mr)
 {
   CUDF_EXPECTS(width > 0 && width % 16 == 0, "f16_prefix_filter: width must be a multiple of 16");
 }
@@ -1688,7 +1684,7 @@ unsigned long long* f16_prefix_filter::stats()
   return _stats->data();
 }
 
-void f16_prefix_filter::launched(rmm::cuda_stream_view stream)
+void f16_prefix_filter::launched(::cuda::stream_ref stream)
 {
   if (_copy_pending) { return; }
   CUDF_CUDA_TRY(cudaMemcpyAsync(_host_stats,
@@ -1711,7 +1707,7 @@ f16_prefix_filter::totals f16_prefix_filter::counts()
   unsigned long long h[6] = {0, 0, 0, 0, 0, 0};
   CUDF_CUDA_TRY(
     cudaMemcpyAsync(h, _stats->data(), sizeof(h), cudaMemcpyDeviceToHost, _stream.get()));
-  _stream.synchronize();
+  _stream.sync();
   t.survivors      = static_cast<int64_t>(h[0]);
   t.pairs          = static_cast<int64_t>(h[1]);
   t.launches       = static_cast<int64_t>(h[2]);
@@ -1737,7 +1733,7 @@ void finish_prefix_launch(f16_prefix_filter& prefix,
                           int64_t dim,
                           float const* bound,
                           bound_candidates& out,
-                          rmm::cuda_stream_view stream,
+                          ::cuda::stream_ref stream,
                           Full&& full)
 {
   auto& sc          = prefix.scratch();
@@ -1787,7 +1783,7 @@ stage_view stage_one(f16_prefix_filter& prefix, float const* bound)
   return v;
 }
 
-void reset_launch(f16_prefix_filter& prefix, rmm::cuda_stream_view stream)
+void reset_launch(f16_prefix_filter& prefix, ::cuda::stream_ref stream)
 {
   CUDF_CUDA_TRY(cudaMemsetAsync(
     prefix.scratch().count.data(), 0, sizeof(unsigned long long), stream.get()));
@@ -1806,7 +1802,7 @@ void prefix_group(std::vector<bound_slice> const& v,
                   float const* bound,
                   bound_candidates& out,
                   f16_prefix_filter& prefix,
-                  rmm::cuda_stream_view stream,
+                  ::cuda::stream_ref stream,
                   rmm::device_async_resource_ref mr)
 {
   auto const kernel = accumulator_layout_is_m16n8<float>()
@@ -2403,7 +2399,7 @@ void lower_bound_to_row_max(float const* distances,
                             int64_t m,
                             int64_t k,
                             float* bound,
-                            rmm::cuda_stream_view stream)
+                            ::cuda::stream_ref stream)
 {
   if (m == 0) { return; }
   lower_to_row_max_kernel<<<grid_for(m), 256, 0, stream.get()>>>(distances, rows, m, k, bound);
@@ -2518,7 +2514,7 @@ void merge_bound_candidates_full(float* acc_distances,
                                  bound_candidates const& candidates,
                                  int64_t n_candidates,
                                  float* bound,
-                                 rmm::cuda_stream_view stream,
+                                 ::cuda::stream_ref stream,
                                  rmm::device_async_resource_ref mr)
 {
   if (n_candidates == 0) { return; }
@@ -2966,7 +2962,7 @@ void seed_bound_sorted(void const* x,
                        int k,
                        int64_t max_count,
                        float* bound,
-                       rmm::cuda_stream_view stream,
+                       ::cuda::stream_ref stream,
                        rmm::device_async_resource_ref mr)
 {
   auto const stride = static_cast<int>(max_count);

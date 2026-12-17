@@ -20,9 +20,10 @@
 #include "vss/cluster_lists.hpp"
 #include "vss/sirius_physical_vector_join_stream.hpp"
 
-#include <rmm/cuda_stream_view.hpp>
 #include <rmm/device_uvector.hpp>
 #include <rmm/resource_ref.hpp>
+
+#include <cuda/stream>
 
 #include <cstddef>
 #include <cstdint>
@@ -136,27 +137,25 @@ struct candidate_buffer {
   std::optional<rmm::device_uvector<float>> moved_codes;
 
   /// A buffer of @p capacity pairs in place of the one held, which goes first.
-  void remake(std::int64_t capacity,
-              rmm::cuda_stream_view stream,
-              rmm::device_async_resource_ref mr);
+  void remake(std::int64_t capacity, ::cuda::stream_ref stream, rmm::device_async_resource_ref mr);
   /// The pairs the kernels appended, those past capacity() included (waits for the kernels).
-  [[nodiscard]] std::int64_t read_count(rmm::cuda_stream_view stream) const;
+  [[nodiscard]] std::int64_t read_count(::cuda::stream_ref stream) const;
   /// The device's count set back to pending: what was appended past it is dropped.
-  void rollback(rmm::cuda_stream_view stream);
+  void rollback(::cuda::stream_ref stream);
   /// No pair pending, on the device either.
-  void clear(rmm::cuda_stream_view stream);
+  void clear(::cuda::stream_ref stream);
   /// Copies the pending pairs into the host blocks reserved for them (host_pair_queue::reserve()),
   /// waits for the copies and empties the buffer. Returns the pairs moved.
-  std::int64_t move_pending_to_host(rmm::cuda_stream_view stream);
+  std::int64_t move_pending_to_host(::cuda::stream_ref stream);
   /// Copies @p n pairs of @p block from pair @p at into the buffer from pair @p to on, and waits
   /// for the copies.
   void copy_from_host(host_pair_block const& block,
                       std::int64_t at,
                       std::int64_t n,
                       std::int64_t to,
-                      rmm::cuda_stream_view stream);
+                      ::cuda::stream_ref stream);
   /// The buffer's first @p n pairs, copied back from the host, are pending and counted as passed.
-  void hold_back(std::int64_t n, rmm::cuda_stream_view stream);
+  void hold_back(std::int64_t n, ::cuda::stream_ref stream);
 
   // The trims of the pending pairs by their codes, for the @p n_rows probe rows of a top-k join at
   // @p k. @p terms are the codes' bound terms (probe_codes::terms()).
@@ -168,7 +167,7 @@ struct candidate_buffer {
                         std::int64_t k,
                         float const* bound,
                         vss::code_bound_terms const& terms,
-                        rmm::cuda_stream_view stream,
+                        ::cuda::stream_ref stream,
                         rmm::device_async_resource_ref mr);
   /// Merges the pending pairs' codes into moved_codes, each row's k smallest of all moved, and
   /// lowers @p bound to the bound they give.
@@ -176,7 +175,7 @@ struct candidate_buffer {
                          std::int64_t k,
                          float* bound,
                          vss::code_bound_terms const& terms,
-                         rmm::cuda_stream_view stream,
+                         ::cuda::stream_ref stream,
                          rmm::device_async_resource_ref mr);
   /// Keeps the pending pairs whose code is within their row's @p limit, compacted to the front,
   /// counting what it trims into @p stats when given.
@@ -184,7 +183,7 @@ struct candidate_buffer {
                    std::int64_t n_rows,
                    std::int64_t k,
                    vss::gap_rescore_stats* stats,
-                   rmm::cuda_stream_view stream,
+                   ::cuda::stream_ref stream,
                    rmm::device_async_resource_ref mr);
 };
 

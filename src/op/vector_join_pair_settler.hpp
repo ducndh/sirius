@@ -21,9 +21,10 @@
 #include "vss/fp32_row_reader.hpp"
 
 #include <rmm/cuda_stream.hpp>
-#include <rmm/cuda_stream_view.hpp>
 #include <rmm/device_uvector.hpp>
 #include <rmm/resource_ref.hpp>
+
+#include <cuda/stream>
 
 #include <array>
 #include <cstddef>
@@ -66,7 +67,7 @@ struct settle_buffers {
   settle_buffers(std::size_t corpus_floats,
                  std::size_t pairs,
                  std::size_t probe_floats,
-                 rmm::cuda_stream_view on,
+                 ::cuda::stream_ref on,
                  rmm::device_async_resource_ref mr)
     : corpus(corpus_floats, on, mr),
       probe(probe_floats, on, mr),
@@ -206,10 +207,10 @@ class off_walk_settler {
   void make_buffers(std::size_t corpus_floats,
                     std::size_t pairs,
                     std::size_t probe_floats,
-                    rmm::cuda_stream_view on,
+                    ::cuda::stream_ref on,
                     rmm::device_async_resource_ref mr);
   [[nodiscard]] job& the_job() { return _job; }
-  [[nodiscard]] rmm::cuda_stream_view stream() const { return _stream->view(); }
+  [[nodiscard]] ::cuda::stream_ref stream() const { return ::cuda::stream_ref{_stream->value()}; }
   [[nodiscard]] settle_buffers& buffers() { return *_buffers; }
   /// Runs @p settle on the thread.
   void start(std::function<void()> settle);

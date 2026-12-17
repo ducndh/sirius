@@ -16,9 +16,10 @@
 
 #pragma once
 
-#include <rmm/cuda_stream_view.hpp>
 #include <rmm/device_uvector.hpp>
 #include <rmm/resource_ref.hpp>
+
+#include <cuda/stream>
 
 #include <cstdint>
 #include <optional>
@@ -63,7 +64,7 @@ struct sorted_edges {
                                            std::int64_t n_probes,
                                            std::vector<std::int64_t> const& cluster_rows,
                                            std::int64_t k,
-                                           rmm::cuda_stream_view stream,
+                                           ::cuda::stream_ref stream,
                                            rmm::device_async_resource_ref mr);
 
 /// led[c] != 0 for each cluster that is first in some row's list of @p clusters ([n_rows x
@@ -73,7 +74,7 @@ struct sorted_edges {
   std::int64_t n_rows,
   std::int64_t n_probes,
   std::int32_t n_clusters,
-  rmm::cuda_stream_view stream,
+  ::cuda::stream_ref stream,
   rmm::device_async_resource_ref mr);
 
 /// Moves each row's cluster of the smallest @p order (one entry per cluster) to the front of its
@@ -83,13 +84,13 @@ void lead_with_first_in_order(rmm::device_uvector<std::int32_t>& clusters,
                               std::int64_t n_rows,
                               std::int64_t n_probes,
                               std::vector<std::int32_t> const& order,
-                              rmm::cuda_stream_view stream,
+                              ::cuda::stream_ref stream,
                               rmm::device_async_resource_ref mr);
 
 /// A stable sort on the keys' upper half, so rows keep their order within a key. Holds 16 B an
 /// edge while it sorts, 8 B an edge on return.
 [[nodiscard]] sorted_edges sort_routed_edges(keyed_edges edges,
-                                             rmm::cuda_stream_view stream,
+                                             ::cuda::stream_ref stream,
                                              rmm::device_async_resource_ref mr);
 
 }  // namespace sirius::vss

@@ -42,6 +42,7 @@
 #include <cudf/column/column_factories.hpp>
 #include <cudf/filling.hpp>
 #include <cudf/lists/lists_column_view.hpp>
+#include <cudf/null_mask.hpp>
 #include <cudf/scalar/scalar.hpp>
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/error.hpp>
@@ -494,10 +495,14 @@ void run_statement_fits(duckdb::ClientContext* client,
     // Declared first, so the fitted column is freed while its stream lives.
     rmm::cuda_stream fit_stream;
     std::unique_ptr<cudf::column> fitted;
-    auto const result = fit_centroids_on_rows(
-      ctx, req, sample.rows, sample.n_rows, table_rows, fit_stream.view(), fitted, [&context] {
-        return context.IsInterrupted();
-      });
+    auto const result = fit_centroids_on_rows(ctx,
+                                              req,
+                                              sample.rows,
+                                              sample.n_rows,
+                                              table_rows,
+                                              ::cuda::stream_ref{fit_stream.value()},
+                                              fitted,
+                                              [&context] { return context.IsInterrupted(); });
     if (fitted->size() != centroids->size() ||
         fitted->child(cudf::lists_column_view::child_column_index).size() !=
           centroids->child(cudf::lists_column_view::child_column_index).size()) {
@@ -590,10 +595,10 @@ const cudf::column* statement_centroids(duckdb::SiriusContext& ctx,
                                 stream,
                                 space->get_default_allocator());
   auto zeros   = cudf::make_lists_column(static_cast<cudf::size_type>(spec.n_clusters),
-                                         std::move(offsets),
-                                         std::move(values),
-                                         0,
-                                         rmm::device_buffer{});
+                                       std::move(offsets),
+                                       std::move(values),
+                                       0,
+                                       cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
   stream.sync();
 
   kmeans_fit_request req;

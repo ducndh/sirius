@@ -18,7 +18,6 @@
 
 #include "vss/exact_rows.hpp"
 
-#include <rmm/cuda_stream_view.hpp>
 #include <rmm/device_uvector.hpp>
 #include <rmm/resource_ref.hpp>
 
@@ -123,7 +122,7 @@ class f16_prefix_filter {
 
   /// @p width components first, a multiple of 16.
   f16_prefix_filter(int64_t width,
-                    rmm::cuda_stream_view stream,
+                    ::cuda::stream_ref stream,
                     rmm::device_async_resource_ref mr,
                     int64_t min_pairs     = kMinPairs,
                     int64_t scratch_pairs = kScratch);
@@ -168,7 +167,7 @@ class f16_prefix_filter {
   bound_candidates& scratch();
   unsigned long long* stats();
   unsigned long long* launch_infinite() { return stats() + 6; }
-  void launched(rmm::cuda_stream_view stream);
+  void launched(::cuda::stream_ref stream);
   [[nodiscard]] std::uint16_t const* probe_prefix_rows() const { return _probe_rows; }
   [[nodiscard]] float const* probe_prefix_sq() const { return _probe_sq; }
   [[nodiscard]] float const* probe_prefix_limit() const { return _probe_limit; }
@@ -179,7 +178,7 @@ class f16_prefix_filter {
   int64_t _width;
   int64_t _min_pairs;
   int64_t _scratch_pairs;
-  rmm::cuda_stream_view _stream;
+  ::cuda::stream_ref _stream;
   rmm::device_async_resource_ref _mr;
   std::uint16_t const* _probe_rows{nullptr};
   float const* _probe_sq{nullptr};
@@ -320,7 +319,7 @@ void lower_bound_to_row_max(float const* distances,
                             int64_t m,
                             int64_t k,
                             float* bound,
-                            rmm::cuda_stream_view stream);
+                            ::cuda::stream_ref stream);
 
 /// Every one of the n entries becomes a miss: id -1 at +inf.
 void fill_misses(float* distances, int64_t* ids, int64_t n, ::cuda::stream_ref stream);
@@ -358,7 +357,7 @@ void merge_bound_candidates_full(float* acc_distances,
                                  bound_candidates const& candidates,
                                  int64_t n_candidates,
                                  float* bound,
-                                 rmm::cuda_stream_view stream,
+                                 ::cuda::stream_ref stream,
                                  rmm::device_async_resource_ref mr);
 
 /// The device bytes merge_bound_candidates() allocates while it merges @p n_candidates into an

@@ -21,7 +21,6 @@
 #include "vss/kmeans_functions.hpp"
 #include "vss/pinned_column.hpp"
 
-#include <rmm/cuda_stream_view.hpp>
 #include <rmm/device_buffer.hpp>
 #include <rmm/device_uvector.hpp>
 #include <rmm/resource_ref.hpp>
@@ -343,7 +342,7 @@ void scatter_rows(std::byte const* src,
 void count_tiny_nonzero(float const* values,
                         std::int64_t n,
                         unsigned long long* out,
-                        rmm::cuda_stream_view stream);
+                        ::cuda::stream_ref stream);
 
 /// Adds to @p out the number of the @p n values that are not an integer in [0, 255].
 void count_non_uint8(float const* values,
@@ -395,13 +394,10 @@ float decode_ordered_float(unsigned int bits);
 /// @p seed: block Gram-Schmidt run twice over Gaussian rows, with Cholesky panels, in double
 /// precision. Not the matrix random_rotation gives for that seed.
 [[nodiscard]] rmm::device_uvector<double> random_rotation_f64_device(
-  std::int64_t d,
-  std::uint64_t seed,
-  rmm::cuda_stream_view stream,
-  rmm::device_async_resource_ref mr);
+  std::int64_t d, std::uint64_t seed, ::cuda::stream_ref stream, rmm::device_async_resource_ref mr);
 
 /// out = @p q rounded to FP32, what rotate_rows reads.
-void narrow_rotation(double const* q, std::int64_t d, float* out, rmm::cuda_stream_view stream);
+void narrow_rotation(double const* q, std::int64_t d, float* out, ::cuda::stream_ref stream);
 
 /// || Q Q^T - I ||: its largest entry and its Frobenius norm, which bounds its spectral norm.
 struct orthogonality_defect {
@@ -411,11 +407,11 @@ struct orthogonality_defect {
 
 [[nodiscard]] orthogonality_defect rotation_defect(double const* q,
                                                    std::int64_t d,
-                                                   rmm::cuda_stream_view stream,
+                                                   ::cuda::stream_ref stream,
                                                    rmm::device_async_resource_ref mr);
 [[nodiscard]] orthogonality_defect rotation_defect(float const* q,
                                                    std::int64_t d,
-                                                   rmm::cuda_stream_view stream,
+                                                   ::cuda::stream_ref stream,
                                                    rmm::device_async_resource_ref mr);
 
 /// out[i] = rotation x[i] for @p rows rows of @p d floats (@p rotation row-major, d x d, on the
@@ -451,7 +447,7 @@ void apply_code_rotation(code_rotation_ref rotation,
                          std::int64_t rows,
                          std::int64_t d,
                          float* out,
-                         rmm::cuda_stream_view stream);
+                         ::cuda::stream_ref stream);
 
 /// How far rotate_rows' result for a row x may sit from an isometry of x, as a multiple of |x|:
 /// each component is a d-term FP32 dot product with a unit row (error at most about d u |x|, u =
@@ -496,7 +492,7 @@ void structured_rotate_rows(float const* x,
                             std::int64_t d,
                             std::uint32_t const* signs,
                             float* out,
-                            rmm::cuda_stream_view stream);
+                            ::cuda::stream_ref stream);
 
 /// As rotation_slack for structured_rotate_rows, whose O is orthogonal by construction: S_m's
 /// chains m sqrt(m) u and its FP32 entries sqrt(m) u, u per Walsh stage (each is an isometry and
@@ -618,9 +614,9 @@ void half_interval_upper(float* d,
                          float error,
                          float widening,
                          std::int64_t n,
-                         rmm::cuda_stream_view stream,
-                         std::int32_t const* rows   = nullptr,
-                         float const* probe_error   = nullptr);
+                         ::cuda::stream_ref stream,
+                         std::int32_t const* rows = nullptr,
+                         float const* probe_error = nullptr);
 
 /// The bound half_verdicts() decides pairs against: a radius join's, the same for every pair, or a
 /// top-k join's, per probe row (half_tier::row_bound(kth[r], cap[r]), @p cap optional).
@@ -652,14 +648,14 @@ void half_verdicts(float const* d,
                    bool open_in,
                    std::uint8_t* verdict,
                    std::int64_t n,
-                   rmm::cuda_stream_view stream);
+                   ::cuda::stream_ref stream);
 
 /// dst[at[i]] = values[i] for i < @p m.
 void scatter_floats(float* dst,
                     std::int32_t const* at,
                     float const* values,
                     std::int64_t m,
-                    rmm::cuda_stream_view stream);
+                    ::cuda::stream_ref stream);
 
 /// A FLOAT16 seed (seed_bound_f16's k-th FP16-computed distance) as an FP32 bound, in place: the
 /// rounded pair's distance is within the FP32 sums' error of the computed one (as in
@@ -716,7 +712,7 @@ void gap_rescore_bound(std::int32_t const* rows,
                        float const* bound,
                        code_bound_terms const& terms,
                        float* out,
-                       rmm::cuda_stream_view stream,
+                       ::cuda::stream_ref stream,
                        rmm::device_async_resource_ref mr);
 
 /**
@@ -732,7 +728,7 @@ void code_topk_merge(std::int32_t const* rows,
                      std::int64_t k,
                      float* bound,
                      code_bound_terms const& terms,
-                     rmm::cuda_stream_view stream,
+                     ::cuda::stream_ref stream,
                      rmm::device_async_resource_ref mr);
 
 /// Totals of keep_within_row_limit's trims (debug and tests). Per row with candidates, the
@@ -756,7 +752,7 @@ std::int64_t keep_within_row_limit(std::int32_t* rows,
                                    std::int64_t n_rows,
                                    std::int64_t k,
                                    gap_rescore_stats* stats,
-                                   rmm::cuda_stream_view stream,
+                                   ::cuda::stream_ref stream,
                                    rmm::device_async_resource_ref mr,
                                    std::int64_t piece_pairs = 0);
 

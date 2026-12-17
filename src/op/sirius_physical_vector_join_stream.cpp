@@ -228,28 +228,30 @@ bool search_can_shrink(std::exception const& thrown)
 /// Waits for the stream as a scope ends, before the buffers and locks declared ahead of it go.
 class sync_stream_on_exit {
  public:
-  explicit sync_stream_on_exit(rmm::cuda_stream_view stream) : _stream(stream) {}
+  explicit sync_stream_on_exit(::cuda::stream_ref stream) : _stream(stream) {}
   sync_stream_on_exit(sync_stream_on_exit const&)            = delete;
   sync_stream_on_exit& operator=(sync_stream_on_exit const&) = delete;
-  ~sync_stream_on_exit() { _stream.synchronize_no_throw(); }
+  ~sync_stream_on_exit() { std::ignore = cudaStreamSynchronize(_stream.get()); }
 
  private:
-  rmm::cuda_stream_view _stream;
+  ::cuda::stream_ref _stream;
 };
 
 /// Waits for the stream as a scope ends by a throw, before the buffers declared ahead of it go.
 class sync_stream_on_throw {
  public:
-  explicit sync_stream_on_throw(rmm::cuda_stream_view stream) : _stream(stream) {}
+  explicit sync_stream_on_throw(::cuda::stream_ref stream) : _stream(stream) {}
   sync_stream_on_throw(sync_stream_on_throw const&)            = delete;
   sync_stream_on_throw& operator=(sync_stream_on_throw const&) = delete;
   ~sync_stream_on_throw()
   {
-    if (std::uncaught_exceptions() > _exceptions_at_start) { _stream.synchronize_no_throw(); }
+    if (std::uncaught_exceptions() > _exceptions_at_start) {
+      std::ignore = cudaStreamSynchronize(_stream.get());
+    }
   }
 
  private:
-  rmm::cuda_stream_view _stream;
+  ::cuda::stream_ref _stream;
   int const _exceptions_at_start{std::uncaught_exceptions()};
 };
 
@@ -656,7 +658,7 @@ void ensure_device_headroom(duckdb::SiriusContext* ctx,
 /// filter kernels' events until their stream has been synchronized past them.
 class block_account {
  public:
-  explicit block_account(rmm::cuda_stream_view stream) : _stream(stream)
+  explicit block_account(::cuda::stream_ref stream) : _stream(stream)
   {
     auto const& read = vss::spilled_read_timers();
     _file_ns0        = read.file_ns.load();
@@ -692,10 +694,10 @@ class block_account {
   void timed(double& device_seconds, std::uint64_t& launches, Launch&& launch)
   {
     auto const from = event();
-    cudaEventRecord(from, _stream.value());
+    cudaEventRecord(from, _stream.get());
     launch();
     auto const to = event();
-    cudaEventRecord(to, _stream.value());
+    cudaEventRecord(to, _stream.get());
     _pending.push_back({from, to, &device_seconds});
     ++launches;
   }
@@ -725,7 +727,7 @@ class block_account {
     return acc;
   }
 
-  [[nodiscard]] rmm::cuda_stream_view stream() const { return _stream; }
+  [[nodiscard]] ::cuda::stream_ref stream() const { return _stream; }
   [[nodiscard]] std::chrono::steady_clock::time_point start() const { return _start; }
 
   vector_join_account acc;
@@ -748,7 +750,7 @@ class block_account {
     return e;
   }
 
-  rmm::cuda_stream_view _stream;
+  ::cuda::stream_ref _stream;
   int _current{vector_join_account::other};
   std::chrono::steady_clock::time_point _start;
   std::chrono::steady_clock::time_point _mark;
@@ -789,7 +791,7 @@ class account_scope {
   {
     if (_account == nullptr) { return; }
     if (_sync && std::uncaught_exceptions() == _exceptions &&
-        cudaStreamSynchronize(_account->stream().value()) == cudaSuccess) {
+        cudaStreamSynchronize(_account->stream().get()) == cudaSuccess) {
       _account->harvest();
     }
     _range.reset();
@@ -1182,7 +1184,7 @@ void sirius_physical_vector_join_stream::initialize_locked()
           _request.dim,
           [this](std::size_t chunk,
                  float* out,
-                 rmm::cuda_stream_view stream,
+                 ::cuda::stream_ref stream,
                  rmm::device_async_resource_ref mr) {
             fp32_rows().read_chunk(chunk, _corpus->chunk_rows(chunk), out, stream, mr);
           });
@@ -2531,7 +2533,7 @@ struct sirius_physical_vector_join_stream::block_state {
         return data[at];
       }
       /// The copy out of the buffer next() gave was queued on @p stream.
-      void sent(rmm::cuda_stream_view stream)
+      void sent(::cuda::stream_ref stream)
       {
         CUDF_CUDA_TRY(cudaEventRecord(landed[at], stream.get()));
         in_flight[at] = true;
@@ -2716,7 +2718,7 @@ class sirius_physical_vector_join_stream::block_task {
              found_pairs& pairs,
              vector_join_stream_input const& input,
              ::cucascade::memory::memory_space& space,
-             rmm::cuda_stream_view task_stream)
+             ::cuda::stream_ref task_stream)
     : _op(op),
       _request(op._request),
       _lists(op._lists),
@@ -2931,14 +2933,14 @@ class sirius_physical_vector_join_stream::block_task {
     auto* const gpu =
       mem_space->get_memory_resource_as<cucascade::memory::reservation_aware_resource_adaptor>();
     auto const block_allocated_before =
-      report && gpu != nullptr ? gpu->get_allocated_bytes(::cuda::stream_ref{stream.value()})
+      report && gpu != nullptr ? gpu->get_allocated_bytes(::cuda::stream_ref{stream.get()})
                                : std::size_t{0};
     bool const per_thread = manager::gpu_allocation_tracking_scope(*mem_space) !=
                             manager::allocation_tracking_scope::PER_STREAM;
     auto* const ctx       = _op._sirius_ctx;
     // Called under m.
     auto room = [&] {
-      auto const dev = vss::read_device_accounting(*mem_space, ::cuda::stream_ref{stream.value()});
+      auto const dev = vss::read_device_accounting(*mem_space, ::cuda::stream_ref{stream.get()});
       return dev.max >= dev.reserved + dev.outside + (bare + 2) * one_read;
     };
     // A reader's wait for memory ends when the query stops, as one on the task's thread does, and
@@ -2968,7 +2970,7 @@ class sirius_physical_vector_join_stream::block_task {
           // Per stream, the read's allocations are the stream's: the block's.
           charged =
             per_thread && gpu != nullptr &&
-            gpu->attach_reservation_to_tracker(::cuda::stream_ref{stream.value()}, std::move(own));
+            gpu->attach_reservation_to_tracker(::cuda::stream_ref{stream.get()}, std::move(own));
           if (!charged) { ++bare; }
         }
         struct detach_on_exit {
@@ -2982,7 +2984,7 @@ class sirius_physical_vector_join_stream::block_task {
             *left += gpu->get_allocated_bytes(stream);
             gpu->reset_stream_reservation(stream);
           }
-        } const detach{gpu, ::cuda::stream_ref{stream.value()}, charged, &left_on_readers};
+        } const detach{gpu, ::cuda::stream_ref{stream.get()}, charged, &left_on_readers};
         auto const t0 = std::chrono::steady_clock::now();
         try {
           // SIRIUS_VSS_TEST_PROBE_READER_DELAY_MS (tests only): a thread waits this long before it
@@ -3023,7 +3025,7 @@ class sirius_physical_vector_join_stream::block_task {
               }));
           }
           auto chunk = _op._probe->stage_for_task(pieces[i].chunk, *mem_space, stream);
-          stream.synchronize();
+          stream.sync();
           std::unique_lock<std::mutex> lock(m);
           busy += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
           auto const kept = done.emplace(i, std::move(chunk)).first;
@@ -3132,7 +3134,7 @@ class sirius_physical_vector_join_stream::block_task {
         "[vecjoin-phase] block load %lld accounting: block's allocations %+lld bytes, "
         "left on its readers' reservations %zu bytes\n",
         join_in->block() ? static_cast<long long>(*join_in->block()) : -1LL,
-        static_cast<long long>(gpu->get_allocated_bytes(::cuda::stream_ref{stream.value()})) -
+        static_cast<long long>(gpu->get_allocated_bytes(::cuda::stream_ref{stream.get()})) -
           static_cast<long long>(block_allocated_before),
         left_on_readers.load());
     }
@@ -3154,7 +3156,7 @@ class sirius_physical_vector_join_stream::block_task {
     }
     auto const rows = static_cast<std::size_t>(block->rows);
     auto const need = _op.estimate_for_rows(rows) + rows * static_cast<std::size_t>(dim) * sizeof(float);
-    auto const acct = vss::read_device_accounting(*mem_space, ::cuda::stream_ref{stream.value()});
+    auto const acct = vss::read_device_accounting(*mem_space, ::cuda::stream_ref{stream.get()});
     auto const free = acct.max > acct.reserved + acct.outside ? acct.max - acct.reserved - acct.outside
                                                               : std::size_t{0};
     if (acct.stream_reservation + free >= need) { return; }
@@ -3171,12 +3173,12 @@ class sirius_physical_vector_join_stream::block_task {
   /// path its rows took; one [vecjoin-mem] line with SIRIUS_VSS_MEM_AUDIT=1.
   void record_load_peak()
   {
-    stream.synchronize();
+    stream.sync();
     auto* gpu =
       mem_space->get_memory_resource_as<cucascade::memory::reservation_aware_resource_adaptor>();
     if (gpu == nullptr) { return; }
     auto const modeled  = _op.probe_load_bytes(block->rows, !st.probe_rows_on_host);
-    auto const observed = gpu->get_peak_allocated_bytes(::cuda::stream_ref{stream.value()});
+    auto const observed = gpu->get_peak_allocated_bytes(::cuda::stream_ref{stream.get()});
     if (_op._sirius_ctx != nullptr) {
       _op._sirius_ctx->record_vector_join_block_peak(modeled, observed);
     }
@@ -3395,7 +3397,7 @@ class sirius_physical_vector_join_stream::block_task {
     // the corpus actually streams; a GPU-tier pin stages nothing.
     std::optional<rmm::cuda_stream> staging_stream;
     if (_op._corpus->is_streaming()) { staging_stream.emplace(); }
-    auto const stage_on = staging_stream ? staging_stream->view() : stream;
+    auto const stage_on = staging_stream ? ::cuda::stream_ref{staging_stream->value()} : stream;
 
     auto prefetched = n_chunks > 0 ? stage_for_fold(*_op._corpus, 0, *mem_space, stage_on, stream)
                                    : staged_vector_chunk{};
@@ -4229,12 +4231,12 @@ class sirius_physical_vector_join_stream::block_task {
     auto const pairs = static_cast<std::int64_t>(kept.rows.size());
     if (pairs == 0) { return; }
     if (!count_only) {
-      found.left.push_back(
-        std::make_unique<cudf::column>(std::move(kept.rows), rmm::device_buffer{}, 0));
-      found.neighbors.push_back(
-        std::make_unique<cudf::column>(std::move(kept.ids), rmm::device_buffer{}, 0));
-      found.distances.push_back(
-        std::make_unique<cudf::column>(std::move(kept.distances), rmm::device_buffer{}, 0));
+      found.left.push_back(std::make_unique<cudf::column>(
+        std::move(kept.rows), cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED), 0));
+      found.neighbors.push_back(std::make_unique<cudf::column>(
+        std::move(kept.ids), cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED), 0));
+      found.distances.push_back(std::make_unique<cudf::column>(
+        std::move(kept.distances), cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED), 0));
     }
     note_radius_part(pairs);
   }
@@ -4252,12 +4254,12 @@ class sirius_physical_vector_join_stream::block_task {
       mr);
     auto const pairs = static_cast<std::int64_t>(best.rows.size());
     if (pairs == 0) { return; }
-    found.left.push_back(
-      std::make_unique<cudf::column>(std::move(best.rows), rmm::device_buffer{}, 0));
-    found.neighbors.push_back(
-      std::make_unique<cudf::column>(std::move(best.ids), rmm::device_buffer{}, 0));
-    found.distances.push_back(
-      std::make_unique<cudf::column>(std::move(best.distances), rmm::device_buffer{}, 0));
+    found.left.push_back(std::make_unique<cudf::column>(
+      std::move(best.rows), cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED), 0));
+    found.neighbors.push_back(std::make_unique<cudf::column>(
+      std::move(best.ids), cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED), 0));
+    found.distances.push_back(std::make_unique<cudf::column>(
+      std::move(best.distances), cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED), 0));
     note_radius_part(pairs);
   }
 
@@ -4269,7 +4271,7 @@ class sirius_physical_vector_join_stream::block_task {
   found_pairs& found;
   vector_join_stream_input const* join_in;
   ::cucascade::memory::memory_space* mem_space;
-  rmm::cuda_stream_view stream;
+  ::cuda::stream_ref stream;
   rmm::device_async_resource_ref mr;
   raft::device_resources res;
   std::size_t left_idx;
@@ -4467,7 +4469,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       }
     } catch (...) {
       // The kernels may still be reading the chunks this task staged, which go with it.
-      stream.synchronize_no_throw();
+      std::ignore = cudaStreamSynchronize(stream.get());
       throw;
     }
     {
@@ -5559,7 +5561,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
                              ip);
       } catch (...) {
         // The rows' copy may still be reading the pinned buffer.
-        stream.synchronize_no_throw();
+        std::ignore = cudaStreamSynchronize(stream.get());
         throw;
       }
       stream.sync();
@@ -5637,12 +5639,14 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       if (kept.rows.size() > 0) {
         auto const pairs = static_cast<std::int64_t>(kept.rows.size());
         if (!count_only) {
-          found.left.push_back(
-            std::make_unique<cudf::column>(std::move(kept.rows), rmm::device_buffer{}, 0));
-          found.neighbors.push_back(
-            std::make_unique<cudf::column>(std::move(kept.ids), rmm::device_buffer{}, 0));
+          found.left.push_back(std::make_unique<cudf::column>(
+            std::move(kept.rows), cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED), 0));
+          found.neighbors.push_back(std::make_unique<cudf::column>(
+            std::move(kept.ids), cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED), 0));
           found.distances.push_back(
-            std::make_unique<cudf::column>(std::move(kept.distances), rmm::device_buffer{}, 0));
+            std::make_unique<cudf::column>(std::move(kept.distances),
+                                           cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED),
+                                           0));
         }
         note_radius_part(pairs);
       }
@@ -5760,12 +5764,14 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       if (kept.rows.size() > 0) {
         auto const pairs = static_cast<std::int64_t>(kept.rows.size());
         if (!count_only) {
-          found.left.push_back(
-            std::make_unique<cudf::column>(std::move(kept.rows), rmm::device_buffer{}, 0));
-          found.neighbors.push_back(
-            std::make_unique<cudf::column>(std::move(kept.ids), rmm::device_buffer{}, 0));
+          found.left.push_back(std::make_unique<cudf::column>(
+            std::move(kept.rows), cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED), 0));
+          found.neighbors.push_back(std::make_unique<cudf::column>(
+            std::move(kept.ids), cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED), 0));
           found.distances.push_back(
-            std::make_unique<cudf::column>(std::move(kept.distances), rmm::device_buffer{}, 0));
+            std::make_unique<cudf::column>(std::move(kept.distances),
+                                           cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED),
+                                           0));
         }
         note_radius_part(pairs);
       }
@@ -5872,7 +5878,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
 
   /// Settling beside the next walk: raises the most the stream has held past what it held at the
   /// swap to what it holds now.
-  void note_settle_growth(rmm::cuda_stream_view on)
+  void note_settle_growth(::cuda::stream_ref on)
   {
     if (!st.swap.beside) { return; }
     auto* gpu =
@@ -5911,7 +5917,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   /// allocated per piece.
   void read_exact_on(std::vector<std::uint32_t>& pairs,
                      vss::log_vectors log,
-                     rmm::cuda_stream_view on,
+                     ::cuda::stream_ref on,
                      settle_buffers* pre)
   {
     auto& rows = log.rows;
@@ -9049,12 +9055,12 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     if (kept.rows.size() == 0) { return; }
     auto const pairs = static_cast<std::int64_t>(kept.rows.size());
     if (!count_only) {
-      found.left.push_back(
-        std::make_unique<cudf::column>(std::move(kept.rows), rmm::device_buffer{}, 0));
-      found.neighbors.push_back(
-        std::make_unique<cudf::column>(std::move(kept.ids), rmm::device_buffer{}, 0));
-      found.distances.push_back(
-        std::make_unique<cudf::column>(std::move(kept.distances), rmm::device_buffer{}, 0));
+      found.left.push_back(std::make_unique<cudf::column>(
+        std::move(kept.rows), cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED), 0));
+      found.neighbors.push_back(std::make_unique<cudf::column>(
+        std::move(kept.ids), cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED), 0));
+      found.distances.push_back(std::make_unique<cudf::column>(
+        std::move(kept.distances), cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED), 0));
     }
     note_radius_part(pairs);
   }
@@ -9891,7 +9897,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
 /// the task ends, however it ends, and added to the join's.
 class sirius_physical_vector_join_stream::task_account {
  public:
-  task_account(sirius_physical_vector_join_stream& op, rmm::cuda_stream_view stream, long long block)
+  task_account(sirius_physical_vector_join_stream& op, ::cuda::stream_ref stream, long long block)
     : _op(op), _block(block)
   {
     if ((vector_join_account::enabled() || telemetry::nvtx_capture_requested()) &&
@@ -9903,7 +9909,7 @@ class sirius_physical_vector_join_stream::task_account {
   {
     if (!_account) { return; }
     bool const threw = std::uncaught_exceptions() > _exceptions;
-    cudaStreamSynchronize(_account->stream().value());
+    cudaStreamSynchronize(_account->stream().get());
     auto const& a  = _account->close();
     auto const end = std::chrono::steady_clock::now();
     try {
@@ -9976,7 +9982,7 @@ std::unique_ptr<operator_data> sirius_physical_vector_join_stream::next_pair_ste
 std::unique_ptr<operator_data> sirius_physical_vector_join_stream::run_build_step(
   vector_join_stream_input const& input,
   ::cucascade::memory::memory_space& space,
-  rmm::cuda_stream_view stream,
+  ::cuda::stream_ref stream,
   task_account& account)
 {
   auto const b = input.pair_step()->block;
@@ -10011,7 +10017,7 @@ std::unique_ptr<operator_data> sirius_physical_vector_join_stream::run_build_ste
 std::unique_ptr<operator_data> sirius_physical_vector_join_stream::run_pair_step(
   vector_join_stream_input const& input,
   ::cucascade::memory::memory_space& space,
-  rmm::cuda_stream_view stream,
+  ::cuda::stream_ref stream,
   task_account& account)
 {
   auto const& step = *input.pair_step();
@@ -10067,7 +10073,7 @@ std::unique_ptr<operator_data> sirius_physical_vector_join_stream::run_pair_step
       break;
     } catch (pair_host_shortfall const& e) {
       // What the task held went back as it unwound; its kernels may still read what it staged.
-      stream.synchronize_no_throw();
+      std::ignore = cudaStreamSynchronize(stream.get());
       read_ahead_off_if_held();
       _pairs_bounded = true;
       if (!bounded) {
@@ -10168,7 +10174,7 @@ std::size_t sirius_physical_vector_join_stream::topk_settle_held(std::size_t row
 bool sirius_physical_vector_join_stream::settle_beside_next_walk(
   vector_join_stream_input const& input,
   ::cucascade::memory::memory_space& space,
-  rmm::cuda_stream_view stream,
+  ::cuda::stream_ref stream,
   std::int64_t rows,
   bool rows_on_device,
   settle_swap& swap)
@@ -10544,7 +10550,7 @@ std::unique_ptr<operator_data> sirius_physical_vector_join_stream::execute_task(
 {
   // First, so it also covers what this task frees on the way out.
   vector_join_debug_wall_time const task_wall_time{"stream task"};
-  rmm::cuda_stream_view stream{stream_ref};
+  ::cuda::stream_ref stream{stream_ref};
   nvtx3::scoped_range nvtx_range{"sirius_physical_vector_join_stream::execute"};
   {
     std::lock_guard<std::mutex> lg(_op_mutex);
@@ -10608,7 +10614,7 @@ std::unique_ptr<operator_data> sirius_physical_vector_join_stream::execute_task(
   vss::audit_device_accounting("search end", audit_block, *mem_space, stream_ref);
   auto answer = task.shape_answer();
   if (st.swap.beside && _sirius_ctx != nullptr) {
-    stream.synchronize();
+    stream.sync();
     auto* gpu =
       mem_space->get_memory_resource_as<cucascade::memory::reservation_aware_resource_adaptor>();
     auto const now = gpu != nullptr ? gpu->get_allocated_bytes(stream_ref) : 0;
@@ -10629,7 +10635,7 @@ std::unique_ptr<operator_data> sirius_physical_vector_join_stream::execute_task(
     }
   }
   if (join_in->block() && block_rows_on_host() && _lists == nullptr && _centroids != nullptr) {
-    stream.synchronize();
+    stream.sync();
     auto* gpu =
       mem_space->get_memory_resource_as<cucascade::memory::reservation_aware_resource_adaptor>();
     std::int64_t rows = 0;

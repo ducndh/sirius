@@ -19,9 +19,10 @@
 #include "vss/cagra_settings.hpp"
 #include "vss/cuvs_index_cache.hpp"
 
-#include <rmm/cuda_stream_view.hpp>
 #include <rmm/device_buffer.hpp>
 #include <rmm/resource_ref.hpp>
+
+#include <cuda/stream>
 
 #include <cstddef>
 #include <cstdint>
@@ -46,7 +47,7 @@ void cagra_convert_rows(float const* in,
                         void* out,
                         std::size_t out_stride_bytes,
                         row_norm_range& range,
-                        rmm::cuda_stream_view stream,
+                        ::cuda::stream_ref stream,
                         rmm::device_async_resource_ref mr);
 
 /// A CAGRA index: its graph, and the rows it walks, which it owns. Rows are in the pin's row order.
@@ -61,7 +62,7 @@ class cagra_index : public any_cuvs_index {
   [[nodiscard]] virtual bool rows_unit() const noexcept = 0;
 
   /// The graph, [n_rows, graph_degree], copied to @p out. Synchronous.
-  virtual void copy_graph_to_host(std::uint32_t* out, rmm::cuda_stream_view stream) const = 0;
+  virtual void copy_graph_to_host(std::uint32_t* out, ::cuda::stream_ref stream) const = 0;
 
   /// [m, k] neighbours of the @p m queries at @p queries, in the index's row type, @p dim tight.
   /// Ids are rows of the index, or at least n_rows() where a row found fewer than k. Synchronous.
@@ -71,7 +72,7 @@ class cagra_index : public any_cuvs_index {
                       cagra_search_settings const& params,
                       std::uint32_t* neighbors,
                       float* distances,
-                      rmm::cuda_stream_view stream) const = 0;
+                      ::cuda::stream_ref stream) const = 0;
 };
 
 /// How far a row's length may be from 1 and still count as a unit row. |q - x|^2 / 2 is then the
@@ -95,7 +96,7 @@ inline constexpr float unit_norm_tolerance = 1e-5f;
   std::size_t stride_bytes,
   cagra_build_settings const& settings,
   bool rows_unit,
-  rmm::cuda_stream_view stream);
+  ::cuda::stream_ref stream);
 
 /// An index over rows and a graph already built and already on the device, which it takes over.
 [[nodiscard]] std::unique_ptr<cagra_index> make_cagra_index_over(
@@ -106,7 +107,7 @@ inline constexpr float unit_norm_tolerance = 1e-5f;
   std::size_t stride_bytes,
   cagra_build_settings const& settings,
   bool rows_unit,
-  rmm::cuda_stream_view stream);
+  ::cuda::stream_ref stream);
 
 /// out[r * P + p] = |rows[r] - centers[p]|^2 + offsets[p], for @p P partitions.
 void cagra_partition_distances(float const* rows,
@@ -116,27 +117,24 @@ void cagra_partition_distances(float const* rows,
                                float const* offsets,
                                std::int64_t P,
                                float* out,
-                               rmm::cuda_stream_view stream);
+                               ::cuda::stream_ref stream);
 
 /// ids[i] = neighbors[i], or -1 where it is at least @p n_rows.
 void cagra_widen_ids(std::uint32_t const* neighbors,
                      std::int64_t n,
                      std::int64_t n_rows,
                      std::int64_t* ids,
-                     rmm::cuda_stream_view stream);
+                     ::cuda::stream_ref stream);
 
 /// How many of @p n ids are misses (below zero).
 [[nodiscard]] std::int64_t cagra_count_misses(std::int64_t const* ids,
                                               std::int64_t n,
-                                              rmm::cuda_stream_view stream);
+                                              ::cuda::stream_ref stream);
 
 /// Sorts each of @p m rows of @p k pairs by (distance, id), misses last, and turns a row's repeated
 /// ids into misses. The rows arrive nearly sorted, in the order of the index's rows, so this is an
 /// insertion sort, a row at a time.
-void cagra_sort_rows(float* distances,
-                     std::int64_t* ids,
-                     std::int64_t m,
-                     std::int64_t k,
-                     rmm::cuda_stream_view stream);
+void cagra_sort_rows(
+  float* distances, std::int64_t* ids, std::int64_t m, std::int64_t k, ::cuda::stream_ref stream);
 
 }  // namespace sirius::vss

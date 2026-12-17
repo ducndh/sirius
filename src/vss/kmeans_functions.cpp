@@ -42,6 +42,7 @@
 #include <cudf/concatenate.hpp>
 #include <cudf/filling.hpp>
 #include <cudf/lists/lists_column_view.hpp>
+#include <cudf/null_mask.hpp>
 #include <cudf/scalar/scalar.hpp>
 #include <cudf/table/table.hpp>
 #include <cudf/types.hpp>
@@ -117,7 +118,7 @@ struct kmeans_context {
   }
   [[nodiscard]] std::optional<pinned_rows_map> map_rows(const std::string& column,
                                                         std::int64_t dim,
-                                                        rmm::cuda_stream_view stream,
+                                                        ::cuda::stream_ref stream,
                                                         rmm::device_async_resource_ref mr) const
   {
     if (!pin) { return std::nullopt; }
@@ -125,7 +126,7 @@ struct kmeans_context {
   }
   [[nodiscard]] staged_pinned_chunk stage(const std::string& column,
                                           std::size_t i,
-                                          rmm::cuda_stream_view stream,
+                                          ::cuda::stream_ref stream,
                                           const telemetry::batch_telemetry_info& telemetry) const
   {
     if (pin) { return stage_pinned_column_chunk(*pin, column, i, *space, stream, telemetry); }
@@ -143,7 +144,7 @@ class context_chunk_walk {
  public:
   context_chunk_walk(const kmeans_context& c,
                      const std::string& column,
-                     rmm::cuda_stream_view stream,
+                     ::cuda::stream_ref stream,
                      const telemetry::batch_telemetry_info& telemetry)
     : _c(c), _column(column), _stream(stream), _telemetry(telemetry)
   {
@@ -165,7 +166,7 @@ class context_chunk_walk {
  private:
   const kmeans_context& _c;
   std::string _column;
-  rmm::cuda_stream_view _stream;
+  ::cuda::stream_ref _stream;
   const telemetry::batch_telemetry_info& _telemetry;
   std::optional<pinned_chunk_walk> _pin_walk;
 };
@@ -449,7 +450,7 @@ kmeans_fit_result fit_centroids_on_rows(duckdb::SiriusContext& ctx,
                                         std::vector<float> const& rows,
                                         std::int64_t n_rows,
                                         std::int64_t table_rows,
-                                        rmm::cuda_stream_view stream,
+                                        ::cuda::stream_ref stream,
                                         std::unique_ptr<cudf::column>& centroids,
                                         std::function<bool()> const& cancelled)
 {
@@ -546,7 +547,7 @@ kmeans_fit_result fit_centroids_on_rows(duckdb::SiriusContext& ctx,
   }
   struct release_on_exit {
     cucascade::memory::reservation_aware_resource_adaptor* allocator;
-    rmm::cuda_stream_view stream;
+    ::cuda::stream_ref stream;
     ~release_on_exit() { allocator->reset_stream_reservation(stream); }
   } release{allocator, stream};
   auto const mr = space->get_default_allocator();
@@ -563,7 +564,7 @@ kmeans_fit_result fit_centroids_on_rows(duckdb::SiriusContext& ctx,
                                   rows.data(),
                                   static_cast<std::size_t>(n_rows) * vec_bytes,
                                   cudaMemcpyHostToDevice,
-                                  stream.value()));
+                                  stream.get()));
   } else {
     std::vector<float> picked(static_cast<std::size_t>(train_rows * req.dim));
     for (std::int64_t i = 0; i < train_rows; ++i) {
@@ -571,25 +572,25 @@ kmeans_fit_result fit_centroids_on_rows(duckdb::SiriusContext& ctx,
       std::memcpy(picked.data() + i * req.dim, rows.data() + from * req.dim, vec_bytes);
     }
     CUDF_CUDA_TRY(cudaMemcpyAsync(
-      out, picked.data(), picked.size() * sizeof(float), cudaMemcpyHostToDevice, stream.value()));
-    stream.synchronize();
+      out, picked.data(), picked.size() * sizeof(float), cudaMemcpyHostToDevice, stream.get()));
+    stream.sync();
   }
   cudf::numeric_scalar<std::int32_t> const zero(0, true, stream);
   cudf::numeric_scalar<std::int32_t> const width(static_cast<std::int32_t>(req.dim), true, stream);
   auto offsets =
     cudf::sequence(static_cast<cudf::size_type>(train_rows + 1), zero, width, stream, mr);
   auto sample          = cudf::make_lists_column(static_cast<cudf::size_type>(train_rows),
-                                                 std::move(offsets),
-                                                 std::move(values),
-                                                 0,
-                                                 rmm::device_buffer{});
+                                        std::move(offsets),
+                                        std::move(values),
+                                        0,
+                                        cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
   clustering_spec spec = req.spec;
   spec.n_clusters      = n_clusters;
   spec.train_rows      = train_rows;
   spec.metric          = ann_distance_type_from_metric(req.metric);
   centroids =
     train_centroids(std::vector<cudf::column_view>{sample->view()}, req.dim, spec, stream, mr);
-  stream.synchronize();
+  stream.sync();
   return result;
 }
 

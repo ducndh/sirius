@@ -236,7 +236,7 @@ class cagra_index_impl final : public cagra_index {
   [[nodiscard]] std::int64_t dim() const noexcept override { return _dim; }
   [[nodiscard]] bool rows_unit() const noexcept override { return _rows_unit; }
 
-  void copy_graph_to_host(std::uint32_t* out, rmm::cuda_stream_view stream) const override
+  void copy_graph_to_host(std::uint32_t* out, ::cuda::stream_ref stream) const override
   {
     std::visit(
       [&](auto const& index) {
@@ -258,7 +258,7 @@ class cagra_index_impl final : public cagra_index {
               cagra_search_settings const& s,
               std::uint32_t* neighbors,
               float* distances,
-              rmm::cuda_stream_view stream) const override
+              ::cuda::stream_ref stream) const override
   {
     namespace cagra = cuvs::neighbors::cagra;
     raft::device_resources res{stream};
@@ -300,7 +300,7 @@ void cagra_convert_rows(float const* in,
                         void* out,
                         std::size_t out_stride_bytes,
                         row_norm_range& range,
-                        rmm::cuda_stream_view stream,
+                        ::cuda::stream_ref stream,
                         rmm::device_async_resource_ref mr)
 {
   if (n == 0) { return; }
@@ -341,7 +341,7 @@ std::unique_ptr<cagra_index> build_cagra_index(std::unique_ptr<rmm::device_buffe
                                                std::size_t stride_bytes,
                                                cagra_build_settings const& settings,
                                                bool rows_unit,
-                                               rmm::cuda_stream_view stream)
+                                               ::cuda::stream_ref stream)
 {
   auto const metric = cuvs::distance::DistanceType::L2Expanded;
   raft::device_resources res{stream};
@@ -369,7 +369,7 @@ std::unique_ptr<cagra_index> index_over(std::unique_ptr<rmm::device_buffer> rows
                                         std::size_t stride_bytes,
                                         cagra_build_settings const& settings,
                                         bool rows_unit,
-                                        rmm::cuda_stream_view stream)
+                                        ::cuda::stream_ref stream)
 {
   raft::device_resources res{stream};
   auto view = raft::make_device_strided_matrix_view<T const, std::int64_t>(
@@ -397,7 +397,7 @@ std::unique_ptr<cagra_index> make_cagra_index_over(std::unique_ptr<rmm::device_b
                                                    std::size_t stride_bytes,
                                                    cagra_build_settings const& settings,
                                                    bool rows_unit,
-                                                   rmm::cuda_stream_view stream)
+                                                   ::cuda::stream_ref stream)
 {
   if (settings.row_type == cagra_row_type::float16) {
     return index_over<half>(
@@ -414,7 +414,7 @@ void cagra_partition_distances(float const* rows,
                                float const* offsets,
                                std::int64_t P,
                                float* out,
-                               rmm::cuda_stream_view stream)
+                               ::cuda::stream_ref stream)
 {
   if (n == 0) { return; }
   int constexpr block_threads = 256;
@@ -430,7 +430,7 @@ void cagra_widen_ids(std::uint32_t const* neighbors,
                      std::int64_t n,
                      std::int64_t n_rows,
                      std::int64_t* ids,
-                     rmm::cuda_stream_view stream)
+                     ::cuda::stream_ref stream)
 {
   if (n == 0) { return; }
   int constexpr block_threads = 256;
@@ -440,16 +440,14 @@ void cagra_widen_ids(std::uint32_t const* neighbors,
   CUDF_CUDA_TRY(cudaGetLastError());
 }
 
-std::int64_t cagra_count_misses(std::int64_t const* ids,
-                                std::int64_t n,
-                                rmm::cuda_stream_view stream)
+std::int64_t cagra_count_misses(std::int64_t const* ids, std::int64_t n, ::cuda::stream_ref stream)
 {
   return static_cast<std::int64_t>(
     thrust::count_if(rmm::exec_policy(stream), ids, ids + n, is_miss{}));
 }
 
 void cagra_sort_rows(
-  float* distances, std::int64_t* ids, std::int64_t m, std::int64_t k, rmm::cuda_stream_view stream)
+  float* distances, std::int64_t* ids, std::int64_t m, std::int64_t k, ::cuda::stream_ref stream)
 {
   if (m == 0 || k == 0) { return; }
   int constexpr block_threads = 256;

@@ -178,7 +178,7 @@ vss::shaped_join_result sirius_physical_vector_join_stream::index_join_task(
   std::size_t left_idx,
   std::int64_t k_join,
   ::cucascade::memory::memory_space& space,
-  rmm::cuda_stream_view stream,
+  ::cuda::stream_ref stream,
   rmm::device_async_resource_ref mr)
 {
   if (_sirius_ctx == nullptr || !_index_join || _right_pin == nullptr) {
@@ -233,7 +233,7 @@ vss::shaped_join_result sirius_physical_vector_join_stream::index_join_task(
           if (auto const* parts =
                 dynamic_cast<vss::cagra_partitioned_index const*>(state.entry->index.get())) {
             rmm::cuda_stream probe_stream;
-            rmm::cuda_stream_view const probe_view = probe_stream;
+            ::cuda::stream_ref const probe_view    = probe_stream;
             std::int64_t probe_rows                = 0;
             for (std::size_t i = 0; i < _num_left; ++i) {
               probe_rows += static_cast<std::int64_t>(_probe->chunk_rows(i));
@@ -345,7 +345,7 @@ vss::shaped_join_result sirius_physical_vector_join_stream::index_join_task(
                                   merged.data(),
                                   merged.size() * sizeof(std::int64_t),
                                   cudaMemcpyHostToDevice,
-                                  stream.value()));
+                                  stream.get()));
     vss::exact_distances(queries.data_handle(),
                          nullptr,
                          k_join,

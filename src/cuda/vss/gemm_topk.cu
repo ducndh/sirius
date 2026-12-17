@@ -885,13 +885,19 @@ __global__ void __launch_bounds__(kKeyWarps * kWarp)
 }
 
 template <typename Pairs>
-void launch_pair_keys(Pairs pairs, int64_t total, float const* q, float const* x, int64_t d,
-                      bool ip, unsigned long long* keys, rmm::cuda_stream_view stream)
+void launch_pair_keys(Pairs pairs,
+                      int64_t total,
+                      float const* q,
+                      float const* x,
+                      int64_t d,
+                      bool ip,
+                      unsigned long long* keys,
+                      ::cuda::stream_ref stream)
 {
   auto const blocks = static_cast<int>(
     std::clamp<int64_t>((total + kKeyWarps * kWarp - 1) / (kKeyWarps * kWarp), 1, 65535));
-  pair_keys_kernel<<<blocks, kKeyWarps * kWarp, 0, stream.value()>>>(pairs, total, q, x, d, ip, keys);
-  CUDF_CHECK_CUDA(stream.value());
+  pair_keys_kernel<<<blocks, kKeyWarps * kWarp, 0, stream.get()>>>(pairs, total, q, x, d, ip, keys);
+  CUDF_CHECK_CUDA(stream.get());
 }
 
 // out row rows[i]: its nearest, then the other k - 1 of its k smallest keys by id, one warp a row
@@ -1683,7 +1689,7 @@ struct chunk_rows_source {
   exact_rows view;
 
   chunk_rows_source(dataset_matrix_view dataset,
-                    rmm::cuda_stream_view stream,
+                    ::cuda::stream_ref stream,
                     rmm::device_async_resource_ref mr)
     : block(1, stream, mr)
   {
@@ -1715,13 +1721,16 @@ struct square_root {
 /// @p column's first @p size elements, in its own buffer: a smaller size reallocates nothing.
 std::unique_ptr<cudf::column> first_elements(std::unique_ptr<cudf::column> column,
                                              int64_t size,
-                                             rmm::cuda_stream_view stream)
+                                             ::cuda::stream_ref stream)
 {
   auto const type = column->type();
   auto contents   = column->release();
   contents.data->resize(static_cast<std::size_t>(size) * cudf::size_of(type), stream);
-  return std::make_unique<cudf::column>(
-    type, static_cast<cudf::size_type>(size), std::move(*contents.data), rmm::device_buffer{}, 0);
+  return std::make_unique<cudf::column>(type,
+                                        static_cast<cudf::size_type>(size),
+                                        std::move(*contents.data),
+                                        cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED),
+                                        0);
 }
 
 }  // namespace

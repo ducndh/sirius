@@ -22,8 +22,8 @@
 #include <cudf/utilities/error.hpp>
 
 #include <rmm/cuda_stream.hpp>
-#include <rmm/cuda_stream_view.hpp>
 
+#include <cuda/stream>
 #include <cuda/stream_ref>
 #include <cuda_runtime_api.h>
 
@@ -99,7 +99,7 @@ class chunk_walk {
  public:
   /// Chunks are staged on @p stream, the task's, until stage_on_own_stream(); the searches that
   /// read borrowed batches run on it.
-  explicit chunk_walk(rmm::cuda_stream_view stream) : _stage_on(stream), _borrowed{stream} {}
+  explicit chunk_walk(::cuda::stream_ref stream) : _stage_on(stream), _borrowed{stream} {}
 
   /// Where the reader thread's busy and idle time and its reads are added as it ends.
   void report_to(vector_join_account* account) { _read_ahead.report_to(account); }
@@ -107,7 +107,7 @@ class chunk_walk {
   /// Chunks are staged on a stream of their own from here on, so that their copies overlap the
   /// searches on the task's.
   void stage_on_own_stream();
-  [[nodiscard]] rmm::cuda_stream_view stage_on() const { return _stage_on; }
+  [[nodiscard]] ::cuda::stream_ref stage_on() const { return _stage_on; }
   /// Waits for the copies queued on the staging stream, when there is one.
   void synchronize_staging() const;
   /// Whether reads may be left to the reader thread: read-ahead is on and chunks have a stream of
@@ -149,7 +149,7 @@ class chunk_walk {
 
  private:
   std::optional<rmm::cuda_stream> _staging_stream;
-  rmm::cuda_stream_view _stage_on;
+  ::cuda::stream_ref _stage_on;
   borrow_window _borrowed;
   staged_vector_chunk _prefetched;
   std::uint64_t _prefetched_ticket{0};

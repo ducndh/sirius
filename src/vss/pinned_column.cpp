@@ -501,7 +501,7 @@ void pinned_chunk_walk::prefetch_after_async(std::size_t chunk_index)
                        _column_name,
                        next,
                        _gpu_space,
-                       _copy_stream.view(),
+                       ::cuda::stream_ref{_copy_stream.value()},
                        _telemetry_info,
                        staging_charge::own_reservation,
                        true);

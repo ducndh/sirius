@@ -35,9 +35,10 @@
 
 #include <raft/core/device_resources.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
 #include <rmm/device_buffer.hpp>
 #include <rmm/resource_ref.hpp>
+
+#include <cuda/stream>
 
 #include <cucascade/data/data_batch.hpp>
 #include <cucascade/data/data_repository.hpp>
@@ -258,7 +259,7 @@ class vector_chunk_source {
   /// that allocates it, so the allocation stays with the caller and only the read moves.
   virtual deferred_vector_chunk stage_deferred(std::size_t i,
                                                ::cucascade::memory::memory_space& space,
-                                               rmm::cuda_stream_view stream)
+                                               ::cuda::stream_ref stream)
   {
     return deferred_vector_chunk{stage(i, space, stream), nullptr};
   }
@@ -295,7 +296,7 @@ class vector_chunk_source {
   virtual double read_rows(std::size_t /*column*/,
                            std::vector<chunk_row> const& /*rows*/,
                            float* /*out*/,
-                           rmm::cuda_stream_view /*stream*/,
+                           ::cuda::stream_ref /*stream*/,
                            rmm::device_async_resource_ref /*mr*/)
   {
     throw std::logic_error("this chunk source does not read single rows");
@@ -783,14 +784,14 @@ class sirius_physical_vector_join_stream : public sirius_physical_partition_cons
   [[nodiscard]] std::unique_ptr<operator_data> run_build_step(
     vector_join_stream_input const& input,
     ::cucascade::memory::memory_space& space,
-    rmm::cuda_stream_view stream,
+    ::cuda::stream_ref stream,
     task_account& account);
   /// A pair task: a clustered block's chunks from the step's place on, or one corpus chunk of an
   /// exhaustive search. Its pairs are the task's output, published only by its sink.
   [[nodiscard]] std::unique_ptr<operator_data> run_pair_step(
     vector_join_stream_input const& input,
     ::cucascade::memory::memory_space& space,
-    rmm::cuda_stream_view stream,
+    ::cuda::stream_ref stream,
     task_account& account);
   /// For tests: under SIRIUS_VSS_PAIR_OOM_ONE_IN=n, one call in about n fails as a shortage would,
   /// after the task's work is done, and SIRIUS_VSS_PAIR_SLOW_MS holds each call back that long.
@@ -828,7 +829,7 @@ class sirius_physical_vector_join_stream : public sirius_physical_partition_cons
   /// settles beside.
   bool settle_beside_next_walk(vector_join_stream_input const& input,
                                ::cucascade::memory::memory_space& space,
-                               rmm::cuda_stream_view stream,
+                               ::cuda::stream_ref stream,
                                std::int64_t rows,
                                bool rows_on_device,
                                settle_swap& swap);
@@ -858,7 +859,7 @@ class sirius_physical_vector_join_stream : public sirius_physical_partition_cons
                                           std::size_t left_idx,
                                           std::int64_t k_join,
                                           ::cucascade::memory::memory_space& space,
-                                          rmm::cuda_stream_view stream,
+                                          ::cuda::stream_ref stream,
                                           rmm::device_async_resource_ref mr);
   std::shared_ptr<vector_join_index_state> _index_join;
 

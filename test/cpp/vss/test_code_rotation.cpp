@@ -155,7 +155,7 @@ sirius::vss::orthogonality_defect host_defect(std::vector<double> const& q, std:
 }
 
 template <typename T>
-std::vector<T> to_host(T const* p, std::size_t n, rmm::cuda_stream_view stream)
+std::vector<T> to_host(T const* p, std::size_t n, ::cuda::stream_ref stream)
 {
   std::vector<T> out(n);
   stream.sync();
@@ -345,7 +345,7 @@ coded_pairs code_and_rescore(std::vector<float> const& rows,
                              std::vector<float> const& probes,
                              std::int64_t d,
                              char rotation,
-                             rmm::cuda_stream_view stream,
+                             ::cuda::stream_ref stream,
                              rmm::device_async_resource_ref mr)
 {
   auto const n  = static_cast<std::int64_t>(rows.size()) / d;
@@ -474,7 +474,7 @@ coded_pairs code_and_rescore(std::vector<float> const& rows,
 // delta <= b => c <= L(b), taking b = delta itself, the tightest b that holds it, and
 // c <= c' => delta <= U(c'), taking c' = the pair's own c rounded up as a filter writes it.
 void check_code_inequalities(coded_pairs const& p,
-                             rmm::cuda_stream_view stream,
+                             ::cuda::stream_ref stream,
                              rmm::device_async_resource_ref mr)
 {
   auto const n = static_cast<std::int64_t>(p.rescored.size());

@@ -16,8 +16,9 @@
 
 #pragma once
 
-#include <rmm/cuda_stream_view.hpp>
 #include <rmm/resource_ref.hpp>
+
+#include <cuda/stream>
 
 #include <cstddef>
 #include <cstdint>
@@ -91,7 +92,7 @@ class fp32_row_reader {
   /// @p ids. Side and corpus batches are read on @p stream.
   read_times read(std::vector<std::int64_t> const& ids,
                   float* out,
-                  rmm::cuda_stream_view stream,
+                  ::cuda::stream_ref stream,
                   rmm::device_async_resource_ref mr) const;
 
   /// The rows one read takes, by where they are: the stored table's row ids, then the batches'.
@@ -118,7 +119,7 @@ class fp32_row_reader {
   /// @p plan's batch rows into @p out, row after row, on @p stream; the seconds it took.
   [[nodiscard]] double read_batches(read_plan const& plan,
                                     float* out,
-                                    rmm::cuda_stream_view stream,
+                                    ::cuda::stream_ref stream,
                                     rmm::device_async_resource_ref mr) const;
 
   /// The FP32 rows of corpus chunk @p chunk's @p rows rows into @p out, in row order. Needs the
@@ -126,7 +127,7 @@ class fp32_row_reader {
   void read_chunk(std::size_t chunk,
                   std::size_t rows,
                   float* out,
-                  rmm::cuda_stream_view stream,
+                  ::cuda::stream_ref stream,
                   rmm::device_async_resource_ref mr) const;
 
  private:

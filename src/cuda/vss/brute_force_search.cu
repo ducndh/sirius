@@ -75,7 +75,7 @@ void trim_to_k(std::unique_ptr<cudf::column>& neighbors_col,
                int64_t n_queries,
                int64_t k,
                int64_t k_search,
-               rmm::cuda_stream_view stream,
+               ::cuda::stream_ref stream,
                rmm::device_async_resource_ref mr)
 {
   auto const kept = column_size(n_queries * k, "vector search top-k");

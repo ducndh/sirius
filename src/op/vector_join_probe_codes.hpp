@@ -22,9 +22,10 @@
 
 #include <raft/core/resources.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
 #include <rmm/device_uvector.hpp>
 #include <rmm/resource_ref.hpp>
+
+#include <cuda/stream>
 
 #include <cstdint>
 #include <functional>
@@ -83,13 +84,13 @@ void code_limits(vss::code_bound_terms const& terms,
                  std::int64_t n,
                  float* limit,
                  bool lower,
-                 rmm::cuda_stream_view stream);
+                 ::cuda::stream_ref stream);
 
 /// Whether every one of @p values FP32 values on the device is a byte value. Waits for the
 /// answer on @p stream.
 [[nodiscard]] bool rows_hold_bytes(float const* values,
                                    std::int64_t n_values,
-                                   rmm::cuda_stream_view stream,
+                                   ::cuda::stream_ref stream,
                                    rmm::device_async_resource_ref mr);
 
 /// A probe block's rows in the forms its coded filters read, and what their limits are made of:
@@ -137,7 +138,7 @@ struct probe_codes {
   /// The buffers of the INT8 codes and their norms for @p n rows of @p dim values.
   void allocate_int8(std::int64_t n,
                      std::int64_t dim,
-                     rmm::cuda_stream_view stream,
+                     ::cuda::stream_ref stream,
                      rmm::device_async_resource_ref mr);
   /// Codes @p rows (FP32, device, @p n by @p dim) into the buffers allocate_int8() made: with the
   /// lists' codes and each row's coding error when @p lists is given (INT8 lists), shifted to
@@ -147,30 +148,27 @@ struct probe_codes {
                  std::int64_t n,
                  std::int64_t dim,
                  int8_list_codes const* lists,
-                 rmm::cuda_stream_view stream,
+                 ::cuda::stream_ref stream,
                  rmm::device_async_resource_ref mr);
   /// Rounds @p rows to FP16 with their norms and rounding errors, and sets half_error_max,
   /// norm_max and exact_in_half. False, with the FP16 buffers freed, when a row is outside FP16's
   /// range; waits on @p stream.
   [[nodiscard]] bool code_f16(probe_rows const& rows,
-                              rmm::cuda_stream_view stream,
+                              ::cuda::stream_ref stream,
                               rmm::device_async_resource_ref mr);
   /// For rows read as their half copies, which measure no rounding error: each row's recorded
   /// error, @p row_error of its corpus row in @p corpus_rows, into half_error.
   void use_recorded_errors(std::vector<std::int64_t> const& corpus_rows,
                            std::vector<float> const& row_error,
-                           rmm::cuda_stream_view stream);
+                           ::cuda::stream_ref stream);
   /// The terms of a bound between these codes and @p rows: the probe's coding errors (and, for
   /// FP16, its norms) with the corpus side's.
   [[nodiscard]] vss::code_bound_terms terms(row_codes const& rows) const;
   /// The two-stage filter's stage-1 limits from each row's FP32 bound in @p bound, against the
   /// staged chunk's projections with largest error @p row_error and norm @p row_norm. Nothing
   /// without a filter or with no chunk's projections set.
-  void prefix_limits(float const* bound,
-                     float row_error,
-                     float row_norm,
-                     std::int64_t n,
-                     rmm::cuda_stream_view stream);
+  void prefix_limits(
+    float const* bound, float row_error, float row_norm, std::int64_t n, ::cuda::stream_ref stream);
   /// Starts the two-stage filter from @p rotation's prefix basis, when it is fitted and narrower
   /// than the rows: the rows' projections and the filter over them. Without a basis, or with a
   /// projection outside half's range, there is no filter. Adds the time spent to @p seconds.
@@ -178,7 +176,7 @@ struct probe_codes {
                            probe_rows const& rows,
                            raft::resources const& res,
                            double& seconds,
-                           rmm::cuda_stream_view stream,
+                           ::cuda::stream_ref stream,
                            rmm::device_async_resource_ref mr);
 
   /// Frees what only the walk over the corpus reads, in declaration order: the codes, their norms,

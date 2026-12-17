@@ -317,7 +317,7 @@ sirius_physical_vector_join_materialize::build_side_output_columns(
 
 sirius_physical_vector_join_materialize::probe_chunk_columns
 sirius_physical_vector_join_materialize::probe_chunk_output_columns(
-  std::size_t partition_idx, rmm::cuda_stream_view stream, ::cucascade::memory::memory_space& space)
+  std::size_t partition_idx, ::cuda::stream_ref stream, ::cucascade::memory::memory_space& space)
 {
   auto const num_output_columns = _request.left.output_columns.size();
   probe_chunk_columns out;

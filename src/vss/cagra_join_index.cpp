@@ -185,7 +185,7 @@ std::shared_ptr<const pinned_index_entry> build_cagra_index_for_pin(
   }
 
   rmm::cuda_stream build_stream;
-  rmm::cuda_stream_view const stream = build_stream;
+  ::cuda::stream_ref const stream = build_stream;
   auto* allocator = reservation->get_memory_resource_of<cucascade::memory::Tier::GPU>();
   if (allocator == nullptr ||
       !allocator->attach_reservation_to_tracker(build_stream, std::move(reservation))) {
