@@ -33,6 +33,31 @@
 
 namespace sirius::op {
 
+void code_limits(vss::code_bound_terms const& terms,
+                 float const* bound,
+                 std::int64_t n,
+                 float* limit,
+                 bool lower,
+                 rmm::cuda_stream_view stream)
+{
+  if (terms.int8) {
+    vss::int8_code_limit(
+      bound, terms.probe_error, terms.row_error, terms.scale, n, limit, stream, lower);
+  } else {
+    vss::float16_bound_limit(bound,
+                             terms.probe_sq,
+                             terms.probe_error,
+                             terms.row_error,
+                             terms.row_norm,
+                             terms.d,
+                             n,
+                             limit,
+                             stream,
+                             lower,
+                             terms.inner_product);
+  }
+}
+
 bool rows_hold_bytes(float const* values,
                      std::int64_t n_values,
                      rmm::cuda_stream_view stream,
@@ -184,6 +209,40 @@ void probe_codes::use_recorded_errors(std::vector<std::int64_t> const& corpus_ro
                                 stream.get()));
   half_error_max = largest;
   exact_in_half  = exact_in_half && largest == 0.f;
+}
+
+vss::code_bound_terms probe_codes::terms(row_codes const& rows) const
+{
+  vss::code_bound_terms t{};
+  if (rows.int8) {
+    t.int8        = true;
+    t.probe_error = code_error->data();
+    t.row_error   = rows.error;
+    t.scale       = rows.scale;
+  } else {
+    t.probe_error   = half_error->data();
+    t.row_error     = rows.error;
+    t.probe_sq      = sqf->data();
+    t.row_norm      = rows.norm;
+    t.d             = rows.d;
+    t.inner_product = rows.inner_product;
+  }
+  return t;
+}
+
+void probe_codes::prefix_limits(
+  float const* bound, float row_error, float row_norm, std::int64_t n, rmm::cuda_stream_view stream)
+{
+  if (!prefix_filter || prefix_filter->corpus_prefix_rows() == nullptr) { return; }
+  vss::float16_bound_limit(bound,
+                           prefix_sq->data(),
+                           prefix_error->data(),
+                           row_error,
+                           row_norm,
+                           prefix_filter->width(),
+                           n,
+                           prefix_limit->data(),
+                           stream);
 }
 
 void probe_codes::start_prefix_filter(vss::pca_rotation const* rotation,

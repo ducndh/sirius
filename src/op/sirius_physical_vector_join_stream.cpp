@@ -5649,27 +5649,8 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
 
   void code_limits(float const* bound_rows, float* limit, bool lower)
   {
-    if (plan.codes_int8) {
-      vss::int8_code_limit(bound_rows,
-                           s.probe.code_error->data(),
-                           _lists->code_error,
-                           _lists->code_scale,
-                           n_left,
-                           limit,
-                           stream,
-                           lower);
-    } else if (plan.f16_bounded) {
-      vss::float16_bound_limit(bound_rows,
-                               s.probe.sqf->data(),
-                               s.probe.half_error->data(),
-                               row_half_error,
-                               row_norm_max,
-                               dim,
-                               n_left,
-                               limit,
-                               stream,
-                               lower,
-                               ip);
+    if (plan.codes_int8 || plan.f16_bounded) {
+      op::code_limits(code_terms(), bound_rows, n_left, limit, lower, stream);
     }
   }
 
@@ -5677,17 +5658,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   {
     code_limits(bound_rows, code_limit_data(), false);
     // Stage 1's limit: the same bound over the projections (vss::f16_prefix_filter).
-    if (s.probe.prefix_filter && s.probe.prefix_filter->corpus_prefix_rows() != nullptr) {
-      vss::float16_bound_limit(bound_rows,
-                               s.probe.prefix_sq->data(),
-                               s.probe.prefix_error->data(),
-                               row_prefix_error,
-                               row_prefix_norm,
-                               s.probe.prefix_filter->width(),
-                               n_left,
-                               s.probe.prefix_limit->data(),
-                               stream);
-    }
+    s.probe.prefix_limits(bound_rows, row_prefix_error, row_prefix_norm, n_left, stream);
   }
 
   /// The filter limit this search reads. A scanned chunk's limit allows for that chunk's rounding,
@@ -5710,21 +5681,10 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   // FP32 bound, exactly as the seeds raise theirs.
   [[nodiscard]] vss::code_bound_terms code_terms()
   {
-    vss::code_bound_terms t{};
     if (plan.codes_int8) {
-      t.int8        = true;
-      t.probe_error = s.probe.code_error->data();
-      t.row_error   = _lists->code_error;
-      t.scale       = _lists->code_scale;
-    } else {
-      t.probe_error   = s.probe.half_error->data();
-      t.row_error     = row_half_error;
-      t.probe_sq      = s.probe.sqf->data();
-      t.row_norm      = row_norm_max;
-      t.d             = dim;
-      t.inner_product = ip;
+      return s.probe.terms(row_codes{true, _lists->code_error, _lists->code_scale});
     }
-    return t;
+    return s.probe.terms(row_codes{false, row_half_error, 1.f, row_norm_max, dim, ip});
   }
 
   // Exactness, in the notation of the lemma (sections/3-motiv.tex, "Error-bounded filtering").

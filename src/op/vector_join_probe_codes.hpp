@@ -64,6 +64,27 @@ struct int8_list_codes {
   float scale{0.f};
 };
 
+/// The corpus side of a coded bound: the lists' INT8 coding error and scale, or the FP16 rows'
+/// largest rounding error and norm with their width and whether the join ranks by inner product.
+struct row_codes {
+  bool int8{false};
+  float error{0.f};
+  float scale{1.f};
+  float norm{0.f};
+  std::int64_t d{0};
+  bool inner_product{false};
+};
+
+/// Each of @p n rows' filter limit from its FP32 bound in @p bound (the lemma's L_r(b), widened by
+/// both sides' coding error as @p terms gives them), to @p limit; with @p lower, the limit below
+/// which a pair is certain to be within the bound.
+void code_limits(vss::code_bound_terms const& terms,
+                 float const* bound,
+                 std::int64_t n,
+                 float* limit,
+                 bool lower,
+                 rmm::cuda_stream_view stream);
+
 /// Whether every one of @p values FP32 values on the device is a byte value. Waits for the
 /// answer on @p stream.
 [[nodiscard]] bool rows_hold_bytes(float const* values,
@@ -139,6 +160,17 @@ struct probe_codes {
   void use_recorded_errors(std::vector<std::int64_t> const& corpus_rows,
                            std::vector<float> const& row_error,
                            rmm::cuda_stream_view stream);
+  /// The terms of a bound between these codes and @p rows: the probe's coding errors (and, for
+  /// FP16, its norms) with the corpus side's.
+  [[nodiscard]] vss::code_bound_terms terms(row_codes const& rows) const;
+  /// The two-stage filter's stage-1 limits from each row's FP32 bound in @p bound, against the
+  /// staged chunk's projections with largest error @p row_error and norm @p row_norm. Nothing
+  /// without a filter or with no chunk's projections set.
+  void prefix_limits(float const* bound,
+                     float row_error,
+                     float row_norm,
+                     std::int64_t n,
+                     rmm::cuda_stream_view stream);
   /// Starts the two-stage filter from @p rotation's prefix basis, when it is fitted and narrower
   /// than the rows: the rows' projections and the filter over them. Without a basis, or with a
   /// projection outside half's range, there is no filter. Adds the time spent to @p seconds.
