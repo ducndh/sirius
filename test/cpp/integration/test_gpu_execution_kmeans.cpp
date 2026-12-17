@@ -9126,6 +9126,85 @@ TEST_CASE("a general half-tier self-join with and without carried routes answers
   }
 }
 
+TEST_CASE("a clustered scanned join over a corpus with no rows answers as DuckDB does",
+          "[vss][kmeans][approx][scan_bounded][isolated_context]")
+{
+  // An empty corpus, one whose every row was deleted, and a plain-SQL corpus filter that keeps no
+  // row: no pairs and a count of 0, top-k and threshold, two-table and self-join, with no preset
+  // and with the general preset; a LEFT top-k keeps every probe row once, with NULL right columns.
+  scoped_env vars;
+  sirius::test::scratch_dir scratch{"empty_corpus"};
+  sirius::test::shared_test_env env(write_block_rows_yaml(scratch, 4000000000, 4000000000, ""));
+  auto con = env.make_connection();
+  ok_rows(con, "ATTACH " + scratch.file_literal("empty_corpus.db") + " AS ecp;");
+  ok_rows(con, "USE ecp;");
+  constexpr int dim = 64, clusters = 16;
+  auto const base = rotated_rows(2000, dim, 907);
+  row_set probe;
+  probe.dim = dim;
+  probe.ids.assign(base.ids.begin(), base.ids.begin() + 200);
+  probe.values.assign(base.values.begin(), base.values.begin() + 200 * dim);
+  row_set none;
+  none.dim = dim;
+  fit_clustering(con, scratch, "ecp", spaced_rows(base, clusters));
+  write_rows_table(con, scratch, "ecp_probe", probe);
+  write_rows_table(con, scratch, "ecp_corpus", base);
+  write_rows_table(con, scratch, "ecp_none", none);
+  write_rows_table(con, scratch, "ecp_deleted", base);
+  ok_rows(con, "DELETE FROM ecp_deleted; CHECKPOINT;");
+  auto const join = [&](std::string const& left, std::string const& right, bool threshold) {
+    return "sirius_knn_join('" + left + "','vec','" + right +
+           "','vec', probe_source => 'scan', build_source => 'scan', metric => 'l2', search_mode "
+           "=> 'approx', clustering => 'ecp_c', n_probes => " +
+           std::to_string(clusters) +
+           (threshold ? ", join_mode => 'threshold', eps => 1.0" : ", k => 10") +
+           ", left_output_columns => ['id'], right_output_columns => ['id'])";
+  };
+  for (auto const* preset : {"", "general"}) {
+    scoped_env switches;
+    if (*preset != '\0') {
+      auto const named = sirius::vss::preset_switches(preset);
+      REQUIRE(named.has_value());
+      for (auto const& [name, value] : *named) {
+        switches.set(name.data(), std::string(value));
+      }
+    }
+    for (auto const* corpus : {"ecp_none", "ecp_deleted"}) {
+      for (bool const threshold : {false, true}) {
+        for (auto const* left : {"ecp_probe", corpus}) {
+          INFO("preset '" << preset << "', corpus " << corpus << ", probe " << left
+                          << (threshold ? ", threshold" : ", top-k"));
+          auto const pairs = try_with_log(
+            con, "SELECT left_id, right_id FROM " + join(left, corpus, threshold) + ";");
+          INFO("error: " << pairs.error);
+          CHECK(pairs.error.empty());
+          CHECK(pairs.rows.empty());
+          auto const counted =
+            try_with_log(con, "SELECT count(*) FROM " + join(left, corpus, threshold) + ";");
+          CHECK(counted.error.empty());
+          CHECK(counted.rows == std::vector<std::vector<std::string>>{{"0"}});
+        }
+      }
+    }
+  }
+  // Plain SQL against DuckDB on the CPU.
+  for (auto const& sql : std::vector<std::string>{
+         "SELECT count(*) FROM ecp_probe p, ecp_corpus c WHERE array_distance(p.vec, c.vec) <= "
+         "1.0 AND c.id < 0;",
+         "SELECT p.id, t.id FROM ecp_probe p LEFT JOIN LATERAL (SELECT c.id FROM ecp_none c ORDER "
+         "BY array_distance(p.vec, c.vec) LIMIT 10) t ON true;",
+         "SELECT p.id, t.id FROM ecp_probe p LEFT JOIN LATERAL (SELECT c.id FROM ecp_deleted c "
+         "ORDER BY array_distance(p.vec, c.vec) LIMIT 10) t ON true;"}) {
+    INFO(sql);
+    ok_rows(con, "SET gpu_execution = false;");
+    auto const want = sirius::test::GpuExecutionFixture::collect_rows(*con.Query(sql), true);
+    ok_rows(con, "SET gpu_execution = true;");
+    auto const got = try_with_log(con, sql);
+    CHECK(got.error.empty());
+    CHECK(got.rows == want);
+  }
+}
+
 TEST_CASE("a two-table join whose probe filter leaves few or no rows answers",
           "[vss][kmeans][approx][scan_bounded][probe_direct][isolated_context]")
 {

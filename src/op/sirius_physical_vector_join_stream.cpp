@@ -4226,7 +4226,9 @@ void sirius_physical_vector_join_stream::ensure_cluster_index(
         _request.build_cluster_column);
     }
   }
-  if (row_base == 0) {
+  // A corpus of no rows (empty, every row deleted or filtered out) has no labels either; one that
+  // has rows must have them.
+  if (row_base == 0 && _right_total_rows > 0) {
     throw std::runtime_error("[sirius_physical_vector_join_stream] cluster column '" +
                              _request.build_cluster_column + "' is empty");
   }
@@ -13321,9 +13323,13 @@ std::unique_ptr<operator_data> sirius_physical_vector_join_stream::execute_task(
   // The clustered path replaces the whole-corpus fold below. It is a separate branch rather
   // than a predicate inside it because the two iterate different things: the exhaustive fold
   // walks corpus chunks, while this walks (probe run x neighbouring cluster) pairs.
+  // A corpus of no rows has no cluster to route a probe row to: nothing is searched, and the
+  // answer is empty as DuckDB's is.
   if (_centroids != nullptr) {
-    clustered_search search{task};
-    search.run();
+    if (_right_total_rows > 0) {
+      clustered_search search{task};
+      search.run();
+    }
   } else {
     task.search_corpus();
   }
