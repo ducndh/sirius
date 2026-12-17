@@ -22,6 +22,7 @@
 #include "op/sirius_physical_partition_consumer_operator.hpp"
 #include "op/vector_join_block_planner.hpp"
 #include "telemetry/data_batch_probe.hpp"
+#include "vss/contender_log.hpp"
 #include "vss/fp32_row_reader.hpp"
 #include "vss/join_result_shaping.hpp"
 #include "vss/pair_schedule.hpp"
@@ -960,31 +961,12 @@ class sirius_physical_vector_join_stream : public sirius_physical_partition_cons
   sirius::vss::materialized_side_buffer _exact_side_buffer;
   std::unique_ptr<vector_chunk_source> _exact_rows;
   std::vector<std::int32_t> _half_side_chunk;
-  /// Finished blocks' contender logs, emptied but keeping their capacity, for later blocks: a log
-  /// reaches gigabytes, and growing a new one costs more than copying its pairs from the device.
-  struct half_log_storage {
-    std::vector<std::int32_t> rows;
-    std::vector<std::int64_t> ids;
-    std::vector<float> distances;
-    std::vector<std::uint8_t> exact;
-  };
-  std::mutex _half_log_mutex;
-  std::vector<half_log_storage> _half_log_spare;
-  /// Pinned host buffers a half-tier settle stages its pieces' rows in, kept for later ones.
-  std::vector<std::shared_ptr<void>> _settle_pinned_spare;
   /// Host memory outside any pool the half tier's logs and settles held in this join, for the
   /// line report_half_host_bytes() prints at its end.
-  struct half_host_bytes {
-    std::atomic<std::size_t> log_largest{0};
-    std::atomic<std::size_t> spares_bytes{0};
-    std::atomic<std::size_t> spares_peak{0};
-    std::atomic<std::size_t> spares_peak_count{0};
-    std::atomic<std::size_t> crowded_peak{0};
-    std::atomic<std::size_t> pinned_live{0};
-    std::atomic<std::size_t> pinned_peak{0};
-    std::atomic<std::size_t> pinned_each{0};
-  };
+  using half_host_bytes = vss::half_host_bytes;
   half_host_bytes _half_host;
+  /// Emptied contender logs and pinned settle staging buffers of finished blocks, for later ones.
+  vss::settle_spares _settle_spares{_half_host};
   /// Prints the join's half_host_bytes, then frees the spare logs and staging buffers.
   void report_half_host_bytes();
   /// Set by carried_routes(); with them, each corpus row's routing, read with the cluster index:

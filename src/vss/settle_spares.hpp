@@ -1,0 +1,86 @@
+/*
+ * Copyright 2026, Sirius Contributors.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#pragma once
+
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <vector>
+
+namespace sirius::vss {
+
+/// Host memory outside any pool the half tier's logs and settles held in one join, for the line
+/// the join prints at its end.
+struct half_host_bytes {
+  std::atomic<std::size_t> log_largest{0};
+  std::atomic<std::size_t> spares_bytes{0};
+  std::atomic<std::size_t> spares_peak{0};
+  std::atomic<std::size_t> spares_peak_count{0};
+  std::atomic<std::size_t> crowded_peak{0};
+  std::atomic<std::size_t> pinned_live{0};
+  std::atomic<std::size_t> pinned_peak{0};
+  std::atomic<std::size_t> pinned_each{0};
+};
+
+/// Raises @p most to @p value when it is below it.
+void raise_to(std::atomic<std::size_t>& most, std::size_t value);
+
+/// The four arrays of a contender log, by reference.
+struct log_vectors {
+  std::vector<std::int32_t>& rows;
+  std::vector<std::int64_t>& ids;
+  std::vector<float>& distances;
+  std::vector<std::uint8_t>& exact;
+  /// The bytes their capacities hold.
+  [[nodiscard]] std::size_t bytes() const;
+};
+
+/// What one join keeps from finished blocks for later ones, under one lock: emptied contender
+/// logs with their capacity (a log reaches gigabytes, and growing a new one costs more than
+/// copying its pairs from the device), and the pinned buffers a settle stages its rows in.
+class settle_spares {
+ public:
+  explicit settle_spares(half_host_bytes& host) : _host(host) {}
+
+  /// Swaps a spare log's arrays into @p into, if one is kept.
+  void take_log(log_vectors into);
+  /// Keeps the emptied arrays of @p from for a later block unless @p oversized or @p most_kept
+  /// are kept already; @p from's arrays are empty, without capacity, after either.
+  void give_log(log_vectors from, std::size_t most_kept, bool oversized);
+  /// A kept pinned staging buffer, or null.
+  [[nodiscard]] std::shared_ptr<void> take_pinned();
+  /// Keeps @p buffer unless @p most_kept are kept already.
+  void give_pinned(std::shared_ptr<void>& buffer, std::size_t most_kept);
+  /// Frees everything kept; returns how many logs were kept.
+  std::size_t clear();
+
+ private:
+  struct log_storage {
+    std::vector<std::int32_t> rows;
+    std::vector<std::int64_t> ids;
+    std::vector<float> distances;
+    std::vector<std::uint8_t> exact;
+  };
+  half_host_bytes& _host;
+  std::mutex _mutex;
+  std::vector<log_storage> _logs;
+  std::vector<std::shared_ptr<void>> _pinned;
+};
+
+}  // namespace sirius::vss

@@ -1,0 +1,163 @@
+/*
+ * Copyright 2026, Sirius Contributors.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#include "vss/contender_log.hpp"
+#include "vss/settle_spares.hpp"
+
+#include <catch.hpp>
+
+#include <cstdint>
+#include <cstdlib>
+#include <memory>
+#include <stdexcept>
+#include <vector>
+
+namespace {
+
+using sirius::vss::contender_log;
+using sirius::vss::half_host_bytes;
+using sirius::vss::settle_spares;
+
+/// A log of @p n pairs: probe row i % 7, corpus row i, distance i, exact when i is odd.
+contender_log log_of(std::size_t n)
+{
+  contender_log log;
+  for (std::size_t i = 0; i < n; ++i) {
+    log.rows.push_back(static_cast<std::int32_t>(i % 7));
+    log.ids.push_back(static_cast<std::int64_t>(i));
+    log.distances.push_back(static_cast<float>(i));
+    log.exact.push_back(static_cast<std::uint8_t>(i % 2));
+  }
+  return log;
+}
+
+void check_kept_every_third(contender_log const& log, std::size_t n)
+{
+  REQUIRE(log.rows.size() == (n + 2) / 3);
+  REQUIRE(log.ids.size() == log.rows.size());
+  REQUIRE(log.distances.size() == log.rows.size());
+  REQUIRE(log.exact.size() == log.rows.size());
+  bool same = true;
+  for (std::size_t j = 0; j < log.rows.size(); ++j) {
+    auto const i = 3 * j;
+    same         = same && log.rows[j] == static_cast<std::int32_t>(i % 7) &&
+           log.ids[j] == static_cast<std::int64_t>(i) &&
+           log.distances[j] == static_cast<float>(i) &&
+           log.exact[j] == static_cast<std::uint8_t>(i % 2);
+  }
+  CHECK(same);
+}
+
+}  // namespace
+
+TEST_CASE("contender_log keeps the marked pairs in their order",
+          "[vss][vector_join][contender_log]")
+{
+  for (std::size_t const n : {std::size_t{10}, std::size_t{3} << 20}) {
+    auto log = log_of(n);
+    std::vector<std::uint8_t> keep(n, 0);
+    for (std::size_t i = 0; i < n; i += 3) {
+      keep[i] = 1;
+    }
+    log.compact(keep);
+    check_kept_every_third(log, n);
+  }
+}
+
+TEST_CASE("contender_log counts each probe row's pairs and finds a pair logged twice",
+          "[vss][vector_join][contender_log]")
+{
+  auto log = log_of(20);
+  log.recount_held();
+  CHECK(log.held.empty());
+  log.held.assign(7, 99);
+  log.recount_held();
+  CHECK(log.held == std::vector<std::uint32_t>{3, 3, 3, 3, 3, 3, 2});
+  CHECK_NOTHROW(log.check_pairs_once());
+  log.rows.push_back(log.rows[4]);
+  log.ids.push_back(log.ids[4]);
+  log.distances.push_back(1.f);
+  log.exact.push_back(0);
+  CHECK_THROWS_AS(log.check_pairs_once(), std::logic_error);
+}
+
+TEST_CASE("contender_log grows from a finished block's log and gives its storage back",
+          "[vss][vector_join][contender_log]")
+{
+  half_host_bytes host;
+  settle_spares spares(host);
+
+  auto first        = log_of(1000);
+  first.limit_pairs = 1000;
+  first.release(spares, host, 1);
+  CHECK(first.rows.capacity() == 0);
+  CHECK(host.spares_peak_count == 1);
+  auto const kept_bytes = host.spares_bytes.load();
+  CHECK(kept_bytes >= 1000 * (4 + 8 + 4 + 1));
+  CHECK(host.log_largest == kept_bytes);
+
+  // A full set of spares does not take the next log, which is left empty.
+  auto second = log_of(10);
+  second.release(spares, host, 1);
+  CHECK(second.rows.empty());
+  CHECK(second.ids.empty());
+  CHECK(host.spares_bytes == kept_bytes);
+  CHECK(host.spares_peak_count == 1);
+
+  contender_log next;
+  next.grow(10, 0, spares);
+  CHECK(next.rows.capacity() >= 1000);
+  CHECK(next.rows.empty());
+  CHECK(host.spares_bytes == 0);
+  // Growing past the capacity takes twice what the log has, at least.
+  auto const had = next.rows.capacity();
+  next.grow(had + 1, 0, spares);
+  CHECK(next.rows.capacity() >= 2 * had);
+  CHECK(next.ids.capacity() == next.rows.capacity());
+
+  // A log grown well past what it is held to is not kept.
+  auto burst        = log_of(1000);
+  burst.limit_pairs = 10;
+  burst.release(spares, host, 4);
+  CHECK(spares.clear() == 0);
+}
+
+TEST_CASE("settle_spares keeps pinned staging buffers up to a count",
+          "[vss][vector_join][contender_log]")
+{
+  half_host_bytes host;
+  settle_spares spares(host);
+  CHECK(spares.take_pinned() == nullptr);
+  int freed   = 0;
+  auto buffer = [&] {
+    return std::shared_ptr<void>(new int(1), [&](void* p) {
+      delete static_cast<int*>(p);
+      ++freed;
+    });
+  };
+  auto a = buffer(), b = buffer();
+  spares.give_pinned(a, 1);
+  spares.give_pinned(b, 1);
+  CHECK(a == nullptr);
+  CHECK(b != nullptr);
+  b.reset();
+  CHECK(freed == 1);
+  auto taken = spares.take_pinned();
+  CHECK(taken != nullptr);
+  spares.give_pinned(taken, 1);
+  CHECK(spares.clear() == 0);
+  CHECK(freed == 2);
+}

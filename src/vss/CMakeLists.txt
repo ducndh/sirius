@@ -16,7 +16,9 @@ target_sources(
           pinned_column.cpp
           run_preset.cpp
           statement_fit.cpp
+          contender_log.cpp
           fp32_row_reader.cpp
+          settle_spares.cpp
           table_rows.cpp
           vector_search.cpp
           vector_search_ann.cpp
