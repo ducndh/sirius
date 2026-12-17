@@ -5067,7 +5067,8 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     if (plan.first_met && !plan.scan_f16) {
       // The rows lead with their first-met cluster and the search that reads it that way is off (a
       // probe row outside half's range): any cluster's k-th bounds a row, so the other searches
-      // stand, with the room their own first sweep needs.
+      // stand, with the room their own first sweep needs. It also keeps the first-met bound to rows
+      // in half's range, whose expanded FP32 scores are finite, which that bound relies on.
       s.plan.first_met = false;
       if (routed_queries) {
         routed_queries->resize(
