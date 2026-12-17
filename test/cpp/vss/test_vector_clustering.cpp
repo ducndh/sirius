@@ -1039,3 +1039,66 @@ TEST_CASE("nearest_centroid_ids puts first the centroid the labeler labels a row
     }
   }
 }
+
+// A cluster column written by sirius_kmeans_assign is read back by the join, which routes a probe
+// with nearest_centroid_ids. At n_probes 1 a self-join finds a row only if both pick the same
+// centroid, including among centroids at equal distance (the repeated centroids of both sets).
+TEST_CASE(
+  "assign_to_centroids at n_probes 1 labels a row with the centroid its probe routes to first",
+  "[vss][kmeans]")
+{
+  constexpr std::int64_t dim = 32, n_cents = 1200, n_rows = 140'000;
+  auto const stream = cudf::get_default_stream();
+  auto const mr     = cudf::get_current_device_resource_ref();
+  raft::device_resources res{stream};
+  auto [far_centers, far_rows] = off_centre_set(dim, n_cents, n_rows);
+  std::mt19937 gen(23);
+  std::uniform_real_distribution<float> uniform(-1.f, 1.f);
+  std::vector<float> near_centers(static_cast<std::size_t>(n_cents * dim));
+  for (auto& v : near_centers) {
+    v = uniform(gen);
+  }
+  std::copy_n(near_centers.begin() + 9 * dim, dim, near_centers.begin() + 900 * dim);
+  std::vector<float> near_rows(static_cast<std::size_t>(n_rows * dim));
+  for (std::int64_t r = 0; r < n_rows; ++r) {
+    for (std::int64_t j = 0; j < dim; ++j) {
+      near_rows[static_cast<std::size_t>(r * dim + j)] =
+        r % 7 == 0 ? near_centers[static_cast<std::size_t>(((r % 2) ? 9 : 900) * dim + j)]
+                   : uniform(gen);
+    }
+  }
+  for (auto const& [name, centers, rows] :
+       {std::tuple{"far from the origin", &far_centers, &far_rows},
+        std::tuple{"near the origin", &near_centers, &near_rows}}) {
+    auto const centroids = make_vectors(*centers, dim);
+    auto const vectors   = make_vectors(*rows, dim);
+    rmm::device_uvector<float> d_rows(rows->size(), stream);
+    CUDF_CUDA_TRY(cudaMemcpyAsync(d_rows.data(),
+                                  rows->data(),
+                                  rows->size() * sizeof(float),
+                                  cudaMemcpyHostToDevice,
+                                  stream.get()));
+    for (auto const metric : {Metric::L2Expanded, Metric::InnerProduct}) {
+      assignment_spec spec;
+      spec.n_probes         = 1;
+      auto const assignment = assign_to_centroids(
+        res, vectors->view(), centroids->view(), dim, spec, 0, metric, stream, mr);
+      stream.sync();
+      REQUIRE(assignment.row_ids->size() == n_rows);
+      auto const row_ids     = to_host<std::int64_t>(assignment.row_ids->view());
+      auto const clusters    = to_host<std::int32_t>(assignment.cluster_ids->view());
+      auto const first       = routed(res, d_rows, centroids->view(), dim, 0, n_rows, 1, metric);
+      std::int64_t different = 0, on_repeated = 0;
+      for (std::size_t e = 0; e < row_ids.size(); ++e) {
+        auto const r = static_cast<std::size_t>(row_ids[e]);
+        if (clusters[e] != first[r]) {
+          ++different;
+          on_repeated += first[r] == 9 || first[r] == 900 || first[r] == 3 || first[r] == 200;
+        }
+      }
+      INFO(name << ", metric " << static_cast<int>(metric) << ", rows labelled elsewhere "
+                << different << " (" << on_repeated << " of them on a repeated centroid)");
+      CHECK(different == 0);
+    }
+  }
+}

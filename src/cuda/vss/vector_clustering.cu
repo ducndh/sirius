@@ -363,6 +363,38 @@ __global__ void narrow_ids_kernel(std::int64_t const* in, std::int64_t n, std::i
   if (i < n) { out[i] = static_cast<std::int32_t>(in[i]); }
 }
 
+// distances[e] = the distance of row e / depth to centroid ids[e], in the form nearest_centroids
+// reports it (squared or plain L2, -2 q.c, 1 - cos), computed directly in FP32.
+__global__ void edge_distance_kernel(float const* rows,
+                                     float const* centers,
+                                     std::int32_t const* ids,
+                                     std::int64_t depth,
+                                     std::int64_t dim,
+                                     cuvs::distance::DistanceType metric,
+                                     std::int64_t n,
+                                     float* distances)
+{
+  auto const e = blockIdx.x * static_cast<std::int64_t>(blockDim.x) + threadIdx.x;
+  if (e >= n) { return; }
+  auto const* q = rows + (e / depth) * dim;
+  auto const* c = centers + static_cast<std::int64_t>(ids[e]) * dim;
+  using M       = cuvs::distance::DistanceType;
+  if (metric == M::InnerProduct) {
+    distances[e] = direct_neg_dot2(q, c, dim);
+  } else if (metric == M::CosineExpanded) {
+    float dot = 0.f, qq = 0.f, cc = 0.f;
+    for (std::int64_t j = 0; j < dim; ++j) {
+      dot = fmaf(q[j], c[j], dot);
+      qq  = fmaf(q[j], q[j], qq);
+      cc  = fmaf(c[j], c[j], cc);
+    }
+    distances[e] = qq > 0.f && cc > 0.f ? 1.f - dot / (sqrtf(qq) * sqrtf(cc)) : 1.f;
+  } else {
+    auto const v = direct_sq_distance(q, c, dim);
+    distances[e] = metric == M::L2SqrtExpanded ? sqrtf(v) : v;
+  }
+}
+
 }  // namespace
 
 bool routes_lead_with_label(cuvs::distance::DistanceType metric) { return settles_nearest(metric); }
@@ -462,9 +494,34 @@ cluster_assignment assign_to_centroids(raft::device_resources const& res,
       "n_probes/max_probes");
   }
 
-  auto knn = nearest_centroids(res, centers, queries, depth, metric, mr);
-
+  // The join routes a probe with nearest_centroid_ids, so a row labelled here sits in the
+  // cluster its own probe is routed to first, ties and rounding included.
+  auto const ids   = nearest_centroid_ids(res, queries, centroids, dim, depth, metric, stream, mr);
   auto const total = static_cast<cudf::size_type>(edges);
+  auto cluster_ids = cudf::make_numeric_column(
+    cudf::data_type{cudf::type_id::INT32}, total, cudf::mask_state::UNALLOCATED, stream, mr);
+  CUDF_CUDA_TRY(cudaMemcpyAsync(cluster_ids->mutable_view().data<std::int32_t>(),
+                                ids.data(),
+                                ids.size() * sizeof(std::int32_t),
+                                cudaMemcpyDeviceToDevice,
+                                stream.get()));
+  auto distances = cudf::make_numeric_column(
+    cudf::data_type{cudf::type_id::FLOAT32}, total, cudf::mask_state::UNALLOCATED, stream, mr);
+  if (edges > 0) {
+    constexpr std::int64_t block = 256;
+    edge_distance_kernel<<<static_cast<unsigned>((edges + block - 1) / block),
+                           block,
+                           0,
+                           stream.get()>>>(queries.data_handle(),
+                                           centers.data_handle(),
+                                           ids.data(),
+                                           depth,
+                                           dim,
+                                           metric,
+                                           edges,
+                                           distances->mutable_view().data<float>());
+    CUDF_CHECK_CUDA(stream.get());
+  }
   cudf::numeric_scalar<std::int32_t> const zero(0, true, stream);
   cudf::numeric_scalar<std::int32_t> const one(1, true, stream);
   cudf::numeric_scalar<std::int32_t> const depth32(static_cast<std::int32_t>(depth), true, stream);
@@ -488,10 +545,6 @@ cluster_assignment assign_to_centroids(raft::device_resources const& res,
                                         cudf::data_type{cudf::type_id::INT64},
                                         stream,
                                         mr);
-  auto cluster_ids =
-    cudf::cast(knn.neighbors->view(), cudf::data_type{cudf::type_id::INT32}, stream, mr);
-  auto distances = std::move(knn.distances);
-
   if (!radius_mode) {
     return cluster_assignment{std::move(row_ids), std::move(cluster_ids), std::move(distances)};
   }
