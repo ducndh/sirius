@@ -17,15 +17,59 @@
 #pragma once
 
 #include "vss/bound_gemm.hpp"
+#include "vss/cluster_lists.hpp"
 #include "vss/pca_rotation.hpp"
 
+#include <raft/core/resources.hpp>
+
+#include <rmm/cuda_stream_view.hpp>
 #include <rmm/device_uvector.hpp>
+#include <rmm/resource_ref.hpp>
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
+#include <vector>
 
 namespace sirius::op {
+
+/// A probe block's FP32 rows as a coding reads them: all of them on the device, or, when they are
+/// on the host, one piece at a time, each piece's device copy alive for its call and synchronised
+/// after it.
+struct probe_rows {
+  using piece_use = std::function<void(float const* rows, std::int64_t at, std::int64_t n)>;
+  /// The rows, when they are on the device.
+  float const* device{nullptr};
+  /// Calls its argument on each piece in row order, when the rows are on the host.
+  std::function<void(piece_use const&)> host_pieces;
+  std::int64_t n{0};
+  std::int64_t dim{0};
+
+  void for_each(piece_use const& use) const
+  {
+    if (host_pieces) {
+      host_pieces(use);
+    } else {
+      use(device, 0, n);
+    }
+  }
+};
+
+/// What INT8 lists code their rows with, which the probe is coded with too.
+struct int8_list_codes {
+  /// The rotation applied before coding; data is null when the lists were not rotated.
+  vss::code_rotation_ref rotation;
+  float const* offset{nullptr};
+  float scale{0.f};
+};
+
+/// Whether every one of @p values FP32 values on the device is a byte value. Waits for the
+/// answer on @p stream.
+[[nodiscard]] bool rows_hold_bytes(float const* values,
+                                   std::int64_t n_values,
+                                   rmm::cuda_stream_view stream,
+                                   rmm::device_async_resource_ref mr);
 
 /// A probe block's rows in the forms its coded filters read, and what their limits are made of:
 /// the INT8 codes with their norms and coding errors, the FP16 rounding with its norms and
@@ -68,6 +112,42 @@ struct probe_codes {
   std::optional<rmm::device_uvector<std::uint16_t>> prefix;
   std::optional<rmm::device_uvector<float>> prefix_sq, prefix_error, prefix_limit;
   std::optional<vss::pca_rotation::device_basis> prefix_basis;
+
+  /// The buffers of the INT8 codes and their norms for @p n rows of @p dim values.
+  void allocate_int8(std::int64_t n,
+                     std::int64_t dim,
+                     rmm::cuda_stream_view stream,
+                     rmm::device_async_resource_ref mr);
+  /// Codes @p rows (FP32, device, @p n by @p dim) into the buffers allocate_int8() made: with the
+  /// lists' codes and each row's coding error when @p lists is given (INT8 lists), shifted to
+  /// signed bytes otherwise (byte lists, whose probe holds bytes). Throws std::invalid_argument
+  /// for a nonzero component too small for the codes' error bound.
+  void code_int8(float const* rows,
+                 std::int64_t n,
+                 std::int64_t dim,
+                 int8_list_codes const* lists,
+                 rmm::cuda_stream_view stream,
+                 rmm::device_async_resource_ref mr);
+  /// Rounds @p rows to FP16 with their norms and rounding errors, and sets half_error_max,
+  /// norm_max and exact_in_half. False, with the FP16 buffers freed, when a row is outside FP16's
+  /// range; waits on @p stream.
+  [[nodiscard]] bool code_f16(probe_rows const& rows,
+                              rmm::cuda_stream_view stream,
+                              rmm::device_async_resource_ref mr);
+  /// For rows read as their half copies, which measure no rounding error: each row's recorded
+  /// error, @p row_error of its corpus row in @p corpus_rows, into half_error.
+  void use_recorded_errors(std::vector<std::int64_t> const& corpus_rows,
+                           std::vector<float> const& row_error,
+                           rmm::cuda_stream_view stream);
+  /// Starts the two-stage filter from @p rotation's prefix basis, when it is fitted and narrower
+  /// than the rows: the rows' projections and the filter over them. Without a basis, or with a
+  /// projection outside half's range, there is no filter. Adds the time spent to @p seconds.
+  void start_prefix_filter(vss::pca_rotation const* rotation,
+                           probe_rows const& rows,
+                           raft::resources const& res,
+                           double& seconds,
+                           rmm::cuda_stream_view stream,
+                           rmm::device_async_resource_ref mr);
 
   /// Frees what only the walk over the corpus reads, in declaration order: the codes, their norms,
   /// the bound and its limits, and the projections. Kept: the FP16 rounding errors, which the

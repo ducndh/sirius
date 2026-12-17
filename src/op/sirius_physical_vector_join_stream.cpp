@@ -4968,7 +4968,11 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
                                                                    dim, plan.codes_int8))) &&
                          (_lists->encoding == vss::list_encoding::uint8 || plan.codes_int8) &&
                          _lists->row_sq != nullptr && l2 && dim % 4 == 0;
-    if (plan.int8_search && !plan.codes_int8) { s.plan.int8_search = probe_holds_bytes(); }
+    if (plan.int8_search && !plan.codes_int8) {
+      // A probe with a non-byte value leaves the search of byte lists to the FP32 rows.
+      s.plan.int8_search =
+        rows_hold_bytes(s.search_queries.data_handle(), n_left * dim, stream, mr);
+    }
     code_probe_int8();
 
     // Bounded search: sweep 0 searches each row's nearest cluster and folds as usual, which gives
@@ -5485,86 +5489,25 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     }();
   }
 
-  /// Whether every value of the probe is a byte, as the search of byte lists needs; a probe with a
-  /// non-byte value leaves the search to the FP32 rows.
-  [[nodiscard]] bool probe_holds_bytes()
-  {
-    rmm::device_uvector<unsigned long long> non_bytes(1, stream, mr);
-    CUDF_CUDA_TRY(cudaMemsetAsync(non_bytes.data(), 0, sizeof(unsigned long long), stream.get()));
-    vss::count_non_uint8(s.search_queries.data_handle(), n_left * dim, non_bytes.data(), stream);
-    unsigned long long non_bytes_host = 0;
-    CUDF_CUDA_TRY(cudaMemcpyAsync(&non_bytes_host,
-                                  non_bytes.data(),
-                                  sizeof(non_bytes_host),
-                                  cudaMemcpyDeviceToHost,
-                                  stream.get()));
-    stream.sync();
-    return non_bytes_host == 0;
-  }
-
   /// The probe in the lists' codes, with its norms.
   void code_probe_int8()
   {
-    if (plan.int8_search) {
-      s.probe.i8.emplace(static_cast<std::size_t>(n_left * dim), stream, mr);
-      s.probe.sq.emplace(static_cast<std::size_t>(n_left), stream, mr);
-      if (!building_for_pairs) {
-        routed_i8.emplace(static_cast<std::size_t>(s.max_routed * dim), stream, mr);
-        routed_sq.emplace(static_cast<std::size_t>(s.max_routed), stream, mr);
-      }
-      if (plan.codes_int8) {
-        // The probe gets the lists' codes too, and its own exact coding error per row -- rotated
-        // first, like the rows, when the lists were (the FP32 re-score keeps the unrotated probe).
-        s.probe.code_error.emplace(static_cast<std::size_t>(n_left), stream, mr);
-        if (_lists->code_rotation) {
-          s.probe.rotated.emplace(static_cast<std::size_t>(n_left * dim), stream, mr);
-          vss::apply_code_rotation(
-            vss::code_rotation_ref{_lists->code_rotation->data(), _lists->code_rotation_structured},
-            s.search_queries.data_handle(),
-            n_left,
-            dim,
-            s.probe.rotated->data(),
-            stream);
-        }
-        {
-          rmm::device_uvector<unsigned long long> tiny(1, stream, mr);
-          CUDF_CUDA_TRY(cudaMemsetAsync(tiny.data(), 0, sizeof(unsigned long long), stream.get()));
-          vss::count_tiny_nonzero(
-            s.probe.rotated ? s.probe.rotated->data() : s.search_queries.data_handle(),
-            n_left * dim,
-            tiny.data(),
-            stream);
-          unsigned long long n_tiny = 0;
-          CUDF_CUDA_TRY(cudaMemcpyAsync(
-            &n_tiny, tiny.data(), sizeof(n_tiny), cudaMemcpyDeviceToHost, stream.get()));
-          stream.synchronize();
-          if (n_tiny != 0) {
-            throw std::invalid_argument(
-              "INT8 lists: " + std::to_string(n_tiny) +
-              " nonzero probe component(s) are below 2^-63 in magnitude, outside the codes' error "
-              "bound; use lists stored as 'float32' or 'float16'");
-          }
-        }
-        vss::quantize_rows_int8(
-          s.probe.rotated ? s.probe.rotated->data() : s.search_queries.data_handle(),
-          n_left,
-          dim,
-          static_cast<float const*>(_lists->code_offset->data()),
-          _lists->code_scale,
-          s.probe.i8->data(),
-          s.probe.code_error->data(),
-          nullptr,
-          stream,
-          vss::code_rotation_slack(
-            vss::code_rotation_ref{_lists->code_rotation ? _lists->code_rotation->data() : nullptr,
-                                   _lists->code_rotation_structured},
-            dim));
-      } else {
-        vss::narrow_to_shifted_int8(
-          s.search_queries.data_handle(), n_left * dim, s.probe.i8->data(), stream);
-      }
-      vss::int8_row_sq_norms(s.probe.i8->data(), n_left, dim, s.probe.sq->data(), stream);
+    if (!plan.int8_search) { return; }
+    s.probe.allocate_int8(n_left, dim, stream, mr);
+    if (!building_for_pairs) {
+      routed_i8.emplace(static_cast<std::size_t>(s.max_routed * dim), stream, mr);
+      routed_sq.emplace(static_cast<std::size_t>(s.max_routed), stream, mr);
     }
+    std::optional<int8_list_codes> lists;
+    if (plan.codes_int8) {
+      lists = int8_list_codes{
+        vss::code_rotation_ref{_lists->code_rotation ? _lists->code_rotation->data() : nullptr,
+                               _lists->code_rotation_structured},
+        static_cast<float const*>(_lists->code_offset->data()),
+        _lists->code_scale};
+    }
+    s.probe.code_int8(
+      s.search_queries.data_handle(), n_left, dim, lists ? &*lists : nullptr, stream, mr);
   }
 
   /// A block of half copies (carried_routes()) that the FP32 search takes reads its FP32 rows in
@@ -5607,21 +5550,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   /// and limits that count the probe rows' errors read these.
   void use_recorded_probe_errors()
   {
-    auto const rows = block_corpus_rows();
-    std::vector<float> error(rows.size());
-    float largest = 0.f;
-    for (std::size_t r = 0; r < rows.size(); ++r) {
-      error[r] = _op._half_row_error[static_cast<std::size_t>(rows[r])];
-      largest  = std::max(largest, error[r]);
-    }
-    // From a pageable vector, so the copy has completed when the call returns.
-    CUDF_CUDA_TRY(cudaMemcpyAsync(s.probe.half_error->data(),
-                                  error.data(),
-                                  error.size() * sizeof(float),
-                                  cudaMemcpyHostToDevice,
-                                  stream.get()));
-    s.probe.half_error_max = largest;
-    s.probe.exact_in_half  = s.probe.exact_in_half && largest == 0.f;
+    s.probe.use_recorded_errors(block_corpus_rows(), _op._half_row_error, stream);
   }
 
   /// What a bound from this block's rows to chunk @p j's half rows allows for: the chunk's largest
@@ -5633,85 +5562,19 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
 
   [[nodiscard]] bool code_probe_f16()
   {
-    s.probe.f16.emplace(static_cast<std::size_t>(n_left * dim), stream, mr);
-    s.probe.sqf.emplace(static_cast<std::size_t>(n_left), stream, mr);
-    s.probe.half_error.emplace(static_cast<std::size_t>(n_left), stream, mr);
-    rmm::device_uvector<unsigned int> max_sq_bits(1, stream, mr);
-    CUDF_CUDA_TRY(cudaMemsetAsync(max_sq_bits.data(), 0, sizeof(unsigned int), stream.get()));
-    rmm::device_uvector<unsigned long long> probe_tiny(1, stream, mr);
-    CUDF_CUDA_TRY(cudaMemsetAsync(probe_tiny.data(), 0, sizeof(unsigned long long), stream.get()));
-    rmm::device_uvector<unsigned int> max_error_bits(1, stream, mr);
-    CUDF_CUDA_TRY(cudaMemsetAsync(max_error_bits.data(), 0, sizeof(unsigned int), stream.get()));
-    if (st.probe_rows_on_host) {
-      for_each_host_piece([&](float const* rows, std::int64_t at, std::int64_t n) {
-        vss::count_tiny_nonzero(rows, n * dim, probe_tiny.data(), stream);
-        vss::narrow_to_float16(rows, n * dim, s.probe.f16->data() + at * dim, stream);
-        vss::half_rows_norms(rows,
-                             s.probe.f16->data() + at * dim,
-                             n,
-                             dim,
-                             s.probe.sqf->data() + at,
-                             s.probe.half_error->data() + at,
-                             max_error_bits.data(),
-                             max_sq_bits.data(),
-                             stream);
-      });
-    } else {
-      vss::count_tiny_nonzero(
-        s.search_queries.data_handle(), n_left * dim, probe_tiny.data(), stream);
-      vss::narrow_to_float16(
-        s.search_queries.data_handle(), n_left * dim, s.probe.f16->data(), stream);
-      vss::half_rows_norms(s.search_queries.data_handle(),
-                           s.probe.f16->data(),
-                           n_left,
-                           dim,
-                           s.probe.sqf->data(),
-                           s.probe.half_error->data(),
-                           max_error_bits.data(),
-                           max_sq_bits.data(),
-                           stream);
-    }
-    unsigned int bits       = 0;
-    unsigned int error_bits = 0;
-    unsigned long long tiny = 0;
-    CUDF_CUDA_TRY(cudaMemcpyAsync(
-      &error_bits, max_error_bits.data(), sizeof(error_bits), cudaMemcpyDeviceToHost, stream.get()));
-    CUDF_CUDA_TRY(cudaMemcpyAsync(
-      &bits, max_sq_bits.data(), sizeof(bits), cudaMemcpyDeviceToHost, stream.get()));
-    CUDF_CUDA_TRY(cudaMemcpyAsync(
-      &tiny, probe_tiny.data(), sizeof(tiny), cudaMemcpyDeviceToHost, stream.get()));
-    stream.sync();
-    float max_sq = 0;
-    std::memcpy(&max_sq, &bits, sizeof(max_sq));
-    float const probe_norm_max = std::sqrt(max_sq);
-    std::memcpy(&s.probe.half_error_max, &error_bits, sizeof(float));
-    s.probe.norm_max = probe_norm_max;
-    // The same holds for the probe rows: a block with a component below 2^-63 is searched in FP32.
-    bool const in_range = probe_norm_max < 65504.f && tiny == 0;
-    // The largest rounding error's bits: zero only when every row's error is exactly zero.
-    s.probe.exact_in_half = in_range && error_bits == 0;
-    if (!in_range) {
-      SIRIUS_LOG_INFO(
-        "[sirius_physical_vector_join_stream] a probe row norm of {} is outside float16's "
-        "range; searching this batch of {} rows in FP32",
-        probe_norm_max,
-        n_left);
-      s.probe.f16.reset();
-      s.probe.sqf.reset();
-      s.probe.half_error.reset();
-      // The FP32 search holds the block's rows on the device and gathers a cluster's worth of them,
-      // which the model of a search over host rows does not hold: a block they do not fit beside
-      // its steps is cut here, before it reads a chunk.
-      if (block != nullptr && _op.scanned_model_applies()) {
-        auto const extra = static_cast<std::size_t>(n_left + s.max_routed) *
-                           static_cast<std::size_t>(dim) * sizeof(float);
-        if (device_room() < extra + fp32_step_room()) {
-          _op.cut_block_short_of_room(*join_in, "with its probe rows searched in FP32");
-        }
+    if (s.probe.code_f16(probe_rows_view(), stream, mr)) { return true; }
+    // The FP32 search holds the block's rows on the device and gathers a cluster's worth of them,
+    // which the model of a search over host rows does not hold: a block they do not fit beside
+    // its steps is cut here, before it reads a chunk.
+    if (block != nullptr && _op.scanned_model_applies()) {
+      auto const extra = static_cast<std::size_t>(n_left + s.max_routed) *
+                         static_cast<std::size_t>(dim) * sizeof(float);
+      if (device_room() < extra + fp32_step_room()) {
+        _op.cut_block_short_of_room(*join_in, "with its probe rows searched in FP32");
       }
-      block_rows_to_device();
     }
-    return in_range;
+    block_rows_to_device();
+    return false;
   }
 
   /// The two-stage filter for this block, when the corpus's prefix basis was fitted: the probe
@@ -5719,80 +5582,22 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   /// half's range, the block filters in one stage.
   void start_prefix_filter()
   {
-    auto const* rotation = _op._prefix_rotation.get();
-    if (rotation == nullptr || rotation->prefix() >= dim) { return; }
-    if (!rotation->fitted()) {
-      SIRIUS_LOG_INFO(
-        "[sirius_physical_vector_join_stream] no prefix basis was fitted for this corpus; "
-        "filtering in one stage");
-      return;
-    }
-    auto const t0 = std::chrono::steady_clock::now();
-    auto const w_ = rotation->prefix();
-    s.probe.prefix_basis.emplace(rotation->to_device(stream, mr));
-    s.probe.prefix.emplace(static_cast<std::size_t>(n_left * w_), stream, mr);
-    s.probe.prefix_sq.emplace(static_cast<std::size_t>(n_left), stream, mr);
-    s.probe.prefix_error.emplace(static_cast<std::size_t>(n_left), stream, mr);
-    s.probe.prefix_limit.emplace(static_cast<std::size_t>(n_left), stream, mr);
-    rmm::device_uvector<unsigned int> maxima(2, stream, mr);
-    CUDF_CUDA_TRY(cudaMemsetAsync(maxima.data(), 0, 2 * sizeof(unsigned int), stream.get()));
-    vss::prefix_rows_out out;
-    out.max_error_bits = maxima.data();
-    out.max_sq_bits    = maxima.data() + 1;
-    auto code = [&](float const* rows, std::int64_t at, std::int64_t n) {
-      auto piece  = out;
-      piece.error = s.probe.prefix_error->data() + at;
-      piece.sq    = s.probe.prefix_sq->data() + at;
-      vss::rotate_prefix_rows(*s.probe.prefix_basis,
-                              rows,
-                              n,
-                              nullptr,
-                              s.probe.prefix->data() + at * w_,
-                              piece,
-                              res,
-                              stream,
-                              mr);
-    };
+    s.probe.start_prefix_filter(
+      _op._prefix_rotation.get(), probe_rows_view(), res, w.prefix_seconds, stream, mr);
+  }
+
+  /// The block's FP32 probe rows, on the device or as host pieces (for_each_host_piece()).
+  [[nodiscard]] probe_rows probe_rows_view()
+  {
+    probe_rows rows;
+    rows.n   = n_left;
+    rows.dim = dim;
     if (st.probe_rows_on_host) {
-      for_each_host_piece(code);
+      rows.host_pieces = [this](probe_rows::piece_use const& use) { for_each_host_piece(use); };
     } else {
-      code(s.search_queries.data_handle(), 0, n_left);
+      rows.device = s.search_queries.data_handle();
     }
-    unsigned int bits[2] = {0, 0};
-    CUDF_CUDA_TRY(
-      cudaMemcpyAsync(bits, maxima.data(), sizeof(bits), cudaMemcpyDeviceToHost, stream.get()));
-    stream.sync();
-    float max_error = 0, max_sq = 0;
-    std::memcpy(&max_error, &bits[0], sizeof(float));
-    std::memcpy(&max_sq, &bits[1], sizeof(float));
-    w.prefix_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    if (!(max_error < std::numeric_limits<float>::infinity()) || !(std::sqrt(max_sq) < 65504.f)) {
-      SIRIUS_LOG_INFO(
-        "[sirius_physical_vector_join_stream] a probe row's prefix projection (norm {}, error {}) "
-        "is outside float16's range; filtering this block of {} rows in one stage",
-        std::sqrt(max_sq),
-        max_error,
-        n_left);
-      s.probe.prefix.reset();
-      s.probe.prefix_sq.reset();
-      s.probe.prefix_error.reset();
-      s.probe.prefix_limit.reset();
-      s.probe.prefix_basis.reset();
-      return;
-    }
-    auto const min_pairs = [] {
-      auto const* v = std::getenv("SIRIUS_VSS_HALF_PREFIX_MIN_PAIRS");
-      return v != nullptr ? std::strtoll(v, nullptr, 10) : vss::f16_prefix_filter::kMinPairs;
-    }();
-    auto const scratch_pairs = [] {
-      auto const* v = std::getenv("SIRIUS_VSS_HALF_PREFIX_SCRATCH");
-      return v != nullptr ? std::max<std::int64_t>(1, std::strtoll(v, nullptr, 10))
-                          : vss::f16_prefix_filter::kScratch;
-    }();
-    s.probe.prefix_filter =
-      std::make_unique<vss::f16_prefix_filter>(w_, stream, mr, min_pairs, scratch_pairs);
-    s.probe.prefix_filter->set_probe(
-      s.probe.prefix->data(), s.probe.prefix_sq->data(), s.probe.prefix_limit->data());
+    return rows;
   }
 
   /// The staged chunk's projections for the two-stage filter, from its half rows widened
