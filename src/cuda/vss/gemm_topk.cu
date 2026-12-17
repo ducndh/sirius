@@ -741,7 +741,8 @@ __global__ void settle_finish_kernel(int64_t const* pending, int64_t np, int4 co
 
 // A row's candidates: the centroids whose screen score is at most its k-th selected score plus
 // the gap. Every other centroid is farther than each of the k with the smallest scores, so the
-// row's k nearest by (direct distance, id) are among them.
+// row's k nearest by (direct distance, id) are among them. The compiler may contract this sum
+// differently in each kernel that inlines it, so it is computed once a row and passed on.
 __device__ inline float candidate_limit(float const* vals, int64_t L, int64_t i, int64_t k,
                                         float q_sq, float x_reach, float inflate, float coef,
                                         float floor_term, bool ip)
@@ -750,12 +751,12 @@ __device__ inline float candidate_limit(float const* vals, int64_t L, int64_t i,
 }
 
 // counts[i] = the number of candidates of row rows[i] (vals row rows[i] - v0, scores row
-// rows[i] - q0), or -1 when its limit or any of its scores is not finite.
+// rows[i] - q0) under its limit limits[i], or -1 when the limit or any of its scores is not finite.
 __global__ void candidate_count_kernel(float const* scores, int64_t n, int64_t q0,
                                        float const* vals, int64_t L, int64_t v0, int64_t k,
                                        int64_t const* rows, int64_t nr, float const* q_sq,
                                        float x_reach, float inflate, float coef,
-                                       float floor_term, bool ip, int64_t* counts)
+                                       float floor_term, bool ip, int64_t* counts, float* limits)
 {
   auto const warps = static_cast<int64_t>(gridDim.x) * (blockDim.x / kWarp);
   auto const lane  = static_cast<int64_t>(threadIdx.x % kWarp);
@@ -773,24 +774,26 @@ __global__ void candidate_count_kernel(float const* scores, int64_t n, int64_t q
       c += __shfl_xor_sync(0xffffffffu, c, offset);
     }
     bad = __any_sync(0xffffffffu, bad);
-    if (lane == 0) { counts[i] = bad ? -1 : c; }
+    if (lane == 0) {
+      counts[i] = bad ? -1 : c;
+      limits[i] = lim;
+    }
   }
 }
 
-// Row i's candidates (ascending centroid id) at cand[offsets[i], offsets[i + 1]), with i in owner.
-// Nothing is written past a row's range; a row whose candidates do not fill it exactly sets @p bad.
+// Row i's candidates (ascending centroid id) at cand[offsets[i], offsets[i + 1]), with i in owner:
+// its scores at most limits[i], the limit its count took. Nothing is written past a row's range; a
+// row whose candidates do not fill it exactly sets @p bad, which only a change to its scores can.
 __global__ void candidate_fill_kernel(float const* scores, int64_t n, int64_t q0,
-                                      float const* vals, int64_t L, int64_t v0, int64_t k,
-                                      int64_t const* rows, int64_t const* offsets, int64_t nr,
-                                      float const* q_sq, float x_reach, float inflate, float coef,
-                                      float floor_term, bool ip, int32_t* cand, int32_t* owner,
-                                      unsigned* bad)
+                                      int64_t const* rows, int64_t const* offsets,
+                                      float const* limits, int64_t nr, int32_t* cand,
+                                      int32_t* owner, unsigned* bad)
 {
   auto const warps = static_cast<int64_t>(gridDim.x) * (blockDim.x / kWarp);
   auto const lane  = static_cast<int>(threadIdx.x % kWarp);
   for (int64_t i = blockIdx.x * (blockDim.x / kWarp) + threadIdx.x / kWarp; i < nr; i += warps) {
     auto const r     = rows[i];
-    float const lim  = candidate_limit(vals, L, r - v0, k, q_sq[r], x_reach, inflate, coef, floor_term, ip);
+    float const lim  = limits[i];
     float const* row = scores + (r - q0) * n;
     auto at          = offsets[i];
     auto const end   = offsets[i + 1];
@@ -1047,23 +1050,25 @@ rmm::device_uvector<int32_t> gemm_nearest_ids(raft::device_resources const& res,
   // The settle's leftover rows in retry, ranked by direct distance over their candidates while
   // the tile's scores are at hand, at most kCandidateKeys keys (or one row's) at a time.
   auto const key_budget = std::max<int64_t>(kCandidateKeys, n);
-  auto const run_batch  = [&](int64_t q0, int64_t v0, std::vector<int64_t> const& rows,
-                             std::vector<int64_t> const& offsets) {
+  auto const run_batch  = [&](int64_t q0, std::vector<int64_t> const& rows,
+                             std::vector<int64_t> const& offsets, std::vector<float> const& limits) {
     auto const nb    = static_cast<int64_t>(rows.size());
     auto const total = offsets.back();
     rmm::device_uvector<int64_t> rows_d(rows.size(), stream, mr), off_d(offsets.size(), stream, mr);
+    rmm::device_uvector<float> lim_d(limits.size(), stream, mr);
     CUDF_CUDA_TRY(cudaMemcpyAsync(rows_d.data(), rows.data(), rows.size() * sizeof(int64_t),
                                   cudaMemcpyHostToDevice, stream.get()));
     CUDF_CUDA_TRY(cudaMemcpyAsync(off_d.data(), offsets.data(), offsets.size() * sizeof(int64_t),
+                                  cudaMemcpyHostToDevice, stream.get()));
+    CUDF_CUDA_TRY(cudaMemcpyAsync(lim_d.data(), limits.data(), limits.size() * sizeof(float),
                                   cudaMemcpyHostToDevice, stream.get()));
     rmm::device_uvector<int32_t> cand(static_cast<std::size_t>(total), stream, mr), owner(cand.size(), stream, mr);
     rmm::device_uvector<unsigned long long> keys(cand.size(), stream, mr);
     rmm::device_uvector<unsigned> bad(1, stream, mr);
     CUDF_CUDA_TRY(cudaMemsetAsync(bad.data(), 0, sizeof(unsigned), stream.get()));
     candidate_fill_kernel<<<grid_for_warps(nb), kBlock, 0, stream.get()>>>(
-      search.scores.data(), n, q0, vals.data(), L, v0, k, rows_d.data(), off_d.data(), nb,
-      search.qn.data(), x_norm * inflate, inflate, coef, floor_t, ip, cand.data(), owner.data(),
-      bad.data());
+      search.scores.data(), n, q0, rows_d.data(), off_d.data(), lim_d.data(), nb, cand.data(),
+      owner.data(), bad.data());
     CUDF_EXPECTS(bad.element(0, stream) == 0u,
                  "gemm_nearest_ids: a row's candidates differ between their count and their fill",
                  std::logic_error);
@@ -1076,31 +1081,38 @@ rmm::device_uvector<int32_t> gemm_nearest_ids(raft::device_resources const& res,
   };
   auto const rank_candidates = [&](int64_t q0, int64_t v0, int64_t nr) {
     rmm::device_uvector<int64_t> cnt(static_cast<std::size_t>(nr), stream, mr);
+    rmm::device_uvector<float> lim(static_cast<std::size_t>(nr), stream, mr);
     candidate_count_kernel<<<grid_for_warps(nr), kBlock, 0, stream.get()>>>(
       search.scores.data(), n, q0, vals.data(), L, v0, k, retry.data(), nr, search.qn.data(),
-      x_norm * inflate, inflate, coef, floor_t, ip, cnt.data());
+      x_norm * inflate, inflate, coef, floor_t, ip, cnt.data(), lim.data());
     CUDF_CHECK_CUDA(stream.get());
     std::vector<int64_t> h_cnt(static_cast<std::size_t>(nr)), h_rows(h_cnt.size());
+    std::vector<float> h_lim(h_cnt.size());
     CUDF_CUDA_TRY(cudaMemcpyAsync(h_cnt.data(), cnt.data(), h_cnt.size() * sizeof(int64_t),
+                                  cudaMemcpyDeviceToHost, stream.get()));
+    CUDF_CUDA_TRY(cudaMemcpyAsync(h_lim.data(), lim.data(), h_lim.size() * sizeof(float),
                                   cudaMemcpyDeviceToHost, stream.get()));
     CUDF_CUDA_TRY(cudaMemcpyAsync(h_rows.data(), retry.data(), h_rows.size() * sizeof(int64_t),
                                   cudaMemcpyDeviceToHost, stream.get()));
     stream.sync();
     std::vector<int64_t> rows, offsets{0};
+    std::vector<float> limits;
     for (std::size_t i = 0; i < h_cnt.size(); ++i) {
       if (h_cnt[i] < 0) {
         full_rows.push_back(h_rows[i]);
         continue;
       }
       if (!rows.empty() && offsets.back() + h_cnt[i] > key_budget) {
-        run_batch(q0, v0, rows, offsets);
+        run_batch(q0, rows, offsets, limits);
         rows.clear();
         offsets.assign(1, 0);
+        limits.clear();
       }
       rows.push_back(h_rows[i]);
       offsets.push_back(offsets.back() + h_cnt[i]);
+      limits.push_back(h_lim[i]);
     }
-    if (!rows.empty()) { run_batch(q0, v0, rows, offsets); }
+    if (!rows.empty()) { run_batch(q0, rows, offsets, limits); }
   };
 
   search.for_each_tile(res, [&](int64_t q0, int64_t t) {
@@ -1206,8 +1218,10 @@ std::size_t gemm_nearest_ids_scratch_bytes(int64_t m, int64_t n, int64_t d, int6
   auto const work = sel_rows * (static_cast<int64_t>(sizeof(int4)) + 2 * i64) +
                     sel_rows * L * (3 * i64 + static_cast<int64_t>(sizeof(float))) + 3 * i64;
   auto const keys = std::max<int64_t>(kCandidateKeys, n);
-  // A candidate batch: id, owner and key a candidate; rows, offsets and counts a row.
-  auto const candidates = keys * (2 * static_cast<int64_t>(sizeof(int32_t)) + i64) + sel_rows * 3 * i64 + 2 * i64;
+  // A candidate batch: id, owner and key a candidate; rows, offsets, counts and the limit, as the
+  // count wrote it and as the batch reads it, a row.
+  auto const candidates = keys * (2 * static_cast<int64_t>(sizeof(int32_t)) + i64) +
+                          sel_rows * (3 * i64 + 2 * static_cast<int64_t>(sizeof(float))) + 2 * i64;
   // The ranking over every centroid: its keys, their sorted copy and cub's own copy, its rows.
   auto const every_row = 3 * keys * i64 + m * i64 + (int64_t{1} << 20);
   // The column mean, and room for the rounding of each allocation.

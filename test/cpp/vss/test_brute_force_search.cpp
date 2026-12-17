@@ -662,6 +662,97 @@ TEST_CASE("gemm_nearest_ids ranks every row as the direct distance does, by each
   }
 }
 
+TEST_CASE("gemm_nearest_ids takes a row's candidates under the limit its count took",
+          "[vss][nearest_ranking]")
+{
+  // A row's candidate limit is vals[k - 1] + 2 (coef (|q'| inflate + x_reach)^2 + floor). With
+  // |q'| inflate + x_reach fused into one rounding the limit can land an ulp from the one with the
+  // product rounded first; a centroid whose score is the larger of the two is a candidate under
+  // one and not the other. Integer components under 2^12 keep every score exact whatever the
+  // GEMM's order, and each centroid's mirror keeps the centre at 0.
+  using sirius::vss::gemm_nearest_ids;
+  using sirius::vss::nearest_ranking;
+  ::cuda::stream_ref stream = cudf::get_default_stream();
+  raft::device_resources res{stream};
+  constexpr int d     = 4;
+  double const u      = std::ldexp(1.0, -24);
+  float const inflate = static_cast<float>(1.0 + static_cast<double>(d + 8) * u);
+  float const coef    = static_cast<float>(static_cast<double>(4 * d + 32) * u * (1.0 + 1e-5));
+  float const floor_t = static_cast<float>(static_cast<double>(4 * d + 32) * 1.2e-38);
+  auto const limit    = [&](float s, float v1) {
+    float const reach = s * s;
+    return std::fmaf(std::fmaf(reach, coef, floor_t), 2.f, v1);
+  };
+  struct plant {
+    int a, b, far;
+    std::int64_t on;  // |x2 - q|^2, with the score of x2 the larger limit
+  };
+  // Two rows each way: the fused limit the larger, then the other.
+  std::vector<plant> plants;
+  int fused_high = 0, split_high = 0;
+  for (int a = 1100; a < 1440 && plants.size() < 4; ++a) {
+    for (int b = 0; b < 300 && plants.size() < 4; ++b) {
+      for (int far = 2700; far < 2890 && plants.size() < 4; ++far) {
+        auto const qq = std::int64_t{a} * a + std::int64_t{b} * b;
+        float const root    = std::sqrt(static_cast<float>(qq));
+        float const x_reach = static_cast<float>(far) * inflate;
+        float const v1      = -static_cast<float>(qq);
+        volatile float product = root * inflate;
+        float const fused = limit(std::fmaf(root, inflate, x_reach), v1);
+        float const split = limit(product + x_reach, v1);
+        float const high  = std::max(fused, split);
+        auto& taken = fused > split ? fused_high : split_high;
+        if (fused != split && high == std::floor(high) && taken < 2) {
+          ++taken;
+          plants.push_back({a, b, far, static_cast<std::int64_t>(high) + qq});
+        }
+      }
+    }
+  }
+  REQUIRE(plants.size() == 4);
+  for (auto const& p : plants) {
+    std::array<int, 4> e{};
+    bool squares_found = false;
+    for (int i = 0; !squares_found && i * i <= p.on; ++i) {
+      for (int j = 0; !squares_found && i * i + j * j <= p.on; ++j) {
+        for (int l = 0; !squares_found && i * i + j * j + l * l <= p.on; ++l) {
+          auto const rest = p.on - i * i - j * j - l * l;
+          auto const m    = static_cast<int>(std::lround(std::sqrt(static_cast<double>(rest))));
+          if (std::int64_t{m} * m == rest) {
+            e           = {i, j, l, m};
+            squares_found = true;
+          }
+        }
+      }
+    }
+    REQUIRE(squares_found);
+    std::vector<float> const x1{float(p.a), float(p.b), 0.f, 0.f};
+    std::vector<float> const x2{float(p.a + e[0]), float(p.b + e[1]), float(e[2]), float(e[3])};
+    std::vector<float> const far{0.f, 0.f, float(p.far), 0.f};
+    std::vector<float> x;
+    for (auto const* row : {&x1, &x2, &far}) {
+      for (float const sign : {1.f, -1.f}) {
+        for (float const v : *row) { x.push_back(sign * v); }
+      }
+    }
+    rmm::device_uvector<float> x_d(x.size(), stream), q_d(x1.size(), stream);
+    CUDF_CUDA_TRY(cudaMemcpy(x_d.data(), x.data(), x.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CUDF_CUDA_TRY(cudaMemcpy(q_d.data(), x1.data(), x1.size() * sizeof(float), cudaMemcpyHostToDevice));
+    auto const xv = raft::make_device_matrix_view<const float, int64_t, raft::row_major>(x_d.data(), 6, d);
+    auto const qv = raft::make_device_matrix_view<const float, int64_t, raft::row_major>(q_d.data(), 1, d);
+    INFO("q (" << p.a << ", " << p.b << ", 0, 0), farthest centroid " << p.far << ", |x2 - q|^2 " << p.on);
+    for (auto const how : {nearest_ranking::settled, nearest_ranking::candidates, nearest_ranking::every_row}) {
+      INFO("path " << static_cast<int>(how));
+      std::int32_t got = -1;
+      REQUIRE_NOTHROW([&] {
+        auto ids = gemm_nearest_ids(res, xv, qv, 1, Metric::L2Expanded, cudf::get_current_device_resource_ref(), how);
+        CUDF_CUDA_TRY(cudaMemcpy(&got, ids.data(), sizeof(got), cudaMemcpyDeviceToHost));
+      }());
+      CHECK(got == 0);
+    }
+  }
+}
+
 TEST_CASE("gemm_nearest_ids allocates no more than gemm_nearest_ids_bytes", "[vss][nearest_ranking]")
 {
   using sirius::vss::gemm_nearest_ids;
