@@ -15,6 +15,8 @@
  */
 
 // test
+#include "utils/test_current_device_resource.hpp"
+
 #include <catch.hpp>
 
 // sirius
@@ -57,23 +59,6 @@
 #include <string>
 #include <utility>
 #include <vector>
-
-namespace {
-
-/// Makes @p mr the current device resource for the scope and restores the previous one after.
-/// For single-threaded tests only: the engine never changes the current resource while it runs.
-struct test_current_device_resource {
-  ::cuda::mr::any_resource<::cuda::mr::device_accessible> prev;
-  explicit test_current_device_resource(rmm::device_async_resource_ref mr)
-    : prev(cudf::set_current_device_resource(mr))
-  {
-  }
-  test_current_device_resource(const test_current_device_resource&)            = delete;
-  test_current_device_resource& operator=(const test_current_device_resource&) = delete;
-  ~test_current_device_resource() { cudf::set_current_device_resource(std::move(prev)); }
-};
-
-}  // namespace
 
 namespace {
 
@@ -422,6 +407,7 @@ host_rows unit_rows(host_rows rows, std::int64_t d)
 
 TEST_CASE("screened_threshold answers as the differences do, at the radius", "[vss]")
 {
+  sirius::test::test_current_device_resource const current_device;
   raft::device_resources res;
   struct shape {
     std::int64_t d;
@@ -461,6 +447,7 @@ TEST_CASE("screened_threshold answers as the differences do, at the radius", "[v
 
 TEST_CASE("screened_threshold keeps cosine near-duplicates the GEMM's form rounds to zero", "[vss]")
 {
+  sirius::test::test_current_device_resource const current_device;
   raft::device_resources res;
   // Unit rows, each corpus row a probe moved by about 1e-4 in a few components: squared distances
   // near 1e-7, cosine distances under the rounding of a dot product.
@@ -492,6 +479,7 @@ TEST_CASE("screened_threshold keeps cosine near-duplicates the GEMM's form round
 
 TEST_CASE("screened_threshold leaves to the differences what it cannot screen", "[vss]")
 {
+  sirius::test::test_current_device_resource const current_device;
   raft::device_resources res;
   auto const d = std::int64_t{4};
   auto const m = std::int64_t{600};
@@ -553,7 +541,7 @@ TEST_CASE("screened_threshold leaves to the differences what it cannot screen", 
     // the second from 700 on reaches 300 rows, past the limit of about 1 pair in 1,024 of a tile.
     // Its score tile alone is more than the small pool an earlier test can leave current holds.
     static rmm::mr::cuda_memory_resource device;
-    test_current_device_resource const from_device{device};
+    sirius::test::test_current_device_resource const from_device{device};
     auto const big = std::int64_t{200000};
     auto x         = cloud(big, d, 0.f, 0.001f, 11);
     for (std::int64_t j = 300; j < big; ++j) {
@@ -574,6 +562,7 @@ TEST_CASE("screened_threshold leaves to the differences what it cannot screen", 
 
 TEST_CASE("screened_threshold counts what it would emit", "[vss]")
 {
+  sirius::test::test_current_device_resource const current_device;
   raft::device_resources res;
   auto const d = std::int64_t{32};
   auto const q = cloud(600, d, 0.f, 1.f, 13);
@@ -593,6 +582,7 @@ TEST_CASE("screened_threshold counts what it would emit", "[vss]")
 
 TEST_CASE("the GEMM's score stays within the screen's bound of the true distance", "[vss]")
 {
+  sirius::test::test_current_device_resource const current_device;
   // The bound's second step, on this GPU's cuBLAS: gemm_threshold over [-2x, |x|^2] reports s + Q,
   // which step 2 of the argument above screened_threshold bounds around the true D by
   // 3.03 (d + 1) u (A + B)^2.
@@ -936,7 +926,7 @@ TEST_CASE("screened_topk_fold merges every row of a round past one grid of threa
   // 3,000 rows make a tile of 44,739 probe rows, so at k 100 a round of four tiles holds about 18M
   // pairs: more than 65,535 blocks of 256 threads. A row past them must still reach the answer.
   static rmm::mr::cuda_memory_resource device;
-  test_current_device_resource const from_device{device};
+  sirius::test::test_current_device_resource const from_device{device};
   raft::device_resources res;
   auto const d = std::int64_t{4};
   auto const m = std::int64_t{200000};
@@ -976,6 +966,7 @@ TEST_CASE("screened_topk_fold merges every row of a round past one grid of threa
 
 TEST_CASE("screened_threshold answers as the differences do on hard tables", "[vss]")
 {
+  sirius::test::test_current_device_resource const current_device;
   raft::device_resources res;
   for (auto const& table : hard_tables()) {
     INFO(table.name);
@@ -997,6 +988,7 @@ TEST_CASE("screened_threshold answers as the differences do on hard tables", "[v
 
 TEST_CASE("exact_topk through the screen equals one through the differences", "[vss]")
 {
+  sirius::test::test_current_device_resource const current_device;
   raft::device_resources res;
   auto const d = std::int64_t{32};
   auto const q = cloud(600, d, 0.f, 1.f, 63);
@@ -1134,6 +1126,7 @@ TEST_CASE(
   "an L2 radius search keeps the pairs the copy path puts within it and their copy-path distances",
   "[vss]")
 {
+  sirius::test::test_current_device_resource const current_device;
   raft::device_resources res;
   auto mr = cudf::get_current_device_resource_ref();
   struct shape {
@@ -1315,6 +1308,7 @@ TEST_CASE(
   "a squared radius search keeps the pairs the copy path puts within it in every search",
   "[vss]")
 {
+  sirius::test::test_current_device_resource const current_device;
   // A squared radius is what a cosine radius join searches with over unit rows (twice eps). Rows
   // about the unit sphere, and rows far from the origin, with pairs within about 12 FP32 ulps of
   // the limit by the copy path's sum.

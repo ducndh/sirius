@@ -15,6 +15,8 @@
  */
 
 // test
+#include "utils/test_current_device_resource.hpp"
+
 #include <catch.hpp>
 
 // sirius
@@ -628,6 +630,7 @@ std::vector<ranking_case> ranking_cases()
 TEST_CASE("gemm_nearest_ids ranks every row as the direct distance does, by each of its paths",
           "[vss][nearest_ranking]")
 {
+  sirius::test::test_current_device_resource const current_device;
   using sirius::vss::gemm_nearest_ids;
   using sirius::vss::nearest_ranking;
   ::cuda::stream_ref stream = cudf::get_default_stream();

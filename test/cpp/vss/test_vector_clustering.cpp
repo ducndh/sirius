@@ -15,6 +15,8 @@
  */
 
 // test
+#include "utils/test_current_device_resource.hpp"
+
 #include <catch.hpp>
 
 // sirius
@@ -469,6 +471,7 @@ std::vector<std::int32_t> labels_of(std::vector<float> const& rows,
 // rounded filter could get wrong: rows that are a centroid, and two centroids that are equal.
 TEST_CASE("centroid_labeler returns the centroid at the smallest FP32 distance", "[vss][kmeans]")
 {
+  sirius::test::test_current_device_resource const current_device;
   constexpr cudf::size_type dim  = 16;
   constexpr std::int64_t n_rows  = 140'000;
   constexpr std::int64_t n_cents = 1024;
@@ -528,6 +531,7 @@ TEST_CASE("centroid_labeler ranks a batch with a value outside half's range", "[
 // of magnitude, which cosine must not see. A zero row has no direction and takes the first list.
 TEST_CASE("centroid_labeler under cosine picks the centroid of largest cosine", "[vss][kmeans]")
 {
+  sirius::test::test_current_device_resource const current_device;
   constexpr cudf::size_type dim  = 16;
   constexpr std::int64_t n_rows  = 20'000;
   constexpr std::int64_t n_cents = 1024;
@@ -641,6 +645,7 @@ rmm::device_uvector<std::int32_t> routing_on_device(std::vector<std::int32_t> co
 
 TEST_CASE("sort_routed_edges sorts on (cluster, not nearest, row)", "[vss]")
 {
+  sirius::test::test_current_device_resource const current_device;
   auto const stream = cudf::get_default_stream();
   auto const mr     = cudf::get_current_device_resource_ref();
   struct shape {
@@ -976,6 +981,7 @@ TEST_CASE("nearest_centroid_ids ranks rows of many equal distances and every met
 TEST_CASE("nearest_centroid_ids puts first the centroid the labeler labels a row with",
           "[vss][kmeans]")
 {
+  sirius::test::test_current_device_resource const current_device;
   constexpr std::int64_t dim = 32, n_cents = 1200, n_rows = 140'000;
   auto const stream = cudf::get_default_stream();
   raft::device_resources res{stream};
@@ -1047,6 +1053,7 @@ TEST_CASE(
   "assign_to_centroids at n_probes 1 labels a row with the centroid its probe routes to first",
   "[vss][kmeans]")
 {
+  sirius::test::test_current_device_resource const current_device;
   constexpr std::int64_t dim = 32, n_cents = 1200, n_rows = 140'000;
   auto const stream = cudf::get_default_stream();
   auto const mr     = cudf::get_current_device_resource_ref();

@@ -14,6 +14,8 @@
  * limitations under the License.
  */
 
+#include "utils/test_current_device_resource.hpp"
+
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
@@ -171,6 +173,7 @@ double allowed_defect(std::int64_t d) { return 4.0 * std::sqrt(static_cast<doubl
 
 TEST_CASE("random_rotation_f64_device is orthogonal and the same for the same seed", "[vss]")
 {
+  sirius::test::test_current_device_resource const current_device;
   auto const stream = cudf::get_default_stream();
   auto const mr     = cudf::get_current_device_resource_ref();
   for (std::int64_t const d : {16, 64, 80, 128, 200, 512, 1024}) {
@@ -208,6 +211,7 @@ TEST_CASE("random_rotation_f64_device is orthogonal and the same for the same se
 
 TEST_CASE("structured_rotate_rows is within its slack of the exact orthogonal map", "[vss]")
 {
+  sirius::test::test_current_device_resource const current_device;
   auto const stream = cudf::get_default_stream();
   auto const mr     = cudf::get_current_device_resource_ref();
   std::mt19937 gen(5);

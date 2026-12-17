@@ -19,6 +19,8 @@
 // the two-stage filter drops no pair within the bound and keeps the one-stage filter's answer, on
 // data the first components summarize and on data they do not.
 
+#include "utils/test_current_device_resource.hpp"
+
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
@@ -544,6 +546,7 @@ TEST_CASE("a row's projection is within its error of its pairs' distances", "[vs
 
 TEST_CASE("the two-stage filter keeps every pair within the bound", "[vss][prefix]")
 {
+  sirius::test::test_current_device_resource const current_device;
   for (auto const kind : all_shapes) {
     INFO(name_of(kind));
     prefix_case c(kind, 256, 64, 200, 3000, 11u + static_cast<uint32_t>(kind));
@@ -613,6 +616,7 @@ TEST_CASE("the two-stage filter keeps every pair within the bound", "[vss][prefi
 
 TEST_CASE("rows with an infinite limit are searched in one stage", "[vss][prefix]")
 {
+  sirius::test::test_current_device_resource const current_device;
   for (auto const kind : {shape::principal, shape::near_duplicates}) {
     INFO(name_of(kind));
     prefix_case c(kind, 256, 64, 200, 3000, 21u + static_cast<uint32_t>(kind), 7);
@@ -638,6 +642,7 @@ TEST_CASE("rows with an infinite limit are searched in one stage", "[vss][prefix
 TEST_CASE("stage 1 given the full norms in place of the projections' drops pairs",
           "[vss][prefix]")
 {
+  sirius::test::test_current_device_resource const current_device;
   // The completeness checks above would catch a mix-up of the norms stage 1 reads: with the
   // full-width norms the screened distance is too large, and pairs within the bound are lost.
   prefix_case c(shape::offset, 256, 64, 200, 3000, 31u);
@@ -648,6 +653,7 @@ TEST_CASE("stage 1 given the full norms in place of the projections' drops pairs
 TEST_CASE("the prefix filter switches itself off where the first components do not prune",
           "[vss][prefix]")
 {
+  sirius::test::test_current_device_resource const current_device;
   // An isotropic Gaussian: the first quarter of the components holds a quarter of each distance,
   // so most pairs pass stage 1. Past 1/128 of the pairs passing over two launches the filter
   // runs one-stage.
@@ -667,6 +673,7 @@ TEST_CASE("the prefix filter switches itself off where the first components do n
 TEST_CASE("the prefix filter stays on where the first components carry the spread",
           "[vss][prefix]")
 {
+  sirius::test::test_current_device_resource const current_device;
   prefix_case c(shape::principal, 256, 64, 200, 6000, 9u);
   auto f = c.filter();
   for (int launch = 0; launch < 4; ++launch) {
@@ -684,6 +691,7 @@ TEST_CASE("the prefix filter stays on where the first components carry the sprea
 
 TEST_CASE("two-stage against one-stage filter time on a decaying spectrum", "[.][vss_prefix_bench]")
 {
+  sirius::test::test_current_device_resource const current_device;
   // Rows of 1,024 independent components with standard deviation 1 / (1 + j / 64) (91% of the
   // variance in the first 384), coded as the join codes them, and a bound per probe row near its
   // pairs' 0.1% or 0.01% quantile (normal approximation): one m x n search each way, the

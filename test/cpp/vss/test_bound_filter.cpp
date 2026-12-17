@@ -14,6 +14,8 @@
  * limitations under the License.
  */
 
+#include "utils/test_current_device_resource.hpp"
+
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
@@ -543,6 +545,7 @@ TEST_CASE("a half search adds the slack to each row's bound", "[vss]")
 // iterator offset held in 32 bits would read the wrong rows or fault.
 TEST_CASE("a half tile search reads rows past 2^31 values of either side", "[.][vss_big]")
 {
+  sirius::test::test_current_device_resource const current_device;
   int64_t const d = 4096, total = 600'000, live = 256;
   std::mt19937 gen(71);
   auto const p     = make_side(live, d, true, gen);
@@ -968,6 +971,7 @@ TEST_CASE("the gap trim's scratch holds the sorted path's second buffer of codes
 
 TEST_CASE("merge throughput, full against row merge", "[.][vss_bench]")
 {
+  sirius::test::test_current_device_resource const current_device;
   auto const mr                  = cudf::get_current_device_resource_ref();
   auto const* env                = std::getenv("SIRIUS_VSS_BENCH_ROWS");
   int64_t const n_rows           = env != nullptr ? std::atoll(env) : 6'306'709;
@@ -1043,6 +1047,7 @@ TEST_CASE("merge throughput, full against row merge", "[.][vss_bench]")
 
 TEST_CASE("bounded search throughput", "[.][vss_bench]")
 {
+  sirius::test::test_current_device_resource const current_device;
   sirius::vss::device_rates peak;
   REQUIRE(sirius::vss::measure_device_rates(peak));
   auto const* env = std::getenv("SIRIUS_VSS_BENCH_N");
@@ -1153,6 +1158,7 @@ TEST_CASE("bounded search throughput", "[.][vss_bench]")
 // thousand rows, each searched by the few hundred probe rows routed to it.
 TEST_CASE("grouped bounded search throughput", "[.][vss_bench]")
 {
+  sirius::test::test_current_device_resource const current_device;
   sirius::vss::device_rates peak;
   REQUIRE(sirius::vss::measure_device_rates(peak));
   int64_t const lists = 2048, list_rows = 2000, routed = 800, probes = 100'000;
