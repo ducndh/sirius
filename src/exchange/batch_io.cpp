@@ -18,12 +18,12 @@
 
 #include "cuda/device_copy_batch.hpp"
 #include "data/data_batch_utils.hpp"
+#include "data/spill_io_stats.hpp"
 #include "sirius/exception.hpp"
 #include "telemetry/data_batch_probe.hpp"
 
 #include <cudf/column/column.hpp>
 #include <cudf/column/column_factories.hpp>
-#include <cudf/version_config.hpp>
 
 #include <rmm/aligned.hpp>
 #include <rmm/error.hpp>
@@ -74,15 +74,11 @@ bitmask_buffer make_mask(std::size_t bytes,
                          ::cuda::stream_ref stream,
                          rmm::device_async_resource_ref mr)
 {
-#if CUDF_VERSION_MAJOR > 26 || (CUDF_VERSION_MAJOR == 26 && CUDF_VERSION_MINOR >= 12)
   return bitmask_buffer{stream,
                         mr,
                         (bytes / sizeof(bitmask_buffer::value_type)) +
                           (bytes % sizeof(bitmask_buffer::value_type) != 0),
                         ::cuda::no_init};
-#else
-  return bitmask_buffer{bytes, stream, mr};
-#endif
 }
 
 void buffer_kinds(column_metadata const& c, std::vector<bool>& masks)
@@ -321,10 +317,10 @@ std::shared_ptr<cucascade::data_batch> incoming_batch::seal(::cuda::stream_ref s
     auto probe          = telemetry::quent_data_batch_probe::create({}, batch_id);
     auto table          = cucascade::memory::host_table_allocation::create(
       std::move(_host_blocks), _header.columns, _header.stream_bytes);
-    return cucascade::data_batch::make(
-      batch_id,
-      std::make_unique<cucascade::host_data_representation>(std::move(table), _space),
-      std::move(probe));
+    auto data = std::make_unique<cucascade::host_data_representation>(std::move(table), _space);
+    // The task that reads this batch counts a read from host, which no downgrade stored.
+    spill::io_stats::get().record_exchange_landing(data->get_size_in_bytes());
+    return cucascade::data_batch::make(batch_id, std::move(data), std::move(probe));
   }
   // Freed later on one of the space's streams; the copies are ordered before the batch's writer
   // event, recorded on @p stream.

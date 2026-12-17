@@ -1063,7 +1063,7 @@ configs. Use `enable_dynamic_filter_multi_partition: false` to disable accumulat
 | `enable_compressed_materialization` | true | Store eligible integer and fixed-point DECIMAL values in value-preserving narrower carriers when exact pin-time bounds permit it; restore native carriers at type-sensitive boundaries. |
 | `enable_dictionary_carrier` | false | Keep VARCHAR columns the source stores as a dictionary (a Simpatico pin, a low-cardinality DuckDB table column) as DICTIONARY32 carriers past the scan, so grouped aggregates group on the codes. Independent of `enable_compressed_materialization`. |
 | `max_sort_partition_bytes` | 0 (auto) | Max bytes per sort partition. Auto = 33% of GPU memory. |
-| `hash_partition_bytes` | Shared physical/effective GPU batch default described above | Target partition size for hash joins and group-bys, and the largest output batch a hash join gathers; must be greater than zero |
+| `hash_partition_bytes` | Shared physical/effective GPU batch default described above | Target partition size for hash joins and group-bys, and the largest output batch a hash join gathers. An INNER or LEFT hash join task produces at most the larger of this and 256 MiB of output, and leaves the rest of its probe batch to further tasks. Must be greater than zero |
 | `concat_batch_bytes` | Shared physical/effective GPU batch default described above | Target output batch size for CONCAT and REPLICATE (`EXCEPT ALL` / `INTERSECT ALL`). REPLICATE may exceed the byte target by one row. A small value splits REPLICATE output into many small batches and slows those queries. 0 disables ordinary CONCAT coalescing and REPLICATE's byte target; CONCAT's `concat_all` mode still combines the whole partition |
 | `cross_join_task_bytes` | Shared physical/effective GPU batch default described above | Target output size of each cross product task; a larger pair of input batches is split into tasks over row ranges of the left batch |
 | `sort_sample_bytes` | 0 (all input) | Bytes of sorted input seen before computing sort partition boundaries. 0 waits for all the input. In a distributed plan, a sort whose rows are exchanged between workers and that is left at 0 takes one `scan_task_batch_size`; a sort that stays on worker 0 still waits for all its input |
@@ -1595,11 +1595,13 @@ The specialized path applies only to eligible batches and otherwise uses cuDF's 
 Only in a build with `SIRIUS_ENABLE_MELD_UNITS`, which needs Meld's source tree in
 `SIMPATICO_MELD_SOURCE_DIR` and turns on `SIMPATICO_ENABLE_MELD`, Simpatico's Meld decoders, with
 it; the `release-meld` preset sets both (`pixi run make release-meld`, with Meld checked out beside
-Sirius).
+Sirius). Sirius is pinned to the Meld commit `SIRIUS_MELD_COMMIT` in
+`cmake/sirius-dependencies.cmake`: configuring refuses a checkout that does not contain it, unless
+`SIRIUS_MELD_COMMIT_CHECK` is off, and warns about one past it.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `meld_units` | false | Hand an aggregate, grouped or not, whose input is filters and projections over a table scan to Meld, which computes its per-batch partial over each scanned batch as one compiled unit in place of those operators; Sirius merges the partials across batches as before. Takes effect when a plan is built. Meld computes `COUNT(*)`, `COUNT`, `SUM`, `MIN`, `MAX` and `AVG` of a column, grouped by one set of integer or date keys. It does not support floating point or string keys, grouping sets, `DISTINCT`, ordered, `FIRST` or `STDDEV` aggregates, decimals, integer sums, or columns in other physical carriers; what it refuses runs as before, with the reason logged at debug level. |
+| `meld_units` | false | Hand an aggregate, grouped or not, whose input is filters and projections over a table scan to Meld, which computes its per-batch partial over each scanned batch as one compiled unit in place of those operators; Sirius merges the partials across batches as before. Takes effect when a plan is built. Meld computes `COUNT(*)`, `COUNT`, `SUM`, `MIN`, `MAX` and `AVG` of a column, grouped by one set of integer, date, decimal or `VARCHAR` keys, over filters and projections of comparisons, `BETWEEN`, `IN`, `CASE`, casts, `+`, `-` and `*` of floating point and decimal values, `LIKE`, `substring` and the year of a date. It does not support floating point keys, grouping sets, `DISTINCT`, ordered, `FIRST` or `STDDEV` aggregates, a `SUM` or `AVG` other than of floating point or decimal values, a `MIN` or `MAX` of `VARCHAR`, `BOOLEAN` columns, or columns in other physical carriers; what it refuses runs as before. The pass logs at info level each aggregate Meld takes, and at debug level why it left the rest. Over a table pinned compressed on the GPU (`pin_table_compression`), a scan with no filter or column order of its own hands the unit its batches still compressed, and Meld decodes the columns whose layout it reads inside the unit, with no decoded copy. Meld reads strings through cuDF's 32-bit or 64-bit offsets in place, so a batch whose column holds more than 2 GB of characters, or a host pin's strings, which Sirius moves to the GPU through 64-bit offsets, stays on the GPU. |
 
 ### Fused Scan Filtering
 
@@ -1689,14 +1691,10 @@ When `LOAD sirius` cannot load a CUDA backend, the loader registers `gpu_executi
 
 Measured 2026-07-31 (72-core GB300, 256 GB HBM, 3 hot iterations, results
 byte-identical to defaults). Relative to the stock config the following
-deltas are worth **-13% suite hot time** (20.8 s → 18.1 s; q9 -19%):
+deltas help:
 
 ```yaml
 sirius:
-  memory:
-    host:
-      block_size: 64Mi       # default 1Mi: ~5000 copy segments per 5 GB batch
-      pool_size: 8           # keep block_size x pool_size at 512Mi per pool
   executor:
     scan_manager:
       memory_prefetcher:     # requires the memory prefetcher (PR #1181)
@@ -1706,22 +1704,14 @@ sirius:
       num_threads: 8         # default was 4 when measured; cliff at 12 (q1/q6 regress)
 ```
 
-Attribution: host `block_size` 1 Mi → 64 Mi removes per-segment submission
-overhead in batched host→GPU copies (~11 ms of every 39 ms five-GB
-conversion); sweep 16-64 Mi if small-host-allocation fragmentation is a
-concern.  Each uring reactor stages through whole host blocks under a fixed
-64 MiB budget, so at `block_size: 64Mi` it pins exactly one block per reactor
-and even a small device miss occupies that whole block for the duration of
-its I/O. On the REST backend physical GET sizing is adaptive within
+On the REST backend physical GET sizing is adaptive within
 `rest.min_segment_bytes` / `rest.max_segment_bytes`, and fragmented cache fills
 respect whole-chunk boundaries. Data GETs are bounded by a stall detector
 (`stall_speed_limit_bytes` / `stall_time_s`) rather than by a whole-transfer
 deadline, so a large transfer does not time out merely because a link is slow.
 `pipeline.num_threads` 4 → 8 helps task-parallel aggregation
 queries (q1 -16%, q12 -14%). The prefetcher block overlaps pinned-cache
-uploads with compute (see `scan_manager.memory_prefetcher` above). Numbers
-include the cuCascade all-valid null-mask conversion fix; without it,
-expect roughly half the converter-side gain.
+uploads with compute (see `scan_manager.memory_prefetcher` above).
 
 The knobs that did NOT help on this hardware, all measured full-suite:
 prefetcher `min_free_fraction` below 0.4, prefetcher threads above 3,
