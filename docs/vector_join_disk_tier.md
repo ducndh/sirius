@@ -288,11 +288,19 @@ All names are `SIRIUS_VSS_<name>`. In a two-table join (different tables, or
 `general+routes` is an option for threshold self-joins over one scanned table. Each row is ranked
 to its clusters from its FP32 row as the corpus scan labels it, and each probe block reads the
 half rows of nearby clusters, so a block searches only part of the corpus. It pays off at small
-eps: on 146M x 768 rows a threshold self-join took 432.6 to 438.8 s against a mean of 611 s for
-`general` at eps 0.245, but 856.5 s against 819.4 s at eps 0.3, and its build is longer (the
-top-k run below: 770 to 795 s against 702 to 755 s). Reported distances are those of the general
-mode, between the two rows' half copies for a pair the rounding leaves in, unless
-`SIRIUS_VSS_HALF_EXACT_DISTANCES=1`. A join it does not serve (two tables, cosine, a probe
+eps. On a GH200 with a GPU limit of 85 GB, 146M x 768 synthetic FP32 rows, 10,496 centroids fitted
+on a 1% sample, n_probes 4, a count-only threshold L2 self-join with spill reads and probe-load
+reads at 8 (`SIRIUS_VSS_SPILL_READS=8 SIRIUS_VSS_PROBE_LOAD_READS=8`): at eps 0.2449 (host pool
+176 GB, 157M pairs) it took 432.6 to 438.8 s in three runs against 594.8 to 622.9 s (mean 611 s,
+five runs) for `general`, its build 230 s against 125 to 133 s; at eps 0.3 (host pool 150 GB,
+3.14G pairs) 856.5 s against 819.4 s, one run each.
+
+The reported distance of a pair is within its rows' rounding of their FP32 distance in both
+modes, but not the same one: the general mode reports the FP32 probe row against the corpus row's
+half copy, the routed mode the two half copies, so a row's distance to itself is 0 in the routed
+mode and slightly above 0 in the general one (unless half precision holds the row exactly).
+`SIRIUS_VSS_HALF_EXACT_DISTANCES=1` reports the
+FP32 distance in both. A join it does not serve (two tables, cosine, a probe
 passed as a filtered relation) runs as `general`, with the same `[vecjoin-tier]` line and answer.
 
 ### Defaults and fallbacks

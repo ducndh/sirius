@@ -10862,8 +10862,8 @@ TEST_CASE("a routed threshold self-join keeps the pairs the rule keeps",
   // The general+routes preset's threshold self-join, whose probe blocks are the corpus scan's half
   // copies with each row's routing ranked from its FP32 row, against every pair rule_pair_ids()
   // keeps over all rows: through every cluster all of them, through fewer a subset, and a count of
-  // what it returns. A reported distance is within the two rows' rounding errors of the FP64
-  // distance, as in the general mode, and the FP32 distance with SIRIUS_VSS_HALF_EXACT_DISTANCES=1.
+  // what it returns. A reported distance is that of the two rows' half copies, or of the rows for a
+  // pair settled from the table, and the FP32 distance with SIRIUS_VSS_HALF_EXACT_DISTANCES=1.
   // Rows with duplicates (pairs at distance 0), far from the origin (pairs the rounding leaves
   // open, settled from the table), integers with squared distances on the radius, a corpus with
   // rows past half's range (searched in FP32), and pairs whose half distance exceeds theirs by both
@@ -10945,7 +10945,6 @@ TEST_CASE("a routed threshold self-join keeps the pairs the rule keeps",
     fit_clustering(con, scratch, s.p, spaced_rows(s.rows, clusters));
     auto const want     = rule_pair_ids(s.rows, s.rows, s.eps);
     auto const at       = position_of(s.rows);
-    auto const widening = static_cast<double>(sirius::vss::half_interval_widening(dim));
     auto const fp64     = [&](std::vector<std::string> const& r) {
       return fp64_distance(
         s.rows.row(at.at(std::stol(r.at(0)))), s.rows.row(at.at(std::stol(r.at(1)))), dim);
@@ -10976,14 +10975,22 @@ TEST_CASE("a routed threshold self-join keeps the pairs the rule keeps",
         CHECK(run_with_log(con, "SELECT count(*) FROM " + join(probes) + ";").rows.at(0).at(0) ==
               std::to_string(got.size()));
       }
+      // A reported distance is the FP32 one between the two rows' half copies, or, for a pair the
+      // rounding leaves open, between the rows: within FP32 rounding of either's FP64 distance.
       std::size_t off = 0;
       for (auto const& r : routed.rows) {
-        auto const d    = fp64(r);
-        auto const room = (half_error_of(s.rows.row(at.at(std::stol(r.at(0)))), dim) +
-                           half_error_of(s.rows.row(at.at(std::stol(r.at(1)))), dim)) *
-                            (1 + widening) +
-                          d * 1e-5 + 1e-6;
-        off += std::abs(std::stod(r.at(2)) - d) > room ? 1 : 0;
+        auto const* a = s.rows.row(at.at(std::stol(r.at(0))));
+        auto const* b = s.rows.row(at.at(std::stol(r.at(1))));
+        std::vector<float> ha(a, a + dim), hb(b, b + dim);
+        for (auto& v : ha) {
+          v = to_half(v);
+        }
+        for (auto& v : hb) {
+          v = to_half(v);
+        }
+        auto const reported = std::stod(r.at(2));
+        auto const near     = [&](double d) { return std::abs(reported - d) <= d * 1e-5 + 1e-6; };
+        off += near(fp64(r)) || near(fp64_distance(ha.data(), hb.data(), dim)) ? 0 : 1;
       }
       CHECK(off == 0);
     }
@@ -11013,11 +11020,12 @@ TEST_CASE("a routed threshold self-join over few deleted or NULL rows gives the 
 {
   // The general+routes preset over tables a corpus scan can make empty or nearly so: no rows, one,
   // fewer than the clusters, all in one cluster, every row or half of them deleted, and NULL
-  // vectors. A table without deletes, or whose rows are all deleted, must give every pair the rule
-  // keeps over its live rows (rule_pair_ids()) through every cluster and a subset through one;
-  // every table, the general mode's answer, count and error through every cluster. In either mode a
-  // scanned join still returns the deleted rows of a table that keeps others, and refuses NULL
-  // vectors.
+  // vectors. A table without deletes, or whose rows were all deleted and checkpointed, must give
+  // every pair the rule keeps over its live rows (rule_pair_ids()) through every cluster and a
+  // subset through one; every table, the general mode's answer, count and error through every
+  // cluster. In either mode a scanned join still returns rows whose delete was not checkpointed,
+  // and those of a checkpointed table that keeps others, so those tables are held to the general
+  // mode only; NULL vectors are refused.
   scoped_env vars;
   vars.set("SIRIUS_VECTOR_JOIN_PHASE_DEBUG", "1");
   sirius::test::scratch_dir scratch{"routes_edges"};
@@ -11121,7 +11129,8 @@ TEST_CASE("a routed threshold self-join over few deleted or NULL rows gives the 
       REQUIRE(routed.error.empty());
       REQUIRE(counted.error.empty());
       auto const got = id_pairs(routed.rows);
-      if (!got.empty()) { CHECK(counted.rows.at(0).at(0) == std::to_string(got.size())); }
+      REQUIRE(counted.rows.size() == 1);
+      CHECK(counted.rows.at(0).at(0) == std::to_string(got.size()));
       if (s.by_rule) {
         std::vector<std::pair<std::string, std::string>> outside;
         std::set_difference(
