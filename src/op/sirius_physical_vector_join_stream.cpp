@@ -15,7 +15,6 @@
  */
 
 #include "vss/sirius_physical_vector_join_stream.hpp"
-#include "op/vector_join_chunk_sources.hpp"
 
 #include "creator/task_creator.hpp"
 #include "cuda/vss/brute_force_search.hpp"
@@ -34,6 +33,8 @@
 #include "op/sirius_physical_concat.hpp"
 #include "op/sirius_physical_partition_consumer_operator.hpp"
 #include "op/sirius_physical_passthrough_sink.hpp"
+#include "op/vector_join_chunk_sources.hpp"
+#include "op/vector_join_search_plan.hpp"
 #include "pipeline/batch_lock_utils.hpp"
 #include "pipeline/sirius_meta_pipeline.hpp"
 #include "pipeline/sirius_pipeline.hpp"
@@ -2710,10 +2711,10 @@ struct sirius_physical_vector_join_stream::block_state {
     std::int64_t since_merge{0};
 
     /// The contender log, over a corpus whose staged rows are half-rounded
-    /// (search_state::half_intervals).
+    /// (search_plan::half_intervals).
     vss::contender_log log;
     std::int64_t half_radius_off_walk{0};
-    /// With search_state::half_probe, each probe row's rounding error |q - half(q)|.
+    /// With search_plan::half_probe, each probe row's rounding error |q - half(q)|.
     std::vector<float> half_probe_error;
     /// A radius join's candidates over half-rounded rows, those in by their interval alone, and
     /// of the open ones (half_logged) those the settle kept.
@@ -2745,7 +2746,7 @@ struct sirius_physical_vector_join_stream::block_state {
     std::int64_t bounded_emitted{0};
     std::int64_t bounded_merges{0};
     std::int64_t bounded_launches{0};
-    /// Slices ranked by the plain FP32 search (search_state::ranked_metric), apart from a
+    /// Slices ranked by the plain FP32 search (search_plan::ranked_metric), apart from a
     /// threshold join's slices searched a part at a time (search_slice_of_pair()).
     std::int64_t plain_slices{0};
     std::int64_t first_met_slices{0};
@@ -2774,8 +2775,11 @@ struct sirius_physical_vector_join_stream::block_state {
   struct search_state {
     explicit search_state(host_pair_block_pool& pool) : run(pool) {}
 
+    /// The search's form, decided as the block is prepared and read as it was left from then on
+    /// (clustered_search::plan).
+    search_plan plan;
+
     // Routing: each probe row's clusters, and the corpus chunks they need.
-    std::int64_t n_probes{0};
     std::vector<std::int32_t> nearest_cluster;
     std::optional<vss::sorted_edges> routed;
     std::int64_t const* routed_rows{nullptr};
@@ -2785,20 +2789,12 @@ struct sirius_physical_vector_join_stream::block_state {
     std::vector<std::size_t> nearest_chunks;
 
     // The rows the search reads, as the metric wants them.
-    bool unit_cosine{false};
-    bool direct_cosine{false};
     std::optional<rmm::device_uvector<float>> unit_probe;
     vss::dataset_matrix_view search_queries;
-    cuvs::distance::DistanceType search_metric{};
-    cuvs::distance::DistanceType ranked_metric{};
-    float search_radius{0.f};
-    float radius_bound{0.f};
 
     // The probe coded to INT8 for byte and INT8 lists. The rotated probe lives as long as its
     // codes: freed while the quantize reading it is still queued, its memory went to a concurrent
     // task (one task per probe chunk) and corrupted them.
-    bool codes_int8{false};
-    bool int8_search{false};
     std::optional<rmm::device_uvector<std::int8_t>> probe_i8;
     std::optional<rmm::device_uvector<std::int32_t>> probe_sq;
     std::optional<rmm::device_uvector<float>> probe_code_error, rotated_probe;
@@ -2809,57 +2805,13 @@ struct sirius_physical_vector_join_stream::block_state {
     std::optional<rmm::device_uvector<float>> ip_probe_zero_sq, ip_row_zero_sq;
     void const* list_norms{nullptr};
 
-    // The form of the search.
-    bool list_no_seed{false};
-    std::int64_t running_bound_rows{0};
-    bool bounded{false};
-    bool scan_f16{false};
     /// Every probe row of the block equals its half-precision rounding, so the device's half copy
     /// holds the rows the re-score reads and none is fetched from the host.
     bool probe_exact_in_half{false};
-    /// The scanned corpus's chunks are half-rounded rows that need not equal the FP32 rows they
-    /// stand for: a re-scored distance is one end of an interval, and the accumulator holds
-    /// upper ends (see settle_half_intervals()).
-    bool half_intervals{false};
-    /// With half_intervals, the re-score reads the probe rows' half copies on the device too (the
-    /// block's rows are on the host and not all equal to their half copies): a pair's interval
-    /// then counts both rows' rounding errors.
-    bool half_probe{false};
-    /// The corpus is such a one and this block's search does not allow for it: its chunks are
-    /// staged from the batches' FP32 column.
-    bool fp32_corpus{false};
-    /// A scanned corpus read once per block: a row's bound comes from the first cluster of its
-    /// probes the read reaches, set as that cluster's chunk is filtered (see first_met_rule()).
-    bool first_met{false};
-    /// Per cluster, the (chunk, run) whose rows set that bound for the rows the cluster leads, as
-    /// first_met_key() packs them; -1 for a cluster with no run large enough.
+    /// With search_plan::first_met, per cluster, the (chunk, run) whose rows set the bound for the
+    /// rows the cluster leads, as first_met_key() packs them; -1 for a cluster with no run large
+    /// enough.
     std::vector<std::int64_t> first_met_at;
-    bool f16_bounded{false};
-    bool any_bounded{false};
-    bool rescore{false};
-    bool skip_certain{false};
-    bool sqrt_at_end{false};
-    bool ranked_sweep0{false};
-    bool seed{false};
-    bool f16_sweep0{false};
-    bool sweep0_bound_from_codes{false};
-    bool gap_rescore{false};
-    bool gap_stats_on{false};
-    bool group_launch{false};
-    std::size_t bounded_group{0};
-    std::int64_t group_m_max{0};
-    std::int64_t group_work_max{0};
-    std::int64_t group_slice_rows{0};
-    bool hold_codes_pairs{false};
-    bool pairs_to_host{false};
-    bool budget_flush_refused{false};
-    bool pairs_to_host_forced{false};
-    bool cut_large_slices{false};
-    bool slice_cuts_forced{false};
-    std::size_t pair_budget{0};
-    bool lists_on_host{false};
-    bool keep_chunks{false};
-    bool stretch_sweep0{false};
     /// FLOAT16 lists the bounded search does not answer: their chunks staged from the FP32 rows.
     std::optional<cluster_lists_chunk_source> exact_lists_corpus;
 
@@ -4572,6 +4524,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     : block_task(task),
       s(st.search.emplace(_op._host_pair_blocks)),
       w(s.run),
+      plan(s.plan),
       dbg(std::getenv("SIRIUS_VECTOR_JOIN_PHASE_DEBUG") != nullptr),
       off_walk_switch(settle_off_walk_enabled()),
       log_pairs(read_half_radius_log_pairs()),
@@ -4597,6 +4550,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     : block_task(task),
       s(*st.search),
       w(own),
+      plan(s.plan),
       dbg(std::getenv("SIRIUS_VECTOR_JOIN_PHASE_DEBUG") != nullptr),
       off_walk_switch(settle_off_walk_enabled()),
       log_pairs(bound_pairs && flush_pairs
@@ -4612,8 +4566,8 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   void run()
   {
     prepare();
-    for (int pass = (radius_join && s.any_bounded) || s.first_met ? 1 : 0;
-         pass < (s.any_bounded ? 2 : 1);
+    for (int pass = (radius_join && plan.any_bounded) || plan.first_met ? 1 : 0;
+         pass < (plan.any_bounded ? 2 : 1);
          ++pass) {
       {
         account_scope const in_stage{acct, vector_join_account::first_bound, true};
@@ -4642,7 +4596,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   void prepare_for_pairs()
   {
     prepare();
-    begin_sweep(s.any_bounded ? 1 : 0);
+    begin_sweep(plan.any_bounded ? 1 : 0);
     phase("block set up");
     if (_op._sirius_ctx != nullptr) {
       _op._sirius_ctx->record_vector_join_prune(
@@ -4662,17 +4616,17 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   /// @return where the next task starts, if this one stopped early.
   [[nodiscard]] std::optional<vss::pair_schedule::step> run_pair()
   {
-    set_sweep(s.any_bounded ? 1 : 0);
+    set_sweep(plan.any_bounded ? 1 : 0);
     keep_from_plan();
-    w.running_piece = s.running_bound_rows;
-    if (s.any_bounded) { w.candidates.emplace(std::int64_t{1} << 22, stream, mr); }
+    w.running_piece = plan.running_bound_rows;
+    if (plan.any_bounded) { w.candidates.emplace(std::int64_t{1} << 22, stream, mr); }
     if (_op._corpus->is_streaming()) { staging_stream.emplace(); }
     stage_on         = staging_stream ? staging_stream->view() : stream;
     auto const first = pair_step->chunk;
     // Only a search that gathers its probe rows needs room for them: as many as one cluster of the
     // chunks left routes, at most a call's.
     std::int64_t gathered = 0;
-    if (!s.any_bounded) {
+    if (!plan.any_bounded) {
       auto const& edge_begin = s.routed->edge_begin;
       for (auto ci = first; ci < chunks->size(); ++ci) {
         for (auto const& slice : _op._chunk_cluster_runs[(*chunks)[ci]]) {
@@ -4683,7 +4637,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       gathered = std::min(gathered, pair_call_rows(dim));
     }
     routed_queries.emplace(static_cast<std::size_t>(gathered * dim), stream, mr);
-    bool const settles = s.half_intervals && radius_join;
+    bool const settles = plan.half_intervals && radius_join;
     if (settles) { take_open_pairs(); }
     if (first < chunks->size()) {
       account_scope const in_stage{acct, vector_join_account::chunk_stage};
@@ -4705,7 +4659,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     }
     {
       account_scope const in_stage{acct, vector_join_account::finish, true};
-      if (s.any_bounded) {
+      if (plan.any_bounded) {
         check_group();
         flush();
       }
@@ -4846,19 +4800,20 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   /// the device: ranked from their FP32 rows as they were labelled, which the block does not hold.
   [[nodiscard]] rmm::device_uvector<std::int32_t> carried_routing()
   {
-    if (_op._route_probes != s.n_probes) {
+    if (_op._route_probes != plan.n_probes) {
       throw std::logic_error("[sirius_physical_vector_join_stream] the rows carry routing for " +
                              std::to_string(_op._route_probes) + " probes, the join probes " +
-                             std::to_string(s.n_probes));
+                             std::to_string(plan.n_probes));
     }
     auto const rows = block_corpus_rows();
-    std::vector<std::int32_t> host(static_cast<std::size_t>(n_left * s.n_probes));
+    std::vector<std::int32_t> host(static_cast<std::size_t>(n_left * plan.n_probes));
     for (std::size_t r = 0; r < rows.size(); ++r) {
-      auto const from = static_cast<std::size_t>(rows[r] * s.n_probes);
-      for (std::int64_t p = 0; p < s.n_probes; ++p) {
-        host[r * static_cast<std::size_t>(s.n_probes) + static_cast<std::size_t>(p)] =
-          _op._carried_route16.empty() ? _op._carried_route32[from + static_cast<std::size_t>(p)]
-                                       : static_cast<std::int32_t>(_op._carried_route16[from + static_cast<std::size_t>(p)]);
+      auto const from = static_cast<std::size_t>(rows[r] * plan.n_probes);
+      for (std::int64_t p = 0; p < plan.n_probes; ++p) {
+        host[r * static_cast<std::size_t>(plan.n_probes) + static_cast<std::size_t>(p)] =
+          _op._carried_route16.empty()
+            ? _op._carried_route32[from + static_cast<std::size_t>(p)]
+            : static_cast<std::int32_t>(_op._carried_route16[from + static_cast<std::size_t>(p)]);
       }
     }
     rmm::device_uvector<std::int32_t> out(host.size(), stream, mr);
@@ -4877,14 +4832,14 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     // Lists of unit rows answer a cosine join as L2 over unit vectors, |q - x|^2 = 2 (1 - cos):
     // the probe rows are normalized too, the radius doubled, and the distances halved at the end.
     // Routing below keeps the join's metric; it only picks clusters.
-    s.unit_cosine = _lists != nullptr && _lists->unit_rows;
-    if (s.unit_cosine && _request.metric != "cosine") {
+    s.plan.unit_cosine = _lists != nullptr && _lists->unit_rows;
+    if (plan.unit_cosine && _request.metric != "cosine") {
       throw std::runtime_error(
         "[sirius_physical_vector_join_stream] cluster lists built with metric => 'cosine' hold "
         "unit rows and answer only cosine joins; rebuild them without it for an " +
         _request.metric + " join");
     }
-    s.n_probes = std::clamp<std::int64_t>(_request.n_probes, 1, _op._n_clusters);
+    s.plan.n_probes = std::clamp<std::int64_t>(_request.n_probes, 1, _op._n_clusters);
     // Every cluster probed is the exact join through lists. A cosine join over rows as they are
     // (not unit rows) then ranks as the exhaustive fold does: the probe and each chunk normalized
     // in FP32, L2 from the differences between them, halved at the end, and a radius join keeps a
@@ -4892,17 +4847,17 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     // cluster such rows rank by the GEMM's 1 - q.x / (|q| |x|), which near eps can keep or drop a
     // pair the rule decides the other way. No coded search takes such rows, so only FP32 slices
     // are affected: FLOAT16 lists stage theirs from the kept FP32 rows (exact_lists_corpus).
-    s.direct_cosine =
-      !s.unit_cosine && _request.metric == "cosine" && s.n_probes >= _op._n_clusters;
-    if (s.unit_cosine || s.direct_cosine) { st.radius_scale = 0.5f; }
-    s.search_metric = s.unit_cosine ? cuvs::distance::DistanceType::L2Expanded : metric;
-    s.search_radius = s.unit_cosine || s.direct_cosine ? 2.f * radius_eps : radius_eps;
-    if (s.unit_cosine || s.direct_cosine) {
+    s.plan.direct_cosine =
+      !plan.unit_cosine && _request.metric == "cosine" && plan.n_probes >= _op._n_clusters;
+    if (plan.unit_cosine || plan.direct_cosine) { st.radius_scale = 0.5f; }
+    s.plan.search_metric = plan.unit_cosine ? cuvs::distance::DistanceType::L2Expanded : metric;
+    s.plan.search_radius = plan.unit_cosine || plan.direct_cosine ? 2.f * radius_eps : radius_eps;
+    if (plan.unit_cosine || plan.direct_cosine) {
       s.unit_probe.emplace(static_cast<std::size_t>(n_left * dim), stream, mr);
       vss::normalize_rows(st.queries.data_handle(), n_left, dim, s.unit_probe->data(), stream);
     }
     s.search_queries =
-      s.unit_cosine || s.direct_cosine
+      plan.unit_cosine || plan.direct_cosine
         ? raft::make_device_matrix_view<const float, int64_t>(s.unit_probe->data(), n_left, dim)
         : st.queries;
 
@@ -4910,15 +4865,15 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     // take) rank as the exhaustive fold's do, L2 from the differences, whatever the probe count:
     // |q|^2 + |x|^2 - 2 q.x rounds by about 2^-24 (|q|^2 + |x|^2), which cancels a distance small
     // against the norms. The coded searches keep their own FP32 re-score.
-    s.ranked_metric = [&] {
-      if (s.direct_cosine) { return cuvs::distance::DistanceType::L2Unexpanded; }
-      if (s.search_metric == cuvs::distance::DistanceType::L2Expanded) {
+    s.plan.ranked_metric = [&] {
+      if (plan.direct_cosine) { return cuvs::distance::DistanceType::L2Unexpanded; }
+      if (plan.search_metric == cuvs::distance::DistanceType::L2Expanded) {
         return cuvs::distance::DistanceType::L2Unexpanded;
       }
-      if (s.search_metric == cuvs::distance::DistanceType::L2SqrtExpanded) {
+      if (plan.search_metric == cuvs::distance::DistanceType::L2SqrtExpanded) {
         return cuvs::distance::DistanceType::L2SqrtUnexpanded;
       }
-      return s.search_metric;
+      return plan.search_metric;
     }();
 
     // Each probe row picks its own n_probes nearest centroids, the way an IVF index routes a
@@ -4926,14 +4881,14 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     // run contiguous, but a row at the edge of its cluster has its neighbours next door, and
     // that cost about 3x the probes at equal recall. Contiguity comes back below by sorting
     // the (row, cluster) edges by cluster instead.
-    auto const n_edges = n_left * s.n_probes;  // row-major [n_left x n_probes]
+    auto const n_edges = n_left * plan.n_probes;  // row-major [n_left x n_probes]
     // Routing prepares a copy of the rows it is given, so a block on the device is routed a piece at
     // a time too: in one call a 7.1M-row block at 1,024-d asked for its own 27 GiB again.
     auto edge_clusters = [&] {
       if (_op._route_column) { return carried_routing(); }
       if (!st.probe_rows_on_host && n_left <= kRoutedPieceRows) {
         return vss::nearest_centroid_ids(
-          res, st.queries, _op._centroids->view(), dim, s.n_probes, metric, stream, mr);
+          res, st.queries, _op._centroids->view(), dim, plan.n_probes, metric, stream, mr);
       }
       rmm::device_uvector<std::int32_t> all(
         static_cast<std::size_t>(vss::column_size(n_edges, "vector join routing")), stream, mr);
@@ -4943,11 +4898,11 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
           raft::make_device_matrix_view<float const, std::int64_t>(rows, n, dim),
           _op._centroids->view(),
           dim,
-          s.n_probes,
+          plan.n_probes,
           metric,
           stream,
           mr);
-        CUDF_CUDA_TRY(cudaMemcpyAsync(all.data() + at * s.n_probes,
+        CUDF_CUDA_TRY(cudaMemcpyAsync(all.data() + at * plan.n_probes,
                                       part.data(),
                                       part.size() * sizeof(std::int32_t),
                                       cudaMemcpyDeviceToDevice,
@@ -4971,7 +4926,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     // answers with what lies within its radius, however few, so it needs only one row.
     auto const fewest_rows = radius_join ? std::int64_t{1} : k_join;
     auto edge_keys         = vss::key_routed_edges(
-      std::move(edge_clusters), n_left, s.n_probes, _op._cluster_rows, fewest_rows, stream, mr);
+      std::move(edge_clusters), n_left, plan.n_probes, _op._cluster_rows, fewest_rows, stream, mr);
     if (edge_keys.refused_row >= 0) {
       auto const r            = edge_keys.refused_row;
       std::int64_t candidates = 0;
@@ -5147,7 +5102,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     row_norm_max   = _lists != nullptr ? _lists->max_row_norm : 0.f;
     // Where the FP32 re-score reads a layout row: the lists' kept rows, or for a scanned corpus the
     // staged chunk, pointed at as each chunk is coded (its candidates are flushed before it goes).
-    exact_source = s.rescore && _lists != nullptr ? _lists->exact_source() : vss::exact_rows{};
+    exact_source = plan.rescore && _lists != nullptr ? _lists->exact_source() : vss::exact_rows{};
   }
 
   /// Settles the search's form, from the join, the lists and the probe's rows, coding the probe on
@@ -5163,12 +5118,12 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     // straight from the stored bytes: no chunk is widened, the row norms were
     // computed at build time, and every dot product is exact. Only the probe is converted, once.
     // A radius join has only the bounded form of that search.
-    bool const l2 = s.search_metric == cuvs::distance::DistanceType::L2Expanded ||
-                    s.search_metric == cuvs::distance::DistanceType::L2SqrtExpanded;
+    bool const l2 = plan.search_metric == cuvs::distance::DistanceType::L2Expanded ||
+                    plan.search_metric == cuvs::distance::DistanceType::L2SqrtExpanded;
     // INT8 codes are only ever answered by the bounded search below, which filters with them and
     // re-scores what passes in FP32; decoded on their own they would give approximate distances.
-    s.codes_int8 = _lists != nullptr && _lists->encoding == vss::list_encoding::int8;
-    if (s.codes_int8 &&
+    s.plan.codes_int8 = _lists != nullptr && _lists->encoding == vss::list_encoding::int8;
+    if (plan.codes_int8 &&
         !(gemm_search_enabled() && bound_gemm_enabled && l2 && _lists->has_exact_rows() &&
           _lists->row_sq != nullptr && vss::bound_filter_int8_supports(dim, /*rescored=*/true))) {
       throw std::runtime_error(
@@ -5176,12 +5131,11 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
         "bounded search (vector width a multiple of 16, at most 15360, and the FP32 rows kept); "
         "rebuild the lists with storage => 'float16' or 'float32'");
     }
-    s.int8_search =
-      gemm_search_enabled() && _lists != nullptr &&
-      (!radius_join ||
-       (bound_gemm_enabled && vss::bound_filter_int8_supports(dim, s.codes_int8))) &&
-      (_lists->encoding == vss::list_encoding::uint8 || s.codes_int8) &&
-      _lists->row_sq != nullptr && l2 && dim % 4 == 0;
+    s.plan.int8_search = gemm_search_enabled() && _lists != nullptr &&
+                         (!radius_join || (bound_gemm_enabled && vss::bound_filter_int8_supports(
+                                                                   dim, plan.codes_int8))) &&
+                         (_lists->encoding == vss::list_encoding::uint8 || plan.codes_int8) &&
+                         _lists->row_sq != nullptr && l2 && dim % 4 == 0;
     code_probe_int8();
 
     // Bounded search: sweep 0 searches each row's nearest cluster and folds as usual, which gives
@@ -5239,16 +5193,16 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       auto const* v = std::getenv(name);
       return v == nullptr || std::string_view{v} != "0";
     };
-    s.list_no_seed =
+    s.plan.list_no_seed =
       _lists != nullptr && _lists->offsets.size() == 2 && !radius_join && !ip &&
       st.earlier_cut == nullptr && seed_switch.empty() &&
       std::getenv("SIRIUS_VSS_RUNNING_BOUND") == nullptr &&
       static_cast<std::size_t>(n_left * unbounded_piece_rows()) * 20 + (std::size_t{1} << 28) <=
         mem_space->get_available_memory(stream) &&
-      (s.codes_int8 ? switched_on("SIRIUS_VSS_INT8_NO_SEED")
-                    : !s.int8_search && _lists->encoding == vss::list_encoding::float16 &&
-                        switched_on("SIRIUS_VSS_F16_NO_SEED"));
-    s.running_bound_rows = [&] {
+      (plan.codes_int8 ? switched_on("SIRIUS_VSS_INT8_NO_SEED")
+                       : !plan.int8_search && _lists->encoding == vss::list_encoding::float16 &&
+                           switched_on("SIRIUS_VSS_F16_NO_SEED"));
+    s.plan.running_bound_rows = [&] {
       if (auto const* v = std::getenv("SIRIUS_VSS_RUNNING_BOUND"); v != nullptr) {
         return std::max<std::int64_t>(0, std::atoll(v));
       }
@@ -5260,7 +5214,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       // a piece's rows pass it.
       auto const sample = std::max<std::int64_t>(vss::kSeedSample, 8 * k_join);
       // The upper bounds give way to at_least for a large k (std::clamp needs lo <= hi).
-      return _lists->tier == cucascade::memory::Tier::GPU && !s.list_no_seed
+      return _lists->tier == cucascade::memory::Tier::GPU && !plan.list_no_seed
                ? std::clamp<std::int64_t>(
                    kFirstPiecePairs / rows * sample / std::max<std::int64_t>(k_join, 1),
                    at_least,
@@ -5272,11 +5226,13 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     // The seed's sample grows with k (seed_rows), so any k is seeded; unseeded, the sweep would
     // rank every row first, a full GEMM and selection.
     bool const seedable =
-      s.int8_search && !radius_join &&
-      (_lists->tier == cucascade::memory::Tier::GPU || s.running_bound_rows > 0) && seed_enabled &&
-      (!s.codes_int8 || large_partitions || s.running_bound_rows > 0 || seed_forced);
-    s.bounded = s.int8_search && (s.n_probes > 1 || radius_join || s.codes_int8 || seedable) &&
-                vss::bound_filter_int8_supports(dim, s.codes_int8) && bound_gemm_enabled;
+      plan.int8_search && !radius_join &&
+      (_lists->tier == cucascade::memory::Tier::GPU || plan.running_bound_rows > 0) &&
+      seed_enabled &&
+      (!plan.codes_int8 || large_partitions || plan.running_bound_rows > 0 || seed_forced);
+    s.plan.bounded = plan.int8_search &&
+                     (plan.n_probes > 1 || radius_join || plan.codes_int8 || seedable) &&
+                     vss::bound_filter_int8_supports(dim, plan.codes_int8) && bound_gemm_enabled;
     // FLOAT16 lists that kept their FP32 rows get the same two sweeps with the half-precision
     // GEMM, and an exact answer: sweep 0's nearest-cluster answers are re-scored in FP32 only to
     // give each row a bound (their largest distance) and then dropped, and sweep 1 searches every
@@ -5303,16 +5259,16 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       });
     bool const half_radius =
       radius_join && _op._half_error_column.has_value() && !keyed && !best_only;
-    bool const scan_f16_shape = _lists == nullptr && !s.int8_search && gemm_search_enabled() &&
+    bool const scan_f16_shape = _lists == nullptr && !plan.int8_search && gemm_search_enabled() &&
                                 bound_gemm_enabled && l2 && corpus_in_f16_range &&
                                 (!radius_join || half_radius) && st.earlier_cut == nullptr &&
-                                (s.n_probes > 1 || radius_join) &&
+                                (plan.n_probes > 1 || radius_join) &&
                                 vss::bound_filter_f16_supports(dim) && scan_bounded_enabled();
     bool const f16_lists_shape =
-      !s.int8_search && gemm_search_enabled() && _lists != nullptr &&
+      !plan.int8_search && gemm_search_enabled() && _lists != nullptr &&
       _lists->encoding == vss::list_encoding::float16 && _lists->has_exact_rows() &&
-      (s.search_metric == cuvs::distance::DistanceType::L2Expanded ||
-       s.search_metric == cuvs::distance::DistanceType::L2SqrtExpanded || ip) &&
+      (plan.search_metric == cuvs::distance::DistanceType::L2Expanded ||
+       plan.search_metric == cuvs::distance::DistanceType::L2SqrtExpanded || ip) &&
       vss::bound_filter_f16_supports(dim) && bound_gemm_enabled;
     // The probe is rounded like the rows, with its rounded norms and its own rounding error. A
     // probe row past half's range (a component of 65520 or more becomes infinite) would make its
@@ -5324,8 +5280,8 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     if (!scan_f16_shape) { block_rows_to_device(); }
     if (scan_f16_shape || f16_lists_shape) { probe_in_f16_range = code_probe_f16(); }
     if (probe_in_f16_range && s.probe_half_error && _op._route_column) { use_recorded_probe_errors(); }
-    s.scan_f16    = scan_f16_shape && probe_in_f16_range;
-    s.f16_bounded = s.scan_f16 || (f16_lists_shape && probe_in_f16_range);
+    s.plan.scan_f16    = scan_f16_shape && probe_in_f16_range;
+    s.plan.f16_bounded = plan.scan_f16 || (f16_lists_shape && probe_in_f16_range);
     if (_op._half_error_column) {
       // The corpus's vector column holds the rows' half copies. Only the bounded search over a
       // scanned corpus allows for what they lost; any other would score the copies as the rows.
@@ -5338,7 +5294,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
           "FP32 rows (the general mode), which a join run as pair tasks does not read; set "
           "SIRIUS_VSS_TIER_HALF=0 for this join");
       }
-      if (!s.scan_f16 && !_op._corpus_exact) {
+      if (!plan.scan_f16 && !_op._corpus_exact) {
         throw std::runtime_error(
           "[sirius_physical_vector_join_stream] the corpus was stored in half precision with its "
           "FP32 rows in arrival order beside it (the general mode), which the bounded "
@@ -5346,7 +5302,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
           "row lies outside half precision's range. SIRIUS_VSS_HALF_SIDE=0 keeps the FP32 rows in "
           "the corpus batches, which any search can read");
       }
-      if (!s.scan_f16 && _op._route_column) { search_fp32_rows(); }
+      if (!plan.scan_f16 && _op._route_column) { search_fp32_rows(); }
       // Every corpus row equal to its half copy (each chunk's largest rounding error zero): the
       // half rows are the rows, and the block searches them as a corpus stored in half precision
       // without the intervals, their log or a settle.
@@ -5354,9 +5310,9 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
         std::all_of(_op._half_chunk_error.begin(), _op._half_chunk_error.end(), [](float e) {
           return e == 0.f;
         });
-      s.half_intervals = s.scan_f16 && !corpus_exact;
-      s.fp32_corpus    = !s.scan_f16;
-      if (s.half_intervals && s.f16_bounded && !radius_join) { start_prefix_filter(); }
+      s.plan.half_intervals = plan.scan_f16 && !corpus_exact;
+      s.plan.fp32_corpus    = !plan.scan_f16;
+      if (plan.half_intervals && plan.f16_bounded && !radius_join) { start_prefix_filter(); }
       // The candidates' re-score would bring FP32 probe rows over from the host, a gather and a
       // copy per chunk. It reads the half copies the device already holds instead, as it does
       // for rows that equal them (probe_exact_in_half), and the intervals allow for what those
@@ -5365,9 +5321,9 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       // settle does not read then reports the distance it would on the host, zero for a row and
       // itself. A radius join's pair tasks hold their rows on the device and keep the FP32 rows.
       // Probe rows that are half copies (carried_routes()) are re-scored as such wherever they are.
-      if (s.half_intervals && !s.probe_exact_in_half && s.probe_f16.has_value() &&
+      if (plan.half_intervals && !s.probe_exact_in_half && s.probe_f16.has_value() &&
           (st.probe_rows_on_host || !radius_join || _op._route_column)) {
-        s.half_probe = true;
+        s.plan.half_probe = true;
         w.half_probe_error.resize(static_cast<std::size_t>(n_left));
         CUDF_CUDA_TRY(cudaMemcpyAsync(w.half_probe_error.data(),
                                       s.probe_half_error->data(),
@@ -5381,7 +5337,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     // probe row past half's range, the bounded search switched off): their chunks are staged from
     // the kept FP32 rows, in layout order, so the FP32 search scores what the rows hold. Over the
     // half rows it would be exact for the rounded rows, and report their distances.
-    if (_lists != nullptr && _lists->encoding == vss::list_encoding::float16 && !s.f16_bounded) {
+    if (_lists != nullptr && _lists->encoding == vss::list_encoding::float16 && !plan.f16_bounded) {
       if (!_lists->has_exact_rows()) {
         throw std::runtime_error(
           "[sirius_physical_vector_join_stream] these float16 cluster lists kept no FP32 rows, "
@@ -5391,11 +5347,11 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       }
       s.exact_lists_corpus.emplace(*_lists, /*exact_rows=*/true);
     }
-    if (s.first_met && !s.scan_f16) {
+    if (plan.first_met && !plan.scan_f16) {
       // The rows lead with their first-met cluster and the search that reads it that way is off (a
       // probe row outside half's range): any cluster's k-th bounds a row, so the other searches
       // stand, with the room their own first sweep needs.
-      s.first_met = false;
+      s.plan.first_met = false;
       if (routed_queries) {
         routed_queries->resize(
           static_cast<std::size_t>(
@@ -5404,20 +5360,20 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
           stream);
       }
     }
-    s.any_bounded = s.bounded || s.f16_bounded;
+    s.plan.any_bounded = plan.bounded || plan.f16_bounded;
     // FP16 and INT8 lists filter with inexact distances: their bounded search keeps layout rows as
     // ids and re-scores every candidate in FP32 from the kept rows. Unseeded, they search the
     // nearest cluster again in sweep 1 (sweep 0 only sets the bound). INT8 filters in code space,
     // under a per-row limit derived from the FP32 bound and both sides' coding errors.
-    s.rescore = s.f16_bounded || s.codes_int8;
+    s.plan.rescore = plan.f16_bounded || plan.codes_int8;
     // A radius join whose score is never read keeps the filter's verdict where it already proves
     // the pair is inside the radius, and re-scores only the rest.
     // Inner-product threshold joins re-score every pair.
-    s.skip_certain =
-      radius_join && s.rescore && !_request.score_read && !best_only && !ip && !s.half_intervals;
+    s.plan.skip_certain = radius_join && plan.rescore && !_request.score_read && !best_only &&
+                          !ip && !plan.half_intervals;
     keep_from_plan();
-    s.sqrt_at_end =
-      s.any_bounded && s.search_metric == cuvs::distance::DistanceType::L2SqrtExpanded;
+    s.plan.sqrt_at_end =
+      plan.any_bounded && plan.search_metric == cuvs::distance::DistanceType::L2SqrtExpanded;
     // Lists on the device run sweep 0 -- each row's nearest cluster, which only sets the bounded
     // sweep's starting bound -- as a bounded search too, a few grouped launches instead of a GEMM
     // and a selection per cluster. Its own bound comes from the first kSeedSample rows of that
@@ -5434,9 +5390,9 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     // when its mean seed work per slice (nearest-cluster probe rows x sample rows x width) reaches
     // SIRIUS_VSS_SWEEP0_SLICE_MACS. SIRIUS_VSS_SWEEP0=seed | ranked forces either;
     // SIRIUS_VSS_SEED=0 still means the grouped CUDA-core ranking (nearest_cluster_topk).
-    s.ranked_sweep0 = false;
-    if (s.f16_bounded && _lists != nullptr && _lists->tier == cucascade::memory::Tier::GPU &&
-        _lists->offsets.size() > 2 && s.running_bound_rows == 0 && !radius_join && !ip &&
+    s.plan.ranked_sweep0 = false;
+    if (plan.f16_bounded && _lists != nullptr && _lists->tier == cucascade::memory::Tier::GPU &&
+        _lists->offsets.size() > 2 && plan.running_bound_rows == 0 && !radius_join && !ip &&
         seed_enabled && s.probe_f16) {
       auto const* sw = std::getenv("SIRIUS_VSS_SWEEP0");
       std::string_view const how{sw == nullptr ? "auto" : sw};
@@ -5456,8 +5412,9 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       }
       auto const* t          = std::getenv("SIRIUS_VSS_SWEEP0_SLICE_MACS");
       double const threshold = t != nullptr ? std::atof(t) : kSweep0RankedSliceMacs;
-      s.ranked_sweep0 = how == "ranked" || (how != "seed" && slices > 0 &&
-                                            seed_macs >= threshold * static_cast<double>(slices));
+      s.plan.ranked_sweep0 =
+        how == "ranked" ||
+        (how != "seed" && slices > 0 && seed_macs >= threshold * static_cast<double>(slices));
       if (dbg) {
         std::fprintf(stderr,
                      "[vecjoin-phase] sweep-0 rule: %lld probe rows over %lld nearest slices, "
@@ -5467,20 +5424,20 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
                      slices > 0 ? seed_macs / static_cast<double>(slices) : 0.0,
                      threshold,
                      std::string(how).c_str(),
-                     s.ranked_sweep0 ? "ranked" : "seed");
+                     plan.ranked_sweep0 ? "ranked" : "seed");
       }
     }
     bool const seed_f16 =
-      s.f16_bounded && _lists != nullptr && !radius_join &&
-      (_lists->tier == cucascade::memory::Tier::GPU || s.running_bound_rows > 0) && seed_enabled &&
-      !s.ranked_sweep0;
-    s.seed = (s.bounded && seedable) || seed_f16;
+      plan.f16_bounded && _lists != nullptr && !radius_join &&
+      (_lists->tier == cucascade::memory::Tier::GPU || plan.running_bound_rows > 0) &&
+      seed_enabled && !plan.ranked_sweep0;
+    s.plan.seed = (plan.bounded && seedable) || seed_f16;
     // Unseeded, sweep 0 ranks each row's nearest cluster on the half-precision tensor cores from
     // the stored rows; only the bound it leaves is used.
     // SIRIUS_VSS_F16_GEMM=0 widens the rows and ranks them with the FP32 GEMM instead.
     // An inner-product join keeps to the searches it was verified on: the seed, the bounded
     // filter, and the FP32 GEMM ranking of an unseeded sweep 0.
-    s.f16_sweep0 = s.f16_bounded && !s.scan_f16 && !s.seed && !ip && [] {
+    s.plan.f16_sweep0 = plan.f16_bounded && !plan.scan_f16 && !plan.seed && !ip && [] {
       auto const* v = std::getenv("SIRIUS_VSS_F16_GEMM");
       return v == nullptr || std::string_view{v} != "0";
     }();
@@ -5504,15 +5461,15 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     //     additions and the subtraction, which 2^-20 and the room in (3) cover for d >= 16.
     // A row with a miss in sweep 0 has an infinite c_(k), which stays infinite.
     // SIRIUS_VSS_SWEEP0_CODE_BOUND=0 re-scores the k pairs instead.
-    s.sweep0_bound_from_codes = s.f16_sweep0 && !radius_join && [] {
+    s.plan.sweep0_bound_from_codes = plan.f16_sweep0 && !radius_join && [] {
       auto const* v = std::getenv("SIRIUS_VSS_SWEEP0_CODE_BOUND");
       return v == nullptr || std::string_view{v} != "0";
     }();
-    if (s.f16_sweep0 && !building_for_pairs) {
+    if (plan.f16_sweep0 && !building_for_pairs) {
       routed_f16.emplace(static_cast<std::size_t>(s.max_routed * dim), stream, mr);
       routed_sqf.emplace(static_cast<std::size_t>(s.max_routed), stream, mr);
     }
-    if (s.f16_bounded) {
+    if (plan.f16_bounded) {
       // The probe was rounded above, and is within half's range.
       if (ip) {
         // The filter kernels compute |q|^2 + |x|^2 - 2 q.x from the norms they are handed: with
@@ -5532,23 +5489,23 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     }
     // The kernels compare squared distances. An L2 radius is the largest D with sqrtf(D) <= eps,
     // so a re-scored pair is kept exactly when sqrtf of its FP32 distance is within eps.
-    s.radius_bound = s.search_metric == cuvs::distance::DistanceType::L2SqrtExpanded
-                       ? vss::half_tier::squared_radius_limit(s.search_radius)
-                       : s.search_radius;
+    s.plan.radius_bound = plan.search_metric == cuvs::distance::DistanceType::L2SqrtExpanded
+                            ? vss::half_tier::squared_radius_limit(plan.search_radius)
+                            : plan.search_radius;
     // Gap-checked re-score (top-k joins over inexact rows only): before a stretch's candidates are
     // re-scored, each row's k-th FP32 distance is bounded from its k best codes and its running
     // top-k, and the candidates past the filter limit of that bound -- which cannot be in the row's
     // top-k -- are dropped without reading their FP32 rows. SIRIUS_VSS_GAP_RESCORE=0 re-scores
     // every candidate; SIRIUS_VSS_GAP_RESCORE_STATS=1 counts what it trims (also under the phase
     // debug).
-    s.gap_rescore = s.rescore && !radius_join && [] {
+    s.plan.gap_rescore = plan.rescore && !radius_join && [] {
       auto const* v = std::getenv("SIRIUS_VSS_GAP_RESCORE");
       return v == nullptr || std::string_view{v} != "0";
     }();
-    s.gap_stats_on = s.gap_rescore && (dbg || [] {
-                       auto const* v = std::getenv("SIRIUS_VSS_GAP_RESCORE_STATS");
-                       return v != nullptr && std::string_view{v} == "1";
-                     }());
+    s.plan.gap_stats_on = plan.gap_rescore && (dbg || [] {
+                            auto const* v = std::getenv("SIRIUS_VSS_GAP_RESCORE_STATS");
+                            return v != nullptr && std::string_view{v} == "1";
+                          }());
     // With the lists on the device every slice's rows stay put, so a group's slices of one probe
     // tile at most are launched together, a few grouped launches in place of one per slice. A
     // Host-tier lists are staged a chunk at a time and released as the sweep moves on, so there
@@ -5556,11 +5513,11 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     // A scanned chunk stays staged until its group is checked, so its slices group too.
     // With the CUTLASS tile kernel, lists staged from the host group as well: a chunk's slices are
     // launched together before the next chunk's copy starts, and checked before the chunk goes.
-    bool const cutlass_tiles = s.f16_bounded && vss::bound_filter_f16_uses_cutlass(dim);
-    s.group_launch =
-      s.scan_f16 ||
+    bool const cutlass_tiles = plan.f16_bounded && vss::bound_filter_f16_uses_cutlass(dim);
+    s.plan.group_launch =
+      plan.scan_f16 ||
       (_lists != nullptr && (_lists->tier == cucascade::memory::Tier::GPU || cutlass_tiles));
-    s.bounded_group = s.group_launch ? 256 : 64;
+    s.plan.bounded_group = plan.group_launch ? 256 : 64;
     // Which slices join the grouped launch. Narrow slices (<= 128 probe rows) always do. A wide
     // slice launched alone keeps its corpus tiles in L2 across its probe tiles, which pays when the
     // slice's GEMM is large and costs a launch when it is small: narrow slices (about 150 probes x
@@ -5574,10 +5531,11 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       auto const* v = std::getenv(name);
       return v == nullptr ? dflt : std::max<std::int64_t>(0, std::atoll(v));
     };
-    s.group_m_max      = env_i64("SIRIUS_VSS_GROUP_M_MAX", 128);
-    s.group_work_max   = env_i64("SIRIUS_VSS_GROUP_WORK_MAX", 4'000'000);
-    s.group_slice_rows = cutlass_tiles ? vss::bound_filter_f16_group_slice_bytes() / (dim * 2) : 0;
-    s.hold_codes_pairs = s.list_no_seed && s.gap_rescore && s.running_bound_rows > 0;
+    s.plan.group_m_max    = env_i64("SIRIUS_VSS_GROUP_M_MAX", 128);
+    s.plan.group_work_max = env_i64("SIRIUS_VSS_GROUP_WORK_MAX", 4'000'000);
+    s.plan.group_slice_rows =
+      cutlass_tiles ? vss::bound_filter_f16_group_slice_bytes() / (dim * 2) : 0;
+    s.plan.hold_codes_pairs = plan.list_no_seed && plan.gap_rescore && plan.running_bound_rows > 0;
     // A top-k join's pairs wait in the buffer for their FP32 re-score, and a flush needs far more
     // than the buffer holds: the re-score's and the merge's working space, about 64 B a pair beside
     // the buffer's 16. Next to device lists that leave little free, a full buffer cannot flush, and
@@ -5610,12 +5568,12 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       auto const* v = std::getenv("SIRIUS_VSS_PAIRS_TO_HOST");
       return v == nullptr ? std::string_view{} : std::string_view{v};
     }();
-    s.pairs_to_host        = s.sweep0_bound_from_codes && s.gap_rescore && !keyed && !best_only &&
-                             st.earlier_cut == nullptr && s.running_bound_rows == 0 &&
-                             pairs_to_host_setting != "0";
-    s.budget_flush_refused = pairs_to_host_setting == "force_no_flush";
-    s.pairs_to_host_forced =
-      s.pairs_to_host && (pairs_to_host_setting == "force" || s.budget_flush_refused);
+    s.plan.pairs_to_host = plan.sweep0_bound_from_codes && plan.gap_rescore && !keyed &&
+                           !best_only && st.earlier_cut == nullptr &&
+                           plan.running_bound_rows == 0 && pairs_to_host_setting != "0";
+    s.plan.budget_flush_refused = pairs_to_host_setting == "force_no_flush";
+    s.plan.pairs_to_host_forced =
+      plan.pairs_to_host && (pairs_to_host_setting == "force" || plan.budget_flush_refused);
     // Pairs can wait on the host only on that one path. A scanned chunk, for one, stays staged
     // until its group has been checked, and its candidates are re-scored from those rows. But any
     // slice can be cut, each part flushed before the next: a large group of near duplicates passes
@@ -5624,25 +5582,25 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     // nothing, and a piece is about all of its pairs.
     // The parts are pieces like the running bound's, disjoint rows with a flush between them, which
     // every bounded search already takes.
-    s.cut_large_slices = s.any_bounded && pairs_to_host_setting != "0";
-    s.slice_cuts_forced =
-      s.cut_large_slices && (pairs_to_host_setting == "force" || s.budget_flush_refused);
-    s.pair_budget = s.pairs_to_host ? _op.host_pair_budget() : 0;
+    s.plan.cut_large_slices = plan.any_bounded && pairs_to_host_setting != "0";
+    s.plan.slice_cuts_forced =
+      plan.cut_large_slices && (pairs_to_host_setting == "force" || plan.budget_flush_refused);
+    s.plan.pair_budget = plan.pairs_to_host ? _op.host_pair_budget() : 0;
     if (dbg) {
       std::fprintf(stderr,
                    "[vecjoin-phase] paths: sweep-0 bound from codes %d, pairs to host %d, single "
                    "list without a seed %d\n",
-                   static_cast<int>(s.sweep0_bound_from_codes),
-                   static_cast<int>(s.pairs_to_host),
-                   static_cast<int>(s.hold_codes_pairs));
+                   static_cast<int>(plan.sweep0_bound_from_codes),
+                   static_cast<int>(plan.pairs_to_host),
+                   static_cast<int>(plan.hold_codes_pairs));
     }
 
-    w.running_piece = s.running_bound_rows;
+    w.running_piece = plan.running_bound_rows;
 
     // Lists that did not fit the device are read by the same searches: a sweep that reads the
     // lists in place copies each needed chunk's stored rows in as they are, still compact, and
     // points the search at the copy. Four rows of slack, as on the device.
-    s.lists_on_host = _lists != nullptr && _lists->tier == cucascade::memory::Tier::HOST;
+    s.plan.lists_on_host = _lists != nullptr && _lists->tier == cucascade::memory::Tier::HOST;
     // The per-row norms the searches read (INT32 for byte rows, FP32 for half rows) are copied in
     // behind the rows, so lists on the host keep none of their size on the device.
     // An inner product's filter reads zeros in their place (see probe_filter_sq).
@@ -5654,7 +5612,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
 
     // Sweep 0 of a bounded search only reads each row's nearest cluster, so only the chunks
     // holding one; with few probe rows that is a small part of what sweep 1 reads.
-    if (s.any_bounded) {
+    if (plan.any_bounded) {
       for (auto const j : s.needed_chunks) {
         for (auto const& slice : runs_of(j)) {
           if (nearest_edges[static_cast<std::size_t>(slice.cluster)] > 0) {
@@ -5670,8 +5628,8 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     bool const small_lone_block = block != nullptr && _op._planned_blocks == 1 &&
                                   _op.estimate_for_rows(static_cast<std::size_t>(block->rows)) <=
                                     mem_space->get_max_memory() / 8;
-    s.keep_chunks =
-      s.lists_on_host && s.any_bounded && !radius_join && (block == nullptr || small_lone_block);
+    s.plan.keep_chunks = plan.lists_on_host && plan.any_bounded && !radius_join &&
+                         (block == nullptr || small_lone_block);
 
     // A seeded sweep 0 over lists on the device is each row's exact join with its nearest cluster,
     // run as the exact join runs: the sample's seed bounds the first stretch of the cluster (the
@@ -5683,7 +5641,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     // round of grouped launches, and the rounds merge in between. SIRIUS_VSS_SEED_TIGHTEN=0 filters
     // each cluster whole under the seed. Lists in host memory, and the running bound, keep their
     // own schedule.
-    s.stretch_sweep0 = s.seed && !s.lists_on_host && s.running_bound_rows == 0 && [] {
+    s.plan.stretch_sweep0 = plan.seed && !plan.lists_on_host && plan.running_bound_rows == 0 && [] {
       auto const* v = std::getenv("SIRIUS_VSS_SEED_TIGHTEN");
       return v == nullptr || std::string_view{v} != "0";
     }();
@@ -5693,7 +5651,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   /// to the FP32 rows.
   void code_probe_int8()
   {
-    if (s.int8_search && !s.codes_int8) {
+    if (plan.int8_search && !plan.codes_int8) {
       rmm::device_uvector<unsigned long long> non_bytes(1, stream, mr);
       CUDF_CUDA_TRY(cudaMemsetAsync(non_bytes.data(), 0, sizeof(unsigned long long), stream.get()));
       vss::count_non_uint8(s.search_queries.data_handle(), n_left * dim, non_bytes.data(), stream);
@@ -5704,16 +5662,16 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
                                     cudaMemcpyDeviceToHost,
                                     stream.get()));
       stream.sync();
-      s.int8_search = non_bytes_host == 0;
+      s.plan.int8_search = non_bytes_host == 0;
     }
-    if (s.int8_search) {
+    if (plan.int8_search) {
       s.probe_i8.emplace(static_cast<std::size_t>(n_left * dim), stream, mr);
       s.probe_sq.emplace(static_cast<std::size_t>(n_left), stream, mr);
       if (!building_for_pairs) {
         routed_i8.emplace(static_cast<std::size_t>(s.max_routed * dim), stream, mr);
         routed_sq.emplace(static_cast<std::size_t>(s.max_routed), stream, mr);
       }
-      if (s.codes_int8) {
+      if (plan.codes_int8) {
         // The probe gets the lists' codes too, and its own exact coding error per row -- rotated
         // first, like the rows, when the lists were (the FP32 re-score keeps the unrotated probe).
         s.probe_code_error.emplace(static_cast<std::size_t>(n_left), stream, mr);
@@ -6038,7 +5996,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
 
   void code_limits(float const* bound_rows, float* limit, bool lower)
   {
-    if (s.codes_int8) {
+    if (plan.codes_int8) {
       vss::int8_code_limit(bound_rows,
                            s.probe_code_error->data(),
                            _lists->code_error,
@@ -6047,7 +6005,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
                            limit,
                            stream,
                            lower);
-    } else if (s.f16_bounded) {
+    } else if (plan.f16_bounded) {
       vss::float16_bound_limit(bound_rows,
                                s.probe_sqf->data(),
                                s.probe_half_error->data(),
@@ -6084,7 +6042,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   /// every pair task of the block and by a retry.
   [[nodiscard]] float* code_limit_data()
   {
-    if (pair_step == nullptr || !s.scan_f16) { return s.code_limit->data(); }
+    if (pair_step == nullptr || !plan.scan_f16) { return s.code_limit->data(); }
     if (!own_code_limit) { own_code_limit.emplace(static_cast<std::size_t>(n_left), stream, mr); }
     return own_code_limit->data();
   }
@@ -6098,7 +6056,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   [[nodiscard]] vss::code_bound_terms code_terms()
   {
     vss::code_bound_terms t{};
-    if (s.codes_int8) {
+    if (plan.codes_int8) {
       t.int8        = true;
       t.probe_error = s.probe_code_error->data();
       t.row_error   = _lists->code_error;
@@ -6144,7 +6102,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   // seeds alike.)
   void gap_trim()
   {
-    if (!s.gap_rescore || w.pending == 0) { return; }
+    if (!plan.gap_rescore || w.pending == 0) { return; }
     account_scope const in_stage{acct, in_sweep(vector_join_account::rescore_trim), true};
     auto const t0 = debug_mark();
     if (!w.gap_limit) { w.gap_limit.emplace(static_cast<std::size_t>(n_left), stream, mr); }
@@ -6168,7 +6126,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
                                            w.gap_limit->data(),
                                            n_left,
                                            k_join,
-                                           s.gap_stats_on ? &w.gap_stats : nullptr,
+                                           plan.gap_stats_on ? &w.gap_stats : nullptr,
                                            stream,
                                            mr);
     if (dbg) { w.trim_seconds += std::chrono::duration<double>(debug_mark() - t0).count(); }
@@ -6192,7 +6150,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
                                   stream.get()));
     stream.sync();
     std::vector<std::int32_t> distinct;
-    bool const from_half = (s.probe_exact_in_half || s.half_probe) && s.probe_f16.has_value();
+    bool const from_half = (s.probe_exact_in_half || plan.half_probe) && s.probe_f16.has_value();
     if (!from_half && w.rescore_rows.data == nullptr) {
       void* pinned = nullptr;
       CUDF_CUDA_TRY(cudaMallocHost(&pinned, kRows * row_bytes));
@@ -6301,28 +6259,28 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       // the radius as every pair of a threshold join is.
       auto const no_limit = std::numeric_limits<float>::infinity();
       auto const* row_map =
-        s.rescore ? static_cast<std::int64_t const*>(_lists->row_ids->data()) : nullptr;
-      auto kept = s.rescore ? vss::take_pairs(c_rows,
-                                              c_ids,
-                                              c_dist,
-                                              w.pending,
-                                              st.layout_keys,
-                                              no_limit,
-                                              nullptr,
-                                              false,
-                                              stream,
-                                              mr)
-                            : vss::take_pairs(c_rows,
-                                              c_ids,
-                                              c_dist,
-                                              w.pending,
-                                              st.pin_keys,
-                                              s.radius_bound,
-                                              nullptr,
-                                              s.sqrt_at_end,
-                                              stream,
-                                              mr);
-      if (s.rescore && kept.rows.size() > 0) {
+        plan.rescore ? static_cast<std::int64_t const*>(_lists->row_ids->data()) : nullptr;
+      auto kept = plan.rescore ? vss::take_pairs(c_rows,
+                                                 c_ids,
+                                                 c_dist,
+                                                 w.pending,
+                                                 st.layout_keys,
+                                                 no_limit,
+                                                 nullptr,
+                                                 false,
+                                                 stream,
+                                                 mr)
+                               : vss::take_pairs(c_rows,
+                                                 c_ids,
+                                                 c_dist,
+                                                 w.pending,
+                                                 st.pin_keys,
+                                                 plan.radius_bound,
+                                                 nullptr,
+                                                 plan.sqrt_at_end,
+                                                 stream,
+                                                 mr);
+      if (plan.rescore && kept.rows.size() > 0) {
         auto const n = static_cast<std::int64_t>(kept.rows.size());
         vss::exact_distances(s.search_queries.data_handle(),
                              kept.rows.data(),
@@ -6335,16 +6293,16 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
                              stream,
                              mr,
                              s.certain_limit ? s.certain_limit->data() : nullptr,
-                             s.radius_bound,
+                             plan.radius_bound,
                              ip);
         kept = vss::take_pairs(kept.rows.data(),
                                kept.ids.data(),
                                kept.distances.data(),
                                n,
                                {},
-                               s.radius_bound,
+                               plan.radius_bound,
                                row_map,
-                               s.sqrt_at_end,
+                               plan.sqrt_at_end,
                                stream,
                                mr);
       }
@@ -6364,7 +6322,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       return;
     }
     if (best_only) {
-      if (s.rescore) {
+      if (plan.rescore) {
         // The filter's distances are inexact, so a row's nearest by them is re-scored first: its
         // exact distance bounds the row's best match, and the filter limit of that bound admits
         // few of the row's other pairs. Those are re-scored too, and the rest never are.
@@ -6409,26 +6367,27 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
                     taken.ids.data(),
                     taken.distances.data(),
                     n,
-                    s.radius_bound,
+                    plan.radius_bound,
                     {},
                     s.bound->data());
           refresh_code_limit(s.bound->data());
           st.best_rescored += n;
         }
       } else {
-        fold_best(c_rows, c_ids, c_dist, w.pending, s.radius_bound, st.pin_keys, s.bound->data());
+        fold_best(
+          c_rows, c_ids, c_dist, w.pending, plan.radius_bound, st.pin_keys, s.bound->data());
       }
       done();
       return;
     }
     if (!radius_join) { gap_trim(); }
-    w.gap_rescored += s.rescore ? w.pending : 0;
+    w.gap_rescored += plan.rescore ? w.pending : 0;
     std::optional<account_scope> rescore_stage;
     rescore_stage.emplace(acct, in_sweep(vector_join_account::rescore_trim), true);
     auto const t_rescore = debug_mark();
-    if (s.rescore && (st.probe_rows_on_host || (s.half_probe && !_op._route_column))) {
+    if (plan.rescore && (st.probe_rows_on_host || (plan.half_probe && !_op._route_column))) {
       rescore_from_host_rows();
-    } else if (s.rescore) {
+    } else if (plan.rescore) {
       vss::exact_distances(s.search_queries.data_handle(),
                            w.candidates->rows.data(),
                            0,
@@ -6440,13 +6399,13 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
                            stream,
                            mr,
                            s.certain_limit ? s.certain_limit->data() : nullptr,
-                           s.radius_bound,
+                           plan.radius_bound,
                            ip);
     }
     rescore_stage.reset();
     auto const t1 = debug_mark();
     if (dbg) { w.rescore_seconds += std::chrono::duration<double>(t1 - t_rescore).count(); }
-    if (radius_join && s.half_intervals) {
+    if (radius_join && plan.half_intervals) {
       half_radius_flush();
       CUDF_CUDA_TRY(
         cudaMemsetAsync(w.candidates->count.data(), 0, sizeof(unsigned long long), stream.get()));
@@ -6458,15 +6417,15 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       // FP16 survivors were re-scored above and are held to the radius again in FP32; int8
       // distances are already exact. Lists' ids stay layout rows until here; a scanned corpus
       // (stored in half precision, every row equal to its half copy) has corpus rows.
-      auto kept = vss::take_within(
-        *w.candidates,
-        w.pending,
-        s.radius_bound,
-        s.rescore && _lists != nullptr ? static_cast<std::int64_t const*>(_lists->row_ids->data())
-                                       : nullptr,
-        s.sqrt_at_end,
-        stream,
-        mr);
+      auto kept = vss::take_within(*w.candidates,
+                                   w.pending,
+                                   plan.radius_bound,
+                                   plan.rescore && _lists != nullptr
+                                     ? static_cast<std::int64_t const*>(_lists->row_ids->data())
+                                     : nullptr,
+                                   plan.sqrt_at_end,
+                                   stream,
+                                   mr);
       if (kept.rows.size() > 0) {
         auto const pairs = static_cast<std::int64_t>(kept.rows.size());
         if (!count_only) {
@@ -6486,7 +6445,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       return;
     }
     std::optional<rmm::device_uvector<float>> to_half;
-    if (s.half_intervals) {
+    if (plan.half_intervals) {
       // The re-score read the half-rounded rows. The accumulator ranks each pair by the upper end
       // of its interval, so a row's k-th entry bounds its k-th FP32 distance from above and is a
       // bound the filter may use.
@@ -6509,8 +6468,8 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
                                vss::half_interval_widening(dim),
                                w.pending,
                                stream,
-                               s.half_probe ? w.candidates->rows.data() : nullptr,
-                               s.half_probe ? s.probe_half_error->data() : nullptr);
+                               plan.half_probe ? w.candidates->rows.data() : nullptr,
+                               plan.half_probe ? s.probe_half_error->data() : nullptr);
     }
     vss::merge_bound_candidates(st.acc_distances->mutable_view().data<float>(),
                                 st.acc_neighbors->mutable_view().data<std::int64_t>(),
@@ -6550,7 +6509,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     if (w.log.exact[i] == 1) { return interval_of(w.log.distances[i], 0.f); }
     // Added in FP32, as half_interval_upper() adds them: zero only when both are.
     auto const row    = static_cast<std::size_t>(w.log.rows[i]);
-    float const own   = s.half_probe ? w.half_probe_error[row] : 0.f;
+    float const own   = plan.half_probe ? w.half_probe_error[row] : 0.f;
     float const error = _op._half_row_error[static_cast<std::size_t>(w.log.ids[i])] + own;
     return interval_of(w.log.distances[i], error);
   }
@@ -7159,7 +7118,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
                          chunk_error_base,
                          chunk_error->data(),
                          w.candidates->rows.data() + first,
-                         s.half_probe ? s.probe_half_error->data() : nullptr,
+                         plan.half_probe ? s.probe_half_error->data() : nullptr,
                          static_cast<double>(vss::half_interval_widening(dim)),
                          vss::half_join_bound::per_row(
                            s.bound->data(), w.half_cap_dev ? w.half_cap_dev->data() : nullptr),
@@ -7537,8 +7496,8 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
 
   [[nodiscard]] bool joins_group(std::int64_t m, std::int64_t n)
   {
-    return s.group_launch &&
-           (m <= s.group_m_max || m * n <= s.group_work_max || n <= s.group_slice_rows);
+    return plan.group_launch &&
+           (m <= plan.group_m_max || m * n <= plan.group_work_max || n <= plan.group_slice_rows);
   }
 
   void launch_bounded(bounded_slice const& sl)
@@ -7552,7 +7511,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
 
   void launch_bounded_untimed(bounded_slice const& sl)
   {
-    if (s.f16_bounded) {
+    if (plan.f16_bounded) {
       vss::bound_filter_f16(static_cast<std::uint16_t const*>(sl.x),
                             static_cast<float const*>(sl.x_sq),
                             sl.n,
@@ -7579,7 +7538,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
                            sl.rows,
                            sl.m,
                            dim,
-                           s.codes_int8 ? code_limit_data() : s.bound->data(),
+                           plan.codes_int8 ? code_limit_data() : s.bound->data(),
                            *w.candidates,
                            stream);
   }
@@ -7615,17 +7574,17 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     if (!deferred.empty()) {
       vss::bound_filter_group(
         deferred,
-        s.f16_bounded,
-        s.f16_bounded ? static_cast<void const*>(s.probe_f16->data())
-                      : static_cast<void const*>(s.probe_i8->data()),
-        s.f16_bounded ? static_cast<void const*>(probe_filter_sq())
-                      : static_cast<void const*>(s.probe_sq->data()),
+        plan.f16_bounded,
+        plan.f16_bounded ? static_cast<void const*>(s.probe_f16->data())
+                         : static_cast<void const*>(s.probe_i8->data()),
+        plan.f16_bounded ? static_cast<void const*>(probe_filter_sq())
+                         : static_cast<void const*>(s.probe_sq->data()),
         dim,
-        s.f16_bounded || s.codes_int8 ? code_limit_data() : s.bound->data(),
+        plan.f16_bounded || plan.codes_int8 ? code_limit_data() : s.bound->data(),
         *w.candidates,
         stream,
         mr,
-        s.f16_bounded ? s.prefix_filter.get() : nullptr);
+        plan.f16_bounded ? s.prefix_filter.get() : nullptr);
       deferred.clear();
     }
   }
@@ -7690,8 +7649,11 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   /// What a flush of @p pending pairs allocates beside the buffer (flush_scratch()).
   [[nodiscard]] std::size_t flush_bytes(std::int64_t pending) const
   {
-    return flush_scratch(
-      pending, n_left, k_join, s.half_intervals, s.rescore && exact_source.pin_blocks != nullptr);
+    return flush_scratch(pending,
+                         n_left,
+                         k_join,
+                         plan.half_intervals,
+                         plan.rescore && exact_source.pin_blocks != nullptr);
   }
 
   [[nodiscard]] std::size_t device_room()
@@ -7733,11 +7695,11 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
                                            nullptr,
                                            stream,
                                            mr);
-    if (!w.host_pairs.reserve(w.pending, s.pair_budget)) {
+    if (!w.host_pairs.reserve(w.pending, plan.pair_budget)) {
       w.pairs_back    = w.pending;
       auto const need = flush_bytes(w.pending);
       auto const room = device_room();
-      if (s.budget_flush_refused || need > room) {
+      if (plan.budget_flush_refused || need > room) {
         throw std::runtime_error(
           std::format("[sirius_physical_vector_join_stream] vector join of '{}' and '{}' (k {}, "
                       "{} probes): {} pairs of this task wait on the host and {} more in the "
@@ -7751,7 +7713,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
                       _request.n_probes,
                       w.pairs_moved,
                       w.pending,
-                      s.pair_budget >> 20,
+                      plan.pair_budget >> 20,
                       need >> 20,
                       room >> 20));
       }
@@ -7852,12 +7814,12 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
 
   void make_room()
   {
-    if (s.hold_codes_pairs) {
+    if (plan.hold_codes_pairs) {
       auto const before = w.pending;
       hold_trim();
       if (w.pending == before || w.pending > w.candidates->capacity() / 2) { flush(); }
-    } else if (s.pairs_to_host &&
-               (s.pairs_to_host_forced || flush_bytes(w.pending) > device_room())) {
+    } else if (plan.pairs_to_host &&
+               (plan.pairs_to_host_forced || flush_bytes(w.pending) > device_room())) {
       move_pairs_to_host();
     } else {
       flush();
@@ -7889,15 +7851,15 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
                          device_room() + static_cast<std::size_t>(w.candidates->capacity()) * 16;
       // A radius join over half-rounded rows cuts instead: its filter can pass most pairs, and
       // a buffer that only amortizes the flush need not grow (radius_join's first size).
-      bool const cut_radius = radius_join && s.half_intervals;
-      if (sl.n > 1 && ((s.cut_large_slices && s.slice_cuts_forced) || !grows || cut_radius)) {
+      bool const cut_radius = radius_join && plan.half_intervals;
+      if (sl.n > 1 && ((plan.cut_large_slices && plan.slice_cuts_forced) || !grows || cut_radius)) {
         ++w.slice_cuts;
         auto lo = sl;
         lo.n    = sl.n / 2;
         auto hi = sl;
         hi.x    = static_cast<std::byte const*>(sl.x) + static_cast<std::size_t>(lo.n) *
-                                                          static_cast<std::size_t>(dim) *
-                                                          (s.f16_bounded ? 2 : 1);
+                                                       static_cast<std::size_t>(dim) *
+                                                       (plan.f16_bounded ? 2 : 1);
         hi.x_sq = static_cast<std::byte const*>(sl.x_sq) + static_cast<std::size_t>(lo.n) * 4;
         hi.n    = sl.n - lo.n;
         hi.id_base += lo.n;
@@ -7931,7 +7893,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     }
     w.pending = total;
     group.clear();
-    if (s.pairs_to_host_forced || w.pending > w.candidates->capacity() / 2 ||
+    if (plan.pairs_to_host_forced || w.pending > w.candidates->capacity() / 2 ||
         (radius_join && flush_pairs && w.pending > *flush_pairs)) {
       make_room();
     }
@@ -8027,7 +7989,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       return stage_compact(j);
     }
     auto& source = s.exact_lists_corpus ? *s.exact_lists_corpus
-                   : s.fp32_corpus      ? *_op._corpus_exact
+                   : plan.fp32_corpus   ? *_op._corpus_exact
                                         : *_op._corpus;
     if (direct) { return staged_vector_chunk{}; }
     return stage_for_fold(source, j, *mem_space, stage_on, stream);
@@ -8044,7 +8006,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       note_staged_ahead(false);
       return;
     }
-    vector_chunk_source* source = s.fp32_corpus ? _op._corpus_exact.get() : _op._corpus.get();
+    vector_chunk_source* source = plan.fp32_corpus ? _op._corpus_exact.get() : _op._corpus.get();
     if (s.exact_lists_corpus) { source = &*s.exact_lists_corpus; }
     deferred_vector_chunk next;
     try {
@@ -8077,7 +8039,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     if (!_op.scanned_model_applies()) {
       return flush_bytes(grown_to > 0 ? grown_to : w.candidates ? w.candidates->capacity() : first);
     }
-    if (!s.f16_bounded) { return fp32_step_room(); }
+    if (!plan.f16_bounded) { return fp32_step_room(); }
     auto const b   = _op.scanned_block_estimate(static_cast<std::size_t>(n_left),
                                                 static_cast<std::size_t>(k_join));
     auto transient = b.transient;
@@ -8087,7 +8049,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     }
     auto to_make = w.candidates ? 0 : b.candidates;
     // bound, code_limit, certain_limit and the strict radius: four floats a row.
-    if (sweep == 0 && s.any_bounded) { to_make += static_cast<std::size_t>(n_left) * 16; }
+    if (sweep == 0 && plan.any_bounded) { to_make += static_cast<std::size_t>(n_left) * 16; }
     return transient + to_make + _op._max_chunk_bytes;
   }
 
@@ -8126,7 +8088,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       return;
     }
     account_scope const in_stage{acct, vector_join_account::chunk_stage};
-    vector_chunk_source* source = s.fp32_corpus ? _op._corpus_exact.get() : _op._corpus.get();
+    vector_chunk_source* source = plan.fp32_corpus ? _op._corpus_exact.get() : _op._corpus.get();
     if (s.exact_lists_corpus) { source = &*s.exact_lists_corpus; }
     // Position ci + 1 is prefetch()'s, taken at the end of this chunk from the queue's front when
     // it holds one.
@@ -8235,7 +8197,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   [[nodiscard]] vector_chunk_source& walk_source() const
   {
     if (s.exact_lists_corpus) { return *s.exact_lists_corpus; }
-    return s.fp32_corpus ? *_op._corpus_exact : *_op._corpus;
+    return plan.fp32_corpus ? *_op._corpus_exact : *_op._corpus;
   }
 
   [[nodiscard]] staged_vector_chunk take_prefetched()
@@ -8303,7 +8265,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
                                   count.size() * sizeof(std::int32_t),
                                   cudaMemcpyHostToDevice,
                                   stream.get()));
-    if (s.f16_bounded) {
+    if (plan.f16_bounded) {
       vss::seed_bound_f16(static_cast<std::uint16_t const*>(_lists->device_vectors->data()),
                           s.ip_row_zero_sq ? s.ip_row_zero_sq->data()
                                            : static_cast<float const*>(_lists->row_sq_f32->data()),
@@ -8343,7 +8305,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
                            s.bound->data(),
                            stream,
                            mr);
-      if (s.codes_int8) {
+      if (plan.codes_int8) {
         vss::int8_seed_upper_bound(s.bound->data(),
                                    s.probe_code_error->data(),
                                    _lists->code_error,
@@ -8352,7 +8314,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
                                    stream);
       }
     }
-    if (s.rescore) {
+    if (plan.rescore) {
       s.code_limit.emplace(static_cast<std::size_t>(n_left), stream, mr);
       refresh_code_limit(s.bound->data());
     }
@@ -8384,23 +8346,25 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
         if (kept.count(j) == 0) { kept_first.push_back(j); }
       }
     }
-    chunks = s.any_bounded && sweep == 0 ? &s.nearest_chunks
-             : kept_first.empty()        ? &s.needed_chunks
-                                         : &kept_first;
+    chunks = plan.any_bounded && sweep == 0 ? &s.nearest_chunks
+             : kept_first.empty()           ? &s.needed_chunks
+                                            : &kept_first;
     // A sweep that reads the lists in place stages nothing. FP16 lists on the host are copied
     // in compact for sweep 0 as well (and widened on the device when it ranks in FP32), so that
     // copy can be kept.
-    direct        = _lists != nullptr &&
-                    (s.int8_search || (s.f16_bounded && (sweep == 1 || s.seed)) || s.f16_sweep0);
-    widen_compact = s.lists_on_host && s.f16_bounded && sweep == 0 && !direct;
-    copy_compact  = (direct && s.lists_on_host) || widen_compact;
+    direct =
+      _lists != nullptr &&
+      (plan.int8_search || (plan.f16_bounded && (sweep == 1 || plan.seed)) || plan.f16_sweep0);
+    widen_compact = plan.lists_on_host && plan.f16_bounded && sweep == 0 && !direct;
+    copy_compact  = (direct && plan.lists_on_host) || widen_compact;
     // Sweep 0 over lossy rows only sets each probe row's bound, which sweep 1 re-searches past:
     // every cluster in one launch over the device lists (nearest_cluster_topk) instead of one
     // GEMM and top-k call per cluster, whose ~0.18 ms of host setup dwarfs its arithmetic once
     // each cluster has only tens of probe rows. SIRIUS_VSS_GROUPED_SWEEP0=0 keeps the calls.
-    grouped_sweep0 = sweep == 0 && s.rescore && !s.seed && !s.ranked_sweep0 && !radius_join &&
-                     !ip && st.earlier_cut == nullptr && k_join <= 64 && !s.lists_on_host &&
-                     ((s.int8_search && s.probe_i8) || (s.f16_sweep0 && s.probe_f16)) && [] {
+    grouped_sweep0 = sweep == 0 && plan.rescore && !plan.seed && !plan.ranked_sweep0 &&
+                     !radius_join && !ip && st.earlier_cut == nullptr && k_join <= 64 &&
+                     !plan.lists_on_host &&
+                     ((plan.int8_search && s.probe_i8) || (plan.f16_sweep0 && s.probe_f16)) && [] {
                        auto const* v = std::getenv("SIRIUS_VSS_GROUPED_SWEEP0");
                        return v == nullptr || std::string_view{v} != "0";
                      }();
@@ -8411,7 +8375,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   {
     set_sweep(which);
     // Host probe rows are gathered only by sweep 0, or by the first-met ranking in sweep 1.
-    if (which == 1 && st.probe_rows_on_host && !s.first_met && routed_queries) {
+    if (which == 1 && st.probe_rows_on_host && !plan.first_met && routed_queries) {
       routed_queries.reset();
     }
     auto const& edge_begin    = s.routed->edge_begin;
@@ -8423,14 +8387,14 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     // pass's end.
     auto const* across_env = std::getenv("SIRIUS_VSS_READ_AHEAD_ACROSS");
     bool const across      = across_env == nullptr || std::string_view{across_env} != "0";
-    following = which == 0 && s.any_bounded && _lists == nullptr && !building_for_pairs && across
+    following = which == 0 && plan.any_bounded && _lists == nullptr && !building_for_pairs && across
                   ? &s.needed_chunks
                   : nullptr;
-    if (sweep == 0 && s.seed) {
+    if (sweep == 0 && plan.seed) {
       s.bound.emplace(static_cast<std::size_t>(n_left), stream, mr);
-      if (s.lists_on_host || s.list_no_seed) {
+      if (plan.lists_on_host || plan.list_no_seed) {
         vss::fill_bound(s.bound->data(), n_left, std::numeric_limits<float>::infinity(), stream);
-        if (s.rescore) {
+        if (plan.rescore) {
           s.code_limit.emplace(static_cast<std::size_t>(n_left), stream, mr);
           refresh_code_limit(s.bound->data());
         }
@@ -8440,16 +8404,16 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       w.candidates.emplace(
         std::max<std::int64_t>({std::int64_t{1} << 22,
                                 4 * n_left * k_join,
-                                s.list_no_seed ? n_left * s.running_bound_rows * 5 / 4 : 0}),
+                                plan.list_no_seed ? n_left * plan.running_bound_rows * 5 / 4 : 0}),
         stream,
         mr);
     }
     if (sweep == 1) {
-      if (s.seed) {
+      if (plan.seed) {
         check_group();
         flush();
       }
-      if (dbg && s.seed) {
+      if (dbg && plan.seed) {
         std::string per_stretch;
         for (auto const p : w.stretch_pairs) {
           per_stretch += " " + std::to_string(p);
@@ -8464,16 +8428,16 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       phase("nearest-cluster sweep");
       s.bound.emplace(static_cast<std::size_t>(n_left), stream, mr);
       if (radius_join) {
-        auto const filter_bound = s.scan_f16             ? half_radius_filter_bound()
-                                  : s.f16_bounded && !ip ? half_lists_filter_bound()
-                                                         : s.radius_bound;
+        auto const filter_bound = plan.scan_f16             ? half_radius_filter_bound()
+                                  : plan.f16_bounded && !ip ? half_lists_filter_bound()
+                                                            : plan.radius_bound;
         vss::fill_bound(s.bound->data(), n_left, filter_bound, stream);
-      } else if (s.first_met) {
+      } else if (plan.first_met) {
         // No sweep came before: each row is bounded as the read reaches its first cluster.
         vss::fill_bound(s.bound->data(), n_left, std::numeric_limits<float>::infinity(), stream);
-      } else if (s.rescore && !s.seed) {
+      } else if (plan.rescore && !plan.seed) {
         // A scanned corpus re-scored sweep 0's answers chunk by chunk, while each was staged.
-        if (_lists != nullptr && !s.sweep0_bound_from_codes) {
+        if (_lists != nullptr && !plan.sweep0_bound_from_codes) {
           vss::exact_distances(s.search_queries.data_handle(),
                                nullptr,
                                k_join,
@@ -8490,7 +8454,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
         }
         vss::row_max_bound(
           st.acc_distances->view().data<float>(), n_left, k_join, s.bound->data(), stream);
-        if (s.sweep0_bound_from_codes) {
+        if (plan.sweep0_bound_from_codes) {
           vss::float16_seed_upper_bound(s.bound->data(),
                                         s.probe_sqf->data(),
                                         s.probe_half_error->data(),
@@ -8509,11 +8473,11 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
         vss::kth_distance_bound(
           st.acc_distances->view().data<float>(), n_left, k_join, s.bound->data(), stream);
       }
-      if (s.rescore) {
+      if (plan.rescore) {
         s.code_limit.emplace(static_cast<std::size_t>(n_left), stream, mr);
         refresh_code_limit(s.bound->data());
       }
-      if (s.skip_certain) {
+      if (plan.skip_certain) {
         s.certain_limit.emplace(static_cast<std::size_t>(n_left), stream, mr);
         // A pair skips its re-score only when its code distance proves D <= b (1 - 2 rho), rho
         // the re-score's relative error: its FP32 distance is then below b, so the join returns
@@ -8521,7 +8485,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
         auto const rho = 1.01 * (static_cast<double>((dim + 31) / 32) + 7) * 0x1p-24;
         rmm::device_uvector<float> strict(static_cast<std::size_t>(n_left), stream, mr);
         vss::fill_bound(
-          strict.data(), n_left, static_cast<float>(s.radius_bound * (1 - 2 * rho)), stream);
+          strict.data(), n_left, static_cast<float>(plan.radius_bound * (1 - 2 * rho)), stream);
         code_limits(strict.data(), s.certain_limit->data(), true);
       }
       // A radius join's buffer only has to amortize the flush that appends it to the result.
@@ -8558,7 +8522,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
                                     tasks.size() * sizeof(vss::nearest_task),
                                     cudaMemcpyHostToDevice,
                                     stream.get()));
-      bool const f16 = !s.int8_search;
+      bool const f16 = !plan.int8_search;
       vss::nearest_cluster_topk(
         device_tasks.data(),
         static_cast<std::int64_t>(tasks.size()),
@@ -8621,7 +8585,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     std::size_t led_chunks = 0;
     {
       auto const led = vss::clusters_leading_a_row(
-        clusters, n_left, s.n_probes, static_cast<std::int32_t>(n_clusters), stream, mr);
+        clusters, n_left, plan.n_probes, static_cast<std::int32_t>(n_clusters), stream, mr);
       for (auto const& runs : _op._chunk_cluster_runs) {
         for (auto const& run : runs) {
           if (led[static_cast<std::size_t>(run.cluster)] != 0) {
@@ -8642,8 +8606,8 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
                    wanted ? "one read, bounds set as clusters are met" : "nearest-cluster sweep");
     }
     if (!wanted) { return; }
-    vss::lead_with_first_in_order(clusters, n_left, s.n_probes, order, stream, mr);
-    s.first_met    = true;
+    vss::lead_with_first_in_order(clusters, n_left, plan.n_probes, order, stream, mr);
+    s.plan.first_met = true;
     s.first_met_at = std::move(met_at);
   }
 
@@ -8721,10 +8685,14 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
           raft::make_device_matrix_view<const float, std::int64_t, raft::row_major>(
             routed_queries->data(), m, dim);
         auto const knn =
-          gemm_search_enabled() && vss::gemm_search_supports(s.search_metric)
-            ? vss::gemm_topk(res, slice_view, queries_view, k_join, s.search_metric, mr)
+          gemm_search_enabled() && vss::gemm_search_supports(plan.search_metric)
+            ? vss::gemm_topk(res, slice_view, queries_view, k_join, plan.search_metric, mr)
             : vss::brute_force_knn_untrimmed(
-                res, vss::brute_force_build(res, slice_view, s.search_metric), queries_view, k_join, mr);
+                res,
+                vss::brute_force_build(res, slice_view, plan.search_metric),
+                queries_view,
+                k_join,
+                mr);
         vss::exact_distances(routed_queries->data(),
                              nullptr,
                              knn.k,
@@ -8738,7 +8706,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
                              nullptr,
                              0.f,
                              ip);
-        if (s.half_intervals) {
+        if (plan.half_intervals) {
           vss::half_interval_upper(knn.distances->mutable_view().data<float>(),
                                    nullptr,
                                    0,
@@ -8811,7 +8779,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       host_rows_c = slice_rows_c.data();
     }
     auto const piece_rows = static_cast<std::int64_t>(routed_queries->size()) / dim;
-    auto const ranked     = s.search_metric;
+    auto const ranked     = plan.search_metric;
     for (std::int64_t at = 0; at < m; at += piece_rows) {
       auto const n      = std::min(piece_rows, m - at);
       auto const floats = static_cast<std::size_t>(n * dim);
@@ -8847,7 +8815,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
                              0.f,
                              ip);
       }
-      if (s.half_intervals) {
+      if (plan.half_intervals) {
         vss::half_interval_upper(knn.distances->mutable_view().data<float>(),
                                  nullptr,
                                  0,
@@ -8893,7 +8861,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       inject_test_oom("SIRIUS_VSS_TEST_WALK_OOM_ONE_IN", "in a block's walk");
     }
     // Only sweep 1's filter over a scanned corpus reads the rows as stored.
-    if (staged.half && !(s.scan_f16 && sweep == 1 && !s.direct_cosine)) {
+    if (staged.half && !(plan.scan_f16 && sweep == 1 && !plan.direct_cosine)) {
       staged.half->set_stream(stream);
       staged.half.reset();
     }
@@ -8930,7 +8898,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       auto const chunk_view = vss::list_column_as_dataset_view(staged.view, dim);
       chunk_data            = chunk_view.data_handle();
       chunk_n               = chunk_view.extent(0);
-      if (s.direct_cosine && chunk_n > 0) {
+      if (plan.direct_cosine && chunk_n > 0) {
         unit_chunk.emplace(static_cast<std::size_t>(chunk_n * dim), stream, mr);
         vss::normalize_rows(chunk_data, chunk_n, dim, unit_chunk->data(), stream);
         chunk_data = unit_chunk->data();
@@ -8953,8 +8921,8 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       src.rows_per_block = std::numeric_limits<std::int64_t>::max();
       return src;
     };
-    if (s.first_met && sweep == 1 && chunk_n > 0) { bound_first_met(j, chunk_data, chunk_n); }
-    if (s.scan_f16 && chunk_n > 0) {
+    if (plan.first_met && sweep == 1 && chunk_n > 0) { bound_first_met(j, chunk_data, chunk_n); }
+    if (plan.scan_f16 && chunk_n > 0) {
       auto const& runs = runs_of(j);
       std::vector<float const*> bases;
       if (sweep == 1) {
@@ -9010,7 +8978,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
         std::memcpy(&row_half_error, &bits[0], sizeof(float));
         std::memcpy(&max_sq, &bits[1], sizeof(float));
         row_norm_max = std::sqrt(max_sq);
-        if (s.half_intervals) {
+        if (plan.half_intervals) {
           // The staged rows are the half copies themselves; what the rounding took from each
           // FP32 row is on record, and the filter limit allows for the chunk's largest.
           if (_op._half_row_error.size() < static_cast<std::size_t>(chunk_base + chunk_n)) {
@@ -9035,7 +9003,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
             " is outside float16's range for the bounded search over a scanned corpus; "
             "SIRIUS_VSS_SCAN_BOUNDED=0 searches it in FP32");
         }
-        if (s.prefix_filter && s.half_intervals) {
+        if (s.prefix_filter && plan.half_intervals) {
           stage_chunk_prefix(chunk_data, half_rows, chunk_n, chunk_prefix, chunk_prefix_sq);
         }
         refresh_code_limit(s.bound->data());
@@ -9050,7 +9018,9 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     for (auto run = first_run; run < runs.size(); ++run) {
       auto const& slice = runs[run];
       // With a fixed count to let pairs out at, what the filter found so far is decided first.
-      if (pair_step != nullptr && flush_pairs && s.any_bounded && run > first_run) { check_group(); }
+      if (pair_step != nullptr && flush_pairs && plan.any_bounded && run > first_run) {
+        check_group();
+      }
       if (pair_step != nullptr && holds_enough_to_stop()) {
         stopped_at = rest_of_chunk(run, 0, pair_at.call_rows);
         break;
@@ -9058,10 +9028,10 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       auto eb          = edge_begin[static_cast<std::size_t>(slice.cluster)];
       auto ee          = edge_begin[static_cast<std::size_t>(slice.cluster) + 1];
       auto const split = eb + nearest_edges[static_cast<std::size_t>(slice.cluster)];
-      if (s.any_bounded && !radius_join && (!s.rescore || s.seed)) {
+      if (plan.any_bounded && !radius_join && (!plan.rescore || plan.seed)) {
         (sweep == 0 ? ee : eb) = split;
       }
-      if (s.rescore && sweep == 0) { ee = split; }
+      if (plan.rescore && sweep == 0) { ee = split; }
       if (eb == ee) { continue; }
       // The slice was cut from the cluster column's chunk j; this is the first point at
       // which the vector column's chunk j is resident and its row count exactly known. The
@@ -9091,11 +9061,11 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       // the price of routing rows rather than runs.
       auto const m       = ee - eb;
       auto const* rows_c = s.routed_rows + eb;
-      if (st.probe_rows_on_host && sweep == 0 && !s.seed && !radius_join && !s.f16_sweep0 &&
-          !s.int8_search && s.rescore) {
+      if (st.probe_rows_on_host && sweep == 0 && !plan.seed && !radius_join && !plan.f16_sweep0 &&
+          !plan.int8_search && plan.rescore) {
         w.scanned_pairs += slice_rows * m;
         std::optional<vss::exact_rows> source;
-        if (s.scan_f16) {
+        if (plan.scan_f16) {
           source = scan_source(static_cast<std::size_t>(&slice - runs_of(j).data()));
         }
         rank_on_host_rows(slice,
@@ -9181,9 +9151,9 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
                              ? static_cast<const std::int64_t*>(_lists->row_ids->data()) + id_base
                              : nullptr;
 
-      if (sweep == 1 || s.seed) {
+      if (sweep == 1 || plan.seed) {
         bounded_slice const sl =
-          s.f16_bounded
+          plan.f16_bounded
             ? bounded_slice{reinterpret_cast<std::uint16_t const*>(compact) + slice.begin * dim,
                             reinterpret_cast<float const*>(chunk_norms) + slice.begin,
                             slice_rows,
@@ -9195,10 +9165,10 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
                             reinterpret_cast<std::int32_t const*>(chunk_norms) + slice.begin,
                             slice_rows,
                             id_base,
-                            s.rescore ? nullptr : id_map,
+                            plan.rescore ? nullptr : id_map,
                             rows_c,
                             m};
-        if (s.stretch_sweep0 && sweep == 0) {
+        if (plan.stretch_sweep0 && sweep == 0) {
           // The slice's rows, from row `at` of its cluster, cut where the cluster's stretches
           // end; each piece waits for its stretch's round (after this loop).
           auto const c    = static_cast<std::size_t>(slice.cluster);
@@ -9211,7 +9181,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
             if (from >= to) { continue; }
             auto const o = from - at;
             auto piece   = sl;
-            piece.x      = static_cast<std::byte const*>(sl.x) + o * dim * (s.f16_bounded ? 2 : 1);
+            piece.x = static_cast<std::byte const*>(sl.x) + o * dim * (plan.f16_bounded ? 2 : 1);
             piece.x_sq   = static_cast<std::byte const*>(sl.x_sq) + o * 4;
             piece.n      = to - from;
             piece.id_base += o;
@@ -9235,7 +9205,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
             }
             auto const n = std::min(slice_rows - o, part);
             auto piece   = sl;
-            piece.x      = static_cast<std::byte const*>(sl.x) + o * dim * (s.f16_bounded ? 2 : 1);
+            piece.x = static_cast<std::byte const*>(sl.x) + o * dim * (plan.f16_bounded ? 2 : 1);
             piece.x_sq   = static_cast<std::byte const*>(sl.x_sq) + o * 4;
             piece.n      = n;
             piece.id_base += o;
@@ -9249,11 +9219,11 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
           if (stopped_at) { break; }
           continue;
         }
-        if (s.running_bound_rows > 0) {
+        if (plan.running_bound_rows > 0) {
           for (std::int64_t o = 0; o < slice_rows;) {
             auto const n = std::min(slice_rows - o, w.running_piece - w.since_merge);
             auto piece   = sl;
-            piece.x      = static_cast<std::byte const*>(sl.x) + o * dim * (s.f16_bounded ? 2 : 1);
+            piece.x = static_cast<std::byte const*>(sl.x) + o * dim * (plan.f16_bounded ? 2 : 1);
             piece.x_sq   = static_cast<std::byte const*>(sl.x_sq) + o * 4;
             piece.n      = n;
             piece.id_base += o;
@@ -9266,14 +9236,14 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
             w.since_merge += n;
             if (w.since_merge >= w.running_piece) {
               check_group();
-              if (s.hold_codes_pairs) {
+              if (plan.hold_codes_pairs) {
                 hold_trim();
               } else {
                 flush();
               }
               w.since_merge   = 0;
               w.running_piece = std::min<std::int64_t>(2 * w.running_piece, std::int64_t{1} << 22);
-            } else if (group.size() >= s.bounded_group) {
+            } else if (group.size() >= plan.bounded_group) {
               check_group();
             } else {
               check_launch(piece);
@@ -9289,7 +9259,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
         ++w.bounded_launches;
         w.bounded_padded += ((slice_rows + 127) / 128) * ((m + 127) / 128);
         group.push_back(sl);
-        if (group.size() >= s.bounded_group) {
+        if (group.size() >= plan.bounded_group) {
           check_group();
         } else {
           check_launch(sl);
@@ -9313,8 +9283,8 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
         auto edges = threshold_search(res,
                                       slice_view,
                                       queries_view,
-                                      s.search_radius,
-                                      s.ranked_metric,
+                                      plan.search_radius,
+                                      plan.ranked_metric,
                                       mr,
                                       0,
                                       count_only && !keyed,
@@ -9361,15 +9331,15 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
         continue;
       }
 
-      if (!s.rescore && !s.int8_search && !s.f16_sweep0) { ++w.plain_slices; }
-      if (!s.rescore && !s.int8_search && gemm_search_enabled() && w.slices_screen.open() &&
-          vss::exact_screen_applies(s.ranked_metric, m, slice_rows)) {
+      if (!plan.rescore && !plan.int8_search && !plan.f16_sweep0) { ++w.plain_slices; }
+      if (!plan.rescore && !plan.int8_search && gemm_search_enabled() && w.slices_screen.open() &&
+          vss::exact_screen_applies(plan.ranked_metric, m, slice_rows)) {
         bool worthwhile = true;
         vss::screened_topk_fold(res,
                                 slice_view,
                                 queries_view,
                                 k_eff,
-                                s.ranked_metric,
+                                plan.ranked_metric,
                                 {st.acc_distances->mutable_view().data<float>(),
                                  st.acc_neighbors->mutable_view().data<std::int64_t>(),
                                  n_left,
@@ -9386,7 +9356,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       // The GEMM-ranked search, as in the exhaustive fold: it also carries none of cuVS's
       // per-call device synchronization, which is paid here once per slice.
       auto const knn = [&] {
-        if (s.f16_sweep0) {
+        if (plan.f16_sweep0) {
           vss::gather_bytes(s.probe_f16->data(),
                             dim * static_cast<std::int64_t>(sizeof(std::uint16_t)),
                             rows_c,
@@ -9407,7 +9377,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
             /*take_sqrt=*/false,
             mr);
         }
-        if (s.int8_search) {
+        if (plan.int8_search) {
           vss::gather_bytes(s.probe_i8->data(), dim, rows_c, m, routed_i8->data(), stream);
           vss::gather_int32(s.probe_sq->data(), rows_c, m, routed_sq->data(), stream);
           return vss::gemm_int8_topk(
@@ -9420,11 +9390,11 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
             m,
             dim,
             k_eff,
-            s.search_metric == cuvs::distance::DistanceType::L2SqrtExpanded && !s.bounded,
+            plan.search_metric == cuvs::distance::DistanceType::L2SqrtExpanded && !plan.bounded,
             mr);
         }
         // A re-scored sweep 0 only sets each row's bound, so it keeps the GEMM.
-        auto const ranked = s.rescore ? s.search_metric : s.ranked_metric;
+        auto const ranked = plan.rescore ? plan.search_metric : plan.ranked_metric;
         return gemm_search_enabled() && vss::gemm_search_supports(ranked)
                  ? vss::gemm_topk(res, slice_view, queries_view, k_eff, ranked, mr)
                  : vss::brute_force_knn_untrimmed(
@@ -9434,7 +9404,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       // Over a scanned corpus this sweep only sets each row's bound, the largest of its k
       // distances, so they are made exact first, read from the slice's rows. The accumulator
       // may then be out of order; only that largest distance is read before it is reset.
-      if (s.scan_f16) {
+      if (plan.scan_f16) {
         auto const s = static_cast<std::size_t>(&slice - runs_of(j).data());
         vss::exact_distances(routed_queries->data(),
                              nullptr,
@@ -9450,7 +9420,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
                              0.f,
                              ip);
       }
-      if (s.half_intervals) {
+      if (plan.half_intervals) {
         // The bound this sweep leaves is the largest of k upper ends.
         vss::half_interval_upper(knn.distances->mutable_view().data<float>(),
                                  nullptr,
@@ -9474,24 +9444,24 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
                           m,
                           id_base,
                           stream,
-                          s.rescore ? nullptr : id_map);
+                          plan.rescore ? nullptr : id_map);
     }
 
     // The searches above are issued, not finished. Staging the next needed chunk now runs its
     // H2D while the GPU works on this one.
-    if (s.lists_on_host) { launch_deferred(); }
+    if (plan.lists_on_host) { launch_deferred(); }
     if (!stopped_at && ci + 1 < chunks->size()) {
       prefetch_after(ci);
     } else {
       prefetched = staged_vector_chunk{};
     }
-    if (s.keep_chunks && sweep == 0 && can_keep()) {
+    if (plan.keep_chunks && sweep == 0 && can_keep()) {
       kept.emplace(j, std::move(staged));
     } else {
       // A group that overflowed replays its slices, which read this chunk's staged rows: check
       // it while they are still there. A scanned chunk's candidates are re-scored from its
       // rows, so they are merged before it goes too.
-      if (s.scan_f16 && sweep == 1) {
+      if (plan.scan_f16 && sweep == 1) {
         check_group();
         flush();
         // A buffer grown for one slice goes back to its first size once empty.
@@ -9502,7 +9472,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
         }
         exact_source = vss::exact_rows{};
         chunk_error.reset();
-      } else if (s.any_bounded && (staged.buffer || staged.owner || staged.reader)) {
+      } else if (plan.any_bounded && (staged.buffer || staged.owner || staged.reader)) {
         check_group();
       }
       release_staged(staged);
@@ -9533,7 +9503,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       ++radius_calls;
       try {
         edges.emplace(threshold_search(
-          res, slice_view, queries, s.search_radius, s.ranked_metric, mr, 0, count_only));
+          res, slice_view, queries, plan.search_radius, plan.ranked_metric, mr, 0, count_only));
       } catch (std::exception const& shortage) {
         if (!search_can_shrink(shortage)) { throw; }
         stream.sync();
@@ -9631,7 +9601,8 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
         w.bounded_padded += ((piece.n + 127) / 128) * ((piece.m + 127) / 128);
         group.push_back(piece);
         group_pairs += piece.m * piece.n;
-        if (group.size() >= s.bounded_group && group_pairs > w.candidates->capacity() - w.pending) {
+        if (group.size() >= plan.bounded_group &&
+            group_pairs > w.candidates->capacity() - w.pending) {
           check_group();
           group_pairs = 0;
         } else if (check_launch(piece)) {
@@ -9650,19 +9621,19 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   /// order: the filter limit of this bound admits it (vss::float16_bound_limit()).
   [[nodiscard]] float half_radius_filter_bound() const
   {
-    auto const next = static_cast<double>(std::nextafter(s.search_radius, INFINITY));
+    auto const next = static_cast<double>(std::nextafter(plan.search_radius, INFINITY));
     auto const sums = 1.01 * static_cast<double>(dim + 4) * 0x1p-24;
     return std::nextafter(static_cast<float>(next * next * (1 + 2 * sums)), INFINITY);
   }
 
   /// The bound a radius join's filter over FLOAT16 lists runs under. A pair the re-score keeps
-  /// (D <= s.radius_bound) has its squared distance in exact arithmetic within D's rounding, the
+  /// (D <= plan.radius_bound) has its squared distance in exact arithmetic within D's rounding, the
   /// allowance half_radius_filter_bound() makes: the filter limit of this bound admits it.
   [[nodiscard]] float half_lists_filter_bound() const
   {
     auto const sums = 1.01 * static_cast<double>(dim + 4) * 0x1p-24;
-    return std::nextafter(static_cast<float>(static_cast<double>(s.radius_bound) * (1 + 2 * sums)),
-                          INFINITY);
+    return std::nextafter(
+      static_cast<float>(static_cast<double>(plan.radius_bound) * (1 + 2 * sums)), INFINITY);
   }
 
   void append_radius_pairs(vss::radius_pairs& kept)
@@ -9718,10 +9689,10 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
                          w.candidates->ids.data() + first,
                          chunk_error_base,
                          chunk_error->data(),
-                         s.half_probe ? w.candidates->rows.data() + first : nullptr,
-                         s.half_probe ? s.probe_half_error->data() : nullptr,
+                         plan.half_probe ? w.candidates->rows.data() + first : nullptr,
+                         plan.half_probe ? s.probe_half_error->data() : nullptr,
                          static_cast<double>(vss::half_interval_widening(dim)),
-                         vss::half_join_bound::radius(s.search_radius),
+                         vss::half_join_bound::radius(plan.search_radius),
                          exact_distances && !count_only && _request.score_read,
                          verdict.data(),
                          count,
@@ -9731,7 +9702,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
                                   count,
                                   verdict.data(),
                                   static_cast<std::uint8_t>(vss::half_tier::verdict::in),
-                                  s.sqrt_at_end,
+                                  plan.sqrt_at_end,
                                   stream,
                                   mr);
       w.half_radius_in += static_cast<std::int64_t>(in.rows.size());
@@ -9819,10 +9790,10 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   {
     for (std::size_t i = 0; i < log.rows.size(); ++i) {
       auto const d = log.distances[i];
-      if (!vss::half_tier::within_radius(d, s.search_radius)) { continue; }
+      if (!vss::half_tier::within_radius(d, plan.search_radius)) { continue; }
       rows.push_back(log.rows[i]);
       ids.push_back(log.ids[i]);
-      dist.push_back(s.sqrt_at_end ? std::sqrt(std::max(d, 0.f)) : d);
+      dist.push_back(plan.sqrt_at_end ? std::sqrt(std::max(d, 0.f)) : d);
     }
   }
 
@@ -10283,22 +10254,22 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   /// Takes in what is still waiting, and leaves the accumulators as the answer reads them.
   void finish()
   {
-    if (s.any_bounded && !kept.empty()) { check_group(); }
+    if (plan.any_bounded && !kept.empty()) { check_group(); }
     for (auto& entry : kept) {
       release_staged(entry.second);
     }
     kept.clear();
-    if (s.any_bounded) {
+    if (plan.any_bounded) {
       check_group();
       if (w.host_pairs.empty()) {
         flush();
       } else {
         bring_pairs_back();
       }
-      if (s.half_intervals && !radius_join) { settle_beside_next_walk(); }
-      if (s.half_intervals) { radius_join ? settle_half_radius(true) : settle_half_intervals(); }
+      if (plan.half_intervals && !radius_join) { settle_beside_next_walk(); }
+      if (plan.half_intervals) { radius_join ? settle_half_radius(true) : settle_half_intervals(); }
       // Lists hold layout rows; a scanned corpus's candidates already carry corpus rows.
-      if (s.rescore && !radius_join && _lists != nullptr) {
+      if (plan.rescore && !radius_join && _lists != nullptr) {
         vss::map_ids(st.acc_neighbors->mutable_view().data<std::int64_t>(),
                      n_left * k_join,
                      static_cast<std::int64_t const*>(_lists->row_ids->data()),
@@ -10314,7 +10285,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
                      static_cast<long long>(w.bounded_padded),
                      w.rescore_seconds,
                      w.take_seconds);
-        if (s.first_met) {
+        if (plan.first_met) {
           std::fprintf(stderr,
                        "[vecjoin-phase] first-met: %lld (cluster, piece) rankings set the bounds\n",
                        static_cast<long long>(w.first_met_slices));
@@ -10369,7 +10340,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
                        static_cast<long long>(t.infinite_rows),
                        w.prefix_seconds);
         }
-        if (s.f16_bounded) {
+        if (plan.f16_bounded) {
           auto const l = vss::f16_filter_launch_counts();
           std::fprintf(stderr,
                        "[vecjoin-phase] FP16 filter launches so far in this process: CUTLASS %lld "
@@ -10383,7 +10354,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
                        "[vecjoin-phase] best match: %lld of those pairs re-scored\n",
                        static_cast<long long>(st.best_rescored));
         }
-        if (s.gap_rescore) {
+        if (plan.gap_rescore) {
           std::fprintf(
             stderr,
             "[vecjoin-phase] gap re-score: %lld of %lld candidates re-scored (trim %.3f s); "
@@ -10400,8 +10371,8 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
             w.gap_stats.literal_rescored);
         }
       }
-      if (s.gap_stats_on) { vss::add_gap_rescore_totals(w.gap_stats); }
-      if (s.sqrt_at_end && !radius_join) {
+      if (plan.gap_stats_on) { vss::add_gap_rescore_totals(w.gap_stats); }
+      if (plan.sqrt_at_end && !radius_join) {
         vss::sqrt_in_place(st.acc_distances->mutable_view().data<float>(), n_left * k_join, stream);
       }
     }
@@ -10411,11 +10382,11 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
                    static_cast<long long>(w.plain_slices));
     }
     if (best_only) {
-      st.best_ids_are_layout = s.any_bounded && s.rescore;
-      st.best_take_sqrt      = s.sqrt_at_end;
+      st.best_ids_are_layout = plan.any_bounded && plan.rescore;
+      st.best_take_sqrt      = plan.sqrt_at_end;
       emit_best();
     }
-    if (s.unit_cosine || s.direct_cosine) {
+    if (plan.unit_cosine || plan.direct_cosine) {
       if (radius_join) {
         for (auto& part : found.distances) {
           vss::scale_in_place(part->mutable_view().data<float>(), part->size(), 0.5f, stream);
@@ -10442,7 +10413,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
                    "[vecjoin] batch: %lld probe rows x %ld probes, %zu of %zu corpus chunks "
                    "staged, %lld of %lld probe-row x corpus-row pairs scored (%.2f%%)\n",
                    static_cast<long long>(n_left),
-                   static_cast<long>(s.n_probes),
+                   static_cast<long>(plan.n_probes),
                    s.needed_chunks.size(),
                    _op._chunk_cluster_runs.size(),
                    static_cast<long long>(w.scanned_pairs),
@@ -10455,6 +10426,9 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
 
   block_state::search_state& s;
   block_state::search_run& w;
+  /// The block's search plan. Only the routing and the plan of the task that prepares the block
+  /// write it, through s.plan.
+  search_plan const& plan;
   bool dbg;
   // Read once a task, so a test may set them per statement: the log's checks run at every append.
   bool off_walk_switch;
