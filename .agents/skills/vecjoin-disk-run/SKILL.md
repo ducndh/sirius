@@ -12,8 +12,8 @@ joins every row of a table to its k nearest rows (L2) within the `n_probes` clus
 through the engine's tiers (GPU, host pool, NVMe disk tier), so it can be far larger than memory. With no switch
 set, the join runs the general mode: it stores the corpus on the tier in half precision with each row's rounding
 error and settles the few pairs half precision cannot order by reading their FP32 rows back from the table: same
-neighbours, about half the tier. That is the supported configuration; joins it does not cover (threshold, cosine,
-inner product, one probe) keep the FP32 tier on their own. The `fp32-tier` preset is the reference for answers;
+neighbours, about half the tier. That is the supported configuration; joins it does not cover (a best-match
+threshold join, cosine, inner product, a top-k join probing one cluster) keep the FP32 tier on their own. The `fp32-tier` preset is the reference for answers;
 the other presets (`general+routes`, `general+prefix`)
 are measurements of optional pieces, kept so their trade-off can be checked on a new machine, not
 configurations to run in production.

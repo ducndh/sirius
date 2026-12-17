@@ -14,9 +14,13 @@ cosine, exact or approximate over a k-means clustering (`search_mode => 'approx'
 By default, an approximate top-k or threshold L2 join over a scanned corpus (`build_source => 'scan'`, a
 clustering, no `cluster_column`) stores the corpus in half precision with each row's rounding
 error, and the neighbours it returns are those of the FP32 rows, up to ties at the k-th distance.
-The `distance` it reports is to the corpus row's half-precision copy (and from the probe row's
-own copy where the block reads one), so it can differ from the FP32 distance by up to the two
-rows' rounding errors |x - half(x)|: at most 3.5e-4 of the distance on generic (rotated) FP32 data
+A pair whose FP32 rows the join reads back reports its FP32 distance. Any other pair reports a
+distance computed from half-precision copies: in a top-k join between the two rows' copies, in a
+threshold join from the FP32 probe row to the corpus row's copy (between the two copies with
+`SIRIUS_VSS_PRESET=general+routes`). In a top-k join, which pairs are read back depends on when
+the join prunes its log of undecided pairs, which follows the order the corpus batches arrive in,
+so the same pair can report either distance from one run to the next. A reported distance can
+differ from the FP32 distance by up to the two rows' rounding errors |x - half(x)|: at most 3.5e-4 of the distance on generic (rotated) FP32 data
 in our measurements. That figure holds only while a row's rounding error is small against the
 distance to its neighbours. On rows far from the origin and close to each other it is not: a
 4-row table at norm about 4e4 reported 0.0 for true distances of 0.10, 0.90 and 2.10, and an

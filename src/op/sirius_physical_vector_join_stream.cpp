@@ -9081,9 +9081,9 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   /// A radius join's candidates over a corpus of half-rounded rows, re-scored against the half
   /// copies: each pair is in, out or open by its interval against the radius
   /// (vss::half_verdicts()). The in pairs join the answer, reporting the distance to the
-  /// half copy, and the open ones are logged for settle_half_radius(). With
-  /// SIRIUS_VSS_HALF_EXACT_DISTANCES=1 and the distance read, every pair the rounding touched is
-  /// open, so each reported distance is the FP32 one.
+  /// corpus row's half copy (from the probe row's half copy with half_probe), and the open ones
+  /// are logged for settle_half_radius(). With SIRIUS_VSS_HALF_EXACT_DISTANCES=1 and the distance
+  /// read, every pair the rounding touched is open, so each reported distance is the FP32 one.
   void half_radius_flush()
   {
     if (!chunk_error) {

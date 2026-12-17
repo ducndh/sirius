@@ -41,8 +41,11 @@ statement, the switches, sizing, and what has and has not been tested.
    rows' FP32 vectors and decides them exactly. The FP32 vectors are read back from the stored
    DuckDB table by row position (no FP32 copy is parked); rows it cannot read that way are parked
    beside the corpus as side batches. The neighbour ids are those of the FP32 tier, up to ties at
-   the k-th distance; a reported distance is to the half rows, within the two rows' rounding errors
-   of the FP32 one, unless `SIRIUS_VSS_HALF_EXACT_DISTANCES=1` (see [vector_join.md](vector_join.md)). An L2 threshold join takes this mode at any probe count, one included: its pairs are those of the FP32 tier, a pair the half rows accept without reading the FP32 row is reported at its distance to the corpus row's half copy, and `SIRIUS_VSS_HALF_EXACT_DISTANCES=1` reports the FP32 distance of every pair when the query reads the distance. Whether the data is exact in half precision is detected,
+   the k-th distance. A pair the join read reports its FP32 distance; any other pair reports the
+   distance between the two rows' half copies, within the two rows' rounding errors of the FP32
+   one. Which pairs are read depends on when the join prunes its log of open pairs, so a pair's
+   reported distance can change between runs; `SIRIUS_VSS_HALF_EXACT_DISTANCES=1` reports the FP32
+   distance of every pair (see [vector_join.md](vector_join.md)). An L2 threshold join takes this mode at any probe count, one included: its pairs are those of the FP32 tier, a pair the half rows accept without reading the FP32 row is reported at its distance from the FP32 probe row to the corpus row's half copy (between the two half copies with `general+routes`), and `SIRIUS_VSS_HALF_EXACT_DISTANCES=1` reports the FP32 distance of every pair when the query reads the distance. Whether the data is exact in half precision is detected,
    not chosen: when every corpus row equals its half copy, the blocks search the half rows without
    rounding intervals, contender log or settle. Joins the general mode does not cover keep the
    corpus in FP32 by themselves (see Defaults and fallbacks).
@@ -295,18 +298,18 @@ reads at 8 (`SIRIUS_VSS_SPILL_READS=8 SIRIUS_VSS_PROBE_LOAD_READS=8`): at eps 0.
 five runs) for `general`, its build 230 s against 125 to 133 s; at eps 0.3 (host pool 150 GB,
 3.14G pairs) 856.5 s against 819.4 s, one run each.
 
-The reported distance of a pair is within its rows' rounding of their FP32 distance in both
-modes, but not the same one: the general mode reports the FP32 probe row against the corpus row's
-half copy, the routed mode the two half copies, so a row's distance to itself is 0 in the routed
-mode and slightly above 0 in the general one (unless half precision holds the row exactly).
-`SIRIUS_VSS_HALF_EXACT_DISTANCES=1` reports the
-FP32 distance in both. A join it does not serve (two tables, cosine, a probe
+A pair the join does not read back reports a distance within its rows' rounding of their FP32
+distance in both modes. In a top-k join both compute it between the two rows' half copies. In a
+threshold join they differ: the general mode computes it from the FP32 probe row to the corpus
+row's half copy, the routed mode between the two half copies, so a row's distance to itself is 0
+in the routed mode and slightly above 0 in the general one (unless half precision holds the row
+exactly). `SIRIUS_VSS_HALF_EXACT_DISTANCES=1` reports the FP32 distance in both. A join it does not serve (two tables, cosine, a probe
 passed as a filtered relation) runs as `general`, with the same `[vecjoin-tier]` line and answer.
 
 ### Defaults and fallbacks
 
-With no switch, a scanned (`build_source => 'scan'`) top-k L2 join with a clustering and no
-`cluster_column` runs the general mode when the bounded half-precision search takes it and the
+With no switch, a scanned (`build_source => 'scan'`) top-k or threshold L2 join with a
+clustering and no `cluster_column` runs the general mode when the bounded half-precision search takes it and the
 FP32 rows can stay beside the corpus. Everything else runs as with `SIRIUS_VSS_TIER_HALF=0`; the
 `[vecjoin-tier]` line names the case:
 
@@ -353,7 +356,7 @@ presets `default` (now `fp32-tier`), `general+reader` and `general+routes+pairon
 |---|---|---|
 | `SIRIUS_VSS_TIER_HALF` | unset (general mode where it applies) | Unset: the general mode for the joins listed in Defaults and fallbacks, FP32 for the rest. `0`: the FP32 tier for every join (the reference). `2`: the general mode wherever the join is top-k L2, its FP32 rows inside the corpus batches where they cannot stay beside it. Whether the data is exact in half precision is detected, not chosen. |
 | `SIRIUS_VSS_PRESET` | unset | A named group of the switches below (see Presets); switches set on their own win. |
-| `SIRIUS_VSS_HALF_EXACT_DISTANCES` | `0` | In the general mode: report FP32 distances. |
+| `SIRIUS_VSS_HALF_EXACT_DISTANCES` | `0` | In the general mode, with or without carried routes: report the FP32 distance of every pair (in a threshold join, when the query reads the distance). |
 | `SIRIUS_VSS_HALF_FROM_TABLE` | `1` | In the general mode, the FP32 rows the settle needs are read from the stored table by row position instead of parked as FP32 side batches (no FP32 copy on the tier: 245 GB peak at full size). Needs a checkpointed table without deletes and the vector column stored `Uncompressed` or `ALPRD`; other rows keep their copies. `0`: park side batches for every row. |
 | `SIRIUS_VSS_HALF_PREFIX` | unset | In the general mode: `<d'>` (a multiple of 16 below d; `auto`: 3/8 of d rounded down to a multiple of 16, none under 16) screens pairs on their first d' coordinates rotated onto the corpus's principal directions before the full width. |
 | `SIRIUS_VSS_HALF_LOG_PAIRS` | max(4 Mi, 3 x k x block rows) | Pairs the host contender log holds before it prunes (17 bytes a pair, outside the host pool). Read per block. |
