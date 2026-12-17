@@ -16,11 +16,17 @@
 
 #pragma once
 
+#include "vss/bound_gemm.hpp"
 #include "vss/sirius_physical_vector_join_stream.hpp"
+
+#include <rmm/cuda_stream_view.hpp>
+#include <rmm/device_uvector.hpp>
+#include <rmm/resource_ref.hpp>
 
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <optional>
 #include <vector>
 
 namespace sirius::op {
@@ -108,6 +114,48 @@ class host_pair_queue {
   host_pair_block_pool& _pool;
   std::deque<host_pair_block> _held;
   std::vector<std::byte*> _spare;
+};
+
+/// A walk's candidate buffer: the pairs the bounded filter kernels append on the device, and the
+/// pairs moved from it to pinned host blocks, with the codes that bound what is still kept of
+/// them. It keeps the device's count of appended pairs and @ref pending, the pairs the walk has
+/// taken in, in step: rollback() sets the count back to pending, clear() empties both. When room
+/// is made and how, what a flush keeps and how the trims bound the pairs are the walk's.
+struct candidate_buffer {
+  explicit candidate_buffer(host_pair_block_pool& pool) : host_pairs(pool) {}
+
+  std::optional<vss::bound_candidates> candidates;
+  std::int64_t pending{0};
+  /// One float a probe row for the trims' bounds and limits (the walk's gap_trim(), hold_trim()).
+  std::optional<rmm::device_uvector<float>> gap_limit;
+  /// Moved pairs back in the buffer: already counted as passed.
+  std::int64_t pairs_back{0};
+  host_pair_queue host_pairs;
+  /// Each probe row's k smallest codes among the pairs moved to the host.
+  std::optional<rmm::device_uvector<float>> moved_codes;
+
+  /// A buffer of @p capacity pairs in place of the one held, which goes first.
+  void remake(std::int64_t capacity,
+              rmm::cuda_stream_view stream,
+              rmm::device_async_resource_ref mr);
+  /// The pairs the kernels appended, those past capacity() included (waits for the kernels).
+  [[nodiscard]] std::int64_t read_count(rmm::cuda_stream_view stream) const;
+  /// The device's count set back to pending: what was appended past it is dropped.
+  void rollback(rmm::cuda_stream_view stream);
+  /// No pair pending, on the device either.
+  void clear(rmm::cuda_stream_view stream);
+  /// Copies the pending pairs into the host blocks reserved for them (host_pair_queue::reserve()),
+  /// waits for the copies and empties the buffer. Returns the pairs moved.
+  std::int64_t move_pending_to_host(rmm::cuda_stream_view stream);
+  /// Copies @p n pairs of @p block from pair @p at into the buffer from pair @p to on, and waits
+  /// for the copies.
+  void copy_from_host(host_pair_block const& block,
+                      std::int64_t at,
+                      std::int64_t n,
+                      std::int64_t to,
+                      rmm::cuda_stream_view stream);
+  /// The buffer's first @p n pairs, copied back from the host, are pending and counted as passed.
+  void hold_back(std::int64_t n, rmm::cuda_stream_view stream);
 };
 
 }  // namespace sirius::op

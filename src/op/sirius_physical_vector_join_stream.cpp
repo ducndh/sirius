@@ -2543,14 +2543,10 @@ struct sirius_physical_vector_join_stream::block_state {
   bool candidates_grown{false};
   /// What a walk over corpus chunks changes as it goes: the pairs it holds and what it did.
   struct search_run {
-    explicit search_run(host_pair_block_pool& pool) : host_pairs(pool) {}
+    explicit search_run(host_pair_block_pool& pool) : buffer(pool) {}
 
-    // The candidate buffer, and the pairs waiting beyond it.
-    std::optional<vss::bound_candidates> candidates;
-    std::int64_t pending{0};
-    std::optional<rmm::device_uvector<float>> gap_limit;
-    /// Moved pairs back in the buffer: already counted as passed.
-    std::int64_t pairs_back{0};
+    /// The candidate buffer, and the pairs waiting beyond it.
+    candidate_buffer buffer;
     std::vector<std::int32_t> host_row_slot;
     /// Pinned, where the re-score gathers host probe rows: their copy to the device then starts
     /// from here instead of going through the driver's own staging a piece at a time.
@@ -2620,8 +2616,6 @@ struct sirius_physical_vector_join_stream::block_state {
     /// Each cluster's nearest rows on the host, cluster after cluster, and where each begins.
     std::vector<std::int64_t> nearest_rows;
     std::vector<std::int64_t> nearest_at;
-    host_pair_queue host_pairs;
-    std::optional<rmm::device_uvector<float>> moved_codes;
 
     // The running bound's schedule.
     std::int64_t running_piece{0};
@@ -4507,7 +4501,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     set_sweep(plan.any_bounded ? 1 : 0);
     keep_from_plan();
     w.running_piece = plan.running_bound_rows;
-    if (plan.any_bounded) { w.candidates.emplace(std::int64_t{1} << 22, stream, mr); }
+    if (plan.any_bounded) { w.buffer.candidates.emplace(std::int64_t{1} << 22, stream, mr); }
     if (_op._corpus->is_streaming()) { staging_stream.emplace(); }
     stage_on         = staging_stream ? staging_stream->view() : stream;
     auto const first = pair_step->chunk;
@@ -6008,33 +6002,35 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   // seeds alike.)
   void gap_trim()
   {
-    if (!plan.gap_rescore || w.pending == 0) { return; }
+    if (!plan.gap_rescore || w.buffer.pending == 0) { return; }
     account_scope const in_stage{acct, in_sweep(vector_join_account::rescore_trim), true};
     auto const t0 = debug_mark();
-    if (!w.gap_limit) { w.gap_limit.emplace(static_cast<std::size_t>(n_left), stream, mr); }
-    vss::gap_rescore_bound(w.candidates->rows.data(),
-                           w.candidates->distances.data(),
-                           w.pending,
+    if (!w.buffer.gap_limit) {
+      w.buffer.gap_limit.emplace(static_cast<std::size_t>(n_left), stream, mr);
+    }
+    vss::gap_rescore_bound(w.buffer.candidates->rows.data(),
+                           w.buffer.candidates->distances.data(),
+                           w.buffer.pending,
                            st.acc_distances->view().data<float>(),
                            n_left,
                            k_join,
                            s.probe.bound->data(),
                            code_terms(),
-                           w.gap_limit->data(),
+                           w.buffer.gap_limit->data(),
                            stream,
                            mr);
     // In place: each row's limit is computed from its own bound alone.
-    code_limits(w.gap_limit->data(), w.gap_limit->data(), false);
-    w.pending = vss::keep_within_row_limit(w.candidates->rows.data(),
-                                           w.candidates->ids.data(),
-                                           w.candidates->distances.data(),
-                                           w.pending,
-                                           w.gap_limit->data(),
-                                           n_left,
-                                           k_join,
-                                           plan.gap_stats_on ? &w.gap_stats : nullptr,
-                                           stream,
-                                           mr);
+    code_limits(w.buffer.gap_limit->data(), w.buffer.gap_limit->data(), false);
+    w.buffer.pending = vss::keep_within_row_limit(w.buffer.candidates->rows.data(),
+                                                  w.buffer.candidates->ids.data(),
+                                                  w.buffer.candidates->distances.data(),
+                                                  w.buffer.pending,
+                                                  w.buffer.gap_limit->data(),
+                                                  n_left,
+                                                  k_join,
+                                                  plan.gap_stats_on ? &w.gap_stats : nullptr,
+                                                  stream,
+                                                  mr);
     if (dbg) { w.trim_seconds += std::chrono::duration<double>(debug_mark() - t0).count(); }
   }
 
@@ -6048,9 +6044,9 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     auto const row_bytes                = static_cast<std::size_t>(dim) * sizeof(float);
     auto const kRows                    = std::max<std::size_t>(1, kRescoreBytes / row_bytes);
     if (w.host_row_slot.empty()) { w.host_row_slot.assign(static_cast<std::size_t>(n_left), -1); }
-    std::vector<std::int32_t> rows(static_cast<std::size_t>(w.pending));
+    std::vector<std::int32_t> rows(static_cast<std::size_t>(w.buffer.pending));
     CUDF_CUDA_TRY(cudaMemcpyAsync(rows.data(),
-                                  w.candidates->rows.data(),
+                                  w.buffer.candidates->rows.data(),
                                   rows.size() * sizeof(std::int32_t),
                                   cudaMemcpyDeviceToHost,
                                   stream.get()));
@@ -6123,8 +6119,8 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
         vss::exact_distances(device_rows.data(),
                              slots.data(),
                              0,
-                             w.candidates->ids.data() + from,
-                             w.candidates->distances.data() + from,
+                             w.buffer.candidates->ids.data() + from,
+                             w.buffer.candidates->distances.data() + from,
                              static_cast<std::int64_t>(to - from),
                              exact_source,
                              dim,
@@ -6145,19 +6141,17 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
 
   void flush()
   {
-    if (w.pending == 0) { return; }
+    if (w.buffer.pending == 0) { return; }
     account_scope const in_stage{acct, in_sweep(vector_join_account::merge), true};
     ++w.bounded_merges;
-    w.bounded_emitted += w.pending - w.pairs_back;
-    w.pairs_back       = 0;
+    w.bounded_emitted += w.buffer.pending - w.buffer.pairs_back;
+    w.buffer.pairs_back = 0;
     auto const t0      = debug_mark();
-    auto const* c_rows = w.candidates->rows.data();
-    auto const* c_ids  = w.candidates->ids.data();
-    auto const* c_dist = w.candidates->distances.data();
-    auto const done    = [&] {
-      CUDF_CUDA_TRY(
-        cudaMemsetAsync(w.candidates->count.data(), 0, sizeof(unsigned long long), stream.get()));
-      w.pending = 0;
+    auto const* c_rows  = w.buffer.candidates->rows.data();
+    auto const* c_ids   = w.buffer.candidates->ids.data();
+    auto const* c_dist  = w.buffer.candidates->distances.data();
+    auto const done     = [&] {
+      w.buffer.clear(stream);
       if (dbg) { w.rescore_seconds += std::chrono::duration<double>(debug_mark() - t0).count(); }
     };
     if (keyed && !best_only) {
@@ -6169,7 +6163,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       auto kept = plan.rescore ? vss::take_pairs(c_rows,
                                                  c_ids,
                                                  c_dist,
-                                                 w.pending,
+                                                 w.buffer.pending,
                                                  st.layout_keys,
                                                  no_limit,
                                                  nullptr,
@@ -6179,7 +6173,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
                                : vss::take_pairs(c_rows,
                                                  c_ids,
                                                  c_dist,
-                                                 w.pending,
+                                                 w.buffer.pending,
                                                  st.pin_keys,
                                                  plan.radius_bound,
                                                  nullptr,
@@ -6236,7 +6230,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
         vss::best_match_winners(c_rows,
                                 c_ids,
                                 c_dist,
-                                w.pending,
+                                w.buffer.pending,
                                 st.layout_keys,
                                 code_limit_data(),
                                 st.best_scratch->data(),
@@ -6245,15 +6239,15 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
                                 stream);
         for (bool const winners : {true, false}) {
           auto taken   = vss::best_match_take(c_rows,
-                                              c_ids,
-                                              c_dist,
-                                              w.pending,
-                                              st.layout_keys,
-                                              code_limit_data(),
-                                              winner.data(),
-                                              winners,
-                                              stream,
-                                              mr);
+                                            c_ids,
+                                            c_dist,
+                                            w.buffer.pending,
+                                            st.layout_keys,
+                                            code_limit_data(),
+                                            winner.data(),
+                                            winners,
+                                            stream,
+                                            mr);
           auto const n = static_cast<std::int64_t>(taken.rows.size());
           if (n == 0) { continue; }
           vss::exact_distances(s.search_queries.data_handle(),
@@ -6280,14 +6274,19 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
           st.best_rescored += n;
         }
       } else {
-        fold_best(
-          c_rows, c_ids, c_dist, w.pending, plan.radius_bound, st.pin_keys, s.probe.bound->data());
+        fold_best(c_rows,
+                  c_ids,
+                  c_dist,
+                  w.buffer.pending,
+                  plan.radius_bound,
+                  st.pin_keys,
+                  s.probe.bound->data());
       }
       done();
       return;
     }
     if (!radius_join) { gap_trim(); }
-    w.gap_rescored += plan.rescore ? w.pending : 0;
+    w.gap_rescored += plan.rescore ? w.buffer.pending : 0;
     std::optional<account_scope> rescore_stage;
     rescore_stage.emplace(acct, in_sweep(vector_join_account::rescore_trim), true);
     auto const t_rescore = debug_mark();
@@ -6295,11 +6294,11 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       rescore_from_host_rows();
     } else if (plan.rescore) {
       vss::exact_distances(s.search_queries.data_handle(),
-                           w.candidates->rows.data(),
+                           w.buffer.candidates->rows.data(),
                            0,
-                           w.candidates->ids.data(),
-                           w.candidates->distances.data(),
-                           w.pending,
+                           w.buffer.candidates->ids.data(),
+                           w.buffer.candidates->distances.data(),
+                           w.buffer.pending,
                            exact_source,
                            dim,
                            stream,
@@ -6313,9 +6312,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     if (dbg) { w.rescore_seconds += std::chrono::duration<double>(t1 - t_rescore).count(); }
     if (radius_join && plan.half_intervals) {
       half_radius_flush();
-      CUDF_CUDA_TRY(
-        cudaMemsetAsync(w.candidates->count.data(), 0, sizeof(unsigned long long), stream.get()));
-      w.pending = 0;
+      w.buffer.clear(stream);
       if (dbg) { w.take_seconds += std::chrono::duration<double>(debug_mark() - t1).count(); }
       return;
     }
@@ -6323,8 +6320,8 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       // FP16 survivors were re-scored above and are held to the radius again in FP32; int8
       // distances are already exact. Lists' ids stay layout rows until here; a scanned corpus
       // (stored in half precision, every row equal to its half copy) has corpus rows.
-      auto kept = vss::take_within(*w.candidates,
-                                   w.pending,
+      auto kept = vss::take_within(*w.buffer.candidates,
+                                   w.buffer.pending,
                                    plan.radius_bound,
                                    plan.rescore && _lists != nullptr
                                      ? static_cast<std::int64_t const*>(_lists->row_ids->data())
@@ -6344,9 +6341,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
         }
         note_radius_part(pairs);
       }
-      CUDF_CUDA_TRY(
-        cudaMemsetAsync(w.candidates->count.data(), 0, sizeof(unsigned long long), stream.get()));
-      w.pending = 0;
+      w.buffer.clear(stream);
       if (dbg) { w.take_seconds += std::chrono::duration<double>(debug_mark() - t1).count(); }
       return;
     }
@@ -6360,29 +6355,29 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
           "[sirius_physical_vector_join_stream] candidates over half-rounded rows outlived "
           "their chunk");
       }
-      to_half.emplace(static_cast<std::size_t>(w.pending), stream, mr);
+      to_half.emplace(static_cast<std::size_t>(w.buffer.pending), stream, mr);
       CUDF_CUDA_TRY(cudaMemcpyAsync(to_half->data(),
-                                    w.candidates->distances.data(),
-                                    static_cast<std::size_t>(w.pending) * sizeof(float),
+                                    w.buffer.candidates->distances.data(),
+                                    static_cast<std::size_t>(w.buffer.pending) * sizeof(float),
                                     cudaMemcpyDeviceToDevice,
                                     stream.get()));
-      vss::half_interval_upper(w.candidates->distances.data(),
-                               w.candidates->ids.data(),
+      vss::half_interval_upper(w.buffer.candidates->distances.data(),
+                               w.buffer.candidates->ids.data(),
                                chunk_error_base,
                                chunk_error->data(),
                                0.f,
                                vss::half_interval_widening(dim),
-                               w.pending,
+                               w.buffer.pending,
                                stream,
-                               plan.half_probe ? w.candidates->rows.data() : nullptr,
+                               plan.half_probe ? w.buffer.candidates->rows.data() : nullptr,
                                plan.half_probe ? s.probe.half_error->data() : nullptr);
     }
     vss::merge_bound_candidates(st.acc_distances->mutable_view().data<float>(),
                                 st.acc_neighbors->mutable_view().data<std::int64_t>(),
                                 n_left,
                                 k_join,
-                                *w.candidates,
-                                w.pending,
+                                *w.buffer.candidates,
+                                w.buffer.pending,
                                 s.probe.bound->data(),
                                 stream,
                                 mr);
@@ -6393,9 +6388,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       ++w.ht_flushes;
     }
     if (to_half) { keep_half_contenders(*to_half); }
-    CUDF_CUDA_TRY(
-      cudaMemsetAsync(w.candidates->count.data(), 0, sizeof(unsigned long long), stream.get()));
-    w.pending = 0;
+    w.buffer.clear(stream);
     if (dbg) { w.take_seconds += std::chrono::duration<double>(debug_mark() - t1).count(); }
   }
 
@@ -7014,17 +7007,17 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     // addressed by 32-bit positions in the log: before a part that would pass that, the log is
     // pruned to at most k pairs a row.
     constexpr std::size_t most = std::numeric_limits<std::uint32_t>::max();
-    auto const pending         = static_cast<std::size_t>(w.pending);
+    auto const pending         = static_cast<std::size_t>(w.buffer.pending);
     rmm::device_uvector<std::uint8_t> verdict(std::min(kHalfLogPart, pending), stream, mr);
     for (std::size_t first = 0; first < pending; first += kHalfLogPart) {
       auto const m  = std::min(kHalfLogPart, pending - first);
       auto const h1 = std::chrono::steady_clock::now();
       vss::half_verdicts(
         to_half.data() + first,
-        w.candidates->ids.data() + first,
+        w.buffer.candidates->ids.data() + first,
         chunk_error_base,
         chunk_error->data(),
-        w.candidates->rows.data() + first,
+        w.buffer.candidates->rows.data() + first,
         plan.half_probe ? s.probe.half_error->data() : nullptr,
         static_cast<double>(vss::half_interval_widening(dim)),
         vss::half_join_bound::per_row(s.probe.bound->data(),
@@ -7033,12 +7026,12 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
         verdict.data(),
         static_cast<std::int64_t>(m),
         stream);
-      CUDF_CUDA_TRY(cudaMemcpyAsync(w.candidates->distances.data() + first,
+      CUDF_CUDA_TRY(cudaMemcpyAsync(w.buffer.candidates->distances.data() + first,
                                     to_half.data() + first,
                                     m * sizeof(float),
                                     cudaMemcpyDeviceToDevice,
                                     stream.get()));
-      auto open = vss::take_verdict(*w.candidates,
+      auto open       = vss::take_verdict(*w.buffer.candidates,
                                     static_cast<std::int64_t>(first),
                                     static_cast<std::int64_t>(m),
                                     verdict.data(),
@@ -7430,7 +7423,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
                             dim,
                             code_limit_data(),
                             vss::float16_slack{},
-                            *w.candidates,
+                            *w.buffer.candidates,
                             stream,
                             s.probe.prefix_filter.get());
       return;
@@ -7446,25 +7439,15 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
                            sl.m,
                            dim,
                            plan.codes_int8 ? code_limit_data() : s.probe.bound->data(),
-                           *w.candidates,
+                           *w.buffer.candidates,
                            stream);
   }
 
   [[nodiscard]] std::int64_t read_count()
   {
-    unsigned long long total = 0;
-    CUDF_CUDA_TRY(cudaMemcpyAsync(
-      &total, w.candidates->count.data(), sizeof(total), cudaMemcpyDeviceToHost, stream.get()));
-    stream.sync();
+    auto const total = w.buffer.read_count(stream);
     if (acct != nullptr) { acct->harvest(); }
-    return static_cast<std::int64_t>(total);
-  }
-
-  void rollback()
-  {
-    auto const keep = static_cast<unsigned long long>(w.pending);
-    CUDF_CUDA_TRY(cudaMemcpyAsync(
-      w.candidates->count.data(), &keep, sizeof(keep), cudaMemcpyHostToDevice, stream.get()));
+    return total;
   }
 
   void launch_deferred()
@@ -7488,7 +7471,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
                          : static_cast<void const*>(s.probe.sq->data()),
         dim,
         plan.f16_bounded || plan.codes_int8 ? code_limit_data() : s.probe.bound->data(),
-        *w.candidates,
+        *w.buffer.candidates,
         stream,
         mr,
         plan.f16_bounded ? s.probe.prefix_filter.get() : nullptr);
@@ -7507,48 +7490,50 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   // its pairs pass, and the buffer has room for them. The same codes and U_r as the seed's bound.
   void hold_trim()
   {
-    if (w.pending == 0) { return; }
+    if (w.buffer.pending == 0) { return; }
     account_scope const in_stage{acct, in_sweep(vector_join_account::rescore_trim), true};
     auto const t0          = debug_mark();
-    auto const held_before = w.pending;
-    w.bounded_emitted += w.pending - w.pairs_back;
-    if (!w.gap_limit) { w.gap_limit.emplace(static_cast<std::size_t>(n_left), stream, mr); }
-    vss::gap_rescore_bound(w.candidates->rows.data(),
-                           w.candidates->distances.data(),
-                           w.pending,
+    auto const held_before = w.buffer.pending;
+    w.bounded_emitted += w.buffer.pending - w.buffer.pairs_back;
+    if (!w.buffer.gap_limit) {
+      w.buffer.gap_limit.emplace(static_cast<std::size_t>(n_left), stream, mr);
+    }
+    vss::gap_rescore_bound(w.buffer.candidates->rows.data(),
+                           w.buffer.candidates->distances.data(),
+                           w.buffer.pending,
                            st.acc_distances->view().data<float>(),
                            n_left,
                            k_join,
                            s.probe.bound->data(),
                            code_terms(),
-                           w.gap_limit->data(),
+                           w.buffer.gap_limit->data(),
                            stream,
                            mr);
     CUDF_CUDA_TRY(cudaMemcpyAsync(s.probe.bound->data(),
-                                  w.gap_limit->data(),
+                                  w.buffer.gap_limit->data(),
                                   static_cast<std::size_t>(n_left) * sizeof(float),
                                   cudaMemcpyDeviceToDevice,
                                   stream.get()));
     refresh_code_limit(s.probe.bound->data());
-    w.pending    = vss::keep_within_row_limit(w.candidates->rows.data(),
-                                              w.candidates->ids.data(),
-                                              w.candidates->distances.data(),
-                                              w.pending,
-                                              code_limit_data(),
-                                              n_left,
-                                              k_join,
-                                              nullptr,
-                                              stream,
-                                              mr);
-    w.pairs_back = w.pending;
-    rollback();
+    w.buffer.pending    = vss::keep_within_row_limit(w.buffer.candidates->rows.data(),
+                                                  w.buffer.candidates->ids.data(),
+                                                  w.buffer.candidates->distances.data(),
+                                                  w.buffer.pending,
+                                                  code_limit_data(),
+                                                  n_left,
+                                                  k_join,
+                                                  nullptr,
+                                                  stream,
+                                                  mr);
+    w.buffer.pairs_back = w.buffer.pending;
+    w.buffer.rollback(stream);
     if (dbg) {
       auto const dt = std::chrono::duration<double>(debug_mark() - t0).count();
       w.trim_seconds += dt;
       std::fprintf(stderr,
                    "[vecjoin-phase] hold trim: %lld -> %lld held (%.3f s)\n",
                    static_cast<long long>(held_before),
-                   static_cast<long long>(w.pending),
+                   static_cast<long long>(w.buffer.pending),
                    dt);
     }
   }
@@ -7571,20 +7556,22 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
 
   void move_pairs_to_host()
   {
-    if (w.pending == 0) { return; }
+    if (w.buffer.pending == 0) { return; }
     account_scope const in_stage{acct, vector_join_account::pairs_to_host, true};
     auto const t0 = debug_mark();
-    w.bounded_emitted += w.pending - w.pairs_back;
-    w.pairs_back = 0;
-    if (!w.moved_codes) {
-      w.moved_codes.emplace(static_cast<std::size_t>(n_left * k_join), stream, mr);
-      vss::fill_bound(
-        w.moved_codes->data(), n_left * k_join, std::numeric_limits<float>::infinity(), stream);
+    w.bounded_emitted += w.buffer.pending - w.buffer.pairs_back;
+    w.buffer.pairs_back = 0;
+    if (!w.buffer.moved_codes) {
+      w.buffer.moved_codes.emplace(static_cast<std::size_t>(n_left * k_join), stream, mr);
+      vss::fill_bound(w.buffer.moved_codes->data(),
+                      n_left * k_join,
+                      std::numeric_limits<float>::infinity(),
+                      stream);
     }
-    vss::code_topk_merge(w.candidates->rows.data(),
-                         w.candidates->distances.data(),
-                         w.pending,
-                         w.moved_codes->data(),
+    vss::code_topk_merge(w.buffer.candidates->rows.data(),
+                         w.buffer.candidates->distances.data(),
+                         w.buffer.pending,
+                         w.buffer.moved_codes->data(),
                          n_left,
                          k_join,
                          s.probe.bound->data(),
@@ -7592,19 +7579,19 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
                          stream,
                          mr);
     refresh_code_limit(s.probe.bound->data());
-    w.pending = vss::keep_within_row_limit(w.candidates->rows.data(),
-                                           w.candidates->ids.data(),
-                                           w.candidates->distances.data(),
-                                           w.pending,
-                                           code_limit_data(),
-                                           n_left,
-                                           k_join,
-                                           nullptr,
-                                           stream,
-                                           mr);
-    if (!w.host_pairs.reserve(w.pending, plan.pair_budget)) {
-      w.pairs_back    = w.pending;
-      auto const need = flush_bytes(w.pending);
+    w.buffer.pending = vss::keep_within_row_limit(w.buffer.candidates->rows.data(),
+                                                  w.buffer.candidates->ids.data(),
+                                                  w.buffer.candidates->distances.data(),
+                                                  w.buffer.pending,
+                                                  code_limit_data(),
+                                                  n_left,
+                                                  k_join,
+                                                  nullptr,
+                                                  stream,
+                                                  mr);
+    if (!w.buffer.host_pairs.reserve(w.buffer.pending, plan.pair_budget)) {
+      w.buffer.pairs_back = w.buffer.pending;
+      auto const need     = flush_bytes(w.buffer.pending);
       auto const room = device_room();
       if (plan.budget_flush_refused || need > room) {
         throw std::runtime_error(
@@ -7619,43 +7606,18 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
                       k_join,
                       _request.n_probes,
                       w.pairs_moved,
-                      w.pending,
+                      w.buffer.pending,
                       plan.pair_budget >> 20,
                       need >> 20,
                       room >> 20));
       }
       ++w.budget_flushes;
-      rollback();
+      w.buffer.rollback(stream);
       flush();
       return;
     }
-    for (std::int64_t at = 0; at < w.pending;) {
-      auto& block      = w.host_pairs.tail();
-      auto const take  = std::min(w.pending - at, kHostBlockPairs - block.n);
-      auto const count = static_cast<std::size_t>(take);
-      CUDF_CUDA_TRY(cudaMemcpyAsync(block.rows() + block.n,
-                                    w.candidates->rows.data() + at,
-                                    count * sizeof(std::int32_t),
-                                    cudaMemcpyDeviceToHost,
-                                    stream.get()));
-      CUDF_CUDA_TRY(cudaMemcpyAsync(block.ids() + block.n,
-                                    w.candidates->ids.data() + at,
-                                    count * sizeof(std::int64_t),
-                                    cudaMemcpyDeviceToHost,
-                                    stream.get()));
-      CUDF_CUDA_TRY(cudaMemcpyAsync(block.codes() + block.n,
-                                    w.candidates->distances.data() + at,
-                                    count * sizeof(float),
-                                    cudaMemcpyDeviceToHost,
-                                    stream.get()));
-      block.n += take;
-      at += take;
-    }
-    stream.sync();
-    w.pairs_moved += w.pending;
+    w.pairs_moved += w.buffer.move_pending_to_host(stream);
     ++w.pair_moves;
-    w.pending = 0;
-    rollback();
     if (dbg) { w.host_seconds += std::chrono::duration<double>(debug_mark() - t0).count(); }
   }
 
@@ -7667,7 +7629,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     move_pairs_to_host();
     // The largest piece whose flush fits the room, found on the flush's own scratch, which grows
     // with the piece; never fewer pairs than the floor.
-    auto const most    = std::min(kBackPiecePairs, w.candidates->capacity());
+    auto const most    = std::min(kBackPiecePairs, w.buffer.candidates->capacity());
     auto const least   = std::min<std::int64_t>(std::int64_t{1} << 16, most);
     auto const room    = device_room();
     std::int64_t piece = least;
@@ -7683,38 +7645,20 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     std::int64_t filled = 0;
     auto flush_piece    = [&] {
       if (filled == 0) { return; }
-      w.pending    = filled;
-      w.pairs_back = filled;
-      rollback();
+      w.buffer.hold_back(filled, stream);
       flush();
       filled = 0;
     };
-    while (!w.host_pairs.empty()) {
-      auto const& block = w.host_pairs.front();
+    while (!w.buffer.host_pairs.empty()) {
+      auto const& block = w.buffer.host_pairs.front();
       for (std::int64_t at = 0; at < block.n;) {
-        auto const take  = std::min(block.n - at, piece - filled);
-        auto const count = static_cast<std::size_t>(take);
-        CUDF_CUDA_TRY(cudaMemcpyAsync(w.candidates->rows.data() + filled,
-                                      block.rows() + at,
-                                      count * sizeof(std::int32_t),
-                                      cudaMemcpyHostToDevice,
-                                      stream.get()));
-        CUDF_CUDA_TRY(cudaMemcpyAsync(w.candidates->ids.data() + filled,
-                                      block.ids() + at,
-                                      count * sizeof(std::int64_t),
-                                      cudaMemcpyHostToDevice,
-                                      stream.get()));
-        CUDF_CUDA_TRY(cudaMemcpyAsync(w.candidates->distances.data() + filled,
-                                      block.codes() + at,
-                                      count * sizeof(float),
-                                      cudaMemcpyHostToDevice,
-                                      stream.get()));
-        stream.sync();
+        auto const take = std::min(block.n - at, piece - filled);
+        w.buffer.copy_from_host(block, at, take, filled, stream);
         at += take;
         filled += take;
         if (filled == piece) { flush_piece(); }
       }
-      w.host_pairs.drop_front();
+      w.buffer.host_pairs.drop_front();
     }
     flush_piece();
   }
@@ -7722,11 +7666,13 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   void make_room()
   {
     if (plan.hold_codes_pairs) {
-      auto const before = w.pending;
+      auto const before = w.buffer.pending;
       hold_trim();
-      if (w.pending == before || w.pending > w.candidates->capacity() / 2) { flush(); }
+      if (w.buffer.pending == before || w.buffer.pending > w.buffer.candidates->capacity() / 2) {
+        flush();
+      }
     } else if (plan.pairs_to_host &&
-               (plan.pairs_to_host_forced || flush_bytes(w.pending) > device_room())) {
+               (plan.pairs_to_host_forced || flush_bytes(w.buffer.pending) > device_room())) {
       move_pairs_to_host();
     } else {
       flush();
@@ -7741,21 +7687,22 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       ++w.replay_launches;
       w.replay_padded += ((sl.n + 127) / 128) * ((sl.m + 127) / 128);
       auto const total = read_count();
-      if (total <= w.candidates->capacity()) {
-        w.pending = total;
+      if (total <= w.buffer.candidates->capacity()) {
+        w.buffer.pending = total;
         return;
       }
-      auto const slice_pairs = total - w.pending;
-      rollback();
-      if (w.pending > 0) {
+      auto const slice_pairs = total - w.buffer.pending;
+      w.buffer.rollback(stream);
+      if (w.buffer.pending > 0) {
         make_room();
         continue;
       }
       auto const want = slice_pairs + slice_pairs / 4;
       // A larger buffer takes only room the block's other steps do not need; past that the slice
       // is cut, whatever SIRIUS_VSS_PAIRS_TO_HOST says.
-      bool const grows = static_cast<std::size_t>(want) * 16 + step_room(want) <=
-                         device_room() + static_cast<std::size_t>(w.candidates->capacity()) * 16;
+      bool const grows =
+        static_cast<std::size_t>(want) * 16 + step_room(want) <=
+        device_room() + static_cast<std::size_t>(w.buffer.candidates->capacity()) * 16;
       // A radius join over half-rounded rows cuts instead: its filter can pass most pairs, and
       // a buffer that only amortizes the flush need not grow (radius_join's first size).
       bool const cut_radius = radius_join && plan.half_intervals;
@@ -7776,8 +7723,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
         replay_slice(hi);
         return;
       }
-      w.candidates.reset();
-      w.candidates.emplace(want, stream, mr);
+      w.buffer.remake(want, stream, mr);
       st.candidates_grown = true;
     }
   }
@@ -7791,17 +7737,17 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     account_scope const in_stage{acct, in_sweep(vector_join_account::filter)};
     launch_deferred();
     auto total = read_count();
-    if (total > w.candidates->capacity()) {
-      rollback();
+    if (total > w.buffer.candidates->capacity()) {
+      w.buffer.rollback(stream);
       for (auto const& sl : group) {
         replay_slice(sl);
       }
-      total = w.pending;
+      total = w.buffer.pending;
     }
-    w.pending = total;
+    w.buffer.pending = total;
     group.clear();
-    if (plan.pairs_to_host_forced || w.pending > w.candidates->capacity() / 2 ||
-        (radius_join && flush_pairs && w.pending > *flush_pairs)) {
+    if (plan.pairs_to_host_forced || w.buffer.pending > w.buffer.candidates->capacity() / 2 ||
+        (radius_join && flush_pairs && w.buffer.pending > *flush_pairs)) {
       make_room();
     }
   }
@@ -7944,7 +7890,9 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   {
     auto const first = std::max<std::int64_t>(std::int64_t{1} << 22, 4 * n_left * k_join);
     if (!_op.scanned_model_applies()) {
-      return flush_bytes(grown_to > 0 ? grown_to : w.candidates ? w.candidates->capacity() : first);
+      return flush_bytes(grown_to > 0          ? grown_to
+                         : w.buffer.candidates ? w.buffer.candidates->capacity()
+                                               : first);
     }
     if (!plan.f16_bounded) { return fp32_step_room(); }
     auto const b   = _op.scanned_block_estimate(static_cast<std::size_t>(n_left),
@@ -7954,7 +7902,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       transient =
         std::max(transient, flush_bytes(grown_to) + (std::size_t{256} << 20) + b.chunk_half);
     }
-    auto to_make = w.candidates ? 0 : b.candidates;
+    auto to_make = w.buffer.candidates ? 0 : b.candidates;
     // bound, code_limit, certain_limit and the strict radius: four floats a row.
     if (sweep == 0 && plan.any_bounded) { to_make += static_cast<std::size_t>(n_left) * 16; }
     return transient + to_make + _op._max_chunk_bytes;
@@ -8310,7 +8258,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       } else {
         seed_bound();
       }
-      w.candidates.emplace(
+      w.buffer.candidates.emplace(
         std::max<std::int64_t>({std::int64_t{1} << 22,
                                 4 * n_left * k_join,
                                 plan.list_no_seed ? n_left * plan.running_bound_rows * 5 / 4 : 0}),
@@ -8400,11 +8348,11 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       }
       // A radius join's buffer only has to amortize the flush that appends it to the result.
       if (!building_for_pairs) {
-        w.candidates.emplace(radius_join
-                               ? std::int64_t{1} << 22
-                               : std::max<std::int64_t>(std::int64_t{1} << 22, 4 * n_left * k_join),
-                             stream,
-                             mr);
+        w.buffer.candidates.emplace(
+          radius_join ? std::int64_t{1} << 22
+                      : std::max<std::int64_t>(std::int64_t{1} << 22, 4 * n_left * k_join),
+          stream,
+          mr);
       }
     }
     if (grouped_sweep0) {
@@ -9376,9 +9324,9 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
         flush();
         // A buffer grown for one slice goes back to its first size once empty.
         auto const first = std::max<std::int64_t>(std::int64_t{1} << 22, 4 * n_left * k_join);
-        if (w.pending == 0 && w.candidates && w.candidates->capacity() > first) {
-          w.candidates.reset();
-          w.candidates.emplace(first, stream, mr);
+        if (w.buffer.pending == 0 && w.buffer.candidates &&
+            w.buffer.candidates->capacity() > first) {
+          w.buffer.remake(first, stream, mr);
         }
         exact_source = vss::exact_rows{};
         chunk_error.reset();
@@ -9512,7 +9460,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
         group.push_back(piece);
         group_pairs += piece.m * piece.n;
         if (group.size() >= plan.bounded_group &&
-            group_pairs > w.candidates->capacity() - w.pending) {
+            group_pairs > w.buffer.candidates->capacity() - w.buffer.pending) {
           check_group();
           group_pairs = 0;
         } else if (check_launch(piece)) {
@@ -9586,7 +9534,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
         "[sirius_physical_vector_join_stream] candidates over half-rounded rows outlived "
         "their chunk");
     }
-    auto const n = w.pending;
+    auto const n               = w.buffer.pending;
     bool const exact_distances = [] {
       auto const* v = std::getenv("SIRIUS_VSS_HALF_EXACT_DISTANCES");
       return v != nullptr && std::string_view{v} == "1";
@@ -9595,11 +9543,11 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     rmm::device_uvector<std::uint8_t> verdict(static_cast<std::size_t>(piece), stream, mr);
     for (std::int64_t first = 0; first < n; first += piece) {
       auto const count = std::min(piece, n - first);
-      vss::half_verdicts(w.candidates->distances.data() + first,
-                         w.candidates->ids.data() + first,
+      vss::half_verdicts(w.buffer.candidates->distances.data() + first,
+                         w.buffer.candidates->ids.data() + first,
                          chunk_error_base,
                          chunk_error->data(),
-                         plan.half_probe ? w.candidates->rows.data() + first : nullptr,
+                         plan.half_probe ? w.buffer.candidates->rows.data() + first : nullptr,
                          plan.half_probe ? s.probe.half_error->data() : nullptr,
                          static_cast<double>(vss::half_interval_widening(dim)),
                          vss::half_join_bound::radius(plan.search_radius),
@@ -9607,7 +9555,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
                          verdict.data(),
                          count,
                          stream);
-      auto in = vss::take_verdict(*w.candidates,
+      auto in = vss::take_verdict(*w.buffer.candidates,
                                   first,
                                   count,
                                   verdict.data(),
@@ -9617,14 +9565,14 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
                                   mr);
       w.half_radius_in += static_cast<std::int64_t>(in.rows.size());
       append_radius_pairs(in);
-      auto open    = vss::take_verdict(*w.candidates,
-                                       first,
-                                       count,
-                                       verdict.data(),
-                                       static_cast<std::uint8_t>(vss::half_tier::verdict::open),
-                                       false,
-                                       stream,
-                                       mr);
+      auto open    = vss::take_verdict(*w.buffer.candidates,
+                                    first,
+                                    count,
+                                    verdict.data(),
+                                    static_cast<std::uint8_t>(vss::half_tier::verdict::open),
+                                    false,
+                                    stream,
+                                    mr);
       auto const m = open.rows.size();
       if (m == 0) { continue; }
       auto const at = w.log.rows.size();
@@ -10121,8 +10069,8 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       return;
     }
     s.routed.reset();
-    w.candidates.reset();
-    w.gap_limit.reset();
+    w.buffer.candidates.reset();
+    w.buffer.gap_limit.reset();
     s.probe.release_walk_only();
     routed_queries.reset();
     routed_i8.reset();
@@ -10157,7 +10105,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     kept.clear();
     if (plan.any_bounded) {
       check_group();
-      if (w.host_pairs.empty()) {
+      if (w.buffer.host_pairs.empty()) {
         flush();
       } else {
         bring_pairs_back();
