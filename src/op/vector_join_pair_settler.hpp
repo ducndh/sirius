@@ -51,6 +51,21 @@ class staging_rows {
   std::vector<float> _fallback;
 };
 
+/// What a block's settles read: the pairs, their distinct corpus rows and the time they took, of
+/// those the rows read from the stored table (half_corpus_table()), and the probe rows' FP32 rows
+/// read where the block holds only their half copies (carried_routes()). The rest
+/// (SIRIUS_VSS_HALF_TIMES=1, measurement only) splits the time by step.
+struct settle_reads {
+  std::int64_t pairs{0};
+  std::int64_t rows{0};
+  double seconds{0};
+  std::int64_t table_rows{0};
+  double table_seconds{0};
+  std::int64_t probe_rows{0};
+  double sort_seconds{0}, order_seconds{0}, probe_seconds{0}, kernel_seconds{0}, wait_seconds{0};
+  std::int64_t pieces{0}, groups{0}, probe_rows_moved{0};
+};
+
 /**
  * @brief A settle's groups of corpus rows, each read into one of two staging buffers: while the
  * settle scores one group, the next group's table rows are read on a thread of their own into the

@@ -2599,24 +2599,17 @@ struct sirius_physical_vector_join_stream::block_state {
     std::int64_t half_radius_settles{0};
     double half_radius_seconds{0};
     std::optional<rmm::device_uvector<float>> half_cap_dev;
-    std::int64_t half_pairs_read{0};
-    std::int64_t half_rows_read{0};
-    double half_read_seconds{0};
-    /// Of those, the rows read from the stored table (half_corpus_table()).
-    std::int64_t half_table_rows{0};
-    /// Probe rows' FP32 rows read for the settle (carried_routes()).
-    std::int64_t half_probe_rows_read{0};
-    double half_table_seconds{0};
+    /// What the settles read (read_exact_on()); its seconds also count the walk's reads of FP32
+    /// rows by id (search_fp32_rows()).
+    settle_reads reads;
     /// The two-stage filter's projections of probe rows and chunks (time, synchronized), and the
     /// chunks it left to one stage for a projection outside half's range.
     double prefix_seconds{0};
     std::int64_t prefix_chunks_one_stage{0};
     // SIRIUS_VSS_HALF_TIMES=1 (measurement only): where the contender log and the settle spend.
     double ht_merge{0}, ht_log_select{0}, ht_log_copy{0}, ht_log_prune{0}, ht_log_crowded{0};
-    double ht_read_probe{0}, ht_read_kernel{0}, ht_classify{0}, ht_final{0}, ht_sort{0},
-      ht_order{0}, ht_read_wait{0};
-    std::int64_t ht_flushes{0}, ht_log_kept{0}, ht_read_pieces{0}, ht_read_groups{0},
-      ht_probe_rows_moved{0};
+    double ht_classify{0}, ht_final{0};
+    std::int64_t ht_flushes{0}, ht_log_kept{0};
 
     // What the search did.
     std::int64_t scanned_pairs{0};
@@ -5288,7 +5281,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       auto const n = std::min(piece, ids.size() - at);
       part.assign(ids.begin() + static_cast<std::ptrdiff_t>(at),
                   ids.begin() + static_cast<std::ptrdiff_t>(at + n));
-      w.half_read_seconds += read_fp32_rows(part, rows.data());
+      w.reads.seconds += read_fp32_rows(part, rows.data());
       // From a pageable buffer: the call returns once the piece is copied out of it.
       CUDF_CUDA_TRY(cudaMemcpyAsync(st.block_probe->data() + at * row_floats,
                                     rows.data(),
@@ -6003,7 +5996,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
         pairs[i] = keys[i].pair;
       }
     }
-    if (half_times()) { w.ht_sort += since(sort_start); }
+    if (half_times()) { w.reads.sort_seconds += since(sort_start); }
     auto const row_floats = static_cast<std::size_t>(dim);
     // A group holds up to piece_rows distinct corpus rows and a piece up to as many distinct probe
     // rows (128 MiB of each), and up to piece_pairs pairs: rows near duplicates of each other give
@@ -6100,8 +6093,8 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
         }
         cached_rows.reset(new float[ids.size() * row_floats]);
         nvtx_scoped_range const range{"vj exact read"};
-        w.half_read_seconds += read_fp32_rows(ids, cached_rows.get());
-        w.half_probe_rows_read += static_cast<std::int64_t>(ids.size());
+        w.reads.seconds += read_fp32_rows(ids, cached_rows.get());
+        w.reads.probe_rows += static_cast<std::int64_t>(ids.size());
       } else {
         cached_probe.clear();
       }
@@ -6142,18 +6135,18 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     auto const finish = [&](std::size_t i) {
       auto& gr = reads.at(i);
       if (!gr.plan.table_rowids.empty()) {
-        auto const seconds = reads.table_rows(i, w.ht_read_wait);
-        w.half_read_seconds += seconds;
-        w.half_table_seconds += seconds;
-        w.half_table_rows += static_cast<std::int64_t>(gr.plan.table_rowids.size());
+        auto const seconds = reads.table_rows(i, w.reads.wait_seconds);
+        w.reads.seconds += seconds;
+        w.reads.table_seconds += seconds;
+        w.reads.table_rows += static_cast<std::int64_t>(gr.plan.table_rowids.size());
       }
       if (!gr.plan.refs.empty()) {
         auto* const to = gr.rows->data() + gr.plan.table_rowids.size() * row_floats;
-        w.half_read_seconds += reader.read_batches(gr.plan, to, on, mr);
+        w.reads.seconds += reader.read_batches(gr.plan, to, on, mr);
       }
-      w.half_rows_read += static_cast<std::int64_t>(gr.plan.rows());
-      w.half_pairs_read += static_cast<std::int64_t>(gr.g);
-      ++w.ht_read_groups;
+      w.reads.rows += static_cast<std::int64_t>(gr.plan.rows());
+      w.reads.pairs += static_cast<std::int64_t>(gr.g);
+      ++w.reads.groups;
     };
     std::size_t current = 0;
     for (std::size_t at = 0; at < pairs.size();) {
@@ -6208,7 +6201,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
                   ordered_pairs.end(),
                   pairs.begin() + static_cast<std::ptrdiff_t>(at));
         group_slot.swap(ordered_slot);
-        if (half_times()) { w.ht_order += since(o0); }
+        if (half_times()) { w.reads.order_seconds += since(o0); }
       }
 
       auto const most_pairs = std::min(g, piece_pairs);
@@ -6258,8 +6251,8 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
               ids[p] = settle_probe_rows[static_cast<std::size_t>(distinct_probe[p])];
             }
             auto const seconds = read_fp32_rows(ids, probe_rows.data());
-            w.half_read_seconds += seconds;
-            w.half_probe_rows_read += static_cast<std::int64_t>(ids.size());
+            w.reads.seconds += seconds;
+            w.reads.probe_rows += static_cast<std::int64_t>(ids.size());
           } else {
             st.host_rows->gather(distinct_probe.data(), distinct_probe.size(), probe_rows.data());
           }
@@ -6283,11 +6276,11 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
           }
           probe = s.search_queries.data_handle();
         }
-        ++w.ht_read_pieces;
+        ++w.reads.pieces;
         if (half_times()) {
           on.sync();
-          w.ht_read_probe += since(r0);
-          w.ht_probe_rows_moved +=
+          w.reads.probe_seconds += since(r0);
+          w.reads.probe_rows_moved +=
             st.probe_rows_on_host ? static_cast<std::int64_t>(distinct_probe.size()) : 0;
         }
         auto const r1 = std::chrono::steady_clock::now();
@@ -6323,7 +6316,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
         CUDF_CUDA_TRY(cudaMemcpyAsync(
           exact.data(), device_exact.data(), n * sizeof(float), cudaMemcpyDeviceToHost, on.get()));
         on.sync();
-        if (half_times()) { w.ht_read_kernel += since(r1); }
+        if (half_times()) { w.reads.kernel_seconds += since(r1); }
         for (std::size_t p = 0; p < n; ++p) {
           dist[pairs[from + p]]      = exact[p];
           log.exact[pairs[from + p]] = 1;
@@ -9403,12 +9396,12 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       static_cast<long long>(w.half_radius_kept),
       static_cast<long long>(w.half_radius_settles),
       static_cast<long long>(w.half_radius_off_walk),
-      static_cast<long long>(w.half_rows_read),
-      static_cast<long long>(w.half_table_rows),
-      w.half_read_seconds,
+      static_cast<long long>(w.reads.rows),
+      static_cast<long long>(w.reads.table_rows),
+      w.reads.seconds,
       w.half_radius_seconds,
-      static_cast<long long>(w.ht_read_pieces),
-      static_cast<long long>(w.ht_read_groups));
+      static_cast<long long>(w.reads.pieces),
+      static_cast<long long>(w.reads.groups));
     if (_op._half_table != nullptr) {
       std::fprintf(stderr, "[vecjoin-phase] table rows so far: %s\n", _op._half_table->stats().c_str());
     }
@@ -9418,14 +9411,14 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
         "[vecjoin-phase] half radius settle times: sort %.3f s, corpus rows %.3f s "
         "(waited for %.3f s), order by probe row %.3f s, probe rows %.3f s, score %.3f s "
         "over %lld pieces in %lld reads\n",
-        w.ht_sort,
-        w.half_read_seconds,
-        w.ht_read_wait,
-        w.ht_order,
-        w.ht_read_probe,
-        w.ht_read_kernel,
-        static_cast<long long>(w.ht_read_pieces),
-        static_cast<long long>(w.ht_read_groups));
+        w.reads.sort_seconds,
+        w.reads.seconds,
+        w.reads.wait_seconds,
+        w.reads.order_seconds,
+        w.reads.probe_seconds,
+        w.reads.kernel_seconds,
+        static_cast<long long>(w.reads.pieces),
+        static_cast<long long>(w.reads.groups));
     }
   }
 
@@ -9574,7 +9567,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       open_rows += open_rows_of[t];
     }
     if (half_times()) { w.ht_classify += since(from); }
-    auto const read_before = w.half_pairs_read;
+    auto const read_before = w.reads.pairs;
     read_exact(open);
     auto const f0 = std::chrono::steady_clock::now();
     for (auto const i : open) {
@@ -9623,11 +9616,20 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
                    "copy %.3f s (%lld pairs kept), prune %.3f s (crowded %.3f s); settle classify "
                    "%.3f s, reads %.3f s, probe rows %.3f s (%lld rows in %lld pieces), kernel "
                    "%.3f s, final %.3f s\n",
-                   w.ht_merge, static_cast<long long>(w.ht_flushes), w.ht_log_select,
-                   w.ht_log_copy, static_cast<long long>(w.ht_log_kept), w.ht_log_prune,
-                   w.ht_log_crowded, w.ht_classify, w.half_read_seconds, w.ht_read_probe,
-                   static_cast<long long>(w.ht_probe_rows_moved),
-                   static_cast<long long>(w.ht_read_pieces), w.ht_read_kernel, w.ht_final);
+                   w.ht_merge,
+                   static_cast<long long>(w.ht_flushes),
+                   w.ht_log_select,
+                   w.ht_log_copy,
+                   static_cast<long long>(w.ht_log_kept),
+                   w.ht_log_prune,
+                   w.ht_log_crowded,
+                   w.ht_classify,
+                   w.reads.seconds,
+                   w.reads.probe_seconds,
+                   static_cast<long long>(w.reads.probe_rows_moved),
+                   static_cast<long long>(w.reads.pieces),
+                   w.reads.kernel_seconds,
+                   w.ht_final);
     }
     CUDF_CUDA_TRY(cudaMemcpyAsync(st.acc_distances->mutable_view().data<float>(),
                                   acc_d.data(),
@@ -9652,15 +9654,15 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
         total,
         n == 0 ? 0.0 : static_cast<double>(contenders) / static_cast<double>(n),
         open_rows,
-        static_cast<long long>(w.half_pairs_read - read_before),
+        static_cast<long long>(w.reads.pairs - read_before),
         static_cast<long long>(read_before),
         static_cast<long long>(w.log.rows_settled_early),
         static_cast<long long>(w.log.prunes),
-        static_cast<long long>(w.half_rows_read),
-        w.half_read_seconds,
-        static_cast<long long>(w.half_table_rows),
-        w.half_table_seconds,
-        static_cast<long long>(w.half_probe_rows_read),
+        static_cast<long long>(w.reads.rows),
+        w.reads.seconds,
+        static_cast<long long>(w.reads.table_rows),
+        w.reads.table_seconds,
+        static_cast<long long>(w.reads.probe_rows),
         std::chrono::duration<double>(std::chrono::steady_clock::now() - from).count(),
         static_cast<long long>(w.log.cap_rows),
         static_cast<long long>(w.log.cap_read),
