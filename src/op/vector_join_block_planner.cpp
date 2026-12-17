@@ -206,9 +206,8 @@ std::size_t block_planner::estimate_for_rows(std::size_t n_left,
   // cuVS tiles the pairwise distances against a bounded internal workspace, so its
   // scratch does not scale with the search shape -- the measured figures (~35 MB L2,
   // ~209 MB cosine, both at 50k x 50k) are workspace sizes, not a function of n. Modelled as a
-  // metric-dependent constant on that basis. Leaving it out entirely is what let tasks reserve far
-  // less than they used; these figures are observations from one shape, so treat them as a floor to
-  // refine, not a derivation.
+  // metric-dependent constant on that basis; these figures are observations from one shape, so
+  // treat them as a floor to refine, not a derivation.
   auto const cuvs_scratch =
     (_request.metric == "cosine") ? (std::size_t{220} << 20) : (std::size_t{40} << 20);
 
@@ -240,8 +239,8 @@ std::size_t block_planner::estimate_for_rows(std::size_t n_left,
 
   // The GEMM-ranked search holds its score tile, the prepared corpus chunk ([rows x d+pad]) and
   // the prepared probe chunk at once, and a threshold search its edge buffer (1M edges to start).
-  // Left out, a task under a small pool reserved a fraction of what it used, ran out mid-fold
-  // and was restarted from its first chunk, over and over.
+  // Left out, a task under a small pool reserves a fraction of what it uses, runs out mid-fold
+  // and restarts from its first chunk, over and over.
   std::size_t gemm_scratch = 0;
   if (_shape.gemm_search) {
     auto const row_bytes       = static_cast<std::size_t>(_request.dim + 4) * sizeof(float);

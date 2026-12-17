@@ -505,9 +505,9 @@ class cluster_lists_chunk_source : public vector_chunk_source {
 /// overlaps the compute on @p stream. That reservation is outside the one the task was admitted
 /// with, so it fails once another task's admission has taken the device's free memory; the
 /// chunk then comes from the task's own reservation, on @p stream, which the task's estimate
-/// already counts its staged chunks in. Failing instead retried the task with a doubled
-/// reservation, which left even less room for staging, until the retry asked for the whole device
-/// and waited for it forever (Deep10M self-join on a 2.5 GB device, two tasks admitted at once).
+/// already counts its staged chunks in. Failing the task there would retry it with a doubled
+/// reservation, which leaves even less room to stage, until a retry asks for the whole device and
+/// waits for it forever.
 staged_vector_chunk stage_for_fold(vector_chunk_source& source,
                                    std::size_t j,
                                    cucascade::memory::memory_space& space,
