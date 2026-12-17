@@ -1762,7 +1762,14 @@ TEST_CASE("gpu_pipeline_task operator HOST OOM retries without growing the GPU r
     dynamic_cast<sirius::pipeline::gpu_pipeline_task_local_state*>(task->local_state());
   REQUIRE(local != nullptr);
   auto const history_before = global_state->get_memory_history().size();
-  REQUIRE_THROWS_AS(task->execute(stream), sirius::pipeline::oom_reschedule_exception);
+  try {
+    task->execute(stream);
+    FAIL("an operator out of memory must reschedule the task");
+  } catch (sirius::pipeline::oom_reschedule_exception& ex) {
+    // Only a GPU shortage asks the input to shrink before the retry.
+    CHECK((dynamic_cast<sirius::pipeline::host_staging_reschedule_exception*>(&ex) != nullptr) ==
+          host);
+  }
   if (host) {
     CHECK(local->get_retry_reservation_floor() == 0);
     CHECK(global_state->get_memory_history().size() == history_before);

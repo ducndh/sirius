@@ -970,6 +970,43 @@ TEST_CASE("GPU pipeline executor does not shrink the input when HOST staging ran
   }
 }
 
+TEST_CASE("GPU pipeline executor retry cap bounds HOST staging retries without shrinking",
+          "[gpu_pipeline_executor][oom][shrink_for_retry][max_retries]")
+{
+  oom_test_fixture f;
+  if (!f.setup(1, "staging-cap")) { SKIP("No GPU available"); }
+
+  constexpr int kRetryLimit             = 3;
+  auto injections                       = std::make_shared<sirius::op::scan::test_injections>();
+  injections->gpu_task_retry_limit      = kRetryLimit;
+  injections->gpu_task_retry_backoff_ms = 0;
+  f.completion->injections              = std::move(injections);
+
+  // A pool that stays short: every attempt runs out of HOST staging, as an operator whose own host
+  // staging cannot be had however small its task.
+  auto probe             = std::make_shared<retry_probe>();
+  probe->after_script    = attempt_action::host_staging;
+  probe->shrinks_allowed = std::numeric_limits<std::size_t>::max();
+  probe->window          = 8;
+
+  REQUIRE_FALSE(run_scripted_task(f, probe, std::make_unique<shrinking_operator_data>(probe)));
+  REQUIRE(f.completion->has_error());
+  try {
+    f.completion->get_awaitable().get();
+    FAIL("the retry limit must fail the query");
+  } catch (std::exception const& e) {
+    CHECK(std::string(e.what()).find("exceeded maximum retry limit") != std::string::npos);
+  }
+  sirius::test::retire_scheduler_query(
+    f.lifecycle, *f.executor, sirius::make_query_id(0), false, f.creator.get());
+
+  // The first attempt and kRetryLimit retries, as for a GPU OOM; the input is never asked to
+  // shrink and the floor never rises.
+  CHECK(probe->observed_floors() == std::vector<std::size_t>(kRetryLimit + 1, 0));
+  CHECK(probe->shrink_calls.load() == 0);
+  CHECK(probe->window.load() == 8);
+}
+
 TEST_CASE("GPU pipeline executor retry cap bounds an input that always shrinks",
           "[gpu_pipeline_executor][oom][shrink_for_retry][max_retries]")
 {
