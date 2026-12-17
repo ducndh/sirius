@@ -17,6 +17,7 @@
 #pragma once
 
 #include "op/vector_join_chunk_sources.hpp"
+#include "vss/block_host_rows.hpp"
 #include "vss/fp32_row_reader.hpp"
 
 #include <rmm/cuda_stream.hpp>
@@ -81,6 +82,27 @@ struct settle_buffers {
   rmm::device_uvector<float> exact;
   rmm::device_uvector<float const*> base;
 };
+/// Where a block's FP32 probe rows are for its settles: on the device as the search's queries, in
+/// host memory (the block holds its probe rows there), or, for a block that holds its rows' half
+/// copies (carried routes), as corpus rows read again by id.
+struct probe_row_source {
+  /// Probe rows in the block.
+  std::size_t n{0};
+  /// The search's queries on the device, row after row.
+  float const* device{nullptr};
+  /// The block's probe rows are in host memory, @c host.
+  bool on_host{false};
+  vss::block_host_rows* host{nullptr};
+  /// With carried routes: each probe row's corpus row, and a read of corpus rows' FP32 rows by id
+  /// into @p out, returning the seconds it took.
+  std::vector<std::int64_t> const* corpus_ids{nullptr};
+  std::function<double(std::vector<std::int64_t> const&, float*)> read;
+
+  [[nodiscard]] bool carried() const { return corpus_ids != nullptr; }
+  /// Whether a settle stages the probe rows through the host (else it reads @c device).
+  [[nodiscard]] bool staged() const { return on_host || carried(); }
+};
+
 /// What a block's settles read: the pairs, their distinct corpus rows and the time they took, of
 /// those the rows read from the stored table (half_corpus_table()), and the probe rows' FP32 rows
 /// read where the block holds only their half copies (carried_routes()). The rest
