@@ -993,6 +993,11 @@ class sirius_physical_vector_join_stream : public sirius_physical_partition_cons
   std::vector<half_log_storage> _half_log_spare;
   /// Pinned host buffers a half-tier settle stages its pieces' rows in, kept for later ones.
   std::vector<std::shared_ptr<void>> _settle_pinned_spare;
+  /// Pinned host buffers a settle reads its next group of corpus rows into while it scores one,
+  /// kept for later ones: none to be had and a settle reads each group when its turn comes.
+  std::vector<std::shared_ptr<void>> _settle_ahead_spare;
+  [[nodiscard]] std::shared_ptr<void> take_settle_ahead(std::size_t bytes);
+  void keep_settle_ahead(std::shared_ptr<void> buffer);
   /// Host memory outside any pool the half tier's logs and settles held in this join, for the
   /// line report_half_host_bytes() prints at its end.
   struct half_host_bytes {
@@ -1004,6 +1009,9 @@ class sirius_physical_vector_join_stream : public sirius_physical_partition_cons
     std::atomic<std::size_t> pinned_live{0};
     std::atomic<std::size_t> pinned_peak{0};
     std::atomic<std::size_t> pinned_each{0};
+    std::atomic<std::size_t> ahead_live{0};
+    std::atomic<std::size_t> ahead_peak{0};
+    std::atomic<std::size_t> ahead_each{0};
   };
   half_host_bytes _half_host;
   /// Prints the join's half_host_bytes, then frees the spare logs and staging buffers.

@@ -11156,6 +11156,17 @@ std::pair<long long, long long> settle_pieces_and_reads(std::string const& log)
   return {pieces, reads};
 }
 
+/// The most read-ahead buffers a join's settles held, from its [vecjoin-host] line; -1 without one.
+long long read_ahead_buffers(std::string const& log)
+{
+  long long most        = -1;
+  std::string const key = " and read ahead ";
+  for (auto at = log.find(key); at != std::string::npos; at = log.find(key, at + 1)) {
+    most = std::max(most, std::stoll(log.substr(at + key.size())));
+  }
+  return most;
+}
+
 /// A routed self-join through every cluster over rows far from the origin, whose half copies
 /// leave many pairs open to be settled from the table, for the settle's tests below.
 struct routed_settle_join {
@@ -11199,9 +11210,10 @@ TEST_CASE(
   "[vss][kmeans][approx][scan_bounded][isolated_context]")
 {
   // A settle reads the open pairs' corpus rows a group at a time and scores the group in pieces of
-  // probe rows. A pair's FP32 distance is its two rows' alone, so groups and pieces of any size
-  // give the rule's pairs at the same distances. Small pieces cut a group by probe rows and by
-  // pairs, so that a group spans pieces.
+  // probe rows. A pair's FP32 distance is its two rows' alone, so groups and pieces of any size,
+  // and the next group read ahead or, with no buffer for it, in turn, all give the rule's pairs at
+  // the same distances. Small pieces cut a group by probe rows and by pairs, so that a group spans
+  // pieces.
   scoped_env vars;
   vars.set("SIRIUS_VECTOR_JOIN_PHASE_DEBUG", "1");
   vars.set("SIRIUS_VSS_PROBE_BLOCK_ROWS", "1000");
@@ -11223,8 +11235,10 @@ TEST_CASE(
      {{"SIRIUS_VSS_SETTLE_PIECE_ROWS", "3"},
       {"SIRIUS_VSS_SETTLE_PIECE_PAIRS", "5"},
       {"SIRIUS_VSS_HALF_RADIUS_LOG_PAIRS", "16"}}},
-    {"7 rows, 1000 pairs",
-     {{"SIRIUS_VSS_SETTLE_PIECE_ROWS", "7"}, {"SIRIUS_VSS_SETTLE_PIECE_PAIRS", "1000"}}}};
+    {"7 rows, no buffer to read ahead into",
+     {{"SIRIUS_VSS_SETTLE_PIECE_ROWS", "7"},
+      {"SIRIUS_VSS_SETTLE_PIECE_PAIRS", "1000"},
+      {"SIRIUS_VSS_TEST_SETTLE_AHEAD_FAILS", "1"}}}};
   std::vector<std::vector<std::string>> first;
   for (auto const& s : shapes) {
     scoped_env here;
@@ -11238,6 +11252,10 @@ TEST_CASE(
     auto const [pieces, reads] = settle_pieces_and_reads(got.log);
     REQUIRE(half_radius_lines(got.log).open > 0);
     CHECK(reads > 0);
+    bool const in_turn = !s.vars.empty() && std::string_view{s.vars.back().first} ==
+                                              "SIRIUS_VSS_TEST_SETTLE_AHEAD_FAILS";
+    CHECK(read_ahead_buffers(got.log) >= 0);
+    CHECK((read_ahead_buffers(got.log) > 0) == !in_turn);
     if (s.vars.empty()) {
       first = got.rows;
     } else {
@@ -11247,12 +11265,12 @@ TEST_CASE(
   }
 }
 
-TEST_CASE("cancelling a routed threshold join while it settles returns within a read",
+TEST_CASE("cancelling a routed threshold join while its settle reads ahead returns within a read",
           "[vss][kmeans][approx][scan_bounded][isolated_context]")
 {
-  // Settles of groups of 256 corpus rows, each table read slowed to 40 ms. An interrupt ends the
-  // settle at its next group or piece, waiting only for the read under way, and the connection
-  // goes on.
+  // Settles of groups of 256 corpus rows, each table read slowed to 40 ms: the next
+  // group is read on its own thread while one is scored. An interrupt ends the settle at its next
+  // piece, waiting only for the read under way, and the connection goes on.
   constexpr int kReadMs = 40;
   scoped_env vars;
   vars.set("SIRIUS_VECTOR_JOIN_PHASE_DEBUG", "1");
@@ -11272,6 +11290,7 @@ TEST_CASE("cancelling a routed threshold join while it settles returns within a 
   auto const slowed = run_with_log(con, sql);
   auto const took   = std::chrono::steady_clock::now() - from;
   CHECK(pair_fingerprint(slowed.rows) == pair_fingerprint(whole.rows));
+  CHECK(read_ahead_buffers(slowed.log) > 0);
   REQUIRE(took > std::chrono::seconds(2));
 
   duckdb::unique_ptr<duckdb::QueryResult> result;
@@ -11291,8 +11310,8 @@ TEST_CASE("cancelling a routed threshold join while it settles returns within a 
     std::chrono::duration<double>(std::chrono::steady_clock::now() - interrupted).count();
   REQUIRE(result);
   CHECK(result->HasError());
-  // The read under way and the engine's look at the interrupt, with a margin.
-  CHECK(waited < 2.0 * kReadMs / 1000.0 + 0.5);
+  // The read under way, the one ahead of it and the engine's look at the interrupt, with a margin.
+  CHECK(waited < 3.0 * kReadMs / 1000.0 + 0.5);
   WARN("slowed join " << std::chrono::duration<double>(took).count() << " s; interrupt returned in "
                       << waited << " s");
   slow.set("SIRIUS_VSS_TABLE_READ_SLOW", "0,0");
@@ -11302,8 +11321,8 @@ TEST_CASE("cancelling a routed threshold join while it settles returns within a 
 TEST_CASE("a routed threshold join whose settle's table read fails reports it",
           "[vss][kmeans][approx][scan_bounded][isolated_context]")
 {
-  // A table read fails: the query reports the read's error, and the next one gives the rule's
-  // pairs.
+  // A table read fails, read ahead on its own thread or, with no buffer for it, in turn: the query
+  // reports the read's error, and the next one gives the rule's pairs.
   scoped_env vars;
   vars.set("SIRIUS_VECTOR_JOIN_PHASE_DEBUG", "1");
   vars.set("SIRIUS_VSS_PROBE_BLOCK_ROWS", "1000");
@@ -11314,6 +11333,11 @@ TEST_CASE("a routed threshold join whose settle's table read fails reports it",
   auto const join   = make_routed_settle_join(con, scratch, "srf", 3000, 641);
   auto const want   = rule_pair_ids(join.rows, join.rows, join.eps);
   auto const routes = preset_env("general+routes");
+  bool const ahead  = GENERATE(true, false);
+  INFO((ahead ? "read ahead" : "read in turn"));
+  scoped_env mode;
+  if (!ahead) { mode.set("SIRIUS_VSS_TEST_SETTLE_AHEAD_FAILS", "1"); }
+  // The n-th read for several n, so that one of them is a read ahead when there are any.
   for (int n = 2; n <= 6; ++n) {
     scoped_env fail;
     fail.set("SIRIUS_VSS_TABLE_READ_FAIL_AT", std::to_string(n));

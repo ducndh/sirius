@@ -110,6 +110,7 @@
 #include <deque>
 #include <format>
 #include <functional>
+#include <future>
 #include <limits>
 #include <map>
 #include <mutex>
@@ -119,6 +120,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <thread>
 #include <typeinfo>
 #include <utility>
@@ -3764,6 +3766,43 @@ void host_pair_block_pool::release()
   _free.clear();
 }
 
+std::shared_ptr<void> sirius_physical_vector_join_stream::take_settle_ahead(std::size_t bytes)
+{
+  // For tests: SIRIUS_VSS_TEST_SETTLE_AHEAD_FAILS=1, as when no pinned memory is to be had.
+  if (auto const* v = std::getenv("SIRIUS_VSS_TEST_SETTLE_AHEAD_FAILS");
+      v != nullptr && std::string_view{v} == "1") {
+    return nullptr;
+  }
+  {
+    std::lock_guard<std::mutex> const lock(_half_log_mutex);
+    if (!_settle_ahead_spare.empty()) {
+      auto buffer = std::move(_settle_ahead_spare.back());
+      _settle_ahead_spare.pop_back();
+      return buffer;
+    }
+  }
+  void* raw = nullptr;
+  if (cudaMallocHost(&raw, bytes) != cudaSuccess) {
+    cudaGetLastError();
+    return nullptr;
+  }
+  _half_host.ahead_each = bytes;
+  raise_to(_half_host.ahead_peak, ++_half_host.ahead_live);
+  return std::shared_ptr<void>(raw, [live = &_half_host.ahead_live](void* p) {
+    cudaFreeHost(p);
+    --*live;
+  });
+}
+
+void sirius_physical_vector_join_stream::keep_settle_ahead(std::shared_ptr<void> buffer)
+{
+  std::lock_guard<std::mutex> const lock(_half_log_mutex);
+  // As many as probe blocks run at once, at most 4, as for the settle's staging.
+  if (_settle_ahead_spare.size() < std::min<std::size_t>(4, scanned_block_tasks())) {
+    _settle_ahead_spare.push_back(std::move(buffer));
+  }
+}
+
 void sirius_physical_vector_join_stream::report_half_host_bytes()
 {
   std::size_t spares_held = 0;
@@ -3772,10 +3811,11 @@ void sirius_physical_vector_join_stream::report_half_host_bytes()
     spares_held = _half_log_spare.size();
     _half_log_spare.clear();
     _settle_pinned_spare.clear();
+    _settle_ahead_spare.clear();
     _half_host.spares_bytes = 0;
   }
   auto& h = _half_host;
-  if (h.log_largest == 0 && h.pinned_peak == 0) { return; }
+  if (h.log_largest == 0 && h.pinned_peak == 0 && h.ahead_peak == 0) { return; }
   constexpr double mib = 1048576.0;
   std::size_t layout_held = 0, layout_cap = 0;
   if (_half_table != nullptr) {
@@ -3785,8 +3825,8 @@ void sirius_physical_vector_join_stream::report_half_host_bytes()
   auto const line = std::format(
     "host memory outside the pools: contender log up to {:.1f} MiB a block; spare logs up to {} "
     "({} at the end), {:.1f} MiB at most (SIRIUS_VSS_HALF_LOG_SPARES={}); crowded settle up to "
-    "{:.1f} MiB; pinned settle staging {} x {:.1f} MiB at most; table layout cache {:.1f} MiB of "
-    "a {:.1f} MiB cap",
+    "{:.1f} MiB; pinned settle staging {} x {:.1f} MiB and read ahead {} x {:.1f} MiB at most; "
+    "table layout cache {:.1f} MiB of a {:.1f} MiB cap",
     static_cast<double>(h.log_largest.load()) / mib,
     h.spares_peak_count.load(),
     spares_held,
@@ -3797,6 +3837,8 @@ void sirius_physical_vector_join_stream::report_half_host_bytes()
     static_cast<double>(h.crowded_peak.load()) / mib,
     h.pinned_peak.load(),
     static_cast<double>(h.pinned_each.load()) / mib,
+    h.ahead_peak.load(),
+    static_cast<double>(h.ahead_each.load()) / mib,
     static_cast<double>(layout_held) / mib,
     static_cast<double>(layout_cap) / mib);
   SIRIUS_LOG_INFO("[vector_join] {}", line);
@@ -3808,6 +3850,7 @@ void sirius_physical_vector_join_stream::report_half_host_bytes()
   h.spares_peak_count = 0;
   h.crowded_peak      = 0;
   h.pinned_peak       = 0;
+  h.ahead_peak        = 0;
 }
 
 void sirius_physical_vector_join_stream::on_finalize_operator()
@@ -4582,7 +4625,7 @@ struct sirius_physical_vector_join_stream::block_state {
     // SIRIUS_VSS_HALF_TIMES=1 (measurement only): where the contender log and the settle spend.
     double ht_merge{0}, ht_log_select{0}, ht_log_copy{0}, ht_log_prune{0}, ht_log_crowded{0};
     double ht_read_probe{0}, ht_read_kernel{0}, ht_classify{0}, ht_final{0}, ht_sort{0},
-      ht_order{0};
+      ht_order{0}, ht_read_wait{0};
     std::int64_t ht_flushes{0}, ht_log_kept{0}, ht_read_pieces{0}, ht_read_groups{0},
       ht_probe_rows_moved{0};
 
@@ -8663,20 +8706,37 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     bool const by_probe = !probe_stamp.empty();
     std::vector<std::int64_t> ordered_slot;
     std::vector<std::uint32_t> ordered_pairs;
+    // The next group's table rows are read while this group is scored, into a second pinned
+    // buffer of the same size where one can be had; without it, each group is read when its turn
+    // comes. The read runs on its own thread, which the destructor of a group's future waits for,
+    // before the buffers go back, however the settle ends.
+    std::shared_ptr<void> ahead;
+    if (pinned != nullptr) { ahead = _op.take_settle_ahead(pinned_floats * sizeof(float)); }
+    struct ahead_return {
+      sirius_physical_vector_join_stream& op;
+      std::shared_ptr<void>& buffer;
+      ~ahead_return()
+      {
+        if (buffer) { op.keep_settle_ahead(std::move(buffer)); }
+      }
+    } ahead_returned{_op, ahead};
+    staging_rows ahead_rows(static_cast<float*>(ahead.get()), pinned_floats);
     struct group_read {
       std::size_t at{0}, g{0};
       std::vector<std::int64_t> table_rowids, slot;
       std::vector<vector_chunk_source::chunk_row> refs;
+      staging_rows* rows{nullptr};
+      std::future<double> table;
     };
-    group_read gr;
-    auto& group_rows = corpus_rows;
+    std::array<group_read, 2> reads;
     // Group @p gr from pair @p at: its pairs, which rows it reads, and each pair's corpus slot.
-    auto const prepare = [&](std::size_t at) {
+    auto const prepare = [&](group_read& gr, std::size_t at, staging_rows& into) {
       gr.at = at;
       gr.g  = group_size(at);
       gr.refs.clear();
       gr.table_rowids.clear();
       gr.slot.resize(gr.g);
+      gr.rows      = &into;
       auto const g = gr.g;
       for (std::size_t p = 0; p < g; ++p) {
         auto const id = ids[pairs[gr.at + p]];
@@ -8710,18 +8770,28 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
         }
         gr.slot[p] = static_cast<std::int64_t>(gr.table_rowids.size() + gr.refs.size() - 1);
       }
-      group_rows.resize((gr.table_rowids.size() + gr.refs.size()) * row_floats);
+      gr.rows->resize((gr.table_rowids.size() + gr.refs.size()) * row_floats);
     };
-    // Group @p gr's rows in the corpus buffer.
-    auto const finish = [&] {
+    auto const read_table = [this](group_read& gr) {
+      return _op._half_table->read(gr.table_rowids, gr.rows->data());
+    };
+    // Group @p gr's rows in its buffer: the table's from its read ahead, if one ran, the rest here.
+    auto const finish = [&](group_read& gr) {
       if (!gr.table_rowids.empty()) {
-        auto const seconds = _op._half_table->read(gr.table_rowids, group_rows.data());
+        double seconds = 0;
+        if (gr.table.valid()) {
+          auto const waited = std::chrono::steady_clock::now();
+          seconds           = gr.table.get();
+          w.ht_read_wait += since(waited);
+        } else {
+          seconds = read_table(gr);
+        }
         w.half_read_seconds += seconds;
         w.half_table_seconds += seconds;
         w.half_table_rows += static_cast<std::int64_t>(gr.table_rowids.size());
       }
       if (!gr.refs.empty()) {
-        auto* const to = group_rows.data() + gr.table_rowids.size() * row_floats;
+        auto* const to = gr.rows->data() + gr.table_rowids.size() * row_floats;
         w.half_read_seconds +=
           beside ? _op._exact_rows->read_rows(0, gr.refs, to, on, mr)
                  : _op._corpus->read_rows(*_op._half_exact_column, gr.refs, to, on, mr);
@@ -8730,15 +8800,32 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       w.half_pairs_read += static_cast<std::int64_t>(gr.g);
       ++w.ht_read_groups;
     };
+    std::size_t current = 0;
     for (std::size_t at = 0; at < pairs.size();) {
       // The walk's check for an ended query does not run while it settles, nor on a thread settling
       // off it.
       _op.stop_if_query_ended();
       std::optional<nvtx_scoped_range> settle_range{std::in_place, "vj exact read"};
-      prepare(at);
-      finish();
-      auto const g     = gr.g;
+      auto& gr = reads[current];
+      if (gr.rows == nullptr || gr.at != at) {
+        prepare(gr, at, current == 0 ? corpus_rows : ahead_rows);
+      }
+      finish(gr);
+      auto const g = gr.g;
+      auto& next   = reads[1 - current];
+      next.rows    = nullptr;
+      if (ahead && at + g < pairs.size()) {
+        prepare(next, at + g, current == 0 ? ahead_rows : corpus_rows);
+        if (!next.table_rowids.empty()) {
+          try {
+            next.table = std::async(std::launch::async, read_table, std::ref(next));
+          } catch (std::system_error const&) {
+            // No thread to be had: the group is read when its turn comes.
+          }
+        }
+      }
       auto& group_slot = gr.slot;
+      auto& group_rows = *gr.rows;
 
       if (by_probe) {
         // A counting sort on the probe row, the corpus order kept within each.
@@ -8896,6 +8983,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
         settle_range.emplace("vj exact read");
         from += n;
       }
+      current = ahead ? 1 - current : 0;
       at += g;
     }
   }
@@ -12194,10 +12282,12 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     if (half_times()) {
       std::fprintf(
         stderr,
-        "[vecjoin-phase] half radius settle times: sort %.3f s, corpus rows %.3f s, order by "
-        "probe row %.3f s, probe rows %.3f s, score %.3f s over %lld pieces in %lld reads\n",
+        "[vecjoin-phase] half radius settle times: sort %.3f s, corpus rows %.3f s "
+        "(waited for %.3f s), order by probe row %.3f s, probe rows %.3f s, score %.3f s "
+        "over %lld pieces in %lld reads\n",
         w.ht_sort,
         w.half_read_seconds,
+        w.ht_read_wait,
         w.ht_order,
         w.ht_read_probe,
         w.ht_read_kernel,
