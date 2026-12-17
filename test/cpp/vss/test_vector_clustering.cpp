@@ -1109,3 +1109,49 @@ TEST_CASE(
     }
   }
 }
+
+// Under cosine a row in the direction of its centroid is at 1 - cos, which rounding can take just
+// below 0. The radius is drawn from the nearest centroid's distance, so that row keeps its nearest
+// and stays in the assignment. Each row here is a centroid of its own.
+TEST_CASE("assign_to_centroids in radius mode keeps every row that is its own centroid",
+          "[vss][kmeans]")
+{
+  sirius::test::test_current_device_resource const current_device;
+  constexpr std::int64_t dim = 16, n_rows = 3000;
+  auto const stream = cudf::get_default_stream();
+  auto const mr     = cudf::get_current_device_resource_ref();
+  raft::device_resources res{stream};
+  std::mt19937 gen(41);
+  std::uniform_real_distribution<float> uniform(0.5f, 4.f);
+  std::vector<float> rows(static_cast<std::size_t>(n_rows * dim));
+  for (auto& v : rows) {
+    v = uniform(gen);
+  }
+  auto const vectors   = make_vectors(rows, dim);
+  auto const centroids = make_vectors(rows, dim);
+  for (auto const metric : {Metric::CosineExpanded, Metric::L2SqrtExpanded}) {
+    assignment_spec nearest_only;
+    nearest_only.n_probes = 1;
+    auto const nearest    = assign_to_centroids(
+      res, vectors->view(), centroids->view(), dim, nearest_only, 0, metric, stream, mr);
+    assignment_spec radius;
+    radius.radius_factor  = 0.05;
+    radius.max_probes     = 4;
+    auto const assignment = assign_to_centroids(
+      res, vectors->view(), centroids->view(), dim, radius, 0, metric, stream, mr);
+    stream.sync();
+    auto const d0         = to_host<float>(nearest.distances->view());
+    auto const below_zero = std::count_if(d0.begin(), d0.end(), [](float d) { return d < 0.f; });
+    std::vector<char> kept(static_cast<std::size_t>(n_rows), 0);
+    for (auto const r : to_host<std::int64_t>(assignment.row_ids->view())) {
+      kept[static_cast<std::size_t>(r)] = 1;
+    }
+    auto const rows_kept = std::count(kept.begin(), kept.end(), char{1});
+    INFO("metric " << static_cast<int>(metric) << ": " << below_zero
+                   << " rows below 0 from their own centroid, " << rows_kept << " of " << n_rows
+                   << " rows kept");
+    // The case this test is for: some rows sit below 0 under cosine.
+    if (metric == Metric::CosineExpanded) { CHECK(below_zero > 0); }
+    CHECK(rows_kept == n_rows);
+  }
+}

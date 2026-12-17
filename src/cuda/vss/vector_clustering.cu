@@ -560,16 +560,28 @@ cluster_assignment assign_to_centroids(raft::device_resources const& res,
                                     cudf::out_of_bounds_policy::DONT_CHECK,
                                     stream,
                                     mr);
-  cudf::numeric_scalar<float> const factor(
+  // The nearest centroid is at distance d0 and the limit is d0 + factor * |d0|, so every row
+  // keeps at least its own nearest and no row can drop out of the assignment. That is
+  // (1 + factor) * d0, or (1 - factor) * d0 for a cosine d0 that rounding took below 0 (a row
+  // in the direction of its centroid).
+  auto const d0 = nearest->get_column(0).view();
+  cudf::numeric_scalar<float> const above(
     static_cast<float>(1.0 + spec.radius_factor), true, stream);
-  auto const limit = cudf::binary_operation(nearest->get_column(0).view(),
-                                            factor,
-                                            cudf::binary_operator::MUL,
-                                            cudf::data_type{cudf::type_id::FLOAT32},
-                                            stream,
-                                            mr);
-  // The nearest centroid is at distance d0 and the limit is (1 + factor) * d0, so every row
-  // keeps at least its own nearest and no row can drop out of the assignment.
+  cudf::numeric_scalar<float> const below(
+    static_cast<float>(1.0 - spec.radius_factor), true, stream);
+  cudf::numeric_scalar<float> const zero_distance(0.f, true, stream);
+  auto const limit_above = cudf::binary_operation(
+    d0, above, cudf::binary_operator::MUL, cudf::data_type{cudf::type_id::FLOAT32}, stream, mr);
+  auto const limit_below = cudf::binary_operation(
+    d0, below, cudf::binary_operator::MUL, cudf::data_type{cudf::type_id::FLOAT32}, stream, mr);
+  auto const negative = cudf::binary_operation(d0,
+                                               zero_distance,
+                                               cudf::binary_operator::LESS,
+                                               cudf::data_type{cudf::type_id::BOOL8},
+                                               stream,
+                                               mr);
+  auto const limit =
+    cudf::copy_if_else(limit_below->view(), limit_above->view(), negative->view(), stream, mr);
   auto const keep = cudf::binary_operation(distances->view(),
                                            limit->view(),
                                            cudf::binary_operator::LESS_EQUAL,
