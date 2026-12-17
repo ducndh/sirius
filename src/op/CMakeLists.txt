@@ -2,7 +2,6 @@ target_sources(
   sirius_objects
   PRIVATE aggregate/aggregate_op_util.cpp
           aggregate/stddev.cpp
-          aggregate/group_key_labels.cpp
           aggregate/carried_columns.cpp
           aggregate/gpu_aggregate_impl.cpp
           window/aggregate_plan.cpp
@@ -10,9 +9,17 @@ target_sources(
           window/cumulative.cpp
           window/float_extremum.cpp
           window/framed.cpp
+          window/key_value.cpp
+          window/range_index.cpp
           window/ranking.cpp
           window/whole_partition.cpp
           merge/gpu_merge_impl.cpp
+          merge/bounded_kway_merge.cu
+          merge/detail/kway_comparator.cu
+          merge/detail/kway_corank.cu
+          merge/detail/kway_tile_merge.cu
+          merge/detail/kway_gather.cu
+          discard_copy_function.cpp
           order/gpu_order_impl.cpp
           partition/gpu_partition_impl.cpp
           partition/partition_exchange.cpp
@@ -50,6 +57,9 @@ target_sources(
           scan/row_lineage.cu
           scan/positional_visibility.cpp
           scan/positional_visibility.cu
+          scan/generator/generator_batch.cu
+          scan/generator/generator_strings.cu
+          scan/generator/generate_function.cpp
           scan/field_id_mapping.cpp
           scan/arrow_materializer.cpp
           scan/parquet_materialize.cpp
@@ -82,6 +92,7 @@ target_sources(
           sirius_physical_dense_count_join.cpp
           sirius_physical_empty_result.cpp
           sirius_physical_filter.cpp
+          sirius_physical_generator.cpp
           sirius_physical_gpu_values.cpp
           sirius_physical_grouped_aggregate.cpp
           sirius_physical_grouped_aggregate_merge.cpp
@@ -98,6 +109,7 @@ target_sources(
           sirius_physical_partition.cpp
           sirius_physical_partition_consumer_operator.cpp
           sirius_physical_passthrough_sink.cpp
+          sirius_physical_discard_sink.cpp
           sirius_physical_projection.cpp
           sirius_physical_replicate.cpp
           sirius_physical_parquet_sink.cpp
@@ -128,10 +140,13 @@ target_sources(
           sirius_physical_vector_topk_join.cpp
           sirius_physical_vector_topk_merge.cpp
           sirius_physical_window.cpp
+          sirius_physical_window_ghost_slice.cpp
+          sirius_physical_window_index.cpp
           aggregate/average.cu
           aggregate/wide_integer_sum.cu
           join/kept_build_marks.cu
           join/output_slices.cu
+          join/probe_ranges.cu
           partition/crc32_partition_hash.cu
           replicate/gpu_replicate_impl.cu
           scan/equality_delete_mask.cu)
