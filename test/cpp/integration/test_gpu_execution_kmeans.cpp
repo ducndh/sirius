@@ -11079,6 +11079,65 @@ TEST_CASE("a routed threshold self-join keeps the pairs the rule keeps",
   }
 }
 
+TEST_CASE("a task whose cuBLAS handles cannot be made runs again and the join keeps its pairs",
+          "[vss][kmeans][approx][scan_bounded][isolated_context]")
+{
+  // The general+routes preset's threshold self-join through every cluster: the corpus scan's
+  // labelling, which ranks with cuBLAS, and the join's tasks take their library handles as each
+  // task starts. When the first two starts of each find them gone and cannot make them, as on a
+  // full device, those tasks run again, and the join still gives every pair the rule keeps.
+  constexpr int dim = 64, clusters = 16;
+  auto const rows = with_duplicates(rotated_rows(3000, dim, 631));
+  std::vector<double> kths;
+  for (auto const& row : reference_kth(rows, rows, 10)) {
+    kths.push_back(row.kth);
+  }
+  std::nth_element(kths.begin(), kths.begin() + kths.size() / 2, kths.end());
+  auto const eps = kths[kths.size() / 2];
+  scoped_env vars;
+  vars.set("SIRIUS_VECTOR_JOIN_PHASE_DEBUG", "1");
+  vars.set("SIRIUS_VSS_PROBE_BLOCK_ROWS", "1000");
+  sirius::test::scratch_dir scratch{"handle_retry"};
+  auto const yaml = write_block_rows_yaml(scratch, 4000000000, 4000000000, "");
+  sirius::test::shared_test_env env(yaml);
+  auto con = env.make_connection();
+  ok_rows(con, "ATTACH " + scratch.file_literal("handle_retry.db") + " AS hdr;");
+  ok_rows(con, "USE hdr;");
+  write_rows_table(con, scratch, "hdr_corpus", rows);
+  fit_clustering(con, scratch, "hdr", spaced_rows(rows, clusters));
+  auto const want = rule_pair_ids(rows, rows, eps);
+  REQUIRE(want.size() > rows.size());
+  auto const routes = preset_env("general+routes");
+  auto const sql    = "SELECT left_id, right_id, distance FROM " +
+                   threshold_scan_join("hdr_corpus",
+                                       "hdr_corpus",
+                                       eps,
+                                       ", metric => 'l2', search_mode => 'approx', clustering => "
+                                       "'hdr_c', n_probes => " +
+                                         std::to_string(clusters)) +
+                   ";";
+  auto const failures = [](std::string const& log, std::string const& where) {
+    std::size_t n   = 0;
+    auto const line = "handle could not be made for " + where + ";";
+    for (auto at = log.find(line); at != std::string::npos; at = log.find(line, at + 1)) {
+      ++n;
+    }
+    return n;
+  };
+  auto const clean = run_with_log(con, sql);
+  CHECK(clean.tier().find("rows carry their routing") != std::string::npos);
+  CHECK(id_pairs(clean.rows) == want);
+  CHECK(failures(clean.log, "labelling") + failures(clean.log, "a join task") == 0u);
+  scoped_env fail;
+  fail.set("SIRIUS_VSS_TEST_HANDLE_FAILS", "2");
+  auto const retried = try_with_log(con, sql);
+  INFO(retried.error);
+  REQUIRE(retried.error.empty());
+  CHECK(id_pairs(retried.rows) == want);
+  CHECK(failures(retried.log, "labelling") == 2u);
+  CHECK(failures(retried.log, "a join task") == 2u);
+}
+
 TEST_CASE("a routed threshold self-join over few deleted or NULL rows gives the rule's pairs",
           "[vss][kmeans][approx][scan_bounded][isolated_context]")
 {

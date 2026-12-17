@@ -52,6 +52,7 @@
 #include "vss/host_lanes.hpp"
 #include "vss/join_result_shaping.hpp"
 #include "vss/pinned_column.hpp"
+#include "vss/raft_handles.hpp"
 #include "vss/routed_edges.hpp"
 #include "vss/run_preset.hpp"
 #include "vss/size_limits.hpp"
@@ -4819,6 +4820,7 @@ class sirius_physical_vector_join_stream::block_task {
       next_search_room(space.get_max_memory() / 8),
       pair_step(input.pair_step() ? &*input.pair_step() : nullptr)
   {
+    vss::use_thread_handles(res, mr, "a join task");
     // A pair task finds its block's rows loaded.
     n_left = state.n_left;
     if (pair_step != nullptr) { pair_at = *pair_step; }

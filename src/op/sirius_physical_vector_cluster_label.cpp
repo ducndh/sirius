@@ -23,6 +23,7 @@
 #include "sirius_context.hpp"
 #include "telemetry/nvtx.hpp"
 #include "vss/cluster_lists.hpp"
+#include "vss/raft_handles.hpp"
 #include "vss/statement_fit.hpp"
 #include "vss/vector_clustering.hpp"
 
@@ -97,6 +98,7 @@ std::unique_ptr<operator_data> sirius_physical_vector_cluster_label::execute(
   // Built here, on the task's thread and stream: device memory is accounted to the thread that
   // allocates it, and the handle's workspace is tied to the stream.
   raft::device_resources res{task_stream};
+  bool handles = false;
   std::optional<vss::centroid_labeler> labeler;
 
   std::vector<std::shared_ptr<cucascade::data_batch>> output_batches;
@@ -111,6 +113,10 @@ std::unique_ptr<operator_data> sirius_physical_vector_cluster_label::execute(
         "[sirius_physical_vector_cluster_label] the batch does not have the planned columns.");
     }
     auto const rows = static_cast<std::size_t>(input_view.num_rows());
+    if (!handles) {
+      vss::use_thread_handles(res, mr, "labelling");
+      handles = true;
+    }
     rmm::device_uvector<std::int32_t> ids(rows, task_stream, mr);
     if (rows > 0) {
       if (!labeler) { labeler.emplace(res, _centroids->view(), _dim, _metric, mr); }

@@ -20,6 +20,7 @@
 #include "vss/bound_gemm.hpp"
 #include "vss/cluster_fold.hpp"
 #include "vss/cluster_lists.hpp"
+#include "vss/raft_handles.hpp"
 #include "vss/scoped_device_resource.hpp"
 #include "vss/size_limits.hpp"
 #include "vss/vector_clustering.hpp"
@@ -191,6 +192,7 @@ std::unique_ptr<cudf::column> train_centroids(std::vector<cudf::column_view> con
     // cuVS takes no allocator: its k-means scratch comes from the current device resource.
     require_current_device_resource(mr, "k-means fit");
     raft::device_resources res{stream};
+    use_thread_handles(res, mr, "a k-means fit");
     auto centroids_view = raft::make_device_matrix_view<float, std::int64_t, raft::row_major>(
       centroid_values->mutable_view().data<float>(), n_clusters, dim);
 
