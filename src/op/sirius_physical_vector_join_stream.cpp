@@ -9279,25 +9279,20 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   void start_settle_off_walk()
   {
     finish_settle_off_walk();
-    if (!settle_device) {
-      auto const row_floats = static_cast<std::size_t>(dim);
-      settle_device.emplace(settle_piece_rows() * row_floats,
+    auto const row_floats = static_cast<std::size_t>(dim);
+    settle_off.make_buffers(settle_piece_rows() * row_floats,
                             settle_piece_pairs(),
                             _op._route_column ? settle_piece_rows() * row_floats : 0,
                             stream,
                             mr);
-      stream.sync();
-      settle_stream.emplace();
-    }
     if (_op._route_column && settle_probe_rows.empty()) { settle_probe_rows = block_corpus_rows(); }
-    auto& job = settle_job;
+    auto& job = settle_off.the_job();
     std::swap(job.rows, w.log.rows);
     std::swap(job.ids, w.log.ids);
     std::swap(job.distances, w.log.distances);
     std::swap(job.exact, w.log.exact);
     job.read_inline = false;
-    settle_running  = true;
-    job.ticket      = settler.start([this] { run_settle_off_walk(); });
+    settle_off.start([this] { run_settle_off_walk(); });
   }
 
   /// On the settling thread: the job's log settled into its kept pairs, unless a row of it is not
@@ -9305,7 +9300,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   void run_settle_off_walk()
   {
     nvtx_scoped_range const range{"vj settle off walk"};
-    auto& job        = settle_job;
+    auto& job         = settle_off.the_job();
     auto const from  = std::chrono::steady_clock::now();
     auto const reader = _op.fp32_rows();
     auto const table  = [&](std::int64_t id) {
@@ -9322,7 +9317,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     std::vector<std::uint32_t> pairs(job.rows.size());
     std::iota(pairs.begin(), pairs.end(), 0u);
     half_log_ref const log{job.rows, job.ids, job.distances, job.exact};
-    read_exact_on(pairs, log, settle_stream->view(), &*settle_device);
+    read_exact_on(pairs, log, settle_off.stream(), &settle_off.buffers());
     select_settled(log, job.kept_rows, job.kept_ids, job.kept_distances);
     job.seconds = since(from);
   }
@@ -9331,10 +9326,8 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   /// to the answer.
   void finish_settle_off_walk()
   {
-    if (!settle_running) { return; }
-    settle_running = false;
-    settler.wait(settle_job.ticket);
-    auto& job = settle_job;
+    if (!settle_off.wait()) { return; }
+    auto& job = settle_off.the_job();
     if (job.read_inline) {
       auto const from = std::chrono::steady_clock::now();
       std::vector<std::uint32_t> pairs(job.rows.size());
@@ -9916,25 +9909,9 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   std::optional<vss::pair_schedule::step> stopped_at;
   /// The block's rows as corpus rows, for the settle's reads of their FP32 rows (read_exact()).
   std::vector<std::int64_t> settle_probe_rows;
-  /// A full log being settled off the walk (start_settle_off_walk()), and what it kept.
-  struct off_walk_settle {
-    std::vector<std::int32_t> rows;
-    std::vector<std::int64_t> ids;
-    std::vector<float> distances;
-    std::vector<std::uint8_t> exact;
-    std::vector<std::int32_t> kept_rows;
-    std::vector<std::int64_t> kept_ids;
-    std::vector<float> kept_distances;
-    bool read_inline{false};
-    double seconds{0};
-    std::uint64_t ticket{0};
-  } settle_job;
-  bool settle_running{false};
-  std::optional<rmm::cuda_stream> settle_stream;
-  std::optional<settle_buffers> settle_device;
-  // Declared last: it goes first, and its destructor waits for a settle still running, which
-  // reads the members above.
-  chunk_read_ahead settler;
+  /// The settle off the walk (start_settle_off_walk()). Declared last: it goes first, and its
+  /// destructor waits for a settle still running, which reads the members above.
+  off_walk_settler settle_off;
 };
 
 /// SIRIUS_VSS_JOIN_ACCOUNT=1 over a clustered join: a task's account (block_account), printed as

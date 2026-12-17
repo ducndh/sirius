@@ -81,4 +81,30 @@ double settle_group_reads::table_rows(std::size_t i, double& waited)
   return seconds;
 }
 
+void off_walk_settler::make_buffers(std::size_t corpus_floats,
+                                    std::size_t pairs,
+                                    std::size_t probe_floats,
+                                    rmm::cuda_stream_view on,
+                                    rmm::device_async_resource_ref mr)
+{
+  if (_buffers) { return; }
+  _buffers.emplace(corpus_floats, pairs, probe_floats, on, mr);
+  on.sync();
+  _stream.emplace();
+}
+
+void off_walk_settler::start(std::function<void()> settle)
+{
+  _running = true;
+  _ticket  = _thread.start(std::move(settle));
+}
+
+bool off_walk_settler::wait()
+{
+  if (!_running) { return false; }
+  _running = false;
+  _thread.wait(_ticket);
+  return true;
+}
+
 }  // namespace sirius::op

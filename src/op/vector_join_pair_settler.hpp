@@ -16,8 +16,10 @@
 
 #pragma once
 
+#include "op/vector_join_chunk_sources.hpp"
 #include "vss/fp32_row_reader.hpp"
 
+#include <rmm/cuda_stream.hpp>
 #include <rmm/cuda_stream_view.hpp>
 #include <rmm/device_uvector.hpp>
 #include <rmm/resource_ref.hpp>
@@ -28,6 +30,7 @@
 #include <functional>
 #include <future>
 #include <memory>
+#include <optional>
 #include <vector>
 
 namespace sirius::op {
@@ -151,6 +154,55 @@ class settle_group_reads {
   staging_rows _ahead_rows;
   std::array<group, 2> _groups;
   std::array<std::future<double>, 2> _table;
+};
+
+/**
+ * @brief A radius join's settle run off the walk, on a thread of its own: the full log it settles
+ * and what it kept, its stream and its device buffers, made once for a task's largest piece.
+ *
+ * The thread is joined before the buffers and the stream go: wait() returns once the settle in
+ * flight has finished, and the destructor waits for one still running before any member goes.
+ */
+class off_walk_settler {
+ public:
+  /// The log being settled and the pairs it kept.
+  struct job {
+    std::vector<std::int32_t> rows;
+    std::vector<std::int64_t> ids;
+    std::vector<float> distances;
+    std::vector<std::uint8_t> exact;
+    std::vector<std::int32_t> kept_rows;
+    std::vector<std::int64_t> kept_ids;
+    std::vector<float> kept_distances;
+    /// The settle found a row outside the stored table: the pair thread settles the log itself.
+    bool read_inline{false};
+    double seconds{0};
+  };
+
+  /// Makes the stream and the device buffers on the first call (allocated on @p on, which is
+  /// synchronized before the settle's own stream is made); later calls keep them.
+  void make_buffers(std::size_t corpus_floats,
+                    std::size_t pairs,
+                    std::size_t probe_floats,
+                    rmm::cuda_stream_view on,
+                    rmm::device_async_resource_ref mr);
+  [[nodiscard]] job& the_job() { return _job; }
+  [[nodiscard]] rmm::cuda_stream_view stream() const { return _stream->view(); }
+  [[nodiscard]] settle_buffers& buffers() { return *_buffers; }
+  /// Runs @p settle on the thread.
+  void start(std::function<void()> settle);
+  /// Waits for the settle in flight, rethrowing its error; false when none was.
+  bool wait();
+
+ private:
+  job _job;
+  std::uint64_t _ticket{0};
+  bool _running{false};
+  std::optional<rmm::cuda_stream> _stream;
+  std::optional<settle_buffers> _buffers;
+  // Declared last: it goes first, and its destructor waits for a settle still running, which
+  // reads the members above.
+  chunk_read_ahead _thread;
 };
 
 }  // namespace sirius::op
