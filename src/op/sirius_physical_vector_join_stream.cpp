@@ -4364,18 +4364,18 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       off_walk_switch(settle_off_walk_enabled()),
       log_pairs(read_half_radius_log_pairs()),
       phase_t0(std::chrono::steady_clock::now()),
-      stage_on(stream),
-      borrowed{stream},
+      walk(stream),
       building_for_pairs(pair_step != nullptr)
   {
-    if (acct != nullptr) { read_ahead.report_to(&acct->acc); }
+    if (acct != nullptr) { walk.report_to(&acct->acc); }
   }
 
   /// An attempt that throws holding chunks read ahead past the next may be retried without them
   /// (note_block_out_of_memory()).
   ~clustered_search()
   {
-    if (block != nullptr && !ahead.empty() && std::uncaught_exceptions() > exceptions_at_start) {
+    if (block != nullptr && walk.queued() != 0 &&
+        std::uncaught_exceptions() > exceptions_at_start) {
       block->read_ahead_held = true;
     }
   }
@@ -4392,10 +4392,9 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
                   ? std::min(read_half_radius_log_pairs(), static_cast<std::size_t>(*flush_pairs))
                   : read_half_radius_log_pairs()),
       phase_t0(std::chrono::steady_clock::now()),
-      stage_on(stream),
-      borrowed{stream}
+      walk(stream)
   {
-    if (acct != nullptr) { read_ahead.report_to(&acct->acc); }
+    if (acct != nullptr) { walk.report_to(&acct->acc); }
   }
 
   void run()
@@ -4455,8 +4454,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     keep_from_plan();
     w.running_piece = plan.running_bound_rows;
     if (plan.any_bounded) { w.buffer.candidates.emplace(std::int64_t{1} << 22, stream, mr); }
-    if (_op._corpus->is_streaming()) { staging_stream.emplace(); }
-    stage_on         = staging_stream ? staging_stream->view() : stream;
+    if (_op._corpus->is_streaming()) { walk.stage_on_own_stream(); }
     auto const first = pair_step->chunk;
     // Only a search that gathers its probe rows needs room for them: as many as one cluster of the
     // chunks left routes, at most a call's.
@@ -4476,7 +4474,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     if (settles) { take_open_pairs(); }
     if (first < chunks->size()) {
       account_scope const in_stage{acct, vector_join_account::chunk_stage};
-      prefetched = stage_next((*chunks)[first]);
+      walk.prefetch(stage_next((*chunks)[first]));
     }
     try {
       account_scope const in_stage{acct, vector_join_account::filter};
@@ -4506,7 +4504,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       }
       stream.sync();
       // A task that stopped early may still be copying in the next chunk it will not search.
-      if (staging_stream) { staging_stream->synchronize(); }
+      walk.synchronize_staging();
     }
     phase("pair task");
     if (dbg) {
@@ -4602,8 +4600,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     if (!building_for_pairs) { seed_accumulator(); }
     // Staging runs on its own stream so the next needed chunk's H2D overlaps this one's
     // compute, exactly as in the exhaustive fold.
-    if (_op._corpus->is_streaming() && !building_for_pairs) { staging_stream.emplace(); }
-    stage_on = staging_stream ? staging_stream->view() : stream;
+    if (_op._corpus->is_streaming() && !building_for_pairs) { walk.stage_on_own_stream(); }
     plan_search();
     phase("search planned");
   }
@@ -7729,7 +7726,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     }
     if (chunk.buffer) { chunk.buffer->set_stream(stream); }
     if (chunk.half) { chunk.half->set_stream(stream); }
-    if (chunk.reader) { borrowed.hold(std::move(*chunk.reader)); }
+    if (chunk.reader) { walk.hold(std::move(*chunk.reader)); }
     chunk = staged_vector_chunk{};
   }
 
@@ -7744,15 +7741,15 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     if (_op._sirius_ctx != nullptr) { _op._sirius_ctx->record_vector_join_corpus_stage(bytes); }
     std::shared_ptr<cucascade::memory::reservation> reservation;
     if (pair_step == nullptr &&
-        !vss::make_staging_room(nullptr, *mem_space, stage_on, bytes, reservation)) {
+        !vss::make_staging_room(nullptr, *mem_space, walk.stage_on(), bytes, reservation)) {
       vss::throw_staging_shortfall(
         *mem_space, bytes, "[sirius_physical_vector_join_stream] lists chunk " + std::to_string(j));
     }
     auto buffer = std::make_unique<rmm::device_buffer>(
-      bytes, stage_on, reservation ? reservation->get_memory_resource() : mr);
+      bytes, walk.stage_on(), reservation ? reservation->get_memory_resource() : mr);
     auto* out       = static_cast<std::byte*>(buffer->data());
-    auto const lock = vss::lock_host_list_chunk(*_lists, j, stage_on);
-    vss::copy_host_list_rows(*_lists, lock, 0, rows, out, stage_on);
+    auto const lock = vss::lock_host_list_chunk(*_lists, j, walk.stage_on());
+    vss::copy_host_list_rows(*_lists, lock, 0, rows, out, walk.stage_on());
     if (s.list_norms != nullptr) {
       CUDF_CUDA_TRY(cudaMemcpyAsync(
         out + staged_rows_bytes(rows),
@@ -7760,12 +7757,12 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
           static_cast<std::size_t>(static_cast<std::int64_t>(j) * _lists->chunk_rows) * 4,
         static_cast<std::size_t>(rows) * 4,
         cudaMemcpyDefault,
-        stage_on.get()));
+        walk.stage_on().get()));
     }
     // As the chunk sources do: the host waits on the copy while the device runs what the
     // previous chunk issued, and the copy is complete before anything reads it. The read lock
     // ends with it.
-    stage_on.sync();
+    walk.stage_on().sync();
     staged_vector_chunk staged{cudf::column_view{}, nullptr, std::move(reservation)};
     staged.buffer = std::move(buffer);
     return staged;
@@ -7798,7 +7795,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
                    : plan.fp32_corpus   ? *_op._corpus_exact
                                         : *_op._corpus;
     if (direct) { return staged_vector_chunk{}; }
-    return stage_for_fold(source, j, *mem_space, stage_on, stream);
+    return stage_for_fold(source, j, *mem_space, walk.stage_on(), stream);
   }
 
   /// As stage_next(), with the read of a streamed chunk on disk left to the read-ahead thread.
@@ -7806,9 +7803,8 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   void prefetch(std::size_t j)
   {
     account_scope const in_stage{acct, vector_join_account::chunk_stage};
-    prefetched_ticket = 0;
-    if (!read_ahead_on || copy_compact || direct || !staging_stream) {
-      prefetched = stage_next(j);
+    if (!walk.reads_ahead() || copy_compact || direct) {
+      walk.prefetch(stage_next(j));
       note_staged_ahead(false);
       return;
     }
@@ -7816,15 +7812,13 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     if (s.exact_lists_corpus) { source = &*s.exact_lists_corpus; }
     deferred_vector_chunk next;
     try {
-      next = source->stage_deferred(j, *mem_space, stage_on);
+      next = source->stage_deferred(j, *mem_space, walk.stage_on());
     } catch (rmm::out_of_memory const&) {
       if (acct != nullptr) { ++acct->acc.stage_fallbacks; }
       // As stage_for_fold(): from the task's own reservation, on its stream.
       next = deferred_vector_chunk{source->stage_for_task(j, *mem_space, stream), nullptr};
     }
-    prefetched        = std::move(next.chunk);
-    prefetched_ticket = next.fill ? read_ahead.start(std::move(next.fill)) : 0;
-    note_staged_ahead(prefetched_ticket != 0);
+    note_staged_ahead(walk.prefetch(std::move(next)));
   }
 
   void note_staged_ahead(bool read_from_disk)
@@ -7892,51 +7886,47 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   /// simply stays as short as it is.
   void read_further(std::size_t ci)
   {
-    if (!read_ahead_on || read_ahead_depth < 2 || copy_compact || direct || !staging_stream) {
-      return;
-    }
+    if (!walk.reads_ahead() || walk.read_ahead_depth() < 2 || copy_compact || direct) { return; }
     account_scope const in_stage{acct, vector_join_account::chunk_stage};
     vector_chunk_source* source = plan.fp32_corpus ? _op._corpus_exact.get() : _op._corpus.get();
     if (s.exact_lists_corpus) { source = &*s.exact_lists_corpus; }
     // Position ci + 1 is prefetch()'s, taken at the end of this chunk from the queue's front when
     // it holds one.
-    while (ahead.size() < read_ahead_depth && ci + 1 + ahead.size() < chunks->size()) {
-      auto const j = (*chunks)[ci + 1 + ahead.size()];
+    while (walk.queued() < walk.read_ahead_depth() && ci + 1 + walk.queued() < chunks->size()) {
+      auto const j = (*chunks)[ci + 1 + walk.queued()];
       if (!room_to_read_ahead(*source, j)) { return; }
       deferred_vector_chunk next;
       try {
-        next = source->stage_deferred(j, *mem_space, stage_on);
+        next = source->stage_deferred(j, *mem_space, walk.stage_on());
       } catch (rmm::out_of_memory const&) {
         if (acct != nullptr) { ++acct->acc.stage_fallbacks; }
         return;
       }
-      auto const ticket = next.fill ? read_ahead.start(std::move(next.fill)) : 0;
-      note_staged_ahead(ticket != 0);
-      ahead.push_back({std::move(next.chunk), ticket, j});
+      note_staged_ahead(walk.queue(std::move(next), j, false));
     }
     // SIRIUS_VSS_TEST_BLOCK_OOM_READ_AHEAD=1 (tests only): a probe block's attempt runs out of
     // memory as soon as it holds a chunk read ahead past the next.
     if (auto const* t = std::getenv("SIRIUS_VSS_TEST_BLOCK_OOM_READ_AHEAD");
-        t != nullptr && std::string_view{t} == "1" && block != nullptr && !ahead.empty()) {
+        t != nullptr && std::string_view{t} == "1" && block != nullptr && walk.queued() != 0) {
       throw rmm::out_of_memory("injected probe block shortage holding chunks read ahead");
     }
     // Past this pass's last chunk the queue goes on into the next pass's, while the task ends this
     // pass and sets up the next (begin_sweep()).
-    if (following == nullptr || ci + 1 + (ahead.size() - carried) < chunks->size()) { return; }
-    while (ahead.size() < read_ahead_depth && carried < following->size()) {
-      auto const j = (*following)[carried];
+    auto const* following = walk.following();
+    if (following == nullptr || ci + 1 + (walk.queued() - walk.carried()) < chunks->size()) {
+      return;
+    }
+    while (walk.queued() < walk.read_ahead_depth() && walk.carried() < following->size()) {
+      auto const j = (*following)[walk.carried()];
       if (!room_to_read_ahead(*source, j)) { return; }
       deferred_vector_chunk next;
       try {
-        next = source->stage_deferred(j, *mem_space, stage_on);
+        next = source->stage_deferred(j, *mem_space, walk.stage_on());
       } catch (rmm::out_of_memory const&) {
         if (acct != nullptr) { ++acct->acc.stage_fallbacks; }
         return;
       }
-      auto const ticket = next.fill ? read_ahead.start(std::move(next.fill)) : 0;
-      note_staged_ahead(ticket != 0);
-      ahead.push_back({std::move(next.chunk), ticket, j});
-      ++carried;
+      note_staged_ahead(walk.queue(std::move(next), j, true));
     }
   }
 
@@ -7945,53 +7935,31 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   void stage_first_of_pass()
   {
     // What is queued is the previous pass's reads into this one.
-    bool carried_ok = carried > 0 && carried == ahead.size() && carried <= chunks->size();
-    for (std::size_t i = 0; carried_ok && i < carried; ++i) {
-      carried_ok = ahead[i].j == (*chunks)[i];
-    }
-    if (carried_ok) {
+    if (auto const carried = walk.start_pass_from_queue(*chunks); carried > 0) {
       if (_op._sirius_ctx != nullptr) {
         for (std::size_t i = 0; i < carried; ++i) {
           _op._sirius_ctx->record_vector_join_block_event(
             duckdb::SiriusContext::vector_join_block_event::chunk_read_across);
         }
       }
-      carried           = 0;
-      prefetched        = std::move(ahead.front().chunk);
-      prefetched_ticket = ahead.front().ticket;
-      ahead.pop_front();
       return;
     }
     {
       account_scope const in_stage{acct, vector_join_account::chunk_wait};
       // What is still being read is only the previous pass's reads into this one, which go unused:
       // one that failed fails nothing, as this pass reads its chunks again.
-      try {
-        read_ahead.wait();
-      } catch (std::exception const& e) {
-        if (carried == 0) { throw; }
-        SIRIUS_LOG_WARN(
-          "[sirius_physical_vector_join_stream] a corpus chunk read ahead for the next sweep and "
-          "not used failed: {}",
-          e.what());
-      }
+      walk.wait_for_queued();
     }
-    ahead.clear();
-    carried = 0;
+    walk.drop_queued();
     account_scope const in_stage{acct, vector_join_account::chunk_stage};
-    prefetched = chunks->empty() ? staged_vector_chunk{} : stage_next((*chunks)[0]);
+    walk.prefetch(chunks->empty() ? staged_vector_chunk{} : stage_next((*chunks)[0]));
   }
 
   /// The chunk after pass position @p ci becomes the one take_prefetched() returns.
   void prefetch_after(std::size_t ci)
   {
     account_scope const in_stage{acct, vector_join_account::chunk_stage};
-    if (!ahead.empty()) {
-      prefetched        = std::move(ahead.front().chunk);
-      prefetched_ticket = ahead.front().ticket;
-      ahead.pop_front();
-      return;
-    }
+    if (walk.prefetch_queued()) { return; }
     auto const next = (*chunks)[ci + 1];
     if (pair_step != nullptr && !room_to_read_ahead(walk_source(), next)) {
       // Staged in its own turn instead (search_chunk()).
@@ -8012,10 +7980,10 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   {
     account_scope const in_stage{acct, vector_join_account::chunk_wait};
     if (acct != nullptr) { ++acct->acc.chunks; }
-    read_ahead.wait(std::exchange(prefetched_ticket, 0));
+    auto chunk = walk.take_prefetched();
     vss::audit_device_accounting(
       "chunk staged", block != nullptr ? block - _op._blocks.data() : -1, *mem_space, stream);
-    return std::move(prefetched);
+    return chunk;
   }
 
   // A sample is a quarter of its cluster, at least eight times k rows (and 64) and at most the
@@ -8196,9 +8164,10 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     // pass's end.
     auto const* across_env = std::getenv("SIRIUS_VSS_READ_AHEAD_ACROSS");
     bool const across      = across_env == nullptr || std::string_view{across_env} != "0";
-    following = which == 0 && plan.any_bounded && _lists == nullptr && !building_for_pairs && across
-                  ? &s.needed_chunks
-                  : nullptr;
+    walk.set_following(which == 0 && plan.any_bounded && _lists == nullptr && !building_for_pairs &&
+                           across
+                         ? &s.needed_chunks
+                         : nullptr);
     if (sweep == 0 && plan.seed) {
       s.probe.bound.emplace(static_cast<std::size_t>(n_left), stream, mr);
       if (plan.lists_on_host || plan.list_no_seed) {
@@ -8661,7 +8630,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     _op.stop_if_query_ended();
     if (std::exchange(prefetch_waits, false)) {
       account_scope const in_stage{acct, vector_join_account::chunk_stage};
-      prefetched = stage_next(j);
+      walk.prefetch(stage_next(j));
     }
     auto staged = take_prefetched();
     // A throw frees the staged chunk on the stream it was read on: the kernels reading it on this
@@ -9264,7 +9233,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     if (!stopped_at && ci + 1 < chunks->size()) {
       prefetch_after(ci);
     } else {
-      prefetched = staged_vector_chunk{};
+      walk.prefetch(staged_vector_chunk{});
     }
     if (plan.keep_chunks && sweep == 0 && can_keep()) {
       kept.emplace(j, std::move(staged));
@@ -10033,7 +10002,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     chunk_error.reset();
     own_code_limit.reset();
     stream.sync();
-    if (staging_stream) { staging_stream->synchronize(); }
+    walk.synchronize_staging();
     auto const block_number = static_cast<long long>(*join_in->block());
     vss::audit_device_accounting("walk end", block_number, *mem_space, stream);
     if (_op.settle_beside_next_walk(
@@ -10233,9 +10202,8 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   std::chrono::steady_clock::time_point phase_t0;
   // The gather buffers: a slice's probe rows as its search reads them.
   std::optional<rmm::device_uvector<float>> routed_queries;
-  std::optional<rmm::cuda_stream> staging_stream;
-  rmm::cuda_stream_view stage_on;
-  borrow_window borrowed;
+  /// The walk's chunks: how they are staged, the next one and those read ahead of it.
+  chunk_walk walk;
   std::optional<rmm::device_uvector<std::int8_t>> routed_i8;
   std::optional<rmm::device_uvector<std::int32_t>> routed_sq;
   float row_half_error{0.f};
@@ -10252,30 +10220,11 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   std::optional<rmm::device_uvector<float>> routed_sqf;
   vss::exact_rows exact_source{};
   std::vector<bounded_slice> group, deferred;
-  staged_vector_chunk prefetched;
-  std::uint64_t prefetched_ticket{0};
   /// A pair task's next chunk, left to be staged when its search starts: there was no room.
   bool prefetch_waits{false};
   /// Searches of a part of a slice's rows (search_slice_of_pair()), each reading its count back.
   std::int64_t radius_calls{0};
-  /// The chunks after the prefetched one whose reads are queued, in pass order.
-  struct chunk_ahead {
-    staged_vector_chunk chunk;
-    std::uint64_t ticket{0};
-    std::size_t j{0};
-  };
-  std::deque<chunk_ahead> ahead;
   int const exceptions_at_start{std::uncaught_exceptions()};
-  /// The pass after this one, when the queue may go on into it, and how many of the entries at the
-  /// queue's end are its chunks.
-  std::vector<std::size_t> const* following{nullptr};
-  std::size_t carried{0};
-  // Declared after the staging stream and the chunks it reads into: it goes first, and its
-  // destructor waits for a read still running.
-  chunk_read_ahead read_ahead;
-  /// Chunks whose reads may be queued at once (SIRIUS_VSS_READ_AHEAD_DEPTH; 1 = only the next).
-  std::size_t const read_ahead_depth = chunk_read_ahead_depth();
-  bool const read_ahead_on           = chunk_read_ahead_on();
   // The compact chunks sweep 0 copied in stay on the device for sweep 1 while the budget still
   // has a margin free, and sweep 1 starts with them: lists that nearly fit are read about once.
   std::map<std::size_t, staged_vector_chunk> kept;

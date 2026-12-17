@@ -117,6 +117,7 @@ target_sources(
           vector_join_chunk_sources.cpp
           vector_join_block_planner.cpp
           vector_join_candidate_buffer.cpp
+          vector_join_chunk_walk.cpp
           sirius_physical_vector_join_index.cpp
           sirius_physical_ungrouped_aggregate.cpp
           sirius_physical_union.cpp
