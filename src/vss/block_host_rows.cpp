@@ -18,6 +18,7 @@
 
 #include "data/data_batch_utils.hpp"
 #include "data/sirius_converter_registry.hpp"
+#include "log/logging.hpp"
 #include "sirius_context.hpp"
 
 #include <cudf/types.hpp>
@@ -35,6 +36,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <mutex>
 #include <new>
 #include <numeric>
@@ -268,8 +270,14 @@ void block_host_rows::with_part(std::size_t part, Read&& read)
       if (_spill_after_read) {
         auto& spiller = _ctx.get_downgrade_executor(_host_space.get_id());
         if (spiller.has_disk_tier()) {
-          std::ignore = spiller.request_free_memory_and_wait(
-            static_cast<std::size_t>(_rows_per_part) * _row_bytes);
+          // Best effort: the read is done, and a request that fails leaves the part where it is.
+          try {
+            std::ignore = spiller.request_free_memory_and_wait(
+              static_cast<std::size_t>(_rows_per_part) * _row_bytes);
+          } catch (std::exception const& e) {
+            SIRIUS_LOG_WARN("[block_host_rows] the spill asked for after a read failed: {}",
+                            e.what());
+          }
         }
       }
       return;
