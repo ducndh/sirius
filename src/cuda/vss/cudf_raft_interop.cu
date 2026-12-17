@@ -22,6 +22,8 @@
 
 #include <raft/core/device_mdspan.hpp>
 
+#include <stdexcept>
+
 namespace sirius::vss {
 
 dataset_matrix_view list_column_as_dataset_view(cudf::column_view const& list_col, int64_t dim)
@@ -36,7 +38,11 @@ dataset_matrix_view list_column_as_dataset_view(cudf::column_view const& list_co
                "VSS dataset column must not be sliced (non-zero offset unsupported)");
   // RAFT reads the buffer as a raw blob and would treat null slots as real
   // values, so we reject nulls outright for now.
-  CUDF_EXPECTS(list_col.null_count() == 0, "VSS dataset column must not contain null rows");
+  if (list_col.null_count() != 0) {
+    throw std::invalid_argument(
+      "a vector column of the join contains NULL rows, which have no distance: filter them out "
+      "(WHERE <vector column> IS NOT NULL) before the join");
+  }
 
   cudf::lists_column_view const lists{list_col};
   cudf::column_view const values = lists.child();

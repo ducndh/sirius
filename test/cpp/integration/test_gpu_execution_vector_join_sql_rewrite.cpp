@@ -304,6 +304,38 @@ TEST_CASE_METHOD(SqlRewriteFixture,
 }
 
 TEST_CASE_METHOD(SqlRewriteFixture,
+                 "an explicit vector join over NULL vectors says so; plain SQL falls back",
+                 "[integration][gpu_execution][array][vss][vector_join][sql_rewrite]")
+{
+  run_ok(
+    "CREATE TABLE sr_nulls AS SELECT i::INTEGER AS id, (i % 20)::INTEGER AS cat, CASE WHEN i % 7 = "
+    "3 THEN NULL ELSE list_transform(range(8), lambda d: ((hash(i * 100 + d) % 2000)::FLOAT / "
+    "1000.0 - 1.0))::FLOAT[8] END AS vec FROM range(2000) t(i);");
+  SqlRewriteTables tables(*this);
+  for (auto const* side :
+       {"'sr_probe','vec','sr_nulls','vec'", "'sr_nulls','vec','sr_corpus','vec'"}) {
+    for (auto const* mode : {"k => 5", "join_mode => 'threshold', eps => 0.9"}) {
+      std::string const sql = std::string{"SELECT count(*) FROM sirius_knn_join("} + side +
+                              ", metric => 'l2', " + mode +
+                              ", probe_source => 'scan', build_source => 'scan');";
+      INFO(sql);
+      auto const error = query_error(sql);
+      CHECK(error.find("contains NULL rows") != std::string::npos);
+      CHECK(error.find("CUDF failure") == std::string::npos);
+    }
+  }
+  // Plain SQL gives DuckDB's answer, from the CPU when the GPU refuses the rows.
+  run_ok("SET gpu_execution = false;");
+  auto const expected = sorted_rows(
+    *con, "SELECT count(*) FROM sr_probe p, sr_nulls c WHERE array_distance(p.vec, c.vec) <= 0.9;");
+  run_ok("SET gpu_execution = true;");
+  CHECK(sorted_rows(*con,
+                    "SELECT count(*) FROM sr_probe p, sr_nulls c WHERE array_distance(p.vec, "
+                    "c.vec) <= 0.9;") == expected);
+  run_ok("DROP TABLE sr_nulls;");
+}
+
+TEST_CASE_METHOD(SqlRewriteFixture,
                  "a range on the similarity or the distance runs as the vector join",
                  "[integration][gpu_execution][array][vss][vector_join][sql_rewrite]")
 {
