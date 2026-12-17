@@ -21,6 +21,7 @@
 #include "op/sirius_physical_operator.hpp"
 #include "op/sirius_physical_partition_consumer_operator.hpp"
 #include "telemetry/data_batch_probe.hpp"
+#include "vss/fp32_row_reader.hpp"
 #include "vss/join_result_shaping.hpp"
 #include "vss/pair_schedule.hpp"
 #include "vss/pca_rotation.hpp"
@@ -705,12 +706,10 @@ class sirius_physical_vector_join_stream : public sirius_physical_partition_cons
   }
 
  private:
-  /// The FP32 rows of corpus chunk @p chunk, read row by row from the side batches or the stored
-  /// table (half_corpus_side(), half_corpus_table()) into @p out, @p dim floats a row.
-  void read_exact_chunk(std::size_t chunk,
-                        float* out,
-                        rmm::cuda_stream_view stream,
-                        rmm::device_async_resource_ref mr);
+  /// The reader of the corpus's FP32 rows, from the places the corpus scan recorded: the stored
+  /// table, the side batches, or the corpus batches' FP32 column (half_corpus_side(),
+  /// half_corpus_table()).
+  [[nodiscard]] vss::fp32_row_reader fp32_rows() const;
 
  public:
 

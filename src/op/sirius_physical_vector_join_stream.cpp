@@ -3025,7 +3025,9 @@ void sirius_physical_vector_join_stream::initialize_locked()
           [this](std::size_t chunk,
                  float* out,
                  rmm::cuda_stream_view stream,
-                 rmm::device_async_resource_ref mr) { read_exact_chunk(chunk, out, stream, mr); });
+                 rmm::device_async_resource_ref mr) {
+            fp32_rows().read_chunk(chunk, _corpus->chunk_rows(chunk), out, stream, mr);
+          });
       }
     }
     for (std::size_t i = 0; i < _corpus->num_chunks(); ++i) {
@@ -8477,16 +8479,8 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     auto& dist = log.distances;
     // By where the corpus row's FP32 copy is (its corpus row, or its place in the side batches):
     // a row several probe rows ask for is read once, and a batch's rows together.
-    bool const beside = _op._half_position_column.has_value();
-    auto const place  = [&](std::uint32_t i) {
-      return beside ? _op._half_row_source[static_cast<std::size_t>(ids[i])] : ids[i];
-    };
-    // Rows whose position is a table locator are read from the stored table. Their locators are
-    // negative, so they sort first and fill the first slots of a piece, the side's rows the rest.
-    auto const in_table = [&](std::uint32_t i) {
-      return beside && _op._half_table != nullptr &&
-             vss::table_rows::is_table_locator(place(i));
-    };
+    auto const reader     = _op.fp32_rows();
+    auto const place      = [&](std::uint32_t i) { return reader.place(ids[i]); };
     auto const sort_start = std::chrono::steady_clock::now();
     {
       // Sorted by keys laid out together: a comparison through the log's arrays and the row
@@ -8554,8 +8548,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       }
       return p;
     };
-    std::vector<vector_chunk_source::chunk_row> refs;
-    std::vector<std::int64_t> table_rowids;
+    std::vector<std::int64_t> piece_ids;
     // Pinned buffers of piece_rows rows each for the corpus and the probe rows, from the
     // operator's spares; pageable vectors where pinned memory cannot be had.
     auto const pinned_floats = piece_rows * row_floats;
@@ -8602,7 +8595,6 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     std::vector<float> exact;
     std::vector<std::int64_t> corpus_slot;
     std::vector<std::int32_t> probe_slot, distinct_probe;
-    auto const& chunk_base = _op._chunk_row_base;
     // A block that holds its rows' half copies (carried_routes()) reads their FP32 rows as corpus
     // rows: each distinct one once for all the pairs here, while that stays within 4 GiB, since
     // the pairs come by corpus row and a probe row recurs across their pieces.
@@ -8619,8 +8611,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       if (cached_probe.size() * row_floats * sizeof(float) <= (std::size_t{4} << 30)) {
         // In the order they are stored, so they are read straight into place.
         auto const stored = [&](std::int32_t r) {
-          auto const id = settle_probe_rows[static_cast<std::size_t>(r)];
-          return _op._half_position_column ? _op._half_row_source[static_cast<std::size_t>(id)] : id;
+          return reader.place(settle_probe_rows[static_cast<std::size_t>(r)]);
         };
         std::sort(cached_probe.begin(), cached_probe.end(), [&](std::int32_t a, std::int32_t b) {
           return stored(a) < stored(b);
@@ -8644,55 +8635,23 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       if (pre != nullptr) { _op.stop_if_query_ended(); }
       std::optional<nvtx_scoped_range> settle_range{std::in_place, "vj exact read"};
       auto const n = piece_size(at);
-      refs.clear();
-      table_rowids.clear();
+      piece_ids.clear();
       corpus_slot.resize(n);
       for (std::size_t p = 0; p < n; ++p) {
         auto const id = ids[pairs[at + p]];
-        if (p == 0 || id != ids[pairs[at + p - 1]]) {
-          if (in_table(pairs[at + p])) {
-            if (!refs.empty()) {
-              throw std::logic_error(
-                "[sirius_physical_vector_join_stream] a row read from the table sorted after one "
-                "kept beside the corpus");
-            }
-            table_rowids.push_back(vss::table_rows::rowid_of(place(pairs[at + p])));
-          } else if (beside) {
-            if (!_op._exact_rows) {
-              throw std::logic_error(
-                "[sirius_physical_vector_join_stream] no FP32 rows were kept beside the corpus");
-            }
-            auto const at_side = place(pairs[at + p]);
-            auto const number  = static_cast<std::size_t>(at_side >> 32);
-            if (number >= _op._half_side_chunk.size() || _op._half_side_chunk[number] < 0) {
-              throw std::runtime_error(
-                "[sirius_physical_vector_join_stream] corpus row " + std::to_string(id) +
-                " points at a batch of FP32 rows that was never stored");
-            }
-            refs.push_back({static_cast<std::size_t>(_op._half_side_chunk[number]),
-                            at_side & std::int64_t{0xffffffff}});
-          } else {
-            auto const chunk = static_cast<std::size_t>(
-              std::upper_bound(chunk_base.begin(), chunk_base.end(), id) - chunk_base.begin() - 1);
-            refs.push_back({chunk, id - chunk_base[chunk]});
-          }
+        if (p == 0 || id != ids[pairs[at + p - 1]]) { piece_ids.push_back(id); }
+        corpus_slot[p] = static_cast<std::int64_t>(piece_ids.size() - 1);
+      }
+      corpus_rows.resize(piece_ids.size() * row_floats);
+      {
+        auto const read = reader.read(piece_ids, corpus_rows.data(), on, mr);
+        w.half_read_seconds += read.seconds;
+        if (read.table_rows > 0) {
+          w.half_table_seconds += read.table_seconds;
+          w.half_table_rows += static_cast<std::int64_t>(read.table_rows);
         }
-        corpus_slot[p] = static_cast<std::int64_t>(table_rowids.size() + refs.size() - 1);
       }
-      corpus_rows.resize((table_rowids.size() + refs.size()) * row_floats);
-      if (!table_rowids.empty()) {
-        auto const seconds = _op._half_table->read(table_rowids, corpus_rows.data());
-        w.half_read_seconds += seconds;
-        w.half_table_seconds += seconds;
-        w.half_table_rows += static_cast<std::int64_t>(table_rowids.size());
-      }
-      if (!refs.empty()) {
-        auto* const to = corpus_rows.data() + table_rowids.size() * row_floats;
-        w.half_read_seconds +=
-          beside ? _op._exact_rows->read_rows(0, refs, to, on, mr)
-                 : _op._corpus->read_rows(*_op._half_exact_column, refs, to, on, mr);
-      }
-      w.half_rows_read += static_cast<std::int64_t>(table_rowids.size() + refs.size());
+      w.half_rows_read += static_cast<std::int64_t>(piece_ids.size());
       w.half_pairs_read += static_cast<std::int64_t>(n);
 
       auto const r0 = std::chrono::steady_clock::now();
@@ -11665,75 +11624,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   /// batches' FP32 column. Returns the seconds the reads took.
   double read_fp32_rows(std::vector<std::int64_t> const& ids, float* out)
   {
-    auto const row_floats = static_cast<std::size_t>(dim);
-    bool const beside     = _op._half_position_column.has_value();
-    auto const place      = [&](std::int64_t id) {
-      return beside ? _op._half_row_source[static_cast<std::size_t>(id)] : id;
-    };
-    std::vector<std::size_t> order(ids.size());
-    std::iota(order.begin(), order.end(), std::size_t{0});
-    std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
-      return place(ids[a]) < place(ids[b]);
-    });
-    std::vector<std::int64_t> table_rowids;
-    std::vector<std::size_t> table_at;
-    std::vector<vector_chunk_source::chunk_row> refs;
-    std::vector<std::size_t> refs_at;
-    auto const& chunk_base = _op._chunk_row_base;
-    for (auto const i : order) {
-      auto const id = ids[i];
-      auto const at = place(id);
-      if (beside && _op._half_table != nullptr && vss::table_rows::is_table_locator(at)) {
-        table_rowids.push_back(vss::table_rows::rowid_of(at));
-        table_at.push_back(i);
-      } else if (beside) {
-        auto const number = static_cast<std::size_t>(at >> 32);
-        if (!_op._exact_rows || number >= _op._half_side_chunk.size() ||
-            _op._half_side_chunk[number] < 0) {
-          throw std::runtime_error("[sirius_physical_vector_join_stream] corpus row " +
-                                   std::to_string(id) +
-                                   " points at a batch of FP32 rows that was never stored");
-        }
-        refs.push_back(
-          {static_cast<std::size_t>(_op._half_side_chunk[number]), at & std::int64_t{0xffffffff}});
-        refs_at.push_back(i);
-      } else {
-        auto const chunk = static_cast<std::size_t>(
-          std::upper_bound(chunk_base.begin(), chunk_base.end(), id) - chunk_base.begin() - 1);
-        refs.push_back({chunk, id - chunk_base[chunk]});
-        refs_at.push_back(i);
-      }
-    }
-    double seconds = 0;
-    // Rows asked for in the order they are read in (table rows first, then the batches') land in
-    // place.
-    if (std::is_sorted(order.begin(), order.end())) {
-      if (!table_rowids.empty()) { seconds += _op._half_table->read(table_rowids, out); }
-      if (!refs.empty()) {
-        auto* const to = out + table_rowids.size() * row_floats;
-        seconds += beside ? _op._exact_rows->read_rows(0, refs, to, stream, mr)
-                          : _op._corpus->read_rows(*_op._half_exact_column, refs, to, stream, mr);
-      }
-      return seconds;
-    }
-    std::vector<float> rows;
-    if (!table_rowids.empty()) {
-      rows.resize(table_rowids.size() * row_floats);
-      seconds += _op._half_table->read(table_rowids, rows.data());
-      for (std::size_t r = 0; r < table_at.size(); ++r) {
-        std::copy_n(rows.data() + r * row_floats, row_floats, out + table_at[r] * row_floats);
-      }
-    }
-    if (!refs.empty()) {
-      rows.resize(refs.size() * row_floats);
-      seconds += beside
-                   ? _op._exact_rows->read_rows(0, refs, rows.data(), stream, mr)
-                   : _op._corpus->read_rows(*_op._half_exact_column, refs, rows.data(), stream, mr);
-      for (std::size_t r = 0; r < refs_at.size(); ++r) {
-        std::copy_n(rows.data() + r * row_floats, row_floats, out + refs_at[r] * row_floats);
-      }
-    }
-    return seconds;
+    return _op.fp32_rows().read(ids, out, stream, mr).seconds;
   }
 
   /// SIRIUS_VSS_TEST_BLOCK_OOM_ROWS=<rows> (tests only): every attempt at a probe block of more
@@ -12045,8 +11936,9 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     nvtx_scoped_range const range{"vj settle off walk"};
     auto& job        = settle_job;
     auto const from  = std::chrono::steady_clock::now();
-    auto const table = [&](std::int64_t id) {
-      return vss::table_rows::is_table_locator(_op._half_row_source[static_cast<std::size_t>(id)]);
+    auto const reader = _op.fp32_rows();
+    auto const table  = [&](std::int64_t id) {
+      return vss::table_rows::is_table_locator(reader.place(id));
     };
     for (std::size_t i = 0; i < job.rows.size(); ++i) {
       if (!table(job.ids[i]) ||
@@ -13587,64 +13479,22 @@ bool sirius_physical_vector_join_stream::scanned_search_reads_half(
          vss::bound_filter_f16_supports(request.dim);
 }
 
-void sirius_physical_vector_join_stream::read_exact_chunk(std::size_t chunk,
-                                                          float* out,
-                                                          rmm::cuda_stream_view stream,
-                                                          rmm::device_async_resource_ref mr)
+vss::fp32_row_reader sirius_physical_vector_join_stream::fp32_rows() const
 {
-  auto const dim   = static_cast<std::size_t>(_request.dim);
-  auto const first = static_cast<std::size_t>(_chunk_row_base.at(chunk));
-  auto const rows  = _corpus->chunk_rows(chunk);
-  if (_half_row_source.size() < first + rows) {
-    throw std::logic_error(
-      "[sirius_physical_vector_join_stream] corpus rows without a place for their FP32 copy");
+  vss::fp32_row_reader::sources from;
+  from.dim = static_cast<std::size_t>(_request.dim);
+  if (_half_position_column) { from.row_place = &_half_row_source; }
+  if (_half_table != nullptr) {
+    from.table = [table = _half_table.get()](std::vector<std::int64_t> const& rowids, float* out) {
+      return table->read(rowids, out);
+    };
   }
-  // Rows read from the table, then from the side, each in place order, and where each one goes.
-  std::vector<std::pair<std::int64_t, std::size_t>> table, side;
-  for (std::size_t r = 0; r < rows; ++r) {
-    auto const place = _half_row_source[first + r];
-    if (_half_table != nullptr && vss::table_rows::is_table_locator(place)) {
-      table.emplace_back(vss::table_rows::rowid_of(place), r);
-    } else {
-      side.emplace_back(place, r);
-    }
-  }
-  std::vector<float> read;
-  if (!table.empty()) {
-    std::sort(table.begin(), table.end());
-    std::vector<std::int64_t> rowids(table.size());
-    for (std::size_t t = 0; t < table.size(); ++t) {
-      rowids[t] = table[t].first;
-    }
-    read.resize(table.size() * dim);
-    _half_table->read(rowids, read.data());
-    for (std::size_t t = 0; t < table.size(); ++t) {
-      std::memcpy(out + table[t].second * dim, read.data() + t * dim, dim * sizeof(float));
-    }
-  }
-  if (!side.empty()) {
-    if (!_exact_rows) {
-      throw std::logic_error(
-        "[sirius_physical_vector_join_stream] no FP32 rows were kept beside the corpus");
-    }
-    std::sort(side.begin(), side.end());
-    std::vector<vector_chunk_source::chunk_row> refs(side.size());
-    for (std::size_t t = 0; t < side.size(); ++t) {
-      auto const number = static_cast<std::size_t>(side[t].first >> 32);
-      if (number >= _half_side_chunk.size() || _half_side_chunk[number] < 0) {
-        throw std::runtime_error(
-          "[sirius_physical_vector_join_stream] a corpus row points at a batch of FP32 rows that "
-          "was never stored");
-      }
-      refs[t] = {static_cast<std::size_t>(_half_side_chunk[number]),
-                 side[t].first & std::int64_t{0xffffffff}};
-    }
-    read.resize(side.size() * dim);
-    _exact_rows->read_rows(0, refs, read.data(), stream, mr);
-    for (std::size_t t = 0; t < side.size(); ++t) {
-      std::memcpy(out + side[t].second * dim, read.data() + t * dim, dim * sizeof(float));
-    }
-  }
+  from.side           = _exact_rows.get();
+  from.side_chunk     = &_half_side_chunk;
+  from.corpus         = _corpus.get();
+  from.corpus_column  = _half_exact_column;
+  from.chunk_row_base = &_chunk_row_base;
+  return vss::fp32_row_reader{std::move(from)};
 }
 
 bool sirius_physical_vector_join_stream::probe_direct_enabled()
