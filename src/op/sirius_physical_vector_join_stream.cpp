@@ -1804,33 +1804,6 @@ void host_pair_block_pool::release()
   _free.clear();
 }
 
-std::shared_ptr<void> sirius_physical_vector_join_stream::take_settle_ahead(std::size_t bytes)
-{
-  // For tests: SIRIUS_VSS_TEST_SETTLE_AHEAD_FAILS=1, as when no pinned memory is to be had.
-  if (auto const* v = std::getenv("SIRIUS_VSS_TEST_SETTLE_AHEAD_FAILS");
-      v != nullptr && std::string_view{v} == "1") {
-    return nullptr;
-  }
-  if (auto buffer = _settle_spares.take_ahead()) { return buffer; }
-  void* raw = nullptr;
-  if (cudaMallocHost(&raw, bytes) != cudaSuccess) {
-    cudaGetLastError();
-    return nullptr;
-  }
-  _half_host.ahead_each = bytes;
-  raise_to(_half_host.ahead_peak, ++_half_host.ahead_live);
-  return std::shared_ptr<void>(raw, [live = &_half_host.ahead_live](void* p) {
-    cudaFreeHost(p);
-    --*live;
-  });
-}
-
-void sirius_physical_vector_join_stream::keep_settle_ahead(std::shared_ptr<void> buffer)
-{
-  // As many as probe blocks run at once, at most 4, as for the settle's staging.
-  _settle_spares.give_ahead(buffer, std::min<std::size_t>(4, scanned_block_tasks()));
-}
-
 void sirius_physical_vector_join_stream::report_half_host_bytes()
 {
   auto const spares_held = _settle_spares.clear();
@@ -6002,21 +5975,8 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     // Pinned buffers of piece_rows rows each for the corpus and the probe rows, from the
     // operator's spares; pageable vectors where pinned memory cannot be had.
     auto const pinned_floats = piece_rows * row_floats;
-    std::shared_ptr<void> pinned = _op._settle_spares.take_pinned();
-    if (!pinned) {
-      void* raw = nullptr;
-      if (cudaMallocHost(&raw, 2 * pinned_floats * sizeof(float)) == cudaSuccess) {
-        auto& host       = _op._half_host;
-        pinned           = std::shared_ptr<void>(raw, [live = &host.pinned_live](void* p) {
-          cudaFreeHost(p);
-          --*live;
-        });
-        host.pinned_each = 2 * pinned_floats * sizeof(float);
-        raise_to(host.pinned_peak, ++host.pinned_live);
-      } else {
-        cudaGetLastError();
-      }
-    }
+    std::shared_ptr<void> pinned =
+      _op._settle_spares.take_pinned(2 * pinned_floats * sizeof(float));
     // Every piece ends in a on sync, so no copy reads the buffers once they go back.
     struct pinned_return {
       sirius_physical_vector_join_stream& op;
@@ -6080,10 +6040,11 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     // buffer of the same size where one can be had; without it, each group is read when its turn
     // comes.
     std::shared_ptr<void> ahead;
-    if (pinned != nullptr) { ahead = _op.take_settle_ahead(pinned_floats * sizeof(float)); }
+    if (pinned != nullptr) { ahead = _op._settle_spares.take_ahead(pinned_floats * sizeof(float)); }
     settle_group_reads reads(
       reader, corpus_rows, std::move(ahead), pinned_floats, [&op = _op](std::shared_ptr<void> b) {
-        op.keep_settle_ahead(std::move(b));
+        // As many as probe blocks run at once, at most 4, as for the settle's staging.
+        op._settle_spares.give_ahead(b, std::min<std::size_t>(4, scanned_block_tasks()));
       });
     using group_read = settle_group_reads::group;
     // Group @p i from pair @p at: its pairs, which rows it reads, and each pair's corpus slot.

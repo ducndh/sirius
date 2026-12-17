@@ -16,6 +16,10 @@
 
 #include "vss/settle_spares.hpp"
 
+#include <cuda_runtime_api.h>
+
+#include <cstdlib>
+#include <string_view>
 #include <utility>
 
 namespace sirius::vss {
@@ -77,6 +81,43 @@ void settle_spares::give_pinned(std::shared_ptr<void>& buffer, std::size_t most_
   if (!buffer) { return; }
   std::lock_guard<std::mutex> const lock(_mutex);
   if (_pinned.size() < most_kept) { _pinned.push_back(std::move(buffer)); }
+}
+
+std::shared_ptr<void> settle_spares::take_pinned(std::size_t bytes)
+{
+  if (auto buffer = take_pinned()) { return buffer; }
+  void* raw = nullptr;
+  if (cudaMallocHost(&raw, bytes) != cudaSuccess) {
+    cudaGetLastError();
+    return nullptr;
+  }
+  std::shared_ptr<void> buffer(raw, [live = &_host.pinned_live](void* p) {
+    cudaFreeHost(p);
+    --*live;
+  });
+  _host.pinned_each = bytes;
+  raise_to(_host.pinned_peak, ++_host.pinned_live);
+  return buffer;
+}
+
+std::shared_ptr<void> settle_spares::take_ahead(std::size_t bytes)
+{
+  if (auto const* v = std::getenv("SIRIUS_VSS_TEST_SETTLE_AHEAD_FAILS");
+      v != nullptr && std::string_view{v} == "1") {
+    return nullptr;
+  }
+  if (auto buffer = take_ahead()) { return buffer; }
+  void* raw = nullptr;
+  if (cudaMallocHost(&raw, bytes) != cudaSuccess) {
+    cudaGetLastError();
+    return nullptr;
+  }
+  _host.ahead_each = bytes;
+  raise_to(_host.ahead_peak, ++_host.ahead_live);
+  return std::shared_ptr<void>(raw, [live = &_host.ahead_live](void* p) {
+    cudaFreeHost(p);
+    --*live;
+  });
 }
 
 std::shared_ptr<void> settle_spares::take_ahead()

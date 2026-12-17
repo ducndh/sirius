@@ -78,8 +78,15 @@ class settle_spares {
   [[nodiscard]] std::shared_ptr<void> take_pinned();
   /// Keeps @p buffer unless @p most_kept are kept already.
   void give_pinned(std::shared_ptr<void>& buffer, std::size_t most_kept);
+  /// A kept pinned staging buffer, else a new one of @p bytes, else null (no pinned memory to be
+  /// had). A new one is counted in the host bytes' pinned_* while it lives.
+  [[nodiscard]] std::shared_ptr<void> take_pinned(std::size_t bytes);
   /// A kept buffer a settle reads ahead into, or null.
   [[nodiscard]] std::shared_ptr<void> take_ahead();
+  /// A kept buffer a settle reads ahead into, else a new pinned one of @p bytes, else null; counted
+  /// in the host bytes' ahead_* while it lives. SIRIUS_VSS_TEST_SETTLE_AHEAD_FAILS=1 (tests): null,
+  /// as when no pinned memory is to be had.
+  [[nodiscard]] std::shared_ptr<void> take_ahead(std::size_t bytes);
   /// Keeps @p buffer unless @p most_kept are kept already.
   void give_ahead(std::shared_ptr<void>& buffer, std::size_t most_kept);
   /// Frees everything kept; returns how many logs were kept.
