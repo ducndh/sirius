@@ -4919,7 +4919,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       return all;
     }();
     phase("assign probe->clusters");
-    first_met_rule(edge_clusters);
+    s.plan.first_met = first_met_rule(edge_clusters);
 
     // A row whose clusters cannot supply k is refused before a single search is issued, rather
     // than after the merge has silently padded its answer out with misses. A threshold join
@@ -5136,6 +5136,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
                                                                    dim, plan.codes_int8))) &&
                          (_lists->encoding == vss::list_encoding::uint8 || plan.codes_int8) &&
                          _lists->row_sq != nullptr && l2 && dim % 4 == 0;
+    if (plan.int8_search && !plan.codes_int8) { s.plan.int8_search = probe_holds_bytes(); }
     code_probe_int8();
 
     // Bounded search: sweep 0 searches each row's nearest cluster and folds as usual, which gives
@@ -5647,23 +5648,26 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     }();
   }
 
-  /// The probe in the lists' codes, with its norms; a probe with a non-byte value leaves the search
-  /// to the FP32 rows.
+  /// Whether every value of the probe is a byte, as the search of byte lists needs; a probe with a
+  /// non-byte value leaves the search to the FP32 rows.
+  [[nodiscard]] bool probe_holds_bytes()
+  {
+    rmm::device_uvector<unsigned long long> non_bytes(1, stream, mr);
+    CUDF_CUDA_TRY(cudaMemsetAsync(non_bytes.data(), 0, sizeof(unsigned long long), stream.get()));
+    vss::count_non_uint8(s.search_queries.data_handle(), n_left * dim, non_bytes.data(), stream);
+    unsigned long long non_bytes_host = 0;
+    CUDF_CUDA_TRY(cudaMemcpyAsync(&non_bytes_host,
+                                  non_bytes.data(),
+                                  sizeof(non_bytes_host),
+                                  cudaMemcpyDeviceToHost,
+                                  stream.get()));
+    stream.sync();
+    return non_bytes_host == 0;
+  }
+
+  /// The probe in the lists' codes, with its norms.
   void code_probe_int8()
   {
-    if (plan.int8_search && !plan.codes_int8) {
-      rmm::device_uvector<unsigned long long> non_bytes(1, stream, mr);
-      CUDF_CUDA_TRY(cudaMemsetAsync(non_bytes.data(), 0, sizeof(unsigned long long), stream.get()));
-      vss::count_non_uint8(s.search_queries.data_handle(), n_left * dim, non_bytes.data(), stream);
-      unsigned long long non_bytes_host = 0;
-      CUDF_CUDA_TRY(cudaMemcpyAsync(&non_bytes_host,
-                                    non_bytes.data(),
-                                    sizeof(non_bytes_host),
-                                    cudaMemcpyDeviceToHost,
-                                    stream.get()));
-      stream.sync();
-      s.plan.int8_search = non_bytes_host == 0;
-    }
     if (plan.int8_search) {
       s.probe_i8.emplace(static_cast<std::size_t>(n_left * dim), stream, mr);
       s.probe_sq.emplace(static_cast<std::size_t>(n_left), stream, mr);
@@ -8557,13 +8561,13 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   /// set it as its chunk is staged, and the merges after each chunk lower it from there: one read,
   /// for more candidates re-scored. Taken when the first sweep would read more than half the
   /// chunks. SIRIUS_VSS_FIRST_MET=1 | 0 forces either.
-  void first_met_rule(rmm::device_uvector<std::int32_t>& clusters)
+  [[nodiscard]] bool first_met_rule(rmm::device_uvector<std::int32_t>& clusters)
   {
     auto const* forced = std::getenv("SIRIUS_VSS_FIRST_MET");
-    if (forced != nullptr && std::string_view{forced} == "0") { return; }
+    if (forced != nullptr && std::string_view{forced} == "0") { return false; }
     if (!_op.block_rows_on_host() || radius_join || pair_step != nullptr || building_for_pairs ||
         st.earlier_cut != nullptr || ip || _op._chunk_cluster_runs.empty()) {
-      return;
+      return false;
     }
     auto const n_clusters = static_cast<std::size_t>(_op._n_clusters);
     // Where the read meets each cluster: its first run of enough rows to hold k neighbours with
@@ -8605,10 +8609,10 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
                    _op._chunk_cluster_runs.size(),
                    wanted ? "one read, bounds set as clusters are met" : "nearest-cluster sweep");
     }
-    if (!wanted) { return; }
+    if (!wanted) { return false; }
     vss::lead_with_first_in_order(clusters, n_left, plan.n_probes, order, stream, mr);
-    s.plan.first_met = true;
     s.first_met_at = std::move(met_at);
+    return true;
   }
 
   /// Bounds the rows chunk @p j's clusters lead (first_met_rule()): each is ranked against its

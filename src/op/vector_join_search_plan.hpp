@@ -25,10 +25,11 @@ namespace sirius::op {
 
 /// The form of one probe block's clustered search: how its rows are scored, which coded search
 /// filters them, how its sweeps run and what they may move or cut. Decided once for the block's
-/// rows, from the join, the corpus or its lists and the probe, by the routing and the plan of the
-/// block's first task (route_block(), plan_search()); every later task over the block, a pair
-/// task or a retry, reads it as that task left it. The reasons for each choice are given where it
-/// is made. Holds no device memory.
+/// rows, from the join, the corpus or its lists and the probe, by the block's first task as it
+/// prepares the block: route_block() sets the probe count, the metric and radius forms and
+/// first_met, and plan_search(), run after it, sets the rest. From there it is not written again:
+/// every later step and every later task over the block, a pair task or a retry, reads it as that
+/// task left it. The reasons for each choice are given where it is made. Holds no device memory.
 struct search_plan {
   std::int64_t n_probes{0};
 
