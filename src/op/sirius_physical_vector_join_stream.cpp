@@ -5872,29 +5872,6 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   /// to the rows themselves: each distinct corpus row is read once, from wherever its batch is
   /// (vector_chunk_source::read_rows), and scored against the pair's probe row by the kernel every
   /// re-score uses. Reorders @p pairs.
-  /// The device buffers of one settle piece (read_exact_on()): exact sizes per piece on the
-  /// settling thread, or a task's buffers sized for its largest piece, allocated once on the pair
-  /// thread for a settle that runs off it.
-  struct settle_buffers {
-    settle_buffers(std::size_t corpus_floats,
-                   std::size_t pairs,
-                   std::size_t probe_floats,
-                   rmm::cuda_stream_view on,
-                   rmm::device_async_resource_ref mr)
-      : corpus(corpus_floats, on, mr),
-        probe(probe_floats, on, mr),
-        rows(pairs, on, mr),
-        ids(pairs, on, mr),
-        exact(pairs, on, mr),
-        base(1, on, mr)
-    {
-    }
-    rmm::device_uvector<float> corpus, probe;
-    rmm::device_uvector<std::int32_t> rows;
-    rmm::device_uvector<std::int64_t> ids;
-    rmm::device_uvector<float> exact;
-    rmm::device_uvector<float const*> base;
-  };
 
   /// A settle group holds up to this many distinct corpus rows and a piece as many distinct probe
   /// rows (128 MiB of each), and up to settle_piece_pairs() pairs: rows near duplicates of each

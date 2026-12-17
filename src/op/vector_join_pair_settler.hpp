@@ -18,6 +18,10 @@
 
 #include "vss/fp32_row_reader.hpp"
 
+#include <rmm/cuda_stream_view.hpp>
+#include <rmm/device_uvector.hpp>
+#include <rmm/resource_ref.hpp>
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -51,6 +55,29 @@ class staging_rows {
   std::vector<float> _fallback;
 };
 
+/// The device buffers of one settle piece (read_exact_on()): exact sizes per piece on the
+/// settling thread, or a task's buffers sized for its largest piece, allocated once on the pair
+/// thread for a settle that runs off it.
+struct settle_buffers {
+  settle_buffers(std::size_t corpus_floats,
+                 std::size_t pairs,
+                 std::size_t probe_floats,
+                 rmm::cuda_stream_view on,
+                 rmm::device_async_resource_ref mr)
+    : corpus(corpus_floats, on, mr),
+      probe(probe_floats, on, mr),
+      rows(pairs, on, mr),
+      ids(pairs, on, mr),
+      exact(pairs, on, mr),
+      base(1, on, mr)
+  {
+  }
+  rmm::device_uvector<float> corpus, probe;
+  rmm::device_uvector<std::int32_t> rows;
+  rmm::device_uvector<std::int64_t> ids;
+  rmm::device_uvector<float> exact;
+  rmm::device_uvector<float const*> base;
+};
 /// What a block's settles read: the pairs, their distinct corpus rows and the time they took, of
 /// those the rows read from the stored table (half_corpus_table()), and the probe rows' FP32 rows
 /// read where the block holds only their half copies (carried_routes()). The rest
