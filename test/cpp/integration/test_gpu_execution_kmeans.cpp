@@ -11587,32 +11587,19 @@ TEST_CASE("a threshold join over a general half-tier corpus returns the FP32 tie
 TEST_CASE("a threshold join over a general half-tier corpus spilled to disk returns the FP32 tier's pairs",
           "[vss][kmeans][approx][scan_bounded][isolated_context]")
 {
-  // As above, with the corpus's batches spilled past a 10 MB device share and a 200 KB host share
-  // to disk, read back by every probe block of 700 rows. The shares send the corpus to disk; the
-  // host pool is large enough that the result's copy to the host is not left without room by the
-  // join's own pairs.
+  // As above, with each corpus batch written to disk before a probe block of 700 rows stages it
+  // (SIRIUS_VSS_TEST_CORPUS_TO_DISK), so every block reads the corpus back from its files. The
+  // monitor, left at its defaults, spills nothing of its own; a 1 GB host pool holds the result's
+  // copy to the host.
   scoped_env vars;
   vars.set("SIRIUS_VECTOR_JOIN_PHASE_DEBUG", "1");
   vars.set("SIRIUS_VSS_PROBE_BLOCK_ROWS", "700");
+  vars.set("SIRIUS_VSS_TEST_CORPUS_TO_DISK", "1");
   sirius::test::scratch_dir scratch{"half_radius_disk"};
   auto const disk = scratch.path() / "disk";
   std::filesystem::create_directories(disk);
-  auto const yaml = write_block_rows_yaml(scratch,
-                                          1000000000,
-                                          1000000000,
-                                          disk.string(),
-                                          "      downgrade_trigger_fraction: 0.0002\n"
-                                          "      downgrade_stop_fraction: 0.0001\n");
-  {
-    // The device's own share: the corpus scan's batches leave it as soon as they idle.
-    std::ifstream in(yaml);
-    std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    auto const at = text.find("      reservation_limit_fraction: 1.0\n");
-    REQUIRE(at != std::string::npos);
-    text.insert(at, "      downgrade_trigger_fraction: 0.01\n      downgrade_stop_fraction: 0.005\n");
-    std::ofstream(yaml) << text;
-  }
-  sirius::test::shared_test_env env(yaml);
+  sirius::test::shared_test_env env(
+    write_block_rows_yaml(scratch, 1000000000, 1000000000, disk.string()));
   auto con = env.make_connection();
   ok_rows(con, "ATTACH " + scratch.file_literal("half_radius_disk.db") + " AS hrk;");
   ok_rows(con, "USE hrk;");
@@ -11623,8 +11610,7 @@ TEST_CASE("a threshold join over a general half-tier corpus spilled to disk retu
   auto const after = sirius::test::get_vector_join_pair_stats(con);
   CHECK(after.corpus_moved > before.corpus_moved);
   // Each of the 14 joins of a data set ran in at least two probe blocks (in pair tasks or not),
-  // each staging the corpus again. Whether a batch is on disk when a block reads it is up to the
-  // monitor's timing; over the data sets some are, and their bytes come back from disk.
+  // each staging the corpus again.
   CHECK(sirius::test::get_vector_join_block_stats(con).attempts + after.blocks_built - blocks >= 28);
   auto const read_back = sirius::vss::spilled_read_timers().bytes.load() - disk_before;
   INFO("corpus bytes read back from disk: " << read_back);

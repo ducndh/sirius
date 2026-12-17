@@ -22,6 +22,7 @@
 #include "cuda/vss/brute_force_threshold.hpp"
 #include "cuda/vss/cudf_raft_interop.hpp"
 #include "cuda/vss/knn_merge.hpp"
+#include "data/convertible_data_batch.hpp"
 #include "data/data_batch_utils.hpp"
 #include "data/sirius_converter_registry.hpp"
 #include "downgrade/memory_room.hpp"
@@ -471,6 +472,8 @@ class materialized_chunk_source : public vector_chunk_source {
       auto spaces =
         _ctx->get_memory_manager().get_memory_spaces_for_tier(cucascade::memory::Tier::HOST);
       if (!spaces.empty()) { _host_space = spaces.front(); }
+      auto const* to_disk = std::getenv("SIRIUS_VSS_TEST_CORPUS_TO_DISK");
+      _to_disk_first      = to_disk != nullptr && std::string_view{to_disk} == "1";
     }
     if (_repo == nullptr) {
       throw std::runtime_error(
@@ -833,6 +836,7 @@ class materialized_chunk_source : public vector_chunk_source {
                                        std::function<void()>* defer)
   {
     auto batch = fetch(_batch_ids.at(i));
+    if (_to_disk_first) { write_to_disk(batch, stream); }
     auto ro    = batch->to_read_only();
     if (ro.get_current_tier() == cucascade::memory::Tier::GPU) {
       note_read(0);
@@ -1026,6 +1030,34 @@ class materialized_chunk_source : public vector_chunk_source {
     return staged_vector_chunk{view, nullptr, nullptr, std::move(ro)};
   }
 
+  /// SIRIUS_VSS_TEST_CORPUS_TO_DISK=1 (tests): before a batch is staged it goes to disk, through
+  /// the host pool, as the downgrade executor would move it, unless a reader holds it. A staging
+  /// that finds it free so reads it back from its file.
+  void write_to_disk(const std::shared_ptr<cucascade::data_batch>& batch,
+                     ::cuda::stream_ref stream) const
+  {
+    auto& manager    = _ctx->get_memory_manager();
+    auto const disks = manager.get_memory_spaces_for_tier(cucascade::memory::Tier::DISK);
+    if (disks.empty() || _host_space == nullptr) { return; }
+    cucascade::memory::memory_space const* from = nullptr;
+    {
+      auto const ro = batch->to_read_only();
+      from          = ro.get_memory_space();
+    }
+    if (from != nullptr && from->get_tier() == cucascade::memory::Tier::GPU) {
+      // From this space only, so a batch the engine moved meanwhile stays where it went.
+      if (!sirius::convertible_data_batch(batch, from)
+             .convert({_host_space}, stream, manager, /*blocking=*/false)) {
+        return;
+      }
+      from = _host_space;
+    }
+    if (from != nullptr && from->get_tier() == cucascade::memory::Tier::HOST) {
+      std::ignore = sirius::convertible_data_batch(batch, from)
+                      .convert({disks.front()}, stream, manager, /*blocking=*/false);
+    }
+  }
+
   /// Brings a disk-resident build batch back to the device through the engine (in place) and
   /// returns a fresh read lock on it; @p ro is the lock the caller held and is released first.
   cucascade::read_only_data_batch device_resident(
@@ -1088,6 +1120,7 @@ class materialized_chunk_source : public vector_chunk_source {
   cucascade::shared_data_repository* _repo;
   duckdb::SiriusContext* _ctx{nullptr};
   const cucascade::memory::memory_space* _host_space{nullptr};
+  bool _to_disk_first{false};
   std::vector<std::uint64_t> _batch_ids;
   std::vector<std::size_t> _rows;
   std::vector<std::size_t> _bytes;
