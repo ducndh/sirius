@@ -36,6 +36,7 @@
 #include "op/vector_join_candidate_buffer.hpp"
 #include "op/vector_join_chunk_sources.hpp"
 #include "op/vector_join_chunk_walk.hpp"
+#include "op/vector_join_pair_settler.hpp"
 #include "op/vector_join_probe_codes.hpp"
 #include "op/vector_join_search_plan.hpp"
 #include "pipeline/batch_lock_utils.hpp"
@@ -410,29 +411,6 @@ std::size_t answer_columns_bytes(vss::materialized_side_buffer const& side,
                                   static_cast<double>(total_rows)) +
          n_out * 256;
 }
-
-/// Host rows a settle piece stages for the device: in pinned memory when it has room, so the
-/// copies run at the link's speed, else in a vector.
-class staging_rows {
- public:
-  staging_rows(float* pinned, std::size_t capacity)
-    : _pinned(pinned), _capacity(pinned != nullptr ? capacity : 0)
-  {
-  }
-  void resize(std::size_t n)
-  {
-    _size = n;
-    if (n > _capacity) { _fallback.resize(n); }
-  }
-  [[nodiscard]] float* data() { return _size > _capacity ? _fallback.data() : _pinned; }
-  [[nodiscard]] std::size_t size() const { return _size; }
-
- private:
-  float* _pinned;
-  std::size_t _capacity;
-  std::size_t _size{0};
-  std::vector<float> _fallback;
-};
 
 /// A pushed-down predicate's constant, as the cuDF scalar its column compares against.
 std::unique_ptr<cudf::scalar> predicate_scalar(duckdb::Value const& v,
