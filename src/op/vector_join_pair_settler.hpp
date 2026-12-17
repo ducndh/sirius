@@ -16,7 +16,14 @@
 
 #pragma once
 
+#include "vss/fp32_row_reader.hpp"
+
+#include <array>
 #include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <future>
+#include <memory>
 #include <vector>
 
 namespace sirius::op {
@@ -42,6 +49,66 @@ class staging_rows {
   std::size_t _capacity;
   std::size_t _size{0};
   std::vector<float> _fallback;
+};
+
+/**
+ * @brief A settle's groups of corpus rows, each read into one of two staging buffers: while the
+ * settle scores one group, the next group's table rows are read on a thread of their own into the
+ * other buffer, where a second buffer was to be had.
+ *
+ * Owns what that thread touches: the groups' read plans, the futures of their table reads and the
+ * second buffer. A group's plan is changed only once its read has been waited for, and the
+ * destructor waits for every read still running before it gives the buffer back, however the
+ * settle ends.
+ */
+class settle_group_reads {
+ public:
+  /// Pairs [at, at + g) of the settle's pairs: the rows they read, each pair's slot among them,
+  /// and the buffer the rows go to (null until the group is made).
+  struct group {
+    std::size_t at{0}, g{0};
+    vss::fp32_row_reader::read_plan plan;
+    std::vector<std::int64_t> slot;
+    staging_rows* rows{nullptr};
+  };
+  /// Takes a buffer back for later settles.
+  using give_back = std::function<void(std::shared_ptr<void>)>;
+
+  /// Groups read through @p reader into @p first and, when @p ahead is not null, into @p ahead
+  /// (@p ahead_floats floats), which goes back through @p back. Both must outlive this.
+  settle_group_reads(vss::fp32_row_reader const& reader,
+                     staging_rows& first,
+                     std::shared_ptr<void> ahead,
+                     std::size_t ahead_floats,
+                     give_back back);
+  ~settle_group_reads();
+  settle_group_reads(settle_group_reads const&)            = delete;
+  settle_group_reads& operator=(settle_group_reads const&) = delete;
+
+  /// Whether a second buffer was had, so the next group can be read ahead.
+  [[nodiscard]] bool reads_ahead() const { return _ahead != nullptr; }
+  /// Group @p i (0 or 1).
+  [[nodiscard]] group& at(std::size_t i) { return _groups[i]; }
+  /// Group @p i emptied to be made again, into buffer @p i (0 the first, 1 the second); a read of
+  /// it still running is waited for first.
+  group& remake(std::size_t i);
+  /// Marks group @p i as not made, once a read of it still running is done.
+  void forget(std::size_t i);
+  /// Starts reading group @p i's table rows on a thread; with no thread to be had, they are read
+  /// by table_rows().
+  void read_table_ahead(std::size_t i);
+  /// Reads group @p i's table rows, or takes them from its read ahead, waiting for it (the seconds
+  /// waited added to @p waited); the seconds the read took. Rethrows the read's error.
+  double table_rows(std::size_t i, double& waited);
+
+ private:
+  vss::fp32_row_reader const& _reader;
+  staging_rows& _first;
+  std::shared_ptr<void> _ahead;
+  give_back _back;
+  staging_rows _ahead_rows;
+  std::array<group, 2> _groups;
+  std::array<std::future<double>, 2> _table;
 };
 
 }  // namespace sirius::op

@@ -120,6 +120,7 @@ target_sources(
           vector_join_probe_codes.cpp
           vector_join_search_plan.cpp
           vector_join_chunk_walk.cpp
+          vector_join_pair_settler.cpp
           sirius_physical_vector_join_index.cpp
           sirius_physical_ungrouped_aggregate.cpp
           sirius_physical_union.cpp

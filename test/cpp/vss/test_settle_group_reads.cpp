@@ -1,0 +1,185 @@
+/*
+ * Copyright 2026, Sirius Contributors.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+#include "op/vector_join_pair_settler.hpp"
+#include "vss/fp32_row_reader.hpp"
+#include "vss/table_rows.hpp"
+
+#include <catch.hpp>
+
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <memory>
+#include <stdexcept>
+#include <thread>
+#include <vector>
+
+namespace {
+
+using sirius::op::settle_group_reads;
+using sirius::op::staging_rows;
+using sirius::vss::fp32_row_reader;
+using sirius::vss::table_rows;
+
+constexpr std::size_t dim = 2;
+
+/// A reader of rows 0..n-1, all read from the table, whose read of a row writes its row id.
+struct table_only {
+  std::vector<std::int64_t> place;
+  std::atomic<int> reads{0};
+  std::atomic<bool> slow{false};
+  std::atomic<bool> fail{false};
+  fp32_row_reader reader;
+
+  explicit table_only(std::int64_t n) : place(static_cast<std::size_t>(n)), reader(sources())
+  {
+    for (std::int64_t i = 0; i < n; ++i) {
+      place[static_cast<std::size_t>(i)] = table_rows::locator(i);
+    }
+  }
+  fp32_row_reader::sources sources()
+  {
+    fp32_row_reader::sources from;
+    from.dim       = dim;
+    from.row_place = &place;
+    from.table     = [this](std::vector<std::int64_t> const& rowids, float* out) {
+      if (slow) { std::this_thread::sleep_for(std::chrono::milliseconds(200)); }
+      if (fail) { throw std::runtime_error("table read failed"); }
+      for (std::size_t i = 0; i < rowids.size(); ++i) {
+        out[i * dim]     = static_cast<float>(rowids[i]);
+        out[i * dim + 1] = -static_cast<float>(rowids[i]);
+      }
+      ++reads;
+      return 0.5;
+    };
+    return from;
+  }
+};
+
+void make(settle_group_reads& reads,
+          fp32_row_reader const& reader,
+          std::size_t i,
+          std::int64_t first)
+{
+  auto& gr = reads.remake(i);
+  gr.at    = static_cast<std::size_t>(first);
+  gr.g     = 3;
+  for (std::int64_t id = first; id < first + 3; ++id) {
+    reader.add(gr.plan, id);
+  }
+  gr.rows->resize(gr.plan.rows() * dim);
+}
+
+}  // namespace
+
+TEST_CASE("settle_group_reads reads a group ahead into its second buffer and gives it back",
+          "[vss][vector_join][pair_settler]")
+{
+  table_only rows(8);
+  std::vector<float> first_pinned(3 * dim), ahead_pinned(3 * dim);
+  staging_rows first(first_pinned.data(), first_pinned.size());
+  // The second buffer is the caller's memory: its deleter only notes that it was let go.
+  std::shared_ptr<void> ahead(ahead_pinned.data(), [](void*) {});
+  std::vector<std::shared_ptr<void>> given;
+
+  SECTION("read ahead, then in turn")
+  {
+    {
+      settle_group_reads reads(
+        rows.reader, first, ahead, ahead_pinned.size(), [&](std::shared_ptr<void> b) {
+          given.push_back(std::move(b));
+        });
+      REQUIRE(reads.reads_ahead());
+      make(reads, rows.reader, 0, 0);
+      make(reads, rows.reader, 1, 3);
+      CHECK(reads.at(0).rows->data() == first_pinned.data());
+      CHECK(reads.at(1).rows->data() == ahead_pinned.data());
+      double waited = 0;
+      CHECK(reads.table_rows(0, waited) == 0.5);
+      CHECK(waited == 0);
+      rows.slow = true;
+      reads.read_table_ahead(1);
+      CHECK(reads.table_rows(1, waited) == 0.5);
+      CHECK(waited > 0.05);
+      CHECK(ahead_pinned[0] == 3);
+      CHECK(ahead_pinned[5] == -5);
+      CHECK(first_pinned[2] == 1);
+      CHECK(given.empty());
+    }
+    REQUIRE(given.size() == 1);
+    CHECK(given.front().get() == ahead_pinned.data());
+  }
+  SECTION("a read still running when the settle ends is waited for before the buffer goes back")
+  {
+    {
+      settle_group_reads reads(
+        rows.reader, first, ahead, ahead_pinned.size(), [&](std::shared_ptr<void> b) {
+          // The read ahead has written its rows by now.
+          CHECK(rows.reads == 1);
+          given.push_back(std::move(b));
+        });
+      make(reads, rows.reader, 1, 3);
+      rows.slow = true;
+      reads.read_table_ahead(1);
+    }
+    CHECK(rows.reads == 1);
+    CHECK(given.size() == 1);
+  }
+  SECTION("a group made again waits for its read first")
+  {
+    settle_group_reads reads(
+      rows.reader, first, ahead, ahead_pinned.size(), [&](std::shared_ptr<void> b) {
+        given.push_back(std::move(b));
+      });
+    make(reads, rows.reader, 1, 3);
+    rows.slow = true;
+    reads.read_table_ahead(1);
+    reads.forget(1);
+    CHECK(rows.reads == 1);
+    CHECK(reads.at(1).rows == nullptr);
+    make(reads, rows.reader, 1, 5);
+    CHECK(reads.at(1).plan.table_rowids == std::vector<std::int64_t>{5, 6, 7});
+  }
+  SECTION("a failed read ahead reaches the settle")
+  {
+    settle_group_reads reads(
+      rows.reader, first, ahead, ahead_pinned.size(), [&](std::shared_ptr<void> b) {
+        given.push_back(std::move(b));
+      });
+    make(reads, rows.reader, 1, 3);
+    rows.fail = true;
+    reads.read_table_ahead(1);
+    double waited = 0;
+    CHECK_THROWS_WITH(reads.table_rows(1, waited), "table read failed");
+  }
+  SECTION("no second buffer")
+  {
+    {
+      settle_group_reads reads(
+        rows.reader, first, nullptr, ahead_pinned.size(), [&](std::shared_ptr<void> b) {
+          given.push_back(std::move(b));
+        });
+      CHECK_FALSE(reads.reads_ahead());
+      make(reads, rows.reader, 1, 0);
+      // Without pinned memory a group's rows go to a vector of their own.
+      CHECK(reads.at(1).rows->data() != nullptr);
+      CHECK(reads.at(1).rows->data() != ahead_pinned.data());
+      double waited = 0;
+      CHECK(reads.table_rows(1, waited) == 0.5);
+    }
+    CHECK(given.empty());
+  }
+}

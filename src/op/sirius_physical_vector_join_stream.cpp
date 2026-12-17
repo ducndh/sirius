@@ -6116,34 +6116,20 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     std::vector<std::uint32_t> ordered_pairs;
     // The next group's table rows are read while this group is scored, into a second pinned
     // buffer of the same size where one can be had; without it, each group is read when its turn
-    // comes. The read runs on its own thread, which the destructor of a group's future waits for,
-    // before the buffers go back, however the settle ends.
+    // comes.
     std::shared_ptr<void> ahead;
     if (pinned != nullptr) { ahead = _op.take_settle_ahead(pinned_floats * sizeof(float)); }
-    struct ahead_return {
-      sirius_physical_vector_join_stream& op;
-      std::shared_ptr<void>& buffer;
-      ~ahead_return()
-      {
-        if (buffer) { op.keep_settle_ahead(std::move(buffer)); }
-      }
-    } ahead_returned{_op, ahead};
-    staging_rows ahead_rows(static_cast<float*>(ahead.get()), pinned_floats);
-    struct group_read {
-      std::size_t at{0}, g{0};
-      vss::fp32_row_reader::read_plan plan;
-      std::vector<std::int64_t> slot;
-      staging_rows* rows{nullptr};
-      std::future<double> table;
-    };
-    std::array<group_read, 2> reads;
-    // Group @p gr from pair @p at: its pairs, which rows it reads, and each pair's corpus slot.
-    auto const prepare = [&](group_read& gr, std::size_t at, staging_rows& into) {
-      gr.at = at;
-      gr.g  = group_size(at);
-      gr.plan.clear();
+    settle_group_reads reads(
+      reader, corpus_rows, std::move(ahead), pinned_floats, [&op = _op](std::shared_ptr<void> b) {
+        op.keep_settle_ahead(std::move(b));
+      });
+    using group_read = settle_group_reads::group;
+    // Group @p i from pair @p at: its pairs, which rows it reads, and each pair's corpus slot.
+    auto const prepare = [&](std::size_t i, std::size_t at) {
+      auto& gr = reads.remake(i);
+      gr.at    = at;
+      gr.g     = group_size(at);
       gr.slot.resize(gr.g);
-      gr.rows      = &into;
       auto const g = gr.g;
       for (std::size_t p = 0; p < g; ++p) {
         auto const id = ids[pairs[gr.at + p]];
@@ -6152,20 +6138,11 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       }
       gr.rows->resize(gr.plan.rows() * row_floats);
     };
-    auto const read_table = [&reader](group_read& gr) {
-      return reader.read_table(gr.plan, gr.rows->data());
-    };
-    // Group @p gr's rows in its buffer: the table's from its read ahead, if one ran, the rest here.
-    auto const finish = [&](group_read& gr) {
+    // Group @p i's rows in its buffer: the table's from its read ahead, if one ran, the rest here.
+    auto const finish = [&](std::size_t i) {
+      auto& gr = reads.at(i);
       if (!gr.plan.table_rowids.empty()) {
-        double seconds = 0;
-        if (gr.table.valid()) {
-          auto const waited = std::chrono::steady_clock::now();
-          seconds           = gr.table.get();
-          w.ht_read_wait += since(waited);
-        } else {
-          seconds = read_table(gr);
-        }
+        auto const seconds = reads.table_rows(i, w.ht_read_wait);
         w.half_read_seconds += seconds;
         w.half_table_seconds += seconds;
         w.half_table_rows += static_cast<std::int64_t>(gr.plan.table_rowids.size());
@@ -6184,22 +6161,15 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       // off it.
       _op.stop_if_query_ended();
       std::optional<nvtx_scoped_range> settle_range{std::in_place, "vj exact read"};
-      auto& gr = reads[current];
-      if (gr.rows == nullptr || gr.at != at) {
-        prepare(gr, at, current == 0 ? corpus_rows : ahead_rows);
-      }
-      finish(gr);
+      group_read& gr = reads.at(current);
+      if (gr.rows == nullptr || gr.at != at) { prepare(current, at); }
+      finish(current);
       auto const g = gr.g;
-      auto& next   = reads[1 - current];
-      next.rows    = nullptr;
-      if (ahead && at + g < pairs.size()) {
-        prepare(next, at + g, current == 0 ? ahead_rows : corpus_rows);
-        if (!next.plan.table_rowids.empty()) {
-          try {
-            next.table = std::async(std::launch::async, read_table, std::ref(next));
-          } catch (std::system_error const&) {
-            // No thread to be had: the group is read when its turn comes.
-          }
+      reads.forget(1 - current);
+      if (reads.reads_ahead() && at + g < pairs.size()) {
+        prepare(1 - current, at + g);
+        if (!reads.at(1 - current).plan.table_rowids.empty()) {
+          reads.read_table_ahead(1 - current);
         }
       }
       auto& group_slot = gr.slot;
@@ -6361,7 +6331,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
         settle_range.emplace("vj exact read");
         from += n;
       }
-      current = ahead ? 1 - current : 0;
+      current = reads.reads_ahead() ? 1 - current : 0;
       at += g;
     }
   }
