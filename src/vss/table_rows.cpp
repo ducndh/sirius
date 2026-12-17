@@ -31,8 +31,10 @@
 #include <functional>
 #include <iterator>
 #include <limits>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
+#include <string>
 #include <thread>
 
 namespace sirius::vss {
@@ -106,6 +108,36 @@ inline std::uint32_t bits_at(std::uint8_t const* src, std::uint64_t bit, unsigne
 inline std::size_t packed_bytes(std::uint64_t count, unsigned width)
 {
   return static_cast<std::size_t>((count + 31) / 32 * 32 * width / 8);
+}
+
+/// For tests, before a read of @p rows rows. SIRIUS_VSS_TABLE_READ_SLOW="us,ns": the read waits
+/// us microseconds and ns nanoseconds a row, as from a disk the rows are not cached from.
+/// SIRIUS_VSS_TABLE_READ_FAIL_AT=n: once it takes a new value, the n-th read from then fails.
+void planted_read_cost(std::size_t rows)
+{
+  if (auto const* v = std::getenv("SIRIUS_VSS_TABLE_READ_SLOW"); v != nullptr) {
+    char* end           = nullptr;
+    auto const call_us  = std::strtod(v, &end);
+    auto const row_ns   = end != nullptr && *end == ',' ? std::strtod(end + 1, nullptr) : 0.0;
+    auto const total_ns = call_us * 1e3 + row_ns * static_cast<double>(rows);
+    if (total_ns > 0) {
+      std::this_thread::sleep_for(std::chrono::nanoseconds(static_cast<std::int64_t>(total_ns)));
+    }
+  }
+  static std::mutex mutex;
+  static std::string armed;
+  static long long left = 0;
+  auto const* v         = std::getenv("SIRIUS_VSS_TABLE_READ_FAIL_AT");
+  std::lock_guard<std::mutex> const lock(mutex);
+  if (v == nullptr) {
+    armed.clear();
+    return;
+  }
+  if (armed != v) {
+    armed = v;
+    left  = std::atoll(v);
+  }
+  if (left > 0 && --left == 0) { throw std::runtime_error("[table_rows] a planted read failure"); }
 }
 
 }  // namespace
@@ -491,6 +523,7 @@ double table_rows::read(std::vector<std::int64_t> const& rowids, float* out) con
 {
   auto const from = std::chrono::steady_clock::now();
   if (rowids.empty()) { return 0.0; }
+  planted_read_cost(rowids.size());
   if (rowids.size() > std::numeric_limits<std::uint32_t>::max()) {
     throw std::runtime_error("[table_rows] too many rows for one read");
   }

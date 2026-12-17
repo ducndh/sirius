@@ -11138,6 +11138,193 @@ TEST_CASE("a task whose cuBLAS handles cannot be made runs again and the join ke
   CHECK(failures(retried.log, "a join task") == 2u);
 }
 
+/// The pieces and reads over a join's settles, from its half radius lines.
+std::pair<long long, long long> settle_pieces_and_reads(std::string const& log)
+{
+  long long pieces = 0, reads = 0;
+  std::string const key = "[vecjoin-phase] half radius: ";
+  for (auto at = log.find(key); at != std::string::npos; at = log.find(key, at + 1)) {
+    auto const line = log.substr(at, log.find('\n', at) - at);
+    long long p = 0, r = 0;
+    auto const over = line.rfind(" over ");
+    if (over != std::string::npos &&
+        std::sscanf(line.c_str() + over, " over %lld pieces in %lld reads", &p, &r) == 2) {
+      pieces += p;
+      reads += r;
+    }
+  }
+  return {pieces, reads};
+}
+
+/// A routed self-join through every cluster over rows far from the origin, whose half copies
+/// leave many pairs open to be settled from the table, for the settle's tests below.
+struct routed_settle_join {
+  static constexpr int dim = 64, clusters = 16;
+  row_set rows;
+  double eps{0};
+  std::string join, sql;
+};
+
+routed_settle_join make_routed_settle_join(duckdb::Connection& con,
+                                           sirius::test::scratch_dir& scratch,
+                                           std::string const& name,
+                                           std::size_t n_rows,
+                                           std::uint32_t seed)
+{
+  routed_settle_join out;
+  out.rows =
+    offset_rows(with_duplicates(rotated_rows(n_rows, routed_settle_join::dim, seed)), 1000.f);
+  std::vector<double> kths;
+  for (auto const& row : reference_kth(out.rows, out.rows, 10)) {
+    kths.push_back(row.kth);
+  }
+  std::nth_element(kths.begin(), kths.begin() + kths.size() / 2, kths.end());
+  out.eps = kths[kths.size() / 2];
+  ok_rows(con, "ATTACH " + scratch.file_literal(name + ".db") + " AS " + name + ";");
+  ok_rows(con, "USE " + name + ";");
+  write_rows_table(con, scratch, name + "_corpus", out.rows);
+  fit_clustering(con, scratch, name, spaced_rows(out.rows, routed_settle_join::clusters));
+  out.join =
+    threshold_scan_join(name + "_corpus",
+                        name + "_corpus",
+                        out.eps,
+                        ", metric => 'l2', search_mode => 'approx', clustering => '" + name +
+                          "_c', n_probes => " + std::to_string(routed_settle_join::clusters));
+  out.sql = "SELECT left_id, right_id, distance FROM " + out.join + ";";
+  return out;
+}
+
+TEST_CASE(
+  "a routed threshold self-join gives the same pairs and distances at any settle piece size",
+  "[vss][kmeans][approx][scan_bounded][isolated_context]")
+{
+  // A settle reads the open pairs' corpus rows a group at a time and scores the group in pieces of
+  // probe rows. A pair's FP32 distance is its two rows' alone, so groups and pieces of any size
+  // give the rule's pairs at the same distances. Small pieces cut a group by probe rows and by
+  // pairs, so that a group spans pieces.
+  scoped_env vars;
+  vars.set("SIRIUS_VECTOR_JOIN_PHASE_DEBUG", "1");
+  vars.set("SIRIUS_VSS_PROBE_BLOCK_ROWS", "1000");
+  sirius::test::scratch_dir scratch{"settle_pieces"};
+  sirius::test::shared_test_env env(write_block_rows_yaml(scratch, 4000000000, 4000000000, ""));
+  auto con          = env.make_connection();
+  auto const join   = make_routed_settle_join(con, scratch, "stp", 3000, 641);
+  auto const want   = rule_pair_ids(join.rows, join.rows, join.eps);
+  auto const routes = preset_env("general+routes");
+  struct shape {
+    char const* name;
+    std::vector<std::pair<char const*, char const*>> vars;
+  };
+  std::vector<shape> const shapes{
+    {"default", {}},
+    {"7 rows and 7 pairs",
+     {{"SIRIUS_VSS_SETTLE_PIECE_ROWS", "7"}, {"SIRIUS_VSS_SETTLE_PIECE_PAIRS", "7"}}},
+    {"3 rows, 5 pairs, logs of 16 pairs",
+     {{"SIRIUS_VSS_SETTLE_PIECE_ROWS", "3"},
+      {"SIRIUS_VSS_SETTLE_PIECE_PAIRS", "5"},
+      {"SIRIUS_VSS_HALF_RADIUS_LOG_PAIRS", "16"}}},
+    {"7 rows, 1000 pairs",
+     {{"SIRIUS_VSS_SETTLE_PIECE_ROWS", "7"}, {"SIRIUS_VSS_SETTLE_PIECE_PAIRS", "1000"}}}};
+  std::vector<std::vector<std::string>> first;
+  for (auto const& s : shapes) {
+    scoped_env here;
+    for (auto const& [name, value] : s.vars) {
+      here.set(name, value);
+    }
+    auto const got = run_with_log(con, join.sql);
+    INFO(s.name);
+    CHECK(got.tier().find("rows carry their routing") != std::string::npos);
+    CHECK(id_pairs(got.rows) == want);
+    auto const [pieces, reads] = settle_pieces_and_reads(got.log);
+    REQUIRE(half_radius_lines(got.log).open > 0);
+    CHECK(reads > 0);
+    if (s.vars.empty()) {
+      first = got.rows;
+    } else {
+      CHECK(got.rows == first);
+      CHECK(pieces > reads);
+    }
+  }
+}
+
+TEST_CASE("cancelling a routed threshold join while it settles returns within a read",
+          "[vss][kmeans][approx][scan_bounded][isolated_context]")
+{
+  // Settles of groups of 256 corpus rows, each table read slowed to 40 ms. An interrupt ends the
+  // settle at its next group or piece, waiting only for the read under way, and the connection
+  // goes on.
+  constexpr int kReadMs = 40;
+  scoped_env vars;
+  vars.set("SIRIUS_VECTOR_JOIN_PHASE_DEBUG", "1");
+  vars.set("SIRIUS_VSS_PROBE_BLOCK_ROWS", "12000");
+  vars.set("SIRIUS_VSS_HALF_RADIUS_LOG_PAIRS", "4096");
+  vars.set("SIRIUS_VSS_SETTLE_PIECE_ROWS", "256");
+  sirius::test::scratch_dir scratch{"settle_ahead_cancel"};
+  sirius::test::shared_test_env env(write_block_rows_yaml(scratch, 4000000000, 4000000000, ""));
+  auto con          = env.make_connection();
+  auto const join   = make_routed_settle_join(con, scratch, "sac", 12000, 545);
+  auto const routes = preset_env("general+routes");
+  auto const sql    = pair_fingerprint_sql(join.join);
+  auto const whole  = run_with_log(con, sql);
+  scoped_env slow;
+  slow.set("SIRIUS_VSS_TABLE_READ_SLOW", std::to_string(kReadMs * 1000) + ",0");
+  auto const from   = std::chrono::steady_clock::now();
+  auto const slowed = run_with_log(con, sql);
+  auto const took   = std::chrono::steady_clock::now() - from;
+  CHECK(pair_fingerprint(slowed.rows) == pair_fingerprint(whole.rows));
+  REQUIRE(took > std::chrono::seconds(2));
+
+  duckdb::unique_ptr<duckdb::QueryResult> result;
+  std::atomic<bool> returned{false};
+  std::string log;
+  std::thread runner([&] {
+    stderr_to_string capture(log);
+    result = con.Query(sql);
+    returned.store(true);
+  });
+  std::this_thread::sleep_for(took / 2);
+  REQUIRE_FALSE(returned.load());
+  auto const interrupted = std::chrono::steady_clock::now();
+  con.Interrupt();
+  runner.join();
+  auto const waited =
+    std::chrono::duration<double>(std::chrono::steady_clock::now() - interrupted).count();
+  REQUIRE(result);
+  CHECK(result->HasError());
+  // The read under way and the engine's look at the interrupt, with a margin.
+  CHECK(waited < 2.0 * kReadMs / 1000.0 + 0.5);
+  WARN("slowed join " << std::chrono::duration<double>(took).count() << " s; interrupt returned in "
+                      << waited << " s");
+  slow.set("SIRIUS_VSS_TABLE_READ_SLOW", "0,0");
+  CHECK(pair_fingerprint(run_with_log(con, sql).rows) == pair_fingerprint(whole.rows));
+}
+
+TEST_CASE("a routed threshold join whose settle's table read fails reports it",
+          "[vss][kmeans][approx][scan_bounded][isolated_context]")
+{
+  // A table read fails: the query reports the read's error, and the next one gives the rule's
+  // pairs.
+  scoped_env vars;
+  vars.set("SIRIUS_VECTOR_JOIN_PHASE_DEBUG", "1");
+  vars.set("SIRIUS_VSS_PROBE_BLOCK_ROWS", "1000");
+  vars.set("SIRIUS_VSS_SETTLE_PIECE_ROWS", "7");
+  sirius::test::scratch_dir scratch{"settle_read_fails"};
+  sirius::test::shared_test_env env(write_block_rows_yaml(scratch, 4000000000, 4000000000, ""));
+  auto con          = env.make_connection();
+  auto const join   = make_routed_settle_join(con, scratch, "srf", 3000, 641);
+  auto const want   = rule_pair_ids(join.rows, join.rows, join.eps);
+  auto const routes = preset_env("general+routes");
+  for (int n = 2; n <= 6; ++n) {
+    scoped_env fail;
+    fail.set("SIRIUS_VSS_TABLE_READ_FAIL_AT", std::to_string(n));
+    auto const failed = try_with_log(con, join.sql);
+    INFO("read " << n);
+    CHECK(failed.error.find("a planted read failure") != std::string::npos);
+  }
+  auto const after = run_with_log(con, join.sql);
+  CHECK(id_pairs(after.rows) == want);
+}
+
 TEST_CASE("a routed threshold self-join over few deleted or NULL rows gives the rule's pairs",
           "[vss][kmeans][approx][scan_bounded][isolated_context]")
 {

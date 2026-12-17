@@ -4581,8 +4581,10 @@ struct sirius_physical_vector_join_stream::block_state {
     std::int64_t prefix_chunks_one_stage{0};
     // SIRIUS_VSS_HALF_TIMES=1 (measurement only): where the contender log and the settle spend.
     double ht_merge{0}, ht_log_select{0}, ht_log_copy{0}, ht_log_prune{0}, ht_log_crowded{0};
-    double ht_read_probe{0}, ht_read_kernel{0}, ht_classify{0}, ht_final{0}, ht_sort{0};
-    std::int64_t ht_flushes{0}, ht_log_kept{0}, ht_read_pieces{0}, ht_probe_rows_moved{0};
+    double ht_read_probe{0}, ht_read_kernel{0}, ht_classify{0}, ht_final{0}, ht_sort{0},
+      ht_order{0};
+    std::int64_t ht_flushes{0}, ht_log_kept{0}, ht_read_pieces{0}, ht_read_groups{0},
+      ht_probe_rows_moved{0};
 
     // What the search did.
     std::int64_t scanned_pairs{0};
@@ -8428,17 +8430,27 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     rmm::device_uvector<float const*> base;
   };
 
-  /// A settle piece holds up to this many distinct corpus rows and as many distinct probe rows
-  /// (128 MiB of each), and up to settle_piece_pairs() pairs: rows near duplicates of each other
-  /// give many pairs over few rows, which would otherwise take a piece each few rows.
+  /// A settle group holds up to this many distinct corpus rows and a piece as many distinct probe
+  /// rows (128 MiB of each), and up to settle_piece_pairs() pairs: rows near duplicates of each
+  /// other give many pairs over few rows, which would otherwise take a piece each few rows.
+  /// SIRIUS_VSS_SETTLE_PIECE_ROWS=n (tests): n, for many groups and pieces.
   [[nodiscard]] std::size_t settle_piece_rows() const
   {
+    if (auto const* v = std::getenv("SIRIUS_VSS_SETTLE_PIECE_ROWS");
+        v != nullptr && std::atoll(v) > 0) {
+      return static_cast<std::size_t>(std::atoll(v));
+    }
     return std::max<std::size_t>(1, (std::size_t{128} << 20) / (static_cast<std::size_t>(dim) * sizeof(float)));
   }
 
   /// The pairs' own device arrays (16 bytes a pair) stay at 16 MiB.
+  /// SIRIUS_VSS_SETTLE_PIECE_PAIRS=n (tests): n.
   [[nodiscard]] std::size_t settle_piece_pairs() const
   {
+    if (auto const* v = std::getenv("SIRIUS_VSS_SETTLE_PIECE_PAIRS");
+        v != nullptr && std::atoll(v) > 0) {
+      return static_cast<std::size_t>(std::atoll(v));
+    }
     return std::max(settle_piece_rows(), std::size_t{1} << 20);
   }
 
@@ -8527,32 +8539,35 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     }
     if (half_times()) { w.ht_sort += since(sort_start); }
     auto const row_floats = static_cast<std::size_t>(dim);
-    // A piece holds up to piece_rows distinct corpus rows and as many distinct probe rows (128 MiB
-    // of each), and up to piece_pairs pairs: rows near duplicates of each other give many pairs
-    // over few rows, which would otherwise take a piece each few rows.
+    // A group holds up to piece_rows distinct corpus rows and a piece up to as many distinct probe
+    // rows (128 MiB of each), and up to piece_pairs pairs: rows near duplicates of each other give
+    // many pairs over few rows, which would otherwise take a piece each few rows.
     auto const piece_rows  = settle_piece_rows();
     auto const piece_pairs = settle_piece_pairs();
     std::vector<std::uint32_t> probe_stamp(
       st.probe_rows_on_host || _op._route_column ? static_cast<std::size_t>(n_left) : 0, 0);
-    std::vector<std::int32_t> piece_probe, slot_of(probe_stamp.size());
+    std::vector<std::int32_t> slot_of(probe_stamp.size());
     std::uint32_t piece_number = 0;
-    auto const piece_size      = [&](std::size_t at) {
-      auto const most = std::min(piece_pairs, pairs.size() - at);
-      ++piece_number;
-      piece_probe.clear();
-      std::size_t corpus = 0, probe = 0, p = 0;
-      for (; p < most; ++p) {
-        auto const i = pairs[at + p];
-        bool const new_corpus = p == 0 || ids[i] != ids[pairs[at + p - 1]];
-        bool const new_probe  = !probe_stamp.empty() &&
-                               probe_stamp[static_cast<std::size_t>(rows[i])] != piece_number;
-        if ((new_corpus && corpus == piece_rows) || (new_probe && probe == piece_rows)) { break; }
+    // The pairs from @p at of up to piece_rows distinct corpus rows.
+    auto const group_size = [&](std::size_t at) {
+      std::size_t corpus = 0, p = 0;
+      for (; at + p < pairs.size(); ++p) {
+        bool const new_corpus = p == 0 || ids[pairs[at + p]] != ids[pairs[at + p - 1]];
+        if (new_corpus && corpus == piece_rows) { break; }
         corpus += new_corpus ? 1 : 0;
-        if (new_probe) {
-          probe_stamp[static_cast<std::size_t>(rows[i])] = piece_number;
-          piece_probe.push_back(rows[i]);
-          ++probe;
-        }
+      }
+      return p;
+    };
+    // The pairs in [from, end) of a piece: up to piece_pairs, and up to piece_rows distinct probe
+    // rows when they come from the host, where the group's pairs are by probe row.
+    auto const piece_size = [&](std::size_t from, std::size_t end) {
+      auto const most = std::min(piece_pairs, end - from);
+      if (probe_stamp.empty()) { return most; }
+      std::size_t probe = 0, p = 0;
+      for (; p < most; ++p) {
+        bool const new_probe = p == 0 || rows[pairs[from + p]] != rows[pairs[from + p - 1]];
+        if (new_probe && probe == piece_rows) { break; }
+        probe += new_probe ? 1 : 0;
       }
       return p;
     };
@@ -8602,7 +8617,6 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     staging_rows probe_rows(pinned_rows != nullptr ? pinned_rows + pinned_floats : nullptr,
                             pinned_floats);
     std::vector<float> exact;
-    std::vector<std::int64_t> corpus_slot;
     std::vector<std::int32_t> probe_slot, distinct_probe;
     auto const& chunk_base = _op._chunk_row_base;
     // A block that holds its rows' half copies (carried_routes()) reads their FP32 rows as corpus
@@ -8641,192 +8655,248 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
         cached_probe.clear();
       }
     }
-    for (std::size_t at = 0; at < pairs.size();) {
-      // Off the walk (@p pre), the walk's check for an ended query does not reach this thread.
-      if (pre != nullptr) { _op.stop_if_query_ended(); }
-      std::optional<nvtx_scoped_range> settle_range{std::in_place, "vj exact read"};
-      auto const n = piece_size(at);
-      refs.clear();
-      table_rowids.clear();
-      corpus_slot.resize(n);
-      for (std::size_t p = 0; p < n; ++p) {
-        auto const id = ids[pairs[at + p]];
-        if (p == 0 || id != ids[pairs[at + p - 1]]) {
-          if (in_table(pairs[at + p])) {
-            if (!refs.empty()) {
+    // Reads go by group: the pairs of up to piece_rows distinct corpus rows, whatever their probe
+    // rows, read in one call. A group's pieces split it by probe rows and pairs and score against
+    // its corpus rows. Probe rows on the host are put in order within the group, so each is
+    // brought over once for it. A pair's distance depends on its two rows alone
+    // (exact_distances() sums each pair's components in one order), not on its piece or its place.
+    bool const by_probe = !probe_stamp.empty();
+    std::vector<std::int64_t> ordered_slot;
+    std::vector<std::uint32_t> ordered_pairs;
+    struct group_read {
+      std::size_t at{0}, g{0};
+      std::vector<std::int64_t> table_rowids, slot;
+      std::vector<vector_chunk_source::chunk_row> refs;
+    };
+    group_read gr;
+    auto& group_rows = corpus_rows;
+    // Group @p gr from pair @p at: its pairs, which rows it reads, and each pair's corpus slot.
+    auto const prepare = [&](std::size_t at) {
+      gr.at = at;
+      gr.g  = group_size(at);
+      gr.refs.clear();
+      gr.table_rowids.clear();
+      gr.slot.resize(gr.g);
+      auto const g = gr.g;
+      for (std::size_t p = 0; p < g; ++p) {
+        auto const id = ids[pairs[gr.at + p]];
+        if (p == 0 || id != ids[pairs[gr.at + p - 1]]) {
+          if (in_table(pairs[gr.at + p])) {
+            if (!gr.refs.empty()) {
               throw std::logic_error(
                 "[sirius_physical_vector_join_stream] a row read from the table sorted after one "
                 "kept beside the corpus");
             }
-            table_rowids.push_back(vss::table_rows::rowid_of(place(pairs[at + p])));
+            gr.table_rowids.push_back(vss::table_rows::rowid_of(place(pairs[gr.at + p])));
           } else if (beside) {
             if (!_op._exact_rows) {
               throw std::logic_error(
                 "[sirius_physical_vector_join_stream] no FP32 rows were kept beside the corpus");
             }
-            auto const at_side = place(pairs[at + p]);
+            auto const at_side = place(pairs[gr.at + p]);
             auto const number  = static_cast<std::size_t>(at_side >> 32);
             if (number >= _op._half_side_chunk.size() || _op._half_side_chunk[number] < 0) {
               throw std::runtime_error(
                 "[sirius_physical_vector_join_stream] corpus row " + std::to_string(id) +
                 " points at a batch of FP32 rows that was never stored");
             }
-            refs.push_back({static_cast<std::size_t>(_op._half_side_chunk[number]),
-                            at_side & std::int64_t{0xffffffff}});
+            gr.refs.push_back({static_cast<std::size_t>(_op._half_side_chunk[number]),
+                               at_side & std::int64_t{0xffffffff}});
           } else {
             auto const chunk = static_cast<std::size_t>(
               std::upper_bound(chunk_base.begin(), chunk_base.end(), id) - chunk_base.begin() - 1);
-            refs.push_back({chunk, id - chunk_base[chunk]});
+            gr.refs.push_back({chunk, id - chunk_base[chunk]});
           }
         }
-        corpus_slot[p] = static_cast<std::int64_t>(table_rowids.size() + refs.size() - 1);
+        gr.slot[p] = static_cast<std::int64_t>(gr.table_rowids.size() + gr.refs.size() - 1);
       }
-      corpus_rows.resize((table_rowids.size() + refs.size()) * row_floats);
-      if (!table_rowids.empty()) {
-        auto const seconds = _op._half_table->read(table_rowids, corpus_rows.data());
+      group_rows.resize((gr.table_rowids.size() + gr.refs.size()) * row_floats);
+    };
+    // Group @p gr's rows in the corpus buffer.
+    auto const finish = [&] {
+      if (!gr.table_rowids.empty()) {
+        auto const seconds = _op._half_table->read(gr.table_rowids, group_rows.data());
         w.half_read_seconds += seconds;
         w.half_table_seconds += seconds;
-        w.half_table_rows += static_cast<std::int64_t>(table_rowids.size());
+        w.half_table_rows += static_cast<std::int64_t>(gr.table_rowids.size());
       }
-      if (!refs.empty()) {
-        auto* const to = corpus_rows.data() + table_rowids.size() * row_floats;
+      if (!gr.refs.empty()) {
+        auto* const to = group_rows.data() + gr.table_rowids.size() * row_floats;
         w.half_read_seconds +=
-          beside ? _op._exact_rows->read_rows(0, refs, to, on, mr)
-                 : _op._corpus->read_rows(*_op._half_exact_column, refs, to, on, mr);
+          beside ? _op._exact_rows->read_rows(0, gr.refs, to, on, mr)
+                 : _op._corpus->read_rows(*_op._half_exact_column, gr.refs, to, on, mr);
       }
-      w.half_rows_read += static_cast<std::int64_t>(table_rowids.size() + refs.size());
-      w.half_pairs_read += static_cast<std::int64_t>(n);
+      w.half_rows_read += static_cast<std::int64_t>(gr.table_rowids.size() + gr.refs.size());
+      w.half_pairs_read += static_cast<std::int64_t>(gr.g);
+      ++w.ht_read_groups;
+    };
+    for (std::size_t at = 0; at < pairs.size();) {
+      // The walk's check for an ended query does not run while it settles, nor on a thread settling
+      // off it.
+      _op.stop_if_query_ended();
+      std::optional<nvtx_scoped_range> settle_range{std::in_place, "vj exact read"};
+      prepare(at);
+      finish();
+      auto const g     = gr.g;
+      auto& group_slot = gr.slot;
 
-      auto const r0 = std::chrono::steady_clock::now();
-      probe_slot.resize(n);
-      float const* probe = nullptr;
+      if (by_probe) {
+        // A counting sort on the probe row, the corpus order kept within each.
+        auto const o0 = std::chrono::steady_clock::now();
+        ++piece_number;
+        distinct_probe.clear();
+        for (std::size_t p = 0; p < g; ++p) {
+          auto const r = static_cast<std::size_t>(rows[pairs[at + p]]);
+          if (probe_stamp[r] != piece_number) {
+            probe_stamp[r] = piece_number;
+            slot_of[r]     = 0;
+            distinct_probe.push_back(rows[pairs[at + p]]);
+          }
+          ++slot_of[r];
+        }
+        std::sort(distinct_probe.begin(), distinct_probe.end());
+        std::int32_t next = 0;
+        for (auto const r : distinct_probe) {
+          auto const count                     = slot_of[static_cast<std::size_t>(r)];
+          slot_of[static_cast<std::size_t>(r)] = next;
+          next += count;
+        }
+        ordered_pairs.resize(g);
+        ordered_slot.resize(g);
+        for (std::size_t p = 0; p < g; ++p) {
+          auto const i  = pairs[at + p];
+          auto const to = static_cast<std::size_t>(slot_of[static_cast<std::size_t>(rows[i])]++);
+          ordered_pairs[to] = i;
+          ordered_slot[to]  = group_slot[p];
+        }
+        std::copy(ordered_pairs.begin(),
+                  ordered_pairs.end(),
+                  pairs.begin() + static_cast<std::ptrdiff_t>(at));
+        group_slot.swap(ordered_slot);
+        if (half_times()) { w.ht_order += since(o0); }
+      }
+
+      auto const most_pairs = std::min(g, piece_pairs);
       std::optional<settle_buffers> own;
-      if (pre == nullptr) { own.emplace(corpus_rows.size(), n, 0, on, mr); }
+      if (pre == nullptr) { own.emplace(group_rows.size(), most_pairs, 0, on, mr); }
       auto& buffers = pre != nullptr ? *pre : *own;
-      if (buffers.corpus.size() < corpus_rows.size() || buffers.rows.size() < n) {
+      if (buffers.corpus.size() < group_rows.size() || buffers.rows.size() < most_pairs) {
         throw std::logic_error(
           "[sirius_physical_vector_join_stream] a settle piece larger than its buffers");
       }
-      auto& device_probe = buffers.probe;
-      if ((st.probe_rows_on_host || _op._route_column) && !probe_stamp.empty()) {
-        distinct_probe = piece_probe;
-        std::sort(distinct_probe.begin(), distinct_probe.end());
-        for (std::size_t d = 0; d < distinct_probe.size(); ++d) {
-          slot_of[static_cast<std::size_t>(distinct_probe[d])] = static_cast<std::int32_t>(d);
-        }
-        for (std::size_t p = 0; p < n; ++p) {
-          probe_slot[p] = slot_of[static_cast<std::size_t>(rows[pairs[at + p]])];
-        }
-      } else if (st.probe_rows_on_host || _op._route_column) {
-        distinct_probe.resize(n);
-        for (std::size_t p = 0; p < n; ++p) {
-          distinct_probe[p] = rows[pairs[at + p]];
-        }
-        std::sort(distinct_probe.begin(), distinct_probe.end());
-        distinct_probe.erase(std::unique(distinct_probe.begin(), distinct_probe.end()),
-                             distinct_probe.end());
-        for (std::size_t p = 0; p < n; ++p) {
-          probe_slot[p] = static_cast<std::int32_t>(
-            std::lower_bound(distinct_probe.begin(), distinct_probe.end(), rows[pairs[at + p]]) -
-            distinct_probe.begin());
-        }
-      }
-      if (st.probe_rows_on_host || _op._route_column) {
-        probe_rows.resize(distinct_probe.size() * row_floats);
-        if (!cached_probe.empty()) {
-          for (std::size_t p = 0; p < distinct_probe.size(); ++p) {
-            auto const c = static_cast<std::size_t>(cached_slot[static_cast<std::size_t>(distinct_probe[p])]);
-            std::copy_n(cached_rows.get() + c * row_floats, row_floats, probe_rows.data() + p * row_floats);
-          }
-        } else if (_op._route_column) {
-          std::vector<std::int64_t> ids(distinct_probe.size());
-          for (std::size_t p = 0; p < ids.size(); ++p) {
-            ids[p] = settle_probe_rows[static_cast<std::size_t>(distinct_probe[p])];
-          }
-          auto const seconds = read_fp32_rows(ids, probe_rows.data());
-          w.half_read_seconds += seconds;
-          w.half_probe_rows_read += static_cast<std::int64_t>(ids.size());
-        } else {
-          st.host_rows->gather(distinct_probe.data(), distinct_probe.size(), probe_rows.data());
-        }
-        if (pre == nullptr) {
-          device_probe.resize(probe_rows.size(), on);
-        } else if (device_probe.size() < probe_rows.size()) {
-          throw std::logic_error(
-            "[sirius_physical_vector_join_stream] a settle piece's probe rows larger than its "
-            "buffer");
-        }
-        // The rows' buffers are written again only after the piece's on sync below.
-        CUDF_CUDA_TRY(cudaMemcpyAsync(device_probe.data(),
-                                      probe_rows.data(),
-                                      probe_rows.size() * sizeof(float),
-                                      cudaMemcpyHostToDevice,
-                                      on.get()));
-        probe = device_probe.data();
-      } else {
-        for (std::size_t p = 0; p < n; ++p) {
-          probe_slot[p] = rows[pairs[at + p]];
-        }
-        probe = s.search_queries.data_handle();
-      }
-      if (half_times()) {
-        on.sync();
-        w.ht_read_probe += since(r0);
-        ++w.ht_read_pieces;
-        w.ht_probe_rows_moved += st.probe_rows_on_host ? static_cast<std::int64_t>(distinct_probe.size()) : 0;
-      }
-      auto const r1 = std::chrono::steady_clock::now();
-      if (pre == nullptr) { note_settle_growth(on); }
-      settle_range.emplace("vj exact score");
-      auto& device_corpus = buffers.corpus;
-      auto& device_rows   = buffers.rows;
-      auto& device_ids    = buffers.ids;
-      auto& device_exact  = buffers.exact;
-      auto& device_base   = buffers.base;
-      float const* const base = device_corpus.data();
-      CUDF_CUDA_TRY(cudaMemcpyAsync(device_corpus.data(),
-                                    corpus_rows.data(),
-                                    corpus_rows.size() * sizeof(float),
-                                    cudaMemcpyHostToDevice,
-                                    on.get()));
-      CUDF_CUDA_TRY(cudaMemcpyAsync(device_rows.data(),
-                                    probe_slot.data(),
-                                    n * sizeof(std::int32_t),
-                                    cudaMemcpyHostToDevice,
-                                    on.get()));
-      CUDF_CUDA_TRY(cudaMemcpyAsync(device_ids.data(),
-                                    corpus_slot.data(),
-                                    n * sizeof(std::int64_t),
+      auto& device_probe      = buffers.probe;
+      float const* const base = buffers.corpus.data();
+      // The group's rows' buffer is written again only after its last piece's on sync below.
+      CUDF_CUDA_TRY(cudaMemcpyAsync(buffers.corpus.data(),
+                                    group_rows.data(),
+                                    group_rows.size() * sizeof(float),
                                     cudaMemcpyHostToDevice,
                                     on.get()));
       CUDF_CUDA_TRY(cudaMemcpyAsync(
-        device_base.data(), &base, sizeof(base), cudaMemcpyHostToDevice, on.get()));
-      vss::exact_rows fetched;
-      fetched.copy_blocks    = device_base.data();
-      fetched.rows_per_block = std::numeric_limits<std::int64_t>::max();
-      vss::exact_distances(probe,
-                           device_rows.data(),
-                           0,
-                           device_ids.data(),
-                           device_exact.data(),
-                           static_cast<std::int64_t>(n),
-                           fetched,
-                           dim,
-                           on,
-                           mr);
-      exact.resize(n);
-      CUDF_CUDA_TRY(cudaMemcpyAsync(exact.data(),
-                                    device_exact.data(),
-                                    n * sizeof(float),
-                                    cudaMemcpyDeviceToHost,
-                                    on.get()));
-      on.sync();
-      if (half_times()) { w.ht_read_kernel += since(r1); }
-      for (std::size_t p = 0; p < n; ++p) {
-        dist[pairs[at + p]]         = exact[p];
-        log.exact[pairs[at + p]] = 1;
+        buffers.base.data(), &base, sizeof(base), cudaMemcpyHostToDevice, on.get()));
+      for (std::size_t from = at, end = at + g; from < end;) {
+        if (from > at) { _op.stop_if_query_ended(); }
+        auto const n  = piece_size(from, end);
+        auto const r0 = std::chrono::steady_clock::now();
+        probe_slot.resize(n);
+        float const* probe = nullptr;
+        if (by_probe) {
+          distinct_probe.clear();
+          for (std::size_t p = 0; p < n; ++p) {
+            auto const r = rows[pairs[from + p]];
+            if (p == 0 || r != distinct_probe.back()) { distinct_probe.push_back(r); }
+            probe_slot[p] = static_cast<std::int32_t>(distinct_probe.size() - 1);
+          }
+        }
+        if (st.probe_rows_on_host || _op._route_column) {
+          probe_rows.resize(distinct_probe.size() * row_floats);
+          if (!cached_probe.empty()) {
+            for (std::size_t p = 0; p < distinct_probe.size(); ++p) {
+              auto const c =
+                static_cast<std::size_t>(cached_slot[static_cast<std::size_t>(distinct_probe[p])]);
+              std::copy_n(
+                cached_rows.get() + c * row_floats, row_floats, probe_rows.data() + p * row_floats);
+            }
+          } else if (_op._route_column) {
+            std::vector<std::int64_t> ids(distinct_probe.size());
+            for (std::size_t p = 0; p < ids.size(); ++p) {
+              ids[p] = settle_probe_rows[static_cast<std::size_t>(distinct_probe[p])];
+            }
+            auto const seconds = read_fp32_rows(ids, probe_rows.data());
+            w.half_read_seconds += seconds;
+            w.half_probe_rows_read += static_cast<std::int64_t>(ids.size());
+          } else {
+            st.host_rows->gather(distinct_probe.data(), distinct_probe.size(), probe_rows.data());
+          }
+          if (pre == nullptr) {
+            device_probe.resize(probe_rows.size(), on);
+          } else if (device_probe.size() < probe_rows.size()) {
+            throw std::logic_error(
+              "[sirius_physical_vector_join_stream] a settle piece's probe rows larger than its "
+              "buffer");
+          }
+          // The rows' buffers are written again only after the piece's on sync below.
+          CUDF_CUDA_TRY(cudaMemcpyAsync(device_probe.data(),
+                                        probe_rows.data(),
+                                        probe_rows.size() * sizeof(float),
+                                        cudaMemcpyHostToDevice,
+                                        on.get()));
+          probe = device_probe.data();
+        } else {
+          for (std::size_t p = 0; p < n; ++p) {
+            probe_slot[p] = rows[pairs[from + p]];
+          }
+          probe = s.search_queries.data_handle();
+        }
+        ++w.ht_read_pieces;
+        if (half_times()) {
+          on.sync();
+          w.ht_read_probe += since(r0);
+          w.ht_probe_rows_moved +=
+            st.probe_rows_on_host ? static_cast<std::int64_t>(distinct_probe.size()) : 0;
+        }
+        auto const r1 = std::chrono::steady_clock::now();
+        if (pre == nullptr) { note_settle_growth(on); }
+        settle_range.emplace("vj exact score");
+        auto& device_rows  = buffers.rows;
+        auto& device_ids   = buffers.ids;
+        auto& device_exact = buffers.exact;
+        CUDF_CUDA_TRY(cudaMemcpyAsync(device_rows.data(),
+                                      probe_slot.data(),
+                                      n * sizeof(std::int32_t),
+                                      cudaMemcpyHostToDevice,
+                                      on.get()));
+        CUDF_CUDA_TRY(cudaMemcpyAsync(device_ids.data(),
+                                      group_slot.data() + (from - at),
+                                      n * sizeof(std::int64_t),
+                                      cudaMemcpyHostToDevice,
+                                      on.get()));
+        vss::exact_rows fetched;
+        fetched.copy_blocks    = buffers.base.data();
+        fetched.rows_per_block = std::numeric_limits<std::int64_t>::max();
+        vss::exact_distances(probe,
+                             device_rows.data(),
+                             0,
+                             device_ids.data(),
+                             device_exact.data(),
+                             static_cast<std::int64_t>(n),
+                             fetched,
+                             dim,
+                             on,
+                             mr);
+        exact.resize(n);
+        CUDF_CUDA_TRY(cudaMemcpyAsync(
+          exact.data(), device_exact.data(), n * sizeof(float), cudaMemcpyDeviceToHost, on.get()));
+        on.sync();
+        if (half_times()) { w.ht_read_kernel += since(r1); }
+        for (std::size_t p = 0; p < n; ++p) {
+          dist[pairs[from + p]]      = exact[p];
+          log.exact[pairs[from + p]] = 1;
+        }
+        settle_range.emplace("vj exact read");
+        from += n;
       }
-      at += n;
+      at += g;
     }
   }
 
@@ -12100,33 +12170,39 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   void report_half_radius() const
   {
     if (!dbg) { return; }
-    std::fprintf(stderr,
-                 "[vecjoin-phase] half radius: %lld candidates, %lld in, %lld open, %lld open "
-                 "kept, %lld settles (%lld off the walk), %lld rows read (%lld from the table) in %.3f "
-                 "s, settle "
-                 "%.3f s\n",
-                 static_cast<long long>(w.half_radius_candidates),
-                 static_cast<long long>(w.half_radius_in),
-                 static_cast<long long>(w.half_logged),
-                 static_cast<long long>(w.half_radius_kept),
-                 static_cast<long long>(w.half_radius_settles),
-                 static_cast<long long>(w.half_radius_off_walk),
-                 static_cast<long long>(w.half_rows_read),
-                 static_cast<long long>(w.half_table_rows),
-                 w.half_read_seconds,
-                 w.half_radius_seconds);
+    std::fprintf(
+      stderr,
+      "[vecjoin-phase] half radius: %lld candidates, %lld in, %lld open, %lld open "
+      "kept, %lld settles (%lld off the walk), %lld rows read (%lld from the table) in %.3f "
+      "s, settle "
+      "%.3f s over %lld pieces in %lld reads\n",
+      static_cast<long long>(w.half_radius_candidates),
+      static_cast<long long>(w.half_radius_in),
+      static_cast<long long>(w.half_logged),
+      static_cast<long long>(w.half_radius_kept),
+      static_cast<long long>(w.half_radius_settles),
+      static_cast<long long>(w.half_radius_off_walk),
+      static_cast<long long>(w.half_rows_read),
+      static_cast<long long>(w.half_table_rows),
+      w.half_read_seconds,
+      w.half_radius_seconds,
+      static_cast<long long>(w.ht_read_pieces),
+      static_cast<long long>(w.ht_read_groups));
     if (_op._half_table != nullptr) {
       std::fprintf(stderr, "[vecjoin-phase] table rows so far: %s\n", _op._half_table->stats().c_str());
     }
     if (half_times()) {
-      std::fprintf(stderr,
-                   "[vecjoin-phase] half radius settle times: sort %.3f s, corpus rows %.3f s, "
-                   "probe rows %.3f s, score %.3f s over %lld pieces\n",
-                   w.ht_sort,
-                   w.half_read_seconds,
-                   w.ht_read_probe,
-                   w.ht_read_kernel,
-                   static_cast<long long>(w.ht_read_pieces));
+      std::fprintf(
+        stderr,
+        "[vecjoin-phase] half radius settle times: sort %.3f s, corpus rows %.3f s, order by "
+        "probe row %.3f s, probe rows %.3f s, score %.3f s over %lld pieces in %lld reads\n",
+        w.ht_sort,
+        w.half_read_seconds,
+        w.ht_order,
+        w.ht_read_probe,
+        w.ht_read_kernel,
+        static_cast<long long>(w.ht_read_pieces),
+        static_cast<long long>(w.ht_read_groups));
     }
   }
 
