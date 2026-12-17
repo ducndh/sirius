@@ -19,6 +19,9 @@
 
 #include <catch.hpp>
 
+#include <algorithm>
+#include <cstdint>
+#include <stdexcept>
 #include <tuple>
 
 using sirius::op::search_plan;
@@ -188,4 +191,113 @@ TEST_CASE("search_plan keeps chunks only for host lists of a lone small block",
   plan.running_bound_rows = 64;
   sirius::op::plan_chunks(plan, false, false, true, nullptr);
   CHECK_FALSE(plan.stretch_sweep0);
+}
+
+namespace {
+
+sirius::op::lists_shape byte_lists(sirius::vss::list_encoding encoding, std::size_t n_lists)
+{
+  sirius::op::lists_shape lists;
+  lists.present    = true;
+  lists.encoding   = encoding;
+  lists.on_device  = true;
+  lists.exact_rows = true;
+  lists.row_sq     = true;
+  lists.n_offsets  = n_lists + 1;
+  lists.n_rows     = static_cast<std::int64_t>(n_lists) * 1'000;
+  return lists;
+}
+
+}  // namespace
+
+TEST_CASE("search_plan takes the INT8 search for byte and INT8 lists of an l2 join",
+          "[vss][vector_join][search_plan]")
+{
+  using sirius::vss::list_encoding;
+  search_plan plan;
+  auto lists = byte_lists(list_encoding::uint8, 16);
+  sirius::op::plan_coded_search(plan, lists, 128, /*l2=*/true, false, true, true);
+  CHECK_FALSE(plan.codes_int8);
+  CHECK(plan.int8_search);
+  sirius::op::plan_coded_search(plan, lists, 130, true, false, true, true);
+  CHECK_FALSE(plan.int8_search);
+  // A radius join over byte rows reads them exactly only up to 256 wide.
+  sirius::op::plan_coded_search(plan, lists, 512, true, /*radius_join=*/true, true, true);
+  CHECK_FALSE(plan.int8_search);
+  sirius::op::plan_coded_search(plan, lists, 256, true, true, true, true);
+  CHECK(plan.int8_search);
+  sirius::op::plan_coded_search(plan, lists, 128, true, false, /*gemm_search=*/false, true);
+  CHECK_FALSE(plan.int8_search);
+
+  auto codes = byte_lists(list_encoding::int8, 16);
+  sirius::op::plan_coded_search(plan, codes, 512, true, false, true, true);
+  CHECK(plan.codes_int8);
+  CHECK(plan.int8_search);
+  CHECK_THROWS_AS(sirius::op::plan_coded_search(plan, codes, 512, /*l2=*/false, false, true, true),
+                  std::runtime_error);
+  codes.exact_rows = false;
+  CHECK_THROWS_AS(sirius::op::plan_coded_search(plan, codes, 512, true, false, true, true),
+                  std::runtime_error);
+
+  sirius::op::plan_coded_search(plan, sirius::op::lists_shape{}, 128, true, false, true, true);
+  CHECK_FALSE(plan.codes_int8);
+  CHECK_FALSE(plan.int8_search);
+}
+
+TEST_CASE("search_plan bounds the INT8 search and runs a single list without a seed when it fits",
+          "[vss][vector_join][search_plan]")
+{
+  using sirius::vss::list_encoding;
+  int asked = 0;
+  sirius::op::int8_bound_inputs in;
+  in.dim                    = 128;
+  in.probe_rows             = 10'000;
+  in.k                      = 10;
+  in.bound_gemm             = true;
+  in.available_device_bytes = [&] {
+    ++asked;
+    return std::size_t{1} << 34;
+  };
+
+  // Partitioned byte lists on the device: seeded and bounded, never asking for free bytes.
+  search_plan plan;
+  plan.int8_search = true;
+  plan.n_probes    = 1;
+  CHECK(sirius::op::plan_int8_bound(plan, byte_lists(list_encoding::uint8, 16), in));
+  CHECK(plan.bounded);
+  CHECK_FALSE(plan.list_no_seed);
+  CHECK(plan.running_bound_rows == 0);
+  CHECK(asked == 0);
+  in.seed_setting = "0";
+  CHECK_FALSE(sirius::op::plan_int8_bound(plan, byte_lists(list_encoding::uint8, 16), in));
+  CHECK_FALSE(plan.bounded);
+  in.seed_setting = nullptr;
+
+  // Small INT8 partitions keep the unseeded pass unless forced.
+  search_plan codes;
+  codes.int8_search = true;
+  codes.codes_int8  = true;
+  codes.n_probes    = 4;
+  CHECK_FALSE(sirius::op::plan_int8_bound(codes, byte_lists(list_encoding::int8, 16), in));
+  CHECK(codes.bounded);
+  in.seed_setting = "force";
+  CHECK(sirius::op::plan_int8_bound(codes, byte_lists(list_encoding::int8, 16), in));
+  in.seed_setting = nullptr;
+
+  // A single list of INT8 codes takes no seed when its first piece's pairs fit.
+  CHECK(sirius::op::plan_int8_bound(codes, byte_lists(list_encoding::int8, 1), in));
+  CHECK(asked == 1);
+  CHECK(codes.list_no_seed);
+  CHECK(codes.running_bound_rows == 64);
+  in.int8_no_seed_setting = "0";
+  CHECK(sirius::op::plan_int8_bound(codes, byte_lists(list_encoding::int8, 1), in));
+  CHECK_FALSE(codes.list_no_seed);
+  // Seeded on the device: a first piece cut so that about 2^24 pairs pass, within [64, 10,000].
+  CHECK(codes.running_bound_rows ==
+        std::clamp<std::int64_t>((std::int64_t{1} << 24) / 10'000 * 1'024 / 10, 64, 10'000));
+  in.int8_no_seed_setting  = nullptr;
+  in.running_bound_setting = "300";
+  CHECK(sirius::op::plan_int8_bound(codes, byte_lists(list_encoding::int8, 1), in));
+  CHECK_FALSE(codes.list_no_seed);
+  CHECK(codes.running_bound_rows == 300);
 }

@@ -16,13 +16,137 @@
 
 #include "op/vector_join_search_plan.hpp"
 
+#include "vss/bound_gemm.hpp"
 #include "vss/half_tier.hpp"
 
 #include <algorithm>
 #include <cstdlib>
+#include <stdexcept>
 #include <string_view>
 
 namespace sirius::op {
+
+void plan_coded_search(search_plan& plan,
+                       lists_shape const& lists,
+                       std::int64_t dim,
+                       bool l2,
+                       bool radius_join,
+                       bool gemm_search,
+                       bool bound_gemm)
+{
+  // Byte-valued lists, searched by a byte-valued probe side, run on the int8 tensor cores
+  // straight from the stored bytes: no chunk is widened, the row norms were
+  // computed at build time, and every dot product is exact. Only the probe is converted, once.
+  // A radius join has only the bounded form of that search.
+  // INT8 codes are only ever answered by the bounded search, which filters with them and
+  // re-scores what passes in FP32; decoded on their own they would give approximate distances.
+  plan.codes_int8 = lists.present && lists.encoding == vss::list_encoding::int8;
+  if (plan.codes_int8 && !(gemm_search && bound_gemm && l2 && lists.exact_rows && lists.row_sq &&
+                           vss::bound_filter_int8_supports(dim, /*rescored=*/true))) {
+    throw std::runtime_error(
+      "[sirius_physical_vector_join_stream] int8 cluster lists answer only l2 joins through the "
+      "bounded search (vector width a multiple of 16, at most 15360, and the FP32 rows kept); "
+      "rebuild the lists with storage => 'float16' or 'float32'");
+  }
+  plan.int8_search =
+    gemm_search && lists.present &&
+    (!radius_join || (bound_gemm && vss::bound_filter_int8_supports(dim, plan.codes_int8))) &&
+    (lists.encoding == vss::list_encoding::uint8 || plan.codes_int8) && lists.row_sq && l2 &&
+    dim % 4 == 0;
+}
+
+bool plan_int8_bound(search_plan& plan, lists_shape const& lists, int8_bound_inputs const& in)
+{
+  // Bounded search: sweep 0 searches each row's nearest cluster and folds as usual, which gives
+  // every row a k-th distance; sweep 1 searches the remaining clusters with a GEMM that keeps
+  // only pairs under that bound, so the scores of the other n_probes - 1 clusters never reach
+  // memory. Distances stay squared until the end, where the bound is compared.
+  // A radius join is the same search with the radius as every row's bound, in one sweep: there
+  // is no k-th distance to seed, and a pair under the bound is final when found.
+  // Lists on the device can seed sweep 0 (below), which makes even one probe a bounded search.
+  // SIRIUS_VSS_SEED=0 turns the seed off (sweep 0 then ranks each row's nearest cluster in full);
+  // SIRIUS_VSS_SEED=force seeds INT8 lists on the device past the partition-size test below.
+  std::string_view const seed_switch =
+    in.seed_setting == nullptr ? std::string_view{} : std::string_view{in.seed_setting};
+  bool const seed_enabled = seed_switch != "0";
+  bool const seed_forced  = seed_switch == "force";
+  // A seeded sweep 0 is each row's exact join with its nearest cluster, filtered in stretches
+  // that double from the seed's sample and merged in between (stretch_sweep0), so its cost
+  // grows with the number of stretches -- the log of the partition -- while the unseeded pass
+  // ranks the whole partition on CUDA cores, linear in it. FLOAT16 lists take the seed at every
+  // partition size measured (Deep10M, 1M and 10k probes, ~2.4k-19.5k rows a partition: 0.69-0.92x
+  // the unseeded pass). INT8 codes pass about 2k pairs a row a stretch (FLOAT16 about 1k), so for
+  // INT8 the seed pays only once a partition is large: per 1M probes 1.04x the unseeded pass at
+  // ~2.4k rows a partition, 0.99x at ~4.9k, 0.82x at ~9.8k, 0.84x at ~19.5k (10-30
+  // nearest-as-join, RTX A5000). INT8 lists averaging under kSeedInt8Rows rows a partition keep
+  // the unseeded pass. Lossless UINT8 rows seed exactly at any size.
+  constexpr std::int64_t kSeedInt8Rows = 5'000;
+  bool const large_partitions =
+    lists.present && lists.n_offsets > 1 &&
+    lists.n_rows >= static_cast<std::int64_t>(lists.n_offsets - 1) * kSeedInt8Rows;
+  // A single list -- the exact join's compact layout, no partitioning -- lowers each row's bound
+  // as its bounded sweep goes: every slice is cut into pieces whose merge points double from the
+  // first piece, and what passes is merged before the next, so after the first pieces the filter
+  // runs under a bound near the final one (Deep10M INT8, 10k probes: 0.33 s, against 0.37 s
+  // through its best partitioning). On the device the seed's sample bounds the first piece; host
+  // lists, with no device rows to sample, start from an unbounded first piece instead. A seeded
+  // first piece is cut to the batch, so that what it lets through, about k per sample's worth,
+  // stays near 2^24 pairs. All of an unbounded piece's pairs pass, so it is only as long as a
+  // first k-th needs: 4k rows, at least 64. A longer one only holds more: the time does not move
+  // from 1k to 1M probes. Later pieces pass about k a row.
+  // SIRIUS_VSS_RUNNING_BOUND=<rows> sets the first piece for any lists, 0 turns it off.
+  // A single list of FLOAT16 rows or INT8 codes takes no sample on the device either: its codes
+  // give each row's bound after the first piece (see hold_codes_pairs). Exact, with no
+  // FP32 read for the bound. Lossless byte rows keep the seed: measured slower without it, at
+  // every probe count. Under INT8 a seed is not just slower where rows sit closer than the code
+  // error: the sample's k-th is a distance between clusters of rows, and the first piece then
+  // passes about every row, more pairs at once than the device holds.
+  // The first piece's pairs all pass, so a device too full for their buffer keeps the seed too.
+  // SIRIUS_VSS_F16_NO_SEED=0 and SIRIUS_VSS_INT8_NO_SEED=0 keep the seed here too, and setting
+  // SIRIUS_VSS_SEED or SIRIUS_VSS_RUNNING_BOUND asks for the schedule they name.
+  auto const unbounded_piece_rows = [&] { return std::max<std::int64_t>(4 * in.k, 64); };
+  auto const switched_on = [](char const* v) { return v == nullptr || std::string_view{v} != "0"; };
+  plan.list_no_seed =
+    lists.present && lists.n_offsets == 2 && !in.radius_join && !in.inner_product &&
+    !in.cut_by_earlier && seed_switch.empty() && in.running_bound_setting == nullptr &&
+    static_cast<std::size_t>(in.probe_rows * unbounded_piece_rows()) * 20 +
+        (std::size_t{1} << 28) <=
+      in.available_device_bytes() &&
+    (plan.codes_int8 ? switched_on(in.int8_no_seed_setting)
+                     : !plan.int8_search && lists.encoding == vss::list_encoding::float16 &&
+                         switched_on(in.f16_no_seed_setting));
+  plan.running_bound_rows = [&] {
+    if (in.running_bound_setting != nullptr) {
+      return std::max<std::int64_t>(0, std::atoll(in.running_bound_setting));
+    }
+    if (!lists.present || lists.n_offsets != 2) { return std::int64_t{0}; }
+    constexpr std::int64_t kFirstPiecePairs = std::int64_t{1} << 24;
+    auto const rows                         = std::max<std::int64_t>(in.probe_rows, 1);
+    auto const at_least                     = std::max<std::int64_t>(4 * in.k, 64);
+    // The seed is the k-th of max(kSeedSample, 8k) sample rows (seed_rows), so about k / that of
+    // a piece's rows pass it.
+    auto const sample = std::max<std::int64_t>(vss::kSeedSample, 8 * in.k);
+    // The upper bounds give way to at_least for a large k (std::clamp needs lo <= hi).
+    return lists.on_device && !plan.list_no_seed
+             ? std::clamp<std::int64_t>(
+                 kFirstPiecePairs / rows * sample / std::max<std::int64_t>(in.k, 1),
+                 at_least,
+                 std::max<std::int64_t>(at_least, 10'000))
+             : unbounded_piece_rows();
+  }();
+  // Lists in host memory have no device rows to sample; with the bound lowered as it goes, their
+  // sweep starts from an unbounded first piece instead, which serves as the sample.
+  // The seed's sample grows with k (seed_rows), so any k is seeded; unseeded, the sweep would
+  // rank every row first, a full GEMM and selection.
+  bool const seedable =
+    plan.int8_search && !in.radius_join && (lists.on_device || plan.running_bound_rows > 0) &&
+    seed_enabled &&
+    (!plan.codes_int8 || large_partitions || plan.running_bound_rows > 0 || seed_forced);
+  plan.bounded = plan.int8_search &&
+                 (plan.n_probes > 1 || in.radius_join || plan.codes_int8 || seedable) &&
+                 vss::bound_filter_int8_supports(in.dim, plan.codes_int8) && in.bound_gemm;
+  return seedable;
+}
 
 void plan_rescore(
   search_plan& plan, bool radius_join, bool score_read, bool best_only, bool inner_product)

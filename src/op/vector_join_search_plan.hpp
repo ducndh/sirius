@@ -16,10 +16,13 @@
 
 #pragma once
 
+#include "vss/cluster_lists.hpp"
+
 #include <cuvs/distance/distance.hpp>
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 
 namespace sirius::op {
 
@@ -93,10 +96,57 @@ struct search_plan {
   bool stretch_sweep0{false};
 };
 
+/// What the plan reads of the cluster lists a search reads; present is false for a scanned corpus.
+struct lists_shape {
+  bool present{false};
+  vss::list_encoding encoding{};
+  bool on_device{false};
+  /// The lists kept their FP32 rows beside their codes.
+  bool exact_rows{false};
+  /// The lists hold the INT32 norms of byte or INT8 rows.
+  bool row_sq{false};
+  /// The lists' offsets: one more than the lists, and the rows after the last.
+  std::size_t n_offsets{0};
+  std::int64_t n_rows{0};
+};
+
 // The plan's decisions that need nothing but plain inputs. Each sets the fields it names, from
 // those inputs and the fields of @p plan set before it; an environment setting is passed as
 // std::getenv() gives it, null when unset. plan_search() runs them in order between the steps
 // that code the probe, whose results the later ones read.
+
+/// codes_int8 and int8_search before the byte check of the probe: whether the search reads INT8
+/// codes, and whether the INT8 tensor-core search takes byte or INT8 lists. Throws for INT8 lists
+/// it cannot answer. @p gemm_search: SIRIUS_VSS_GEMM_TOPK; @p bound_gemm: SIRIUS_VSS_BOUND_GEMM.
+void plan_coded_search(search_plan& plan,
+                       lists_shape const& lists,
+                       std::int64_t dim,
+                       bool l2,
+                       bool radius_join,
+                       bool gemm_search,
+                       bool bound_gemm);
+
+/// What the bounded INT8 search's schedule is chosen from beside the plan and the lists.
+struct int8_bound_inputs {
+  std::int64_t dim{0};
+  std::int64_t probe_rows{0};
+  std::int64_t k{0};
+  bool radius_join{false};
+  bool inner_product{false};
+  bool cut_by_earlier{false};
+  bool bound_gemm{false};
+  char const* seed_setting{nullptr};
+  char const* running_bound_setting{nullptr};
+  char const* int8_no_seed_setting{nullptr};
+  char const* f16_no_seed_setting{nullptr};
+  /// The device bytes free now; asked only when the rest allows a single list without a seed.
+  std::function<std::size_t()> available_device_bytes;
+};
+/// list_no_seed, running_bound_rows and bounded, from n_probes, codes_int8 and int8_search.
+/// Returns whether the INT8 search's sweep 0 may be seeded.
+[[nodiscard]] bool plan_int8_bound(search_plan& plan,
+                                   lists_shape const& lists,
+                                   int8_bound_inputs const& in);
 
 /// rescore and skip_certain, from codes_int8, f16_bounded and half_intervals.
 void plan_rescore(
