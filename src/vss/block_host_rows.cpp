@@ -112,6 +112,10 @@ block_host_rows::block_host_rows(cucascade::shared_data_repository& repository,
   // two reads of it and the next read brings it back.
   auto const* hold = std::getenv("SIRIUS_VSS_HOLD_BLOCK_ROWS");
   _hold_parts      = hold == nullptr || std::string_view{hold} != "0";
+  // SIRIUS_VSS_TEST_SPILL_AFTER_READ=1 (tests): after each read the engine is asked to free a
+  // part's bytes from the host pool, so a part it may take is on disk at the next read.
+  auto const* spill = std::getenv("SIRIUS_VSS_TEST_SPILL_AFTER_READ");
+  _spill_after_read = spill != nullptr && std::string_view{spill} == "1";
   if (auto const* threads = std::getenv("SIRIUS_VSS_GATHER_THREADS")) {
     _gather_threads = std::max<std::size_t>(1, std::strtoull(threads, nullptr, 10));
   }
@@ -237,6 +241,7 @@ void block_host_rows::with_part(std::size_t part, Read&& read)
   constexpr int kAttempts = 5;
   for (int attempt = 1;; ++attempt) {
     std::size_t bytes = 0;
+    bool read_done    = false;
     {
       // Exclusive for the read alone. Only this task reads these rows, and a shared lock would
       // leave a gap after the restore in which the downgrade executor could take them straight
@@ -256,8 +261,18 @@ void block_host_rows::with_part(std::size_t part, Read&& read)
         auto const& table =
           lock.get_data()->cast<cucascade::host_data_representation>().get_host_table();
         read(*table->allocation, table->columns.front().data_offset);
-        return;
+        read_done = true;
       }
+    }
+    if (read_done) {
+      if (_spill_after_read) {
+        auto& spiller = _ctx.get_downgrade_executor(_host_space.get_id());
+        if (spiller.has_disk_tier()) {
+          std::ignore = spiller.request_free_memory_and_wait(
+            static_cast<std::size_t>(_rows_per_part) * _row_bytes);
+        }
+      }
+      return;
     }
     // With no lock held: the executor's sweep can block on a batch it has picked.
     if (attempt == kAttempts) {

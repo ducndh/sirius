@@ -5094,9 +5094,10 @@ TEST_CASE_METHOD(KMeansFixture,
 TEST_CASE("a probe block's rows spilled to disk between reads give the same answer",
           "[vss][kmeans][approx][scan_bounded][isolated_context]")
 {
-  // The monitor spills whatever idles in a pool past 2 MB, every millisecond, so the rows go to
-  // disk as soon as a block's read lets go of them. 12.8 MB of rows make 3 batches in a 100 MB
-  // pool.
+  // After each read of a block's rows the engine is asked to free a part's bytes from the host
+  // pool (SIRIUS_VSS_TEST_SPILL_AFTER_READ), so a part it may take is on disk at the next read: the
+  // monitor alone backs off for up to a second once a request of its frees nothing, longer than
+  // the join runs. 12.8 MB of rows make 3 batches in a 100 MB pool.
   sirius::test::scratch_dir scratch{"block_rows_spill"};
   auto const disk = scratch.path() / "disk";
   std::filesystem::create_directories(disk);
@@ -5117,8 +5118,10 @@ TEST_CASE("a probe block's rows spilled to disk between reads give the same answ
       ::unsetenv("SIRIUS_VSS_PROBE_BLOCK_ROWS");
       ::unsetenv("SIRIUS_VSS_DEVICE_BLOCK_TASKS");
       ::unsetenv("SIRIUS_VSS_HOLD_BLOCK_ROWS");
+      ::unsetenv("SIRIUS_VSS_TEST_SPILL_AFTER_READ");
     }
   } unset_env;
+  ::setenv("SIRIUS_VSS_TEST_SPILL_AFTER_READ", "1", 1);
   auto const join = [](std::string const& probe) {
     return "SELECT left_id, distance FROM sirius_knn_join('" + probe +
            "','vec','brs_corpus','vec', search_mode => 'approx', metric => 'l2', k => 10, "
