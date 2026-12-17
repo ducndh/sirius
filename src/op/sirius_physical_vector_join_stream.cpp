@@ -135,9 +135,6 @@ namespace {
 // measured.
 constexpr double kSweep0RankedSliceMacs = 0x1p24;
 
-/// Share of the device one probe block over a scanned corpus may plan for.
-constexpr double kScannedBlockDeviceShare = 0.8;
-
 /// Share of the host pool host lists may fill and still be read from memory: where the host's
 /// downgrade monitor stops by default.
 constexpr double kListsHostShare = 0.8;
@@ -145,11 +142,6 @@ constexpr double kListsHostShare = 0.8;
 /// Share of the host pool the probe rows of the blocks in flight may plan for. Below the 80 % at
 /// which the host's downgrade monitor stops by default, so they do not spill themselves.
 constexpr double kBlockRowsHostShare = 0.6;
-
-/// Candidates a radius join's flush over half-rounded rows decides at a time
-/// (half_radius_flush()): its verdicts and the pairs it takes out, 41 bytes a candidate, stay
-/// within the flush margin.
-constexpr std::int64_t kHalfRadiusFlushPiece = std::int64_t{1} << 20;
 
 /// A pair task's threshold pairs found no room in the host pool, which takes them outside any
 /// reservation. Thrown in place of the pool's out-of-memory, which the engine would take for the
@@ -169,36 +161,6 @@ bool pair_host_bound_enabled()
   return on;
 }
 
-/// Merged candidates a top-k flush over half-rounded rows decides and logs at a time
-/// (keep_half_contenders()), at the same 41 bytes a candidate.
-constexpr std::size_t kHalfLogPart = std::size_t{1} << 22;
-
-/// Device bytes a top-k flush of @p pending bounded candidates allocates beside the candidate
-/// buffer, for a block of @p n_left rows. Its steps run one after another, so this is the largest:
-/// the gap trim (the codes grouped by row, then keep_within_row_limit()), a re-score over a host
-/// pin's rows, which sorts the pairs first, and the merge. With half intervals the FP32 distances
-/// are kept aside through the merge and through the trim of the pairs' log
-/// (keep_half_contenders()).
-std::size_t flush_scratch(
-  std::int64_t pending, std::int64_t n_left, std::int64_t k, bool half_intervals, bool pin_rescore)
-{
-  if (pending <= 0) { return 0; }
-  auto const n    = static_cast<std::size_t>(pending);
-  auto const rows = static_cast<std::size_t>(n_left) + 1;
-  auto const gap =
-    std::max(vss::gap_rescore_bound_scratch(pending, n_left, k),
-             rows * 2 * sizeof(std::int32_t) + vss::keep_within_row_limit_scratch(pending));
-  auto const rescore = pin_rescore ? vss::exact_distances_pin_scratch(pending) : std::size_t{0};
-  auto const merge   = vss::merge_bound_candidates_scratch(n_left, k, pending);
-  auto const log = half_intervals ? 41 * std::min(n, kHalfLogPart) : 0;
-  auto const kept_aside = half_intervals ? n * sizeof(float) : 0;
-  // The gap trim's limits, kept for the block from its first flush on, and the selections' own
-  // temporaries, a few KB each, rounded up.
-  auto const gap_limit = rows * sizeof(float);
-  return std::max({gap, rescore, kept_aside + std::max(merge, log)}) + gap_limit +
-         (std::size_t{1} << 20);
-}
-
 /// Splits of a probe read from its table that a block's load reads at once
 /// (SIRIUS_VSS_PROBE_LOAD_READS, 1 to 8; 1 reads them one by one). One split's read alternates
 /// between the drive and the device, so a single reader leaves each idle half the time. By
@@ -211,12 +173,6 @@ std::size_t probe_load_reads(bool threshold)
   if (v != nullptr) { return std::clamp<std::size_t>(std::strtoull(v, nullptr, 10), 1, 8); }
   return threshold ? std::clamp<std::size_t>(vss::usable_cpus() / 8, 2, 8) : std::size_t{1};
 }
-
-/// Probe rows of a block routed, or brought back from the host, at once.
-constexpr std::int64_t kRoutedPieceRows = std::int64_t{1} << 17;
-
-/// Probe rows a sweep over host probe rows ranks at once (rank_on_host_rows(), bound_first_met()).
-constexpr std::int64_t kFirstMetPieceRows = std::int64_t{1} << 16;
 
 /// Why a probe block cannot be cut, where nothing else can make it fit.
 constexpr char const* kTooFewRowsToCut   = "too few rows to cut";
@@ -11218,16 +11174,6 @@ std::size_t sirius_physical_vector_join_stream::topk_settle_bytes(std::size_t ro
          (rows_on_device ? rows * row : 0);
 }
 
-bool topk_settle_beside_planned(std::int64_t blocks_beside,
-                                std::int64_t blocks_alone,
-                                double table_bytes,
-                                double host_free_bytes)
-{
-  if (blocks_beside < 2) { return false; }
-  if (blocks_beside <= blocks_alone) { return true; }
-  return table_bytes > host_free_bytes && blocks_beside <= 2 * blocks_alone;
-}
-
 std::size_t sirius_physical_vector_join_stream::topk_settle_held(std::size_t rows,
                                                                  bool rows_on_device) const
 {
@@ -11375,14 +11321,6 @@ void sirius_physical_vector_join_stream::cut_block_short_of_room(
                 rows,
                 why));
 }
-
-namespace {
-
-/// What the device accounting may be off by and a reservation still count as all the device.
-std::size_t whole_device_slack(std::size_t max)
-{ return std::max<std::size_t>(std::size_t{64} << 20, max / 100); }
-
-}  // namespace
 
 sirius_physical_vector_join_stream::block_admission sirius_physical_vector_join_stream::admit_block(
   vector_join_stream_input const& input,

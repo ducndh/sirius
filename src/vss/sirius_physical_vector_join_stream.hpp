@@ -20,6 +20,7 @@
 #include "op/scan/deferred_splits.hpp"
 #include "op/sirius_physical_operator.hpp"
 #include "op/sirius_physical_partition_consumer_operator.hpp"
+#include "op/vector_join_block_planner.hpp"
 #include "telemetry/data_batch_probe.hpp"
 #include "vss/fp32_row_reader.hpp"
 #include "vss/join_result_shaping.hpp"
@@ -81,15 +82,6 @@ struct cluster_lists;
 namespace sirius::op {
 
 struct vector_join_index_state;
-
-/// Whether a k-NN join settles each block beside the next block's walk, given the blocks that
-/// plan takes and the blocks settling in place takes: where it takes no more blocks, or where the
-/// table's FP32 rows (@p table_bytes) do not fit in @p host_free_bytes, so the settle reads them
-/// from the drive, and it takes at most twice the blocks. Never for a single block.
-[[nodiscard]] bool topk_settle_beside_planned(std::int64_t blocks_beside,
-                                              std::int64_t blocks_alone,
-                                              double table_bytes,
-                                              double host_free_bytes);
 
 /// Under SIRIUS_VECTOR_JOIN_PHASE_DEBUG only: a phase line with a scope's wall time as it ends. One
 /// that ends in an exception says so, since the engine retries those and their time counts too.
