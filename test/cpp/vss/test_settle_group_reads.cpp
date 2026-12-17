@@ -22,8 +22,10 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
 #include <stdexcept>
+#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -182,4 +184,54 @@ TEST_CASE("settle_group_reads reads a group ahead into its second buffer and giv
     }
     CHECK(given.empty());
   }
+}
+
+namespace {
+
+/// Sets an environment variable for one scope.
+struct env_switch {
+  char const* name;
+  env_switch(char const* n, char const* value) : name(n) { ::setenv(name, value, 1); }
+  ~env_switch() { ::unsetenv(name); }
+};
+
+}  // namespace
+
+TEST_CASE("a reader whose thread cannot be made takes no ticket and counts no read",
+          "[vss][vector_join][pair_settler]")
+{
+  sirius::op::vector_join_account account;
+  std::atomic<int> ran{0};
+  {
+    sirius::op::chunk_read_ahead reader;
+    reader.report_to(&account);
+    {
+      env_switch const fails("SIRIUS_VSS_TEST_READER_THREAD_FAILS", "1");
+      CHECK_THROWS_AS(reader.start([&] { ++ran; }), std::system_error);
+    }
+    // Nothing was queued: waiting for every read queued returns at once.
+    reader.wait();
+    CHECK(ran == 0);
+    // The next read takes the first ticket.
+    auto const ticket = reader.start([&] { ++ran; });
+    CHECK(ticket == 1);
+    reader.wait(ticket);
+    CHECK(ran == 1);
+  }
+  CHECK(account.reader_reads == 1);
+}
+
+TEST_CASE("a settle off the walk that cannot start leaves none running",
+          "[vss][vector_join][pair_settler]")
+{
+  sirius::op::off_walk_settler settler;
+  bool ran = false;
+  {
+    env_switch const fails("SIRIUS_VSS_TEST_READER_THREAD_FAILS", "1");
+    CHECK_THROWS_AS(settler.start([&] { ran = true; }), std::system_error);
+  }
+  CHECK_FALSE(settler.wait());
+  settler.start([&] { ran = true; });
+  CHECK(settler.wait());
+  CHECK(ran);
 }

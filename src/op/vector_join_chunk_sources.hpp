@@ -58,6 +58,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <deque>
 #include <exception>
 #include <functional>
@@ -69,6 +70,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -546,17 +548,25 @@ class chunk_read_ahead {
   /// The reader thread's busy and idle time and its reads go into @p report as this object ends.
   void report_to(vector_join_account* report) { _report = report; }
 
-  /// Queues @p read and returns the ticket wait() takes for it.
+  /// Queues @p read and returns the ticket wait() takes for it. When it throws (no thread to be
+  /// had, no memory to queue the read), nothing is queued and no ticket is taken, so wait() does
+  /// not wait for the read. SIRIUS_VSS_TEST_READER_THREAD_FAILS=1 (tests): the thread cannot be
+  /// made.
   std::uint64_t start(std::function<void()> read)
   {
+    if (!_thread.joinable()) {
+      if (auto const* v = std::getenv("SIRIUS_VSS_TEST_READER_THREAD_FAILS");
+          v != nullptr && std::string_view{v} == "1") {
+        throw std::system_error(std::make_error_code(std::errc::resource_unavailable_try_again),
+                                "[sirius_physical_vector_join_stream] no reader thread");
+      }
+      _thread = std::thread([this] { run(); });
+    }
     std::uint64_t ticket = 0;
     {
       std::lock_guard<std::mutex> const lock(_mutex);
-      ticket = ++_started;
       _reads.push_back(std::move(read));
-    }
-    if (!_thread.joinable()) {
-      _thread = std::thread([this] { run(); });
+      ticket = ++_started;
     }
     _wake.notify_all();
     return ticket;

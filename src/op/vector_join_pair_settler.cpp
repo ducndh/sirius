@@ -95,8 +95,8 @@ void off_walk_settler::make_buffers(std::size_t corpus_floats,
 
 void off_walk_settler::start(std::function<void()> settle)
 {
-  _running = true;
   _ticket  = _thread.start(std::move(settle));
+  _running = true;
 }
 
 bool off_walk_settler::wait()

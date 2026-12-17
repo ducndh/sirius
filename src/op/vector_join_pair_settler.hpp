@@ -212,7 +212,7 @@ class off_walk_settler {
   [[nodiscard]] job& the_job() { return _job; }
   [[nodiscard]] ::cuda::stream_ref stream() const { return ::cuda::stream_ref{_stream->value()}; }
   [[nodiscard]] settle_buffers& buffers() { return *_buffers; }
-  /// Runs @p settle on the thread.
+  /// Runs @p settle on the thread; when that throws, none is running.
   void start(std::function<void()> settle);
   /// Waits for the settle in flight, rethrowing its error; false when none was.
   bool wait();
