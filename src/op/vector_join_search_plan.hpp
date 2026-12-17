@@ -93,4 +93,56 @@ struct search_plan {
   bool stretch_sweep0{false};
 };
 
+// The plan's decisions that need nothing but plain inputs. Each sets the fields it names, from
+// those inputs and the fields of @p plan set before it; an environment setting is passed as
+// std::getenv() gives it, null when unset. plan_search() runs them in order between the steps
+// that code the probe, whose results the later ones read.
+
+/// rescore and skip_certain, from codes_int8, f16_bounded and half_intervals.
+void plan_rescore(
+  search_plan& plan, bool radius_join, bool score_read, bool best_only, bool inner_product);
+
+/// sqrt_at_end, radius_bound, gap_rescore and gap_stats_on, from any_bounded, rescore and the
+/// metric and radius. @p debug also turns the gap statistics on.
+void plan_bound_checks(search_plan& plan,
+                       bool radius_join,
+                       char const* gap_rescore_setting,
+                       char const* gap_stats_setting,
+                       bool debug);
+
+/// What the grouped launches need to know of the lists and the kernel.
+struct grouping_inputs {
+  bool lists{false};
+  bool lists_on_device{false};
+  /// The search is FP16-bounded and its filter runs the CUTLASS tile kernel at this width.
+  bool cutlass_tiles{false};
+  /// The bytes of a slice the CUTLASS kernel's grouped launch keeps in L2 (read when
+  /// cutlass_tiles).
+  std::int64_t group_slice_bytes{0};
+  std::int64_t dim{0};
+  char const* m_max_setting{nullptr};
+  char const* work_max_setting{nullptr};
+};
+/// group_launch, bounded_group, group_m_max, group_work_max and group_slice_rows, from scan_f16.
+void plan_grouping(search_plan& plan, grouping_inputs const& in);
+
+/// hold_codes_pairs, pairs_to_host and its forced forms, cut_large_slices and slice_cuts_forced,
+/// from list_no_seed, gap_rescore, running_bound_rows, sweep0_bound_from_codes and any_bounded.
+/// @p cut_by_earlier: the join cuts each row's pairs by an earlier_by column. pair_budget is the
+/// caller's, as it reads the host's memory.
+void plan_host_pairs(search_plan& plan,
+                     bool keyed,
+                     bool best_only,
+                     bool cut_by_earlier,
+                     char const* pairs_to_host_setting);
+
+/// lists_on_host, keep_chunks and stretch_sweep0, from any_bounded, seed and running_bound_rows.
+/// @p lists_in_host_memory: the lists' tier is the host's; @p may_keep: the block is the join's
+/// only one and small next to the device, or not a planned block.
+void plan_chunks(search_plan& plan,
+                 bool lists_in_host_memory,
+                 bool radius_join,
+                 bool may_keep,
+                 char const* seed_tighten_setting);
+
 }  // namespace sirius::op

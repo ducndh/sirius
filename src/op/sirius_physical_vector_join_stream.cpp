@@ -5200,19 +5200,8 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       }
     }
     s.plan.any_bounded = plan.bounded || plan.f16_bounded;
-    // FP16 and INT8 lists filter with inexact distances: their bounded search keeps layout rows as
-    // ids and re-scores every candidate in FP32 from the kept rows. Unseeded, they search the
-    // nearest cluster again in sweep 1 (sweep 0 only sets the bound). INT8 filters in code space,
-    // under a per-row limit derived from the FP32 bound and both sides' coding errors.
-    s.plan.rescore = plan.f16_bounded || plan.codes_int8;
-    // A radius join whose score is never read keeps the filter's verdict where it already proves
-    // the pair is inside the radius, and re-scores only the rest.
-    // Inner-product threshold joins re-score every pair.
-    s.plan.skip_certain = radius_join && plan.rescore && !_request.score_read && !best_only &&
-                          !ip && !plan.half_intervals;
+    plan_rescore(s.plan, radius_join, _request.score_read, best_only, ip);
     keep_from_plan();
-    s.plan.sqrt_at_end =
-      plan.any_bounded && plan.search_metric == cuvs::distance::DistanceType::L2SqrtExpanded;
     // Lists on the device run sweep 0 -- each row's nearest cluster, which only sets the bounded
     // sweep's starting bound -- as a bounded search too, a few grouped launches instead of a GEMM
     // and a selection per cluster. Its own bound comes from the first kSeedSample rows of that
@@ -5328,104 +5317,23 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
         }
       }
     }
-    // The kernels compare squared distances. An L2 radius is the largest D with sqrtf(D) <= eps,
-    // so a re-scored pair is kept exactly when sqrtf of its FP32 distance is within eps.
-    s.plan.radius_bound = plan.search_metric == cuvs::distance::DistanceType::L2SqrtExpanded
-                            ? vss::half_tier::squared_radius_limit(plan.search_radius)
-                            : plan.search_radius;
-    // Gap-checked re-score (top-k joins over inexact rows only): before a stretch's candidates are
-    // re-scored, each row's k-th FP32 distance is bounded from its k best codes and its running
-    // top-k, and the candidates past the filter limit of that bound -- which cannot be in the row's
-    // top-k -- are dropped without reading their FP32 rows. SIRIUS_VSS_GAP_RESCORE=0 re-scores
-    // every candidate; SIRIUS_VSS_GAP_RESCORE_STATS=1 counts what it trims (also under the phase
-    // debug).
-    s.plan.gap_rescore = plan.rescore && !radius_join && [] {
-      auto const* v = std::getenv("SIRIUS_VSS_GAP_RESCORE");
-      return v == nullptr || std::string_view{v} != "0";
-    }();
-    s.plan.gap_stats_on = plan.gap_rescore && (dbg || [] {
-                            auto const* v = std::getenv("SIRIUS_VSS_GAP_RESCORE_STATS");
-                            return v != nullptr && std::string_view{v} == "1";
-                          }());
-    // With the lists on the device every slice's rows stay put, so a group's slices of one probe
-    // tile at most are launched together, a few grouped launches in place of one per slice. A
-    // Host-tier lists are staged a chunk at a time and released as the sweep moves on, so there
-    // each slice launches at once.
-    // A scanned chunk stays staged until its group is checked, so its slices group too.
-    // With the CUTLASS tile kernel, lists staged from the host group as well: a chunk's slices are
-    // launched together before the next chunk's copy starts, and checked before the chunk goes.
-    bool const cutlass_tiles = plan.f16_bounded && vss::bound_filter_f16_uses_cutlass(dim);
-    s.plan.group_launch =
-      plan.scan_f16 ||
-      (_lists != nullptr && (_lists->tier == cucascade::memory::Tier::GPU || cutlass_tiles));
-    s.plan.bounded_group = plan.group_launch ? 256 : 64;
-    // Which slices join the grouped launch. Narrow slices (<= 128 probe rows) always do. A wide
-    // slice launched alone keeps its corpus tiles in L2 across its probe tiles, which pays when the
-    // slice's GEMM is large and costs a launch when it is small: narrow slices (about 150 probes x
-    // 1k rows) run about twice as fast grouped, and wide ones a few percent slower. So a wide slice
-    // joins the group when probes x rows is at most 4M. SIRIUS_VSS_GROUP_M_MAX and
-    // SIRIUS_VSS_GROUP_WORK_MAX override. The CUTLASS kernel's grouped launch keeps a slice's rows
-    // in L2 itself while they fit, so such a slice joins at any size; past that it reads them again
-    // for every probe tile. 1M rows, 256-1,536 wide: slices up to half the L2 ran 0.98-1.03x their
-    // lone launches, from 4 MB (6 MB L2) alone won by 1-15 %.
-    auto const env_i64 = [](char const* name, std::int64_t dflt) {
-      auto const* v = std::getenv(name);
-      return v == nullptr ? dflt : std::max<std::int64_t>(0, std::atoll(v));
-    };
-    s.plan.group_m_max    = env_i64("SIRIUS_VSS_GROUP_M_MAX", 128);
-    s.plan.group_work_max = env_i64("SIRIUS_VSS_GROUP_WORK_MAX", 4'000'000);
-    s.plan.group_slice_rows =
-      cutlass_tiles ? vss::bound_filter_f16_group_slice_bytes() / (dim * 2) : 0;
-    s.plan.hold_codes_pairs = plan.list_no_seed && plan.gap_rescore && plan.running_bound_rows > 0;
-    // A top-k join's pairs wait in the buffer for their FP32 re-score, and a flush needs far more
-    // than the buffer holds: the re-score's and the merge's working space, about 64 B a pair beside
-    // the buffer's 16. Next to device lists that leave little free, a full buffer cannot flush, and
-    // on a corpus stored in cluster order, where a slice's pairs can themselves overflow the
-    // buffer, the task runs out of memory on every retry. So when a flush would not fit, the
-    // buffer's pairs move to pinned host blocks with no FP32 read and the sweep goes on; they come
-    // back at the end of the task in pieces small enough to flush. A slice that alone would need a
-    // buffer past what the device has is cut in two instead.
-    // Exactness, in the notation of the lemma above gap_trim. A moved pair is not in the
-    // accumulator and keeps its code. moved_codes holds row r's k smallest codes among all moved
-    // pairs, those trimmed since included. They are k distinct pairs, as a row visits a cluster
-    // once and a rollback discards what was not committed, each with delta <= U_r(c_(k)), so
-    // min(b_r, U_r(c_(k))) >= delta*_r may stand as b_r, whether or not earlier flushes filled the
-    // accumulator: those pairs are not in moved_codes, and they only lower b_r. A pair past its
-    // limit has delta > b_r >= delta*_r, strictly past the k-th, and is dropped. One float a row
-    // would not do: j pairs of one move could not count with k - j of a later one, the buffer being
-    // empty between them. Every pair kept goes through flush as any other does, whose merge takes
-    // the k smallest, so the answer is what flushing the whole buffer gives, up to which of several
-    // pairs tied at exactly the k-th it keeps.
-    // What waits on the host can reach probes x rows x 16 B when limits drop nothing, as in a large
-    // group of duplicates, so the blocks have a budget, shared by the join's tasks. Past it the
-    // pairs flush where they are if that fits, which the argument above allows: they stay among
-    // moved_codes' distinct pairs and leave the buffer. If it does not fit the query fails, with
-    // the numbers, instead of pinning until the process is killed.
-    // The shape is an FP16 sweep 1 over lists, which starts from a bound its codes gave and holds
-    // no pair yet. SIRIUS_VSS_PAIRS_TO_HOST=0 turns it off. For tests: =force moves after every
-    // group and cuts every slice that overflows the buffer, =force_no_flush also takes any flush
-    // past the budget not to fit, and SIRIUS_VSS_PAIRS_TO_HOST_BUDGET sets the budget in bytes.
-    std::string_view const pairs_to_host_setting = [] {
-      auto const* v = std::getenv("SIRIUS_VSS_PAIRS_TO_HOST");
-      return v == nullptr ? std::string_view{} : std::string_view{v};
-    }();
-    s.plan.pairs_to_host = plan.sweep0_bound_from_codes && plan.gap_rescore && !keyed &&
-                           !best_only && st.earlier_cut == nullptr &&
-                           plan.running_bound_rows == 0 && pairs_to_host_setting != "0";
-    s.plan.budget_flush_refused = pairs_to_host_setting == "force_no_flush";
-    s.plan.pairs_to_host_forced =
-      plan.pairs_to_host && (pairs_to_host_setting == "force" || plan.budget_flush_refused);
-    // Pairs can wait on the host only on that one path. A scanned chunk, for one, stays staged
-    // until its group has been checked, and its candidates are re-scored from those rows. But any
-    // slice can be cut, each part flushed before the next: a large group of near duplicates passes
-    // hundreds of millions of pairs in one slice, more than the device holds beside a large block.
-    // INT8 codes can pass as many: where rows sit closer than the code error, the limit drops
-    // nothing, and a piece is about all of its pairs.
-    // The parts are pieces like the running bound's, disjoint rows with a flush between them, which
-    // every bounded search already takes.
-    s.plan.cut_large_slices = plan.any_bounded && pairs_to_host_setting != "0";
-    s.plan.slice_cuts_forced =
-      plan.cut_large_slices && (pairs_to_host_setting == "force" || plan.budget_flush_refused);
+    plan_bound_checks(s.plan,
+                      radius_join,
+                      std::getenv("SIRIUS_VSS_GAP_RESCORE"),
+                      std::getenv("SIRIUS_VSS_GAP_RESCORE_STATS"),
+                      dbg);
+    grouping_inputs grouping;
+    grouping.lists           = _lists != nullptr;
+    grouping.lists_on_device = _lists != nullptr && _lists->tier == cucascade::memory::Tier::GPU;
+    grouping.cutlass_tiles   = plan.f16_bounded && vss::bound_filter_f16_uses_cutlass(dim);
+    grouping.group_slice_bytes =
+      grouping.cutlass_tiles ? vss::bound_filter_f16_group_slice_bytes() : 0;
+    grouping.dim              = dim;
+    grouping.m_max_setting    = std::getenv("SIRIUS_VSS_GROUP_M_MAX");
+    grouping.work_max_setting = std::getenv("SIRIUS_VSS_GROUP_WORK_MAX");
+    plan_grouping(s.plan, grouping);
+    plan_host_pairs(
+      s.plan, keyed, best_only, st.earlier_cut != nullptr, std::getenv("SIRIUS_VSS_PAIRS_TO_HOST"));
     s.plan.pair_budget = plan.pairs_to_host ? _op.host_pair_budget() : 0;
     if (dbg) {
       std::fprintf(stderr,
@@ -5438,10 +5346,15 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
 
     w.running_piece = plan.running_bound_rows;
 
-    // Lists that did not fit the device are read by the same searches: a sweep that reads the
-    // lists in place copies each needed chunk's stored rows in as they are, still compact, and
-    // points the search at the copy. Four rows of slack, as on the device.
-    s.plan.lists_on_host = _lists != nullptr && _lists->tier == cucascade::memory::Tier::HOST;
+    // Probe blocks are sized to share the device, so only a lone small one keeps chunks.
+    bool const small_lone_block = block != nullptr && _op._planned_blocks == 1 &&
+                                  _op.estimate_for_rows(static_cast<std::size_t>(block->rows)) <=
+                                    mem_space->get_max_memory() / 8;
+    plan_chunks(s.plan,
+                _lists != nullptr && _lists->tier == cucascade::memory::Tier::HOST,
+                radius_join,
+                block == nullptr || small_lone_block,
+                std::getenv("SIRIUS_VSS_SEED_TIGHTEN"));
     // The per-row norms the searches read (INT32 for byte rows, FP32 for half rows) are copied in
     // behind the rows, so lists on the host keep none of their size on the device.
     // An inner product's filter reads zeros in their place (see probe_filter_sq).
@@ -5464,29 +5377,6 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
         }
       }
     }
-
-    // Probe blocks are sized to share the device, so only a lone small one keeps chunks: a ~1M-row
-    // task that kept them filled the device and ran out of memory in sweep 1.
-    bool const small_lone_block = block != nullptr && _op._planned_blocks == 1 &&
-                                  _op.estimate_for_rows(static_cast<std::size_t>(block->rows)) <=
-                                    mem_space->get_max_memory() / 8;
-    s.plan.keep_chunks = plan.lists_on_host && plan.any_bounded && !radius_join &&
-                         (block == nullptr || small_lone_block);
-
-    // A seeded sweep 0 over lists on the device is each row's exact join with its nearest cluster,
-    // run as the exact join runs: the sample's seed bounds the first stretch of the cluster (the
-    // sample itself), and what passes is merged before the next stretch, so each row's bound falls
-    // to the k-th of all the cluster rows filtered so far. Each stretch is as long as all those
-    // before it, so about k pairs a row pass each one; under the seed alone a cluster's every
-    // sample's worth of rows passes about k (Deep10M at 4,096 clusters, 1M probes: 1.7x (FP16) and
-    // 2.3x (INT8) the pairs of the unseeded sweep). Stretch i of every cluster is filtered in one
-    // round of grouped launches, and the rounds merge in between. SIRIUS_VSS_SEED_TIGHTEN=0 filters
-    // each cluster whole under the seed. Lists in host memory, and the running bound, keep their
-    // own schedule.
-    s.plan.stretch_sweep0 = plan.seed && !plan.lists_on_host && plan.running_bound_rows == 0 && [] {
-      auto const* v = std::getenv("SIRIUS_VSS_SEED_TIGHTEN");
-      return v == nullptr || std::string_view{v} != "0";
-    }();
   }
 
   /// The probe in the lists' codes, with its norms.

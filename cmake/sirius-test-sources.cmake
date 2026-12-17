@@ -500,6 +500,7 @@ set(TEST_SOURCES
     test/cpp/vss/test_distance_metric.cpp
     test/cpp/vss/test_enn_top_k.cpp
     test/cpp/vss/test_block_planner.cpp
+    test/cpp/vss/test_search_plan.cpp
     test/cpp/vss/test_contender_log.cpp
     test/cpp/vss/test_fp32_row_reader.cpp
     test/cpp/vss/test_table_rows_read.cpp
