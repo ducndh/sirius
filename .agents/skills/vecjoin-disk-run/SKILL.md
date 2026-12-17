@@ -56,7 +56,7 @@ Why: the GPU decides the build, RAM and the cgroup decide the host pool, and the
 anything. Record from it: GPU model and compute capability, driver (CUDA 13 needs 580+), RAM and memory limit, NUMA
 nodes, the source drive and the tier drive (model, free space, filesystem), whether they are the same disk (if so,
 say so in every result: reads of both mix), and whether O_DIRECT works on the tier (else cuCascade falls back to buffered I/O). Use XFS
-for the tier if you can choose (ext4 serialized DuckDB's parallel writes for us). On a machine with one drive (one
+for the tier if you can choose (ext4 serialized DuckDB's parallel writes in the measured runs). On a machine with one drive (one
 SATA SSD with an ext4 root, say) put both on it and say so in every result. Preflight warns if the driver is older than
 580 (the CUDA 13 environment needs it; on Ubuntu with NVIDIA's CUDA repo: `sudo apt-get install cuda-drivers-580`,
 remove any leftover packages of the old driver it conflicts with, reboot) and prints pixi's install command if pixi is
@@ -104,7 +104,7 @@ Check the table first: `$S/prepare_data.sh check $DB <table>` (CPU only, queries
 
 Centroids: `CONFIG=<yaml from section 4> $S/prepare_data.sh centroids $DB <table>` fits k-means on the GPU over a
 1% sample (`hash(id) % 100 = 0`) and writes `<table>_cents`. Cluster count defaults to rows / 13,900 rounded to
-a multiple of 256 (8,192 at 113.5M rows, 2,304 at 32.2M): we ran ~13.9k rows a cluster (8,192 clusters over 113.5M rows, 2,304 over 32.2M); other ratios have not run at scale. Use the
+a multiple of 256 (8,192 at 113.5M rows, 2,304 at 32.2M): the measured runs used ~13.9k rows a cluster (8,192 clusters over 113.5M rows, 2,304 over 32.2M); other ratios have not run at scale. Use the
 same centroids at every scale so runs are comparable. The SQL it runs is in the script (the doc's "Loading a
 corpus and a clustering" section has the same).
 
@@ -117,7 +117,7 @@ quarter. No real data at hand: `pixi run python $S/gen_synthetic.py <dir> 200000
 ```bash
 TIER_DIR=/tier/vj_tier TIER_GB=<cap> HOST_POOL_GB=<pool> $S/make_config.sh run.yaml
 ```
-Rules from our runs (465 GB FP32 corpus; scale by your FP32 corpus bytes = rows x d x 4):
+Rules from the measured runs (465 GB FP32 corpus; scale by your FP32 corpus bytes = rows x d x 4):
 - Tier peak: no switch (general mode) ~0.53x the FP32 corpus bytes; `fp32-tier` ~1.02x. Set `TIER_GB` 15-20% above the peak of
   the preset you run, below the drive's free space. `make_config.sh` marks the directory; `run_join.sh` empties
   only a marked directory, before and after each run.
@@ -129,8 +129,8 @@ Rules from our runs (465 GB FP32 corpus; scale by your FP32 corpus bytes = rows 
   fewer passes, until the host pool caps the block (0.6 x `HOST_POOL_GB` of FP32 probe rows a block). A100 40 GB,
   32.2M x 1,024-d: the default (33,075 MiB) peaked at 38,211 MiB on the device. GH200 runs used 0.563 of 96 GB.
 - Host: pool 80 GB inside a 166 GB process limit worked at 113.5M rows. Outside the pool: DuckDB's
-  `DUCK_MEM` (30 GB); the contender log (17 B a pair, ~3 x k x block rows before it prunes, ~6 GB a block for
-  us) once per block running and once more for a kept spare (`SIRIUS_VSS_HALF_LOG_SPARES`, default 1); the crowded
+  `DUCK_MEM` (30 GB); the contender log (17 B a pair, ~3 x k x block rows before it prunes, ~6 GB a block in
+  the measured runs) once per block running and once more for a kept spare (`SIRIUS_VSS_HALF_LOG_SPARES`, default 1); the crowded
   settle's index vectors (up to about the log's size again, while it runs); pinned settle staging (256 MiB per
   block running at 1,024-d); the table layout cache (~6 B a row, at most 16 GiB). Each join ends with a
   `[vecjoin-host]` line giving each of these as it reached. Run under a cgroup limit (`MEM_MAX=` in run_join.sh) so an overrun is an OOM
@@ -203,12 +203,12 @@ files compressed (they hold the `probe blocks`, `half intervals`, `table rows so
 `[vecjoin-mem]` lines), the check outputs, and compile fixes as `git diff > blackwell_fixes.patch`. State the
 commit (`git rev-parse --short HEAD`) once, and anything that did not run and why.
 
-## 7. Troubleshooting (what went wrong for us)
+## 7. Troubleshooting (what went wrong in the measured runs)
 
 - **A block runs out of device memory.** `[vecjoin-phase] probe block B of R rows cut ...` means the engine halved
   it and continues (fine, report the count). `... fails the query ... asks for a smaller SIRIUS_VSS_PROBE_BLOCK_ROWS`
   means rerun with `EXTRA_ENV="SIRIUS_VSS_PROBE_BLOCK_ROWS=<about 0.7 x R>"`.
-- **`OOM at operator MERGE_SORT` in the engine log during the build**: normal, retried (2-8 per run for us). Only a
+- **`OOM at operator MERGE_SORT` in the engine log during the build**: normal, retried (2-8 per run in the measured runs). Only a
   retry count near its limit (`reschedule (retry n/m)`) or a build that stops advancing is a problem.
 - **The build never finishes: every MERGE_SORT task fails again and again.** Engine log, repeated for hours:
   `Pipeline 1: OOM at operator MERGE_SORT (id=3, index 0/1), requested 3841273856 bytes (3663.32 MB), global usage
@@ -235,7 +235,7 @@ commit (`git rev-parse --short HEAD`) once, and anything that did not run and wh
 - **Deleted rows, `WHERE` on the output, Parquet probe**: known engine limits (section 3); not your bug.
 - **Distance sums differ in the third decimal between runs**: expected in the general mode (half-row distances, up to
   ~0.1 at 1.1G pairs). For a comparable sum set `EXTRA_ENV=SIRIUS_VSS_HALF_EXACT_DISTANCES=1`. Pairs must match.
-- **Build time varies**: our merge step took 203-326 s between identical runs. Repeat a run before concluding a
+- **Build time varies**: the merge step took 203-326 s between identical runs. Repeat a run before concluding a
   difference under ~10% of the build.
 - **Source and tier on one drive**: timings mix both drives' reads; report it, compare only runs with the same layout.
 - **A differing row that is not a tie** (`test_kth_farther_than_ref > 0`): rank that probe row's centroids

@@ -6,7 +6,7 @@
 # Environment (defaults in brackets):
 #   ID_COL, VEC_COL      id and vector columns                                  [id, vec]
 #   MOD, KEEP            sample: keep hash(id) % MOD < KEEP                       [1000, 13 (~1.3%)]
-#   CLUSTERS             centroids: cluster count [rows / 13,900 rounded to 256, at least 1,024; we ran ~13.9k rows a cluster]
+#   CLUSTERS             centroids: cluster count [rows / 13,900 rounded to 256, at least 1,024; the measured runs used ~13.9k rows a cluster]
 #   KMOD                 centroids: fit on rows with hash(id) % KMOD = 0          [100]
 #   CENTS                centroids table name                                    [<table>_cents]
 #   CONFIG               engine YAML for the k-means fit (make_config.sh)         [required for centroids]

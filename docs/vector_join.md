@@ -22,7 +22,7 @@ threshold join from the FP32 probe row to the corpus row's copy (between the two
 the join prunes its log of undecided pairs, which follows the order the corpus batches arrive in,
 so the same pair can report either distance from one run to the next. A reported distance can
 differ from the FP32 distance by up to the two rows' rounding errors |x - half(x)|: at most 3.5e-4 of the distance on generic (rotated) FP32 data
-in our measurements. That figure holds only while a row's rounding error is small against the
+in the measurements. That figure holds only while a row's rounding error is small against the
 distance to its neighbours. On rows far from the origin and close to each other it is not: a
 4-row table at norm about 4e4 reported 0.0 for true distances of 0.10, 0.90 and 2.10, and an
 `ORDER BY distance` then orders by the reported values. The neighbours are still those of the

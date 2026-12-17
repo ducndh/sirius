@@ -61,7 +61,7 @@ statement, the switches, sizing, and what has and has not been tested.
 - x86_64 or aarch64; both have been built (A100 sm_80 and RTX A5000 sm_86 on x86, GH200 sm_90a on
   aarch64). Blackwell (sm_100, sm_103) has never been built or run.
 - One or more NVMe drives for the disk tier, formatted XFS (ext4 serialized DuckDB's parallel
-  writes when loading the database). We used one drive for the database and another for the tier.
+  writes when loading the database). The measured runs used one drive for the database and another for the tier.
   One SATA SSD with an ext4 root holding both also ran (see Measured results); the join then waits on reads.
 - `pixi` (https://pixi.sh): 0.84.2 works; 0.87 could not parse this `pixi.toml`.
 
@@ -189,7 +189,7 @@ measurable and is the main progress signal. `<switches>` is normally empty: the 
 supported configuration. With phase lines on, each join prints one `[vecjoin-tier]` line saying how
 the corpus goes to the tiers (or why it stays FP32) and one `[vecjoin-host]` line at its end with
 the host memory it held outside the pools; with a preset, also one `[vecjoin-preset]` line with the
-switches the preset set and every `SIRIUS_VSS_` variable in effect. On a GH200 we ran under
+switches the preset set and every `SIRIUS_VSS_` variable in effect. On a GH200 the measured runs used
 `numactl --membind=0` so host memory comes from the CPU's NUMA node.
 
 ## Loading a corpus and a clustering
@@ -204,7 +204,7 @@ CHECKPOINT;
 SELECT count(*), count(DISTINCT id) FROM base;
 ```
 
-Do not load while a build runs on the same machine: our first load beside a build was OOM-killed.
+Do not load while a build runs on the same machine: a load beside a build was OOM-killed.
 113.5M rows x 1,024-d (465 GB) loaded in 563 s with `memory_limit` 120 GB.
 
 What the join expects of the table:
@@ -489,7 +489,7 @@ the same shape.
   when its block is routed, and a tie can fall either way, so the row searches a different
   cluster. Seen once in 2M rows (`general+routes`, 32nd and 33rd centroid distances equal to 7e-8
   relative). Check a row the k+1 rule does not explain by ranking its centroids.
-- Row by row, on a sample (we used 5M rows): run the reference (FP32 tier, switches off) with k and
+- Row by row, on a sample (5M rows in the measured runs): run the reference (FP32 tier, switches off) with k and
   k + 1, the candidate with k, write all three to parquet, then count probe rows whose neighbour id
   set differs, leaving out rows whose k-th and (k+1)-th reference distances are equal (ties):
 
@@ -532,11 +532,15 @@ memory records and a watchdog), `summarize.py` (the results table), `check_neigh
 ## Known issues
 
 - **Unit gate on a non-reference GPU.** 4 cases assume a planner path (brute force over host lists)
-  that the GPU's measured rates may not pick (`test_gpu_execution_kmeans.cpp` lines 5073, 5178,
-  5319; `..._exact_per_row.cpp` line 781). A fifth (`test_gpu_execution_kmeans.cpp` line 3346) has
-  one probe row whose two nearest centroids differ by 2.5e-6 relative; it fails in some runs and
-  passes in others. On an A100 40 GB at an earlier commit, 2 cases failed: line 781, which passes
-  with the reference rates, and the near-tie case. Rerun with:
+  that the GPU's measured rates may not pick: "a threshold join's count in pair tasks is the pairs
+  one task per probe chunk finds", "a pair task retried after finding pairs loses none, doubles none
+  and re-reads one chunk", "cancelling a threshold join in pair tasks returns within a pair task"
+  (`test_gpu_execution_kmeans.cpp`) and "sirius_knn_join - build phase matches the pinned corpus"
+  (`test_gpu_execution_vector_join_exact_per_row.cpp`). A fifth, "probe blocks and the ranked sweep
+  0 over device lists answer as seeded chunks do", has one probe row whose two nearest centroids
+  differ by 2.5e-6 relative; it fails in some runs and passes in others. On an A100 40 GB at an
+  earlier commit, 2 cases failed: "build phase matches the pinned corpus", which passes with the
+  reference rates, and the near-tie case. Rerun with:
   `SIRIUS_VSS_DEVICE_RATES=reference NVIDIA_TF32_OVERRIDE=0 pixi run build/release/test/cpp/sirius_unittest "[vss],[vector_join]"`.
 - **Scan batch size and the build.** With `scan_task_batch_size` large enough for a scan batch to
   hold 3 DuckDB row groups (122,880 rows each, ~0.5 GB at 1,024-d FP32), the full-size build took
