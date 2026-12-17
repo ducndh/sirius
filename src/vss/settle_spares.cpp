@@ -79,12 +79,29 @@ void settle_spares::give_pinned(std::shared_ptr<void>& buffer, std::size_t most_
   if (_pinned.size() < most_kept) { _pinned.push_back(std::move(buffer)); }
 }
 
+std::shared_ptr<void> settle_spares::take_ahead()
+{
+  std::lock_guard<std::mutex> const lock(_mutex);
+  if (_ahead.empty()) { return nullptr; }
+  auto buffer = std::move(_ahead.back());
+  _ahead.pop_back();
+  return buffer;
+}
+
+void settle_spares::give_ahead(std::shared_ptr<void>& buffer, std::size_t most_kept)
+{
+  if (!buffer) { return; }
+  std::lock_guard<std::mutex> const lock(_mutex);
+  if (_ahead.size() < most_kept) { _ahead.push_back(std::move(buffer)); }
+}
+
 std::size_t settle_spares::clear()
 {
   std::lock_guard<std::mutex> const lock(_mutex);
   auto const held = _logs.size();
   _logs.clear();
   _pinned.clear();
+  _ahead.clear();
   _host.spares_bytes = 0;
   return held;
 }

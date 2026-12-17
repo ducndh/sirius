@@ -958,6 +958,10 @@ class sirius_physical_vector_join_stream : public sirius_physical_partition_cons
   sirius::vss::materialized_side_buffer _exact_side_buffer;
   std::unique_ptr<vector_chunk_source> _exact_rows;
   std::vector<std::int32_t> _half_side_chunk;
+  /// A pinned buffer of @p bytes a settle reads its next group of corpus rows into while it scores
+  /// one: a kept one, else a new one, else null.
+  [[nodiscard]] std::shared_ptr<void> take_settle_ahead(std::size_t bytes);
+  void keep_settle_ahead(std::shared_ptr<void> buffer);
   /// Host memory outside any pool the half tier's logs and settles held in this join, for the
   /// line report_half_host_bytes() prints at its end.
   using half_host_bytes = vss::half_host_bytes;

@@ -966,3 +966,76 @@ TEST_CASE("nearest_centroid_ids ranks rows of many equal distances and every met
   }
   CHECK(off == 0);
 }
+
+// A label operator that carries routes takes each row's label from the first of them, so the two
+// must agree to the bit on the labeler's filtered path and on its FP32 one, at every metric and
+// probe count. Two sets: a cloud far from the origin, where |q|^2 + |c|^2 - 2 q.c rounds by more
+// than the gaps between centroids, with a repeated centroid and rows on or halfway between two;
+// and rows whose norms span four orders of magnitude, with zero rows and a value past half's
+// range in one batch.
+TEST_CASE("nearest_centroid_ids puts first the centroid the labeler labels a row with",
+          "[vss][kmeans]")
+{
+  constexpr std::int64_t dim = 32, n_cents = 1200, n_rows = 140'000;
+  auto const stream = cudf::get_default_stream();
+  raft::device_resources res{stream};
+  auto [far_centers, far_rows] = off_centre_set(dim, n_cents, n_rows);
+  std::mt19937 gen(23);
+  std::uniform_real_distribution<float> uniform(-1.f, 1.f);
+  std::vector<float> wide_centers(static_cast<std::size_t>(n_cents * dim));
+  for (auto& v : wide_centers) {
+    v = uniform(gen);
+  }
+  std::copy_n(wide_centers.begin() + 9 * dim, dim, wide_centers.begin() + 900 * dim);
+  std::vector<float> wide_rows(static_cast<std::size_t>(n_rows * dim));
+  for (std::int64_t r = 0; r < n_rows; ++r) {
+    auto const scale = std::pow(10.f, static_cast<float>(r % 5) - 2.f);
+    auto const c     = (r * 13) % n_cents;
+    for (std::int64_t j = 0; j < dim; ++j) {
+      auto& v = wide_rows[static_cast<std::size_t>(r * dim + j)];
+      v       = r % 1013 == 0 ? 0.f
+                : r % 7 == 0  ? wide_centers[static_cast<std::size_t>(c * dim + j)]
+                              : scale * uniform(gen);
+    }
+  }
+  wide_rows[static_cast<std::size_t>(135'001 * dim + 3)] = 1e6f;
+  for (auto const& [name, centers, rows] :
+       {std::tuple{"far from the origin", &far_centers, &far_rows},
+        std::tuple{"of many norms", &wide_centers, &wide_rows}}) {
+    auto const centroids = make_vectors(*centers, dim);
+    rmm::device_uvector<float> d_rows(rows->size(), stream);
+    CUDF_CUDA_TRY(cudaMemcpyAsync(d_rows.data(),
+                                  rows->data(),
+                                  rows->size() * sizeof(float),
+                                  cudaMemcpyHostToDevice,
+                                  stream.get()));
+    for (auto const metric : {Metric::L2Expanded,
+                              Metric::L2SqrtExpanded,
+                              Metric::InnerProduct,
+                              Metric::CosineExpanded}) {
+      REQUIRE(sirius::vss::routes_lead_with_label(metric));
+      auto const labels = labels_of(*rows, *centers, dim, metric);
+      // An oracle beside the device: every 211th row ranked by hand, the lower id among equals.
+      if (metric != Metric::CosineExpanded) {
+        std::vector<float> sample;
+        std::vector<std::int32_t> sampled_labels;
+        for (std::int64_t r = 0; r < n_rows; r += 211) {
+          sample.insert(sample.end(), rows->begin() + r * dim, rows->begin() + (r + 1) * dim);
+          sampled_labels.push_back(labels[static_cast<std::size_t>(r)]);
+        }
+        INFO(name << ", metric " << static_cast<int>(metric));
+        CHECK(sampled_labels ==
+              ranked_by_hand(sample, *centers, dim, 1, metric == Metric::InnerProduct));
+      }
+      for (std::int64_t const k : {1, 4, 33}) {
+        auto const ids         = routed(res, d_rows, centroids->view(), dim, 0, n_rows, k, metric);
+        std::int64_t different = 0;
+        for (std::int64_t r = 0; r < n_rows; ++r) {
+          different += ids[static_cast<std::size_t>(r * k)] != labels[static_cast<std::size_t>(r)];
+        }
+        INFO(name << ", metric " << static_cast<int>(metric) << ", k " << k);
+        CHECK(different == 0);
+      }
+    }
+  }
+}

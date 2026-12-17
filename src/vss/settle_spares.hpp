@@ -36,6 +36,9 @@ struct half_host_bytes {
   std::atomic<std::size_t> pinned_live{0};
   std::atomic<std::size_t> pinned_peak{0};
   std::atomic<std::size_t> pinned_each{0};
+  std::atomic<std::size_t> ahead_live{0};
+  std::atomic<std::size_t> ahead_peak{0};
+  std::atomic<std::size_t> ahead_each{0};
 };
 
 /// Empties @p v and frees its storage; assigning {} to a vector keeps its capacity.
@@ -60,7 +63,8 @@ struct log_vectors {
 
 /// What one join keeps from finished blocks for later ones, under one lock: emptied contender
 /// logs with their capacity (a log reaches gigabytes, and growing a new one costs more than
-/// copying its pairs from the device), and the pinned buffers a settle stages its rows in.
+/// copying its pairs from the device), the pinned buffers a settle stages its rows in, and those it
+/// reads its next group of rows into.
 class settle_spares {
  public:
   explicit settle_spares(half_host_bytes& host) : _host(host) {}
@@ -74,6 +78,10 @@ class settle_spares {
   [[nodiscard]] std::shared_ptr<void> take_pinned();
   /// Keeps @p buffer unless @p most_kept are kept already.
   void give_pinned(std::shared_ptr<void>& buffer, std::size_t most_kept);
+  /// A kept buffer a settle reads ahead into, or null.
+  [[nodiscard]] std::shared_ptr<void> take_ahead();
+  /// Keeps @p buffer unless @p most_kept are kept already.
+  void give_ahead(std::shared_ptr<void>& buffer, std::size_t most_kept);
   /// Frees everything kept; returns how many logs were kept.
   std::size_t clear();
 
@@ -88,6 +96,7 @@ class settle_spares {
   std::mutex _mutex;
   std::vector<log_storage> _logs;
   std::vector<std::shared_ptr<void>> _pinned;
+  std::vector<std::shared_ptr<void>> _ahead;
 };
 
 }  // namespace sirius::vss
