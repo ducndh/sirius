@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-#include "vss/build_account.hpp"
+#include "telemetry/build_account.hpp"
 
 #include "log/logging.hpp"
 
@@ -26,7 +26,7 @@
 #include <string_view>
 #include <utility>
 
-namespace sirius::vss::build_account {
+namespace sirius::telemetry::build_account {
 
 bool enabled()
 {
@@ -83,4 +83,4 @@ void tick(std::size_t pipeline_id, char const* event)
                   field("restore_host", c.restore_from_host));
 }
 
-}  // namespace sirius::vss::build_account
+}  // namespace sirius::telemetry::build_account

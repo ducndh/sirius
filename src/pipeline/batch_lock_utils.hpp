@@ -19,7 +19,7 @@
 #include "compression/simpatico_compressed_representation.hpp"
 #include "data/spill_io_stats.hpp"
 #include "log/logging.hpp"
-#include "vss/build_account.hpp"
+#include "telemetry/build_account.hpp"
 
 #include <cuda/stream>
 
@@ -178,7 +178,7 @@ inline std::optional<lock_and_prepare_batch_result> lock_and_prepare_batch(
       {
         std::ignore =
           cucascade::data_batch::to_idle(std::move(read_accessor));  // release the read lock
-        namespace acct                             = sirius::vss::build_account;
+        namespace acct                             = sirius::telemetry::build_account;
         auto const lock_start                      = acct::now_if_enabled();
         cucascade::mutable_data_batch mut_accessor = batch->to_mutable();
         auto const lock_end                        = acct::now_if_enabled();

@@ -24,8 +24,8 @@
 #include "op/scan/duckdb_block_layout.hpp"
 #include "op/scan/duckdb_native_gpu_ingestible.hpp"
 #include "sirius_context.hpp"
+#include "telemetry/build_account.hpp"
 #include "telemetry/nvtx.hpp"
-#include "vss/build_account.hpp"
 
 #include <cudf/column/column.hpp>
 #include <cudf/column/column_factories.hpp>
@@ -833,7 +833,7 @@ void submit_and_await(rmm::device_buffer& device_buf,
   // back to another host space; guard that it shares the block size the pieces were laid out
   // against, otherwise the per-block offsets would be wrong.
   std::size_t const host_bytes = (cur_block + 1) * bsz;
-  namespace acct               = sirius::vss::build_account;
+  namespace acct               = sirius::telemetry::build_account;
   auto const reserve_start     = acct::now_if_enabled();
   auto reservation             = reserve_host_staging(
     host_mem_mgr, room, cancelled, host_numa_node, host_bytes, row_groups, host_capacity);

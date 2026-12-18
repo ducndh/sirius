@@ -23,11 +23,10 @@
 
 /// SIRIUS_VSS_BUILD_ACCOUNT=1: cumulative counters of where a disk-tier build spends its time that
 /// the task trace cannot show (inside a scan task: host staging admission, the reads, the H2D;
-/// inside a task's input preparation: restores by source tier; cuCascade's disk I/O paths: time
-/// waiting for the backend's device lock vs holding it). One "[build-account]" INFO line carries
-/// every counter, printed when a pipeline's first task asks for or gets its reservation and then at
-/// most every 10 s while tasks keep asking; per-phase figures are differences of two lines.
-namespace sirius::vss::build_account {
+/// inside a task's input preparation: restores by source tier). One "[build-account]" INFO line
+/// carries every counter, printed when a pipeline's first task asks for or gets its reservation and
+/// then at most every 10 s while tasks keep asking; per-phase figures are differences of two lines.
+namespace sirius::telemetry::build_account {
 
 using clock = std::chrono::steady_clock;
 
@@ -57,8 +56,7 @@ struct counters {
   counter restore_from_host;  ///< conversion of a host-resident input to the GPU
 };
 
-/// Whether SIRIUS_VSS_BUILD_ACCOUNT=1 (read once). The first call that finds it on also turns on
-/// cuCascade's disk I/O counters.
+/// Whether SIRIUS_VSS_BUILD_ACCOUNT=1 (read once).
 bool enabled();
 
 counters& get();
@@ -70,4 +68,4 @@ inline clock::time_point now_if_enabled() { return enabled() ? clock::now() : cl
 /// since the last line. Called by the GPU pipeline executor around each task's reservation.
 void tick(std::size_t pipeline_id, char const* event);
 
-}  // namespace sirius::vss::build_account
+}  // namespace sirius::telemetry::build_account
