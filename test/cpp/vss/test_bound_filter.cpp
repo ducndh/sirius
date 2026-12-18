@@ -839,6 +839,15 @@ bool same_bytes(std::vector<T> const& a, rmm::device_uvector<T> const& b)
   return a.size() == hb.size() && std::memcmp(a.data(), hb.data(), a.size() * sizeof(T)) == 0;
 }
 
+/// fminf() as the device computes it: of two zeros, -0 whichever comes first.
+float device_fmin(float a, float b)
+{
+  if (std::isnan(a)) { return b; }
+  if (std::isnan(b)) { return a; }
+  if (a == b) { return std::signbit(a) ? a : b; }
+  return a < b ? a : b;
+}
+
 /// merge_bound_candidates() as one stable sort of each row's accumulator entries followed by its
 /// candidates in their order, keeping the first k and lowering the bound to the k-th distance.
 void merge_on_host(merge_case& c, int64_t from, int64_t n)
@@ -865,7 +874,7 @@ void merge_on_host(merge_case& c, int64_t from, int64_t n)
       c.acc_d[r * c.k + j] = rows[r][j].first;
       c.acc_n[r * c.k + j] = rows[r][j].second;
     }
-    c.bound[r] = std::fmin(c.bound[r], rows[r][c.k - 1].first);
+    c.bound[r] = device_fmin(c.bound[r], rows[r][c.k - 1].first);
   }
 }
 
