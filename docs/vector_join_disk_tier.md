@@ -504,12 +504,12 @@ SELECT count(DISTINCT left_id) FROM d WHERE left_id NOT IN (SELECT left_id FROM 
 
 - At full size: write each run's whole answer to a file, keep its 1% probe-id sample
   (`WHERE hash(left_id) % 100 = 0`, the same rows for every run), and compare the samples with
-  the reference's. `.agents/skills/vecjoin-disk-run/scripts/check_neighbours.sh` does both
+  the reference's. `check_neighbours.sh` (in the run procedure below) does both
   comparisons and, given the table, recomputes the FP32 distances of the differing rows.
 
 ## Running it on a new machine
 
-`.agents/skills/vecjoin-disk-run/SKILL.md` is the step-by-step procedure (preflight, data checks,
+The agent skill at <https://github.com/ducndh/sirius-vecjoin-disk-run> is the step-by-step procedure (preflight, data checks,
 config sizing, a run ladder from a 5M-row sample to full size, what to record), with scripts
 beside it: `make_config.sh` (YAML), `run_join.sh` (one run under a preset, with drive, tier and
 memory records and a watchdog), `summarize.py` (the results table), `check_neighbours.sh`.
@@ -579,7 +579,7 @@ memory records and a watchdog), `summarize.py` (the results table), `check_neigh
   block admission does not apply to the build. With `max_sort_partition_bytes` 4e9 and a 14.2 GiB
   limit, FP32 rows (`fp32-tier`), every MERGE_SORT range (3.9e9 B, needing ~4x on the device) failed
   53-54 times over 7 h, re-reading its inputs from the tier each time, until stopped. Size ranges
-  as in Config; the skill's `run_join.sh` stops a run whose task is rescheduled 5 times.
+  as in Config; that skill's `run_join.sh` stops a run whose task is rescheduled 5 times.
 
 ## Tested and not tested
 
