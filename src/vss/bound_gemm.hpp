@@ -333,7 +333,8 @@ void map_ids(int64_t* ids, int64_t n, int64_t const* id_map, ::cuda::stream_ref 
  *
  * Sorts only the candidates, @p piece_candidates at a time (0: the default), and rewrites only
  * the rows they name. The result is that of one stable sort of each row's accumulator entries
- * followed by its candidates in their order, keeping the first k: every row ends sorted.
+ * followed by its candidates in their order, keeping the first k: every row ends sorted. With no
+ * candidates it returns at once and leaves every row as it is.
  */
 void merge_bound_candidates(float* acc_distances,
                             int64_t* acc_neighbors,

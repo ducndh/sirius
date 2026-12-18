@@ -502,9 +502,9 @@ class cluster_lists_chunk_source : public vector_chunk_source {
   bool _count_reads{false};
 };
 
-/// A corpus chunk for the fold: staged on @p stage_on, which no task reservation covers, so its
-/// copy overlaps the compute on @p stream. Its room is checked outside the reservation the task was
-/// admitted with, so the check fails once another task's admission has taken the device's free
+/// A corpus chunk for the fold: staged on @p stage_on, so its copy overlaps the compute on
+/// @p stream. Its room is checked by make_staging_room(), as the task's tracked room plus what the
+/// device has free, so the check can fail once other tasks' admissions have taken the free
 /// memory; the chunk then comes from the task's own reservation, on @p stream, which the task's
 /// estimate already counts its staged chunks in. Failing the task there would retry it with a
 /// doubled reservation, which leaves even less room to stage, until a retry asks for the whole

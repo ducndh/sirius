@@ -6032,7 +6032,7 @@ TEST_CASE("the prefix filter gives the general mode's answer",
   }
 }
 
-TEST_CASE("a scanned join's answer and merge time, for comparing merges", "[.][vss_merge_ab]")
+TEST_CASE("a scanned join's answer and merge time", "[.][vss_merge_ab]")
 {
   // Run twice with different settings, such as SIRIUS_VSS_TIER_HALF: the fingerprints must
   // agree; the phase lines give each block's merges and their time. The corpus goes through the
