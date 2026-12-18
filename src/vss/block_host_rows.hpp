@@ -45,8 +45,7 @@ namespace sirius::vss {
 bool make_staging_room(duckdb::SiriusContext* ctx,
                        cucascade::memory::memory_space& space,
                        ::cuda::stream_ref stream,
-                       std::size_t bytes,
-                       std::shared_ptr<cucascade::memory::reservation>& reservation);
+                       std::size_t bytes);
 
 /// One probe block's FP32 rows in the host pool, as engine batches of a fixed number of rows in a
 /// repository the downgrade executor sweeps. Between reads they are idle, so the engine counts them

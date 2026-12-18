@@ -137,15 +137,13 @@ class gathered_exact_chunk_source : public vector_chunk_source {
   {
     auto const rows = chunk_rows(i);
     staged_vector_chunk out;
-    if (own_reservation &&
-        !vss::make_staging_room(nullptr, space, stream, chunk_bytes(i), out.reservation)) {
+    if (own_reservation && !vss::make_staging_room(nullptr, space, stream, chunk_bytes(i))) {
       vss::throw_staging_shortfall(
         space,
         chunk_bytes(i),
         "[sirius_physical_vector_join_stream] FP32 rows of chunk " + std::to_string(i));
     }
-    auto const mr =
-      out.reservation ? out.reservation->get_memory_resource() : space.get_default_allocator();
+    auto const mr = space.get_default_allocator();
     std::vector<float> values(rows * _dim);
     _read(i, values.data(), stream, mr);
     std::vector<std::int32_t> offsets(rows + 1);
@@ -407,19 +405,17 @@ class cluster_lists_chunk_source : public vector_chunk_source {
     if (!is_streaming()) {
       auto const* data =
         static_cast<const float*>(_lists.device_vectors->data()) + first * _lists.dim;
-      return staged_vector_chunk{list_view(data, rows), nullptr, nullptr};
+      return staged_vector_chunk{list_view(data, rows), nullptr};
     }
 
     auto const bytes = chunk_bytes(i);
     if (_count_reads && _context != nullptr) { _context->record_vector_join_corpus_stage(bytes); }
-    std::shared_ptr<cucascade::memory::reservation> reservation;
-    if (own_reservation && !vss::make_staging_room(nullptr, space, stream, bytes, reservation)) {
+    if (own_reservation && !vss::make_staging_room(nullptr, space, stream, bytes)) {
       vss::throw_staging_shortfall(
         space, bytes, "[sirius_physical_vector_join_stream] corpus chunk " + std::to_string(i));
     }
-    auto const mr =
-      reservation ? reservation->get_memory_resource() : space.get_default_allocator();
-    auto buffer = std::make_unique<rmm::device_buffer>(
+    auto const mr = space.get_default_allocator();
+    auto buffer   = std::make_unique<rmm::device_buffer>(
       static_cast<std::size_t>(rows) * float_row_bytes(), stream, mr);
     if (_exact_rows) {
       // Layout rows [first, first + rows) of the kept FP32 rows, which the re-score reads too.
@@ -432,8 +428,7 @@ class cluster_lists_chunk_source : public vector_chunk_source {
                              stream);
       stream.sync();
       staged_vector_chunk staged{list_view(static_cast<const float*>(buffer->data()), rows),
-                                 nullptr,
-                                 std::move(reservation)};
+                                 nullptr};
       staged.buffer = std::move(buffer);
       return staged;
     }
@@ -476,7 +471,7 @@ class cluster_lists_chunk_source : public vector_chunk_source {
     // also what lets the byte staging buffer go at the end of this call.
     stream.sync();
     auto view = list_view(static_cast<const float*>(buffer->data()), rows);
-    staged_vector_chunk staged{view, nullptr, std::move(reservation)};
+    staged_vector_chunk staged{view, nullptr};
     staged.buffer = std::move(buffer);
     return staged;
   }
@@ -507,13 +502,13 @@ class cluster_lists_chunk_source : public vector_chunk_source {
   bool _count_reads{false};
 };
 
-/// A corpus chunk for the fold: staged on @p stage_on under a reservation of its own, so its copy
-/// overlaps the compute on @p stream. That reservation is outside the one the task was admitted
-/// with, so it fails once another task's admission has taken the device's free memory; the
-/// chunk then comes from the task's own reservation, on @p stream, which the task's estimate
-/// already counts its staged chunks in. Failing the task there would retry it with a doubled
-/// reservation, which leaves even less room to stage, until a retry asks for the whole device and
-/// waits for it forever.
+/// A corpus chunk for the fold: staged on @p stage_on, which no task reservation covers, so its
+/// copy overlaps the compute on @p stream. Its room is checked outside the reservation the task was
+/// admitted with, so the check fails once another task's admission has taken the device's free
+/// memory; the chunk then comes from the task's own reservation, on @p stream, which the task's
+/// estimate already counts its staged chunks in. Failing the task there would retry it with a
+/// doubled reservation, which leaves even less room to stage, until a retry asks for the whole
+/// device and waits for it forever.
 staged_vector_chunk stage_for_fold(vector_chunk_source& source,
                                    std::size_t j,
                                    cucascade::memory::memory_space& space,

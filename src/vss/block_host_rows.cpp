@@ -79,8 +79,7 @@ void for_each_block_range(blocks const& allocation,
 bool make_staging_room(duckdb::SiriusContext* ctx,
                        cucascade::memory::memory_space& space,
                        ::cuda::stream_ref stream,
-                       std::size_t bytes,
-                       std::shared_ptr<cucascade::memory::reservation>& reservation)
+                       std::size_t bytes)
 {
   auto const room = ctx != nullptr ? ctx->get_memory_room() : parallel::memory_room{};
   auto* gpu = space.get_memory_resource_as<cucascade::memory::reservation_aware_resource_adaptor>();

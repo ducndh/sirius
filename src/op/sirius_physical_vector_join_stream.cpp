@@ -7323,14 +7323,12 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     auto const bytes =
       staged_rows_bytes(rows) + (s.list_norms != nullptr ? static_cast<std::size_t>(rows) * 4 : 0);
     if (_op._sirius_ctx != nullptr) { _op._sirius_ctx->record_vector_join_corpus_stage(bytes); }
-    std::shared_ptr<cucascade::memory::reservation> reservation;
     if (pair_step == nullptr &&
-        !vss::make_staging_room(nullptr, *mem_space, walk.stage_on(), bytes, reservation)) {
+        !vss::make_staging_room(nullptr, *mem_space, walk.stage_on(), bytes)) {
       vss::throw_staging_shortfall(
         *mem_space, bytes, "[sirius_physical_vector_join_stream] lists chunk " + std::to_string(j));
     }
-    auto buffer = std::make_unique<rmm::device_buffer>(
-      bytes, walk.stage_on(), reservation ? reservation->get_memory_resource() : mr);
+    auto buffer     = std::make_unique<rmm::device_buffer>(bytes, walk.stage_on(), mr);
     auto* out       = static_cast<std::byte*>(buffer->data());
     auto const lock = vss::lock_host_list_chunk(*_lists, j, walk.stage_on());
     vss::copy_host_list_rows(*_lists, lock, 0, rows, out, walk.stage_on());
@@ -7347,7 +7345,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     // previous chunk issued, and the copy is complete before anything reads it. The read lock
     // ends with it.
     walk.stage_on().sync();
-    staged_vector_chunk staged{cudf::column_view{}, nullptr, std::move(reservation)};
+    staged_vector_chunk staged{cudf::column_view{}, nullptr};
     staged.buffer = std::move(buffer);
     return staged;
   }

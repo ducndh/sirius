@@ -208,15 +208,11 @@ class host_pair_block_pool {
 struct staged_vector_chunk {
   cudf::column_view view;
   std::shared_ptr<::cucascade::data_batch> owner;
-  /// Draws the staged copy from the task's device budget instead of committing fresh
-  /// capacity; must outlive @c owner, so it is released alongside it.
-  std::shared_ptr<::cucascade::memory::reservation> reservation;
   /// Held only when @c view points into a batch this chunk does not own -- a build-side batch
   /// that was already device-resident. The shared lock is what stops the downgrade executor
   /// spilling that batch out from under the fold; dropping it ends the borrow.
   std::optional<::cucascade::read_only_data_batch> reader;
-  /// A staged copy this chunk made itself rather than through a data batch. Allocated from
-  /// @c reservation, so it is declared after it and freed first.
+  /// A staged copy this chunk made itself rather than through a data batch.
   std::unique_ptr<rmm::device_buffer> buffer;
   /// The chunk as its batch stores it when that is half precision (IEEE half bits, read from the
   /// batch's file): the rows @c view was widened from, starting @c half_values_at bytes in. Kept

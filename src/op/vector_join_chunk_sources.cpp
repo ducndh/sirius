@@ -151,7 +151,7 @@ class gpu_pinned_chunk_source : public vector_chunk_source {
                             cucascade::memory::memory_space& /*space*/,
                             ::cuda::stream_ref /*stream*/) override
   {
-    return staged_vector_chunk{_views.at(i), nullptr, nullptr};
+    return staged_vector_chunk{_views.at(i), nullptr};
   }
 
  private:
@@ -224,11 +224,9 @@ class host_pinned_chunk_source : public vector_chunk_source {
     auto data_rep    = uncompressed_host_chunk(*chunk).slice(cols);
     auto const bytes = data_rep->get_size_in_bytes();
 
-    // A chunk staged for the corpus fold gets a reservation of its own: it is copied on the
-    // staging stream, which no task reservation covers. A null one is retried once a downgrade
-    // has freed memory, unless the chunk could never fit.
-    std::shared_ptr<cucascade::memory::reservation> reservation;
-    if (own_reservation && !vss::make_staging_room(nullptr, space, stream, bytes, reservation)) {
+    // A chunk staged for the corpus fold is copied on the staging stream, which no task
+    // reservation covers: the room for it is checked first.
+    if (own_reservation && !vss::make_staging_room(nullptr, space, stream, bytes)) {
       vss::throw_staging_shortfall(
         space, bytes, "[sirius_physical_vector_join_stream] host chunk " + std::to_string(i));
     }
@@ -241,17 +239,12 @@ class host_pinned_chunk_source : public vector_chunk_source {
 
     {
       auto mut = batch->to_mutable();
-      if (reservation) {
-        mut.convert_to<cucascade::gpu_table_representation>(
-          sirius::converter_registry::get(), *reservation, stream);
-      } else {
-        mut.convert_to<cucascade::gpu_table_representation>(
-          sirius::converter_registry::get(), &space, stream);
-      }
+      mut.convert_to<cucascade::gpu_table_representation>(
+        sirius::converter_registry::get(), &space, stream);
       mut.rebind_stream(stream);  // the converter binds the copy to its own stream
     }
     auto const table = sirius::get_cudf_table_view(*batch);
-    return staged_vector_chunk{table.column(0), std::move(batch), std::move(reservation)};
+    return staged_vector_chunk{table.column(0), std::move(batch)};
   }
 
   const scan_manager::pinned_entry& _pin;
@@ -880,9 +873,7 @@ class materialized_chunk_source : public vector_chunk_source {
                               : 0;
         auto const values = half ? static_cast<std::size_t>(layout->values->num_rows) : 0;
         auto const wide   = half ? widened_layout(rows, values).bytes : 0;
-        std::shared_ptr<cucascade::memory::reservation> reservation;
-        if (own_reservation &&
-            !vss::make_staging_room(_ctx, space, stream, layout->bytes + wide, reservation)) {
+        if (own_reservation && !vss::make_staging_room(_ctx, space, stream, layout->bytes + wide)) {
           vss::throw_staging_shortfall(
             space,
             layout->bytes + wide,
@@ -891,18 +882,13 @@ class materialized_chunk_source : public vector_chunk_source {
         // Counted once it is staged: one without room here is staged again on the task's budget.
         note_read(layout->bytes);
         auto buffer = std::make_unique<rmm::device_buffer>(
-          layout->bytes,
-          stream,
-          reservation ? reservation->get_memory_resource() : space.get_default_allocator());
+          layout->bytes, stream, space.get_default_allocator());
         if (half) {
           // Half the bytes off the drive, widened on the device: the chunk is then the FP32 list
           // every reader expects, and the rows as stored stay beside it for the filter.
-          auto fp32 = std::make_unique<rmm::device_buffer>(
-            wide,
-            stream,
-            reservation ? reservation->get_memory_resource() : space.get_default_allocator());
-          staged_vector_chunk out{
-            widened_chunk_view(*fp32, rows, values), nullptr, std::move(reservation)};
+          auto fp32 =
+            std::make_unique<rmm::device_buffer>(wide, stream, space.get_default_allocator());
+          staged_vector_chunk out{widened_chunk_view(*fp32, rows, values), nullptr};
           auto fill = [reader = std::make_shared<cucascade::read_only_data_batch>(std::move(ro)),
                        layout = *layout,
                        raw    = buffer.get(),
@@ -929,9 +915,7 @@ class materialized_chunk_source : public vector_chunk_source {
           out.half_values_at = layout->values_at;
           return out;
         }
-        staged_vector_chunk out{spilled_column_view(ro, _column_index, *layout, *buffer),
-                                nullptr,
-                                std::move(reservation)};
+        staged_vector_chunk out{spilled_column_view(ro, _column_index, *layout, *buffer), nullptr};
         if (defer != nullptr) {
           // The read lock goes with the read: it is what keeps the file in place.
           *defer = [reader = std::make_shared<cucascade::read_only_data_batch>(std::move(ro)),
@@ -957,8 +941,7 @@ class materialized_chunk_source : public vector_chunk_source {
     auto data_rep    = host_repr(ro).slice(cols);
     auto const bytes = data_rep->get_size_in_bytes();
 
-    std::shared_ptr<cucascade::memory::reservation> reservation;
-    if (own_reservation && !vss::make_staging_room(_ctx, space, stream, bytes, reservation)) {
+    if (own_reservation && !vss::make_staging_room(_ctx, space, stream, bytes)) {
       vss::throw_staging_shortfall(
         space, bytes, "[sirius_physical_vector_join_stream] batch " + std::to_string(i));
     }
@@ -971,22 +954,15 @@ class materialized_chunk_source : public vector_chunk_source {
       telemetry::quent_data_batch_probe::create(_telemetry_info, batch_id));
     {
       auto mut = staged->to_mutable();
-      if (reservation) {
-        mut.convert_to<cucascade::gpu_table_representation>(
-          sirius::converter_registry::get(), *reservation, stream);
-      } else {
-        mut.convert_to<cucascade::gpu_table_representation>(
-          sirius::converter_registry::get(), &space, stream);
-      }
+      mut.convert_to<cucascade::gpu_table_representation>(
+        sirius::converter_registry::get(), &space, stream);
       mut.rebind_stream(stream);  // the converter binds the copy to its own stream
     }
     auto const table = sirius::get_cudf_table_view(*staged);
-    return widened(
-      staged_vector_chunk{
-        table.column(0), std::move(staged), std::move(reservation), std::move(ro)},
-      space,
-      stream,
-      own_reservation);
+    return widened(staged_vector_chunk{table.column(0), std::move(staged), std::move(ro)},
+                   space,
+                   stream,
+                   own_reservation);
   }
 
  private:
@@ -1006,25 +982,20 @@ class materialized_chunk_source : public vector_chunk_source {
         "[sirius_physical_vector_join_stream] a half-stored corpus batch is sliced");
     }
     auto const wide = widened_layout(rows, values).bytes;
-    std::shared_ptr<cucascade::memory::reservation> reservation;
-    if (own_reservation && !vss::make_staging_room(_ctx, space, stream, wide, reservation)) {
+    if (own_reservation && !vss::make_staging_room(_ctx, space, stream, wide)) {
       vss::throw_staging_shortfall(
         space, wide, "[sirius_physical_vector_join_stream] half-stored batch");
     }
-    auto fp32 = std::make_unique<rmm::device_buffer>(
-      wide,
-      stream,
-      reservation ? reservation->get_memory_resource() : space.get_default_allocator());
+    auto fp32 = std::make_unique<rmm::device_buffer>(wide, stream, space.get_default_allocator());
     widen_half_chunk(lists.offsets().data<std::int32_t>(),
                      reinterpret_cast<std::uint16_t const*>(lists.child().data<std::int16_t>()),
                      rows,
                      values,
                      *fp32,
                      stream);
-    staged_vector_chunk out{
-      widened_chunk_view(*fp32, rows, values), nullptr, std::move(reservation)};
+    staged_vector_chunk out{widened_chunk_view(*fp32, rows, values), nullptr};
     out.buffer = std::move(fp32);
-    // The halves it was made from go now, the staged copy's own reservation with them.
+    // The halves it was made from go now.
     if (chunk.owner) { chunk.owner->to_mutable().rebind_stream(stream); }
     chunk = staged_vector_chunk{};
     return out;
@@ -1053,7 +1024,7 @@ class materialized_chunk_source : public vector_chunk_source {
   {
     auto const table = sirius::get_cudf_table_view(ro);
     auto const view  = table.column(static_cast<cudf::size_type>(_column_index));
-    return staged_vector_chunk{view, nullptr, nullptr, std::move(ro)};
+    return staged_vector_chunk{view, nullptr, std::move(ro)};
   }
 
   /// SIRIUS_VSS_TEST_CORPUS_TO_DISK=1 (tests): before a batch is staged it goes to disk, through
