@@ -1724,13 +1724,6 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
     SIRIUS_LOG_INFO("[sirius_knn_join] {}", preset);
     std::fprintf(stderr, "[vecjoin-preset] %s\n", preset.c_str());
   }
-  if (auto const notice = sirius::vss::deprecation_notice(); !notice.empty()) {
-    static std::once_flag deprecation_printed;
-    std::call_once(deprecation_printed, [&] {
-      SIRIUS_LOG_WARN("[sirius_knn_join] {}", notice);
-      std::fprintf(stderr, "[vecjoin-deprecated] %s\n", notice.c_str());
-    });
-  }
   auto const& bind_data_probe = op.bind_data->Cast<sirius::vss::SiriusVectorJoinBindData>();
   if (!op.children.empty() && !bind_data_probe.probe_is_relation) {
     throw duckdb::NotImplementedException("sirius_knn_join does not take table inputs");

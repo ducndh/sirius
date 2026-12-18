@@ -23,7 +23,6 @@
 #include <string>
 
 using sirius::vss::apply_preset_from_env;
-using sirius::vss::deprecation_notice;
 using sirius::vss::half_from_table;
 using sirius::vss::preset_summary;
 using sirius::vss::preset_switches;
@@ -116,7 +115,6 @@ TEST_CASE("the corpus's tier form defaults to the general mode; 0 is the FP32 ti
   clear_switches();
   CHECK(tier_half() == tier_half_setting::automatic);
   CHECK(half_from_table());
-  CHECK(deprecation_notice().empty());
   ::setenv("SIRIUS_VSS_TIER_HALF", "", 1);
   CHECK(tier_half() == tier_half_setting::automatic);
   ::setenv("SIRIUS_VSS_TIER_HALF", "0", 1);
@@ -125,19 +123,8 @@ TEST_CASE("the corpus's tier form defaults to the general mode; 0 is the FP32 ti
   CHECK(tier_half() == tier_half_setting::general);
   ::setenv("SIRIUS_VSS_TIER_HALF", "1", 1);
   CHECK(tier_half() == tier_half_setting::fp32);
-  CHECK(deprecation_notice().find("SIRIUS_VSS_TIER_HALF=1 (half precision only) was removed") !=
-        std::string::npos);
   ::setenv("SIRIUS_VSS_HALF_FROM_TABLE", "0", 1);
   CHECK_FALSE(half_from_table());
-  ::unsetenv("SIRIUS_VSS_TIER_HALF");
-  CHECK(deprecation_notice().empty());
-  ::setenv("SIRIUS_VSS_PAIR_ONCE", "1", 1);
-  ::setenv("SIRIUS_VSS_GROUP", "0", 1);
-  CHECK(
-    deprecation_notice() ==
-    "these switches no longer exist and are ignored: SIRIUS_VSS_GROUP=0 SIRIUS_VSS_PAIR_ONCE=1");
-  ::unsetenv("SIRIUS_VSS_PAIR_ONCE");
-  ::unsetenv("SIRIUS_VSS_GROUP");
 
   clear_switches();
   ::setenv("SIRIUS_VSS_PRESET", "default", 1);

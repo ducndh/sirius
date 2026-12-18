@@ -58,8 +58,4 @@ tier_half_setting tier_half();
 /// SIRIUS_VSS_HALF_FROM_TABLE: on unless set to 0.
 bool half_from_table();
 
-/// What the environment asks for that no longer exists (SIRIUS_VSS_TIER_HALF=1, or a removed switch
-/// set to any value), as one line; empty when nothing is.
-std::string deprecation_notice();
-
 }  // namespace sirius::vss
