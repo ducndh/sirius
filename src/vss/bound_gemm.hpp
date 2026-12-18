@@ -21,11 +21,11 @@
 #include <rmm/device_uvector.hpp>
 #include <rmm/resource_ref.hpp>
 
-#include <atomic>
-#include <memory>
 #include <cuda/stream>
 
+#include <atomic>
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 // A GEMM whose epilogue keeps only the pairs under a per-row bound. A ranked search that writes
@@ -306,11 +306,8 @@ void gather_exact_rows(exact_rows const& source,
                        ::cuda::stream_ref stream);
 
 /// bound[r] = the largest of row r's k distances (+inf when any is a miss; any sign).
-void row_max_bound(float const* acc_distances,
-                   int64_t n_rows,
-                   int64_t k,
-                   float* bound,
-                   ::cuda::stream_ref stream);
+void row_max_bound(
+  float const* acc_distances, int64_t n_rows, int64_t k, float* bound, ::cuda::stream_ref stream);
 
 /// bound[rows[i]] is lowered to the largest of the k distances of row i of @p distances ([m x k])
 /// where that is smaller; @p rows are distinct. A miss among the k (+inf) leaves the bound alone.

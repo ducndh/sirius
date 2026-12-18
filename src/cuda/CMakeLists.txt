@@ -44,10 +44,12 @@ target_sources(
 # across files, so it is its own object library compiled whole-program, with
 # sirius_objects' includes, definitions and options; the targets that take
 # sirius_objects' objects take these too (cmake/sirius-targets.cmake).
-add_library(sirius_vss_bound_gemm_objects OBJECT vss/bound_gemm.cu vss/bound_gemm_cutlass.cu)
-# The bounded FP16 filter's tile kernel is built on CUTLASS's 2.x GEMM (header-only).
-# SIRIUS_CUTLASS_INCLUDE_DIR, as a cache or environment variable, names a local copy; without one
-# the pinned release is fetched at configure time.
+add_library(sirius_vss_bound_gemm_objects OBJECT vss/bound_gemm.cu
+                                                 vss/bound_gemm_cutlass.cu)
+# The bounded FP16 filter's tile kernel is built on CUTLASS's 2.x GEMM
+# (header-only). SIRIUS_CUTLASS_INCLUDE_DIR, as a cache or environment variable,
+# names a local copy; without one the pinned release is fetched at configure
+# time.
 set(SIRIUS_CUTLASS_INCLUDE_DIR
     ""
     CACHE PATH "CUTLASS include directory (holds cutlass/cutlass.h)")
@@ -56,8 +58,10 @@ if(NOT SIRIUS_CUTLASS_INCLUDE_DIR AND DEFINED ENV{SIRIUS_CUTLASS_INCLUDE_DIR})
 endif()
 if(SIRIUS_CUTLASS_INCLUDE_DIR)
   if(NOT EXISTS "${SIRIUS_CUTLASS_INCLUDE_DIR}/cutlass/cutlass.h")
-    message(FATAL_ERROR "SIRIUS_CUTLASS_INCLUDE_DIR=${SIRIUS_CUTLASS_INCLUDE_DIR} holds no "
-                        "cutlass/cutlass.h")
+    message(
+      FATAL_ERROR
+        "SIRIUS_CUTLASS_INCLUDE_DIR=${SIRIUS_CUTLASS_INCLUDE_DIR} holds no "
+        "cutlass/cutlass.h")
   endif()
 else()
   include(FetchContent)

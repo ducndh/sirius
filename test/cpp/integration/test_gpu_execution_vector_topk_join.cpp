@@ -189,9 +189,9 @@ TEST_CASE_METHOD(VectorTopkJoinFixture,
   // The rewrite would take this to the vector join operator; the top-k join's global path is the
   // one under test.
   sirius::util::env_guard rewrite("SIRIUS_VSS_SQL_REWRITE", std::string{"0"});
-  auto result = run_on_path(
-    "SELECT l.id, r.id FROM l, r_nan r ORDER BY array_distance(l.v, r.v) LIMIT 20",
-    sirius::test::execution_path::gpu);
+  auto result =
+    run_on_path("SELECT l.id, r.id FROM l, r_nan r ORDER BY array_distance(l.v, r.v) LIMIT 20",
+                sirius::test::execution_path::gpu);
   REQUIRE_FALSE(result->HasError());
   std::set<std::pair<std::string, std::string>> pairs;
   std::size_t rows = 0;

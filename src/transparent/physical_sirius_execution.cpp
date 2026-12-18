@@ -23,8 +23,8 @@
 #include "sirius_sql_rewrite.hpp"
 #include "transparent/read_view_registry.hpp"
 #include "transparent/sirius_optimizer_extension.hpp"
-#include "vss/vector_join_binding.hpp"
 #include "util/duckdb_error_message.hpp"
+#include "vss/vector_join_binding.hpp"
 
 #include <duckdb/common/enums/statement_type.hpp>
 #include <duckdb/execution/executor.hpp>

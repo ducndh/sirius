@@ -715,7 +715,6 @@ void reject_untranslatable_table_filter(duckdb::TableFilter const& filter,
          sirius::op::scan::native_read_mvcc_state::exact;
 }
 
-
 //! A scan of one join side's table, built the way DuckDB builds a base-table scan
 //! (`GetScanFunction` mints the same bind data its binder would) rather than bound from SQL.
 //! The vector join's LogicalGet has no children -- it is a table function, and a table-in-out
@@ -847,12 +846,11 @@ std::uint64_t ingest_scan_batch_bytes(std::uint64_t slice_bytes,
   }
   auto const rows = static_cast<double>(slice_bytes) / static_cast<double>(stored_row_bytes) *
                     static_cast<double>(n_ranges);
-  auto groups = static_cast<std::uint64_t>(std::llround(
+  auto groups            = static_cast<std::uint64_t>(std::llround(
     std::min(rows / static_cast<double>(group_rows), double(kMaxIngestScanGroups + 1))));
   auto const group_bytes = group_rows * scanned_row_bytes;
-  groups = std::min({groups,
-                     kMaxIngestScanGroups,
-                     (std::uint64_t{1} << 31) / dim / 2 / group_rows});
+  groups =
+    std::min({groups, kMaxIngestScanGroups, (std::uint64_t{1} << 31) / dim / 2 / group_rows});
   if (device_bytes > 0) { groups = std::min(groups, device_bytes / 6 / peak_ratio / group_bytes); }
   if (groups <= 1 || groups * group_bytes <= session_bytes) { return 0; }
   return groups * group_bytes + group_bytes / 2;
@@ -863,10 +861,10 @@ std::uint64_t ingest_scan_batch_bytes(std::uint64_t slice_bytes,
 std::uint64_t ingest_slice_bytes()
 {
   constexpr std::uint64_t fallback = std::uint64_t{8} << 20;
-  auto const* v = std::getenv("SIRIUS_VSS_INGEST_SLICE_BYTES");
+  auto const* v                    = std::getenv("SIRIUS_VSS_INGEST_SLICE_BYTES");
   if (v == nullptr || *v == '\0') { return fallback; }
-  std::uint64_t parsed = 0;
-  auto const* end      = v + std::strlen(v);
+  std::uint64_t parsed  = 0;
+  auto const* end       = v + std::strlen(v);
   auto const [last, ec] = std::from_chars(v, end, parsed);
   if (ec != std::errc{} || last != end) {
     throw duckdb::InvalidInputException(
@@ -1721,9 +1719,8 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
   // A statement can be planned more than once; its preset line is printed at the first.
   static std::atomic<duckdb::idx_t> preset_printed_for{duckdb::DConstants::INVALID_INDEX};
   if (auto const preset = sirius::vss::preset_summary();
-      !preset.empty() &&
-      preset_printed_for.exchange(context.transaction.GetActiveQuery()) !=
-        context.transaction.GetActiveQuery()) {
+      !preset.empty() && preset_printed_for.exchange(context.transaction.GetActiveQuery()) !=
+                           context.transaction.GetActiveQuery()) {
     SIRIUS_LOG_INFO("[sirius_knn_join] {}", preset);
     std::fprintf(stderr, "[vecjoin-preset] %s\n", preset.c_str());
   }
@@ -1763,7 +1760,7 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
   // If k is larger than the number of rows in the right table, lower it to that row count.
   // The count comes from the bind, which reads it from the pin or from the table itself
   // depending on where this join's corpus is coming from.
-  auto req              = bind_data.req;
+  auto req = bind_data.req;
   // From here on the label is the corpus's cluster column: the operators only ask whether
   // there is one, and where it sits among the scanned columns.
   if (req.cluster_on_ingest) { req.build_cluster_column = "__sirius_cluster"; }
@@ -1932,7 +1929,9 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
   auto const half_join_refusal = [&]() -> std::string {
     if (req.metric != "l2") { return "not an L2 join"; }
     if (req.mode == sirius::vss::vector_join_mode::per_row_top_k) { return {}; }
-    if (req.mode != sirius::vss::vector_join_mode::threshold) { return "not a top-k or threshold join"; }
+    if (req.mode != sirius::vss::vector_join_mode::threshold) {
+      return "not a top-k or threshold join";
+    }
     if (req.best_only) { return "a best-match threshold join"; }
     return {};
   };
@@ -2133,10 +2132,10 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
       }
     }
     // A pushed-down count(*) emits one BIGINT a piece, the pairs it counted.
-    auto stream_types = req.count_only
-                          ? duckdb::vector<sirius::logical_type>{sirius::logical_type::make(
-                              sirius::type_id::BIGINT)}
-                          : joined_types();
+    auto stream_types =
+      req.count_only
+        ? duckdb::vector<sirius::logical_type>{sirius::logical_type::make(sirius::type_id::BIGINT)}
+        : joined_types();
     auto stream_op =
       duckdb::make_uniq<sirius::op::sirius_physical_vector_join_stream>(std::move(stream_types),
                                                                         op.estimated_cardinality,
@@ -2159,8 +2158,7 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
     // Probe first, then corpus: wrap_vector_join walks the children in that order to decide
     // which is the build side, matching wrap_join's probe=0 / build=1 convention.
     if (req.probe_from_scan && !req.probe_shares_build) {
-      stream_op->children.push_back(probe_child.has_value()
-                                      ? std::move(*probe_child)
+      stream_op->children.push_back(probe_child.has_value() ? std::move(*probe_child)
                                     : separate_probe_scan
                                       ? wired_side_scan(std::move(separate_probe_scan))
                                       : wired_side_scan(make_side_scan(context, req.left)));
@@ -2185,7 +2183,7 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
                                                           duckdb::Identifier(req.right.schema),
                                                           duckdb::Identifier(req.right.table)))
             .Cast<duckdb::DuckTableEntry>();
-        auto& manager     = table.GetStorage().GetAttached().GetStorageManager();
+        auto& manager = table.GetStorage().GetAttached().GetStorageManager();
         auto const* blocks =
           dynamic_cast<duckdb::SingleFileBlockManager const*>(&manager.GetBlockManager());
         auto const names  = table.GetColumns().GetColumnNames();
@@ -2211,9 +2209,9 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
       auto& corpus_scan = scan->Cast<sirius::op::sirius_physical_table_scan>();
       // Bytes per vector value in the batches the label operator passes on.
       std::uint64_t stored_value_bytes = sizeof(float);
-      auto const label_index = 1 + req.right.output_columns.size();
-      auto const cardinality = scan->estimated_cardinality;
-      auto types             = scan->types;
+      auto const label_index           = 1 + req.right.output_columns.size();
+      auto const cardinality           = scan->estimated_cardinality;
+      auto types                       = scan->types;
       types.insert(types.begin() + static_cast<std::ptrdiff_t>(label_index),
                    sirius::from_duckdb(duckdb::LogicalType::INTEGER));
       // The label operator consumes the table positions (the scan's last column).
@@ -2245,9 +2243,9 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
       } else if (tier_half == sirius::vss::tier_half_setting::automatic &&
                  !(prune_stats != nullptr &&
                    (general_half_beside(req.probe_shares_build) || carry_routes))) {
-        tier_line = "FP32: " + (prune_stats == nullptr
-                                  ? std::string{"no Sirius context"}
-                                  : general_half_refusal(req.probe_shares_build));
+        tier_line =
+          "FP32: " + (prune_stats == nullptr ? std::string{"no Sirius context"}
+                                             : general_half_refusal(req.probe_shares_build));
       }
       if (tier_line.empty()) {
         if (auto const why = half_join_refusal(); !why.empty()) {
@@ -2260,7 +2258,8 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
           // rows (one probe, a width or a switch that rules it out): that one reads
           // the FP32 rows as the corpus, from its batches. SIRIUS_VSS_HALF_SIDE=0 keeps them in
           // the corpus batches.
-          if (prune_stats != nullptr && (general_half_beside(req.probe_shares_build) || carry_routes)) {
+          if (prune_stats != nullptr &&
+              (general_half_beside(req.probe_shares_build) || carry_routes)) {
             tier_line = "half precision with rounding errors, FP32 rows " + fp32_rows_where +
                         (carry_routes ? "; rows carry their routing" : "");
             auto side = std::make_shared<sirius::vss::exact_rows_side>();
@@ -2296,7 +2295,8 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
           // (vss::pca_rotation, vss::f16_prefix_filter); the label operator fits the basis.
           // "auto" (the general+prefix preset): 3/8 of the width in multiples of 16, which is 384
           // at 1,024-d, and no prefix where that is under 16.
-          if (auto const* prefix = sirius::vss::switch_value("SIRIUS_VSS_HALF_PREFIX"); prefix != nullptr) {
+          if (auto const* prefix = sirius::vss::switch_value("SIRIUS_VSS_HALF_PREFIX");
+              prefix != nullptr) {
             auto const width = std::string_view{prefix} == "auto"
                                  ? static_cast<long long>(req.dim) * 3 / 8 / 16 * 16
                                  : std::strtoll(prefix, nullptr, 10);
@@ -2320,7 +2320,8 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
       // Planned more than once a query, printed once. Query numbers restart with each database,
       // so the transaction's start time tells two databases' queries apart.
       static std::mutex tier_printed_lock;
-      static std::pair<std::int64_t, duckdb::idx_t> tier_printed_for{0, duckdb::DConstants::INVALID_INDEX};
+      static std::pair<std::int64_t, duckdb::idx_t> tier_printed_for{
+        0, duckdb::DConstants::INVALID_INDEX};
       std::pair<std::int64_t, duckdb::idx_t> const this_query{
         duckdb::MetaTransaction::Get(context).start_timestamp.value,
         context.transaction.GetActiveQuery()};
@@ -2414,8 +2415,8 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
       // a different row order than the one the build side's snapshot fixed.
       stream_op->children.push_back(
         corpus_child.has_value() ? std::move(*corpus_child)
-        : req.right.is_view ? make_view_side(req.right, req.build_cluster_column)
-                            : wired_side_scan(make_side_scan(
+        : req.right.is_view      ? make_view_side(req.right, req.build_cluster_column)
+                                 : wired_side_scan(make_side_scan(
                                 context, req.right, req.build_cluster_column, probe_only_columns)));
     }
     join_stage = std::move(stream_op);

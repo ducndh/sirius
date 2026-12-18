@@ -469,10 +469,14 @@ void apply_code_rotation(code_rotation_ref rotation,
 /// additions, 2 u per square) sits within (d / 64 + 4) u of the true |q - x|, charged to |q| + |x|.
 /// The rest is the row's measured coding error, whose components carry u |x| of their own.
 [[nodiscard]] inline double int8_rounding_terms(std::int64_t d)
-{ return static_cast<double>(d) / 64.0 + 6.0; }
+{
+  return static_cast<double>(d) / 64.0 + 6.0;
+}
 
 [[nodiscard]] inline float int8_rounding_slack(std::int64_t d)
-{ return static_cast<float>(int8_rounding_terms(d) * 5.9604644775390625e-8 * 1.01); }
+{
+  return static_cast<float>(int8_rounding_terms(d) * 5.9604644775390625e-8 * 1.01);
+}
 
 /// Whether @p d can use the structured rotation: a multiple of 16 of the form 2^a m with m <= 15.
 [[nodiscard]] bool structured_rotation_supports(std::int64_t d);

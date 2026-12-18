@@ -174,12 +174,16 @@ void bind_vector_pair_join(VectorJoin& join,
 void bind_partition_inputs(sirius_physical_vector_threshold_join& join,
                            sirius_physical_partition& build,
                            sirius_physical_partition& probe)
-{ bind_vector_pair_join(join, build, probe); }
+{
+  bind_vector_pair_join(join, build, probe);
+}
 
 void bind_partition_inputs(sirius_physical_vector_topk_join& join,
                            sirius_physical_partition& build,
                            sirius_physical_partition& probe)
-{ bind_vector_pair_join(join, build, probe); }
+{
+  bind_vector_pair_join(join, build, probe);
+}
 
 void bind_partition_input(sirius_physical_vector_join_stream& join,
                           sirius_physical_partition& input,

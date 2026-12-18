@@ -31,7 +31,7 @@ namespace sirius::vss::build_account {
 bool enabled()
 {
   static bool const on = [] {
-    auto const* v  = std::getenv("SIRIUS_VSS_BUILD_ACCOUNT");
+    auto const* v = std::getenv("SIRIUS_VSS_BUILD_ACCOUNT");
     return v != nullptr && std::string_view{v} == "1";
   }();
   return on;

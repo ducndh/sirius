@@ -79,7 +79,7 @@ __global__ void prefix_epilogue_kernel(double const* y,
   auto const lane  = static_cast<std::int64_t>(threadIdx.x % 32);
   for (std::int64_t r = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32; r < rows; r += warps) {
     double eh = 0, cn = 0;
-    float sq  = 0.f;
+    float sq = 0.f;
     for (std::int64_t j = lane; j < w; j += 32) {
       double const v  = y[r * w + j];
       __half const h  = __float2half_rn(static_cast<float>(v));
@@ -101,8 +101,8 @@ __global__ void prefix_epilogue_kernel(double const* y,
     double const e_in = in_error != nullptr ? static_cast<double>(in_error[r]) : 0.0;
     // A component past half's range, or an input error that is no number, leaves an error that
     // bounds nothing; the caller then does not screen on the prefix.
-    float const e = __double2float_ru((sqrt(eh) + allowance * sqrt(cn) + input_factor * e_in) *
-                                      (1.0 + 0x1p-30));
+    float const e =
+      __double2float_ru((sqrt(eh) + allowance * sqrt(cn) + input_factor * e_in) * (1.0 + 0x1p-30));
     if (out.error != nullptr) { out.error[r] = e; }
     if (out.sq != nullptr) { out.sq[r] = sq; }
     if (out.max_error_bits != nullptr) {
@@ -115,7 +115,9 @@ __global__ void prefix_epilogue_kernel(double const* y,
 }
 
 int grid_of(std::int64_t n, int threads)
-{ return static_cast<int>(std::clamp<std::int64_t>((n + threads - 1) / threads, 1, 65535)); }
+{
+  return static_cast<int>(std::clamp<std::int64_t>((n + threads - 1) / threads, 1, 65535));
+}
 
 void check_cublas(cublasStatus_t status, char const* what)
 {
@@ -184,7 +186,7 @@ bool pca_rotation::fit(float const* rows,
                        rmm::device_async_resource_ref mr)
 {
   auto const started = std::chrono::steady_clock::now();
-  auto const d = _dim;
+  auto const d       = _dim;
   CUDF_EXPECTS(d > 0 && d <= (std::int64_t{1} << 20), "pca_rotation: unsupported width");
   auto const m = std::min(n, kFitRows);
   CUDF_EXPECTS(m > 0, "pca_rotation: a fit needs rows");
@@ -207,7 +209,8 @@ bool pca_rotation::fit(float const* rows,
   // The covariance, a piece of centred rows at a time: C += c^T c (column-major C = c^T c from
   // row-major c, which is c^T column-major).
   rmm::device_uvector<double> cov(static_cast<std::size_t>(d * d), stream, mr);
-  rmm::device_uvector<double> piece(static_cast<std::size_t>(std::min(m, kPieceRows) * d), stream, mr);
+  rmm::device_uvector<double> piece(
+    static_cast<std::size_t>(std::min(m, kPieceRows) * d), stream, mr);
   for (std::int64_t at = 0; at < m; at += kPieceRows) {
     auto const k = std::min(kPieceRows, m - at);
     center_kernel<<<grid_of(k * d, 256), 256, 0, stream.get()>>>(
@@ -233,14 +236,14 @@ bool pca_rotation::fit(float const* rows,
   }
 
   std::vector<double> host_r(static_cast<std::size_t>(d * d));
-  bool principal = false;
+  bool principal         = false;
   double prefix_variance = 0;
   {
-    auto solver = raft::resource::get_cusolver_dn_handle(res);
+    auto solver           = raft::resource::get_cusolver_dn_handle(res);
     auto const solver_set = cusolverDnSetStream(solver, stream.get());
     rmm::device_uvector<double> w(static_cast<std::size_t>(d), stream, mr);
     rmm::device_uvector<int> info(1, stream, mr);
-    int lwork = 0;
+    int lwork   = 0;
     auto status = solver_set == CUSOLVER_STATUS_SUCCESS
                     ? cusolverDnDsyevd_bufferSize(solver,
                                                   CUSOLVER_EIG_MODE_VECTOR,
@@ -253,7 +256,7 @@ bool pca_rotation::fit(float const* rows,
                     : solver_set;
     if (status == CUSOLVER_STATUS_SUCCESS) {
       rmm::device_uvector<double> work(static_cast<std::size_t>(std::max(lwork, 1)), stream, mr);
-      status = cusolverDnDsyevd(solver,
+      status        = cusolverDnDsyevd(solver,
                                 CUSOLVER_EIG_MODE_VECTOR,
                                 CUBLAS_FILL_MODE_LOWER,
                                 static_cast<int>(d),
@@ -320,8 +323,7 @@ bool pca_rotation::fit(float const* rows,
   _defect          = defect.frobenius;
   _defect_bound    = big_d;
   _fit_rows        = m;
-  _fit_seconds =
-    std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+  _fit_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
   _fitted.store(true, std::memory_order_release);
   return true;
 }
@@ -357,7 +359,7 @@ void rotate_prefix_rows(pca_rotation::device_basis const& basis,
 {
   if (rows == 0) { return; }
   auto const d = basis.dim, w = basis.prefix;
-  auto handle  = raft::resource::get_cublas_handle(res);
+  auto handle = raft::resource::get_cublas_handle(res);
   check_cublas(cublasSetStream(handle, stream.get()), "cublasSetStream");
   auto const piece_rows = std::min(rows, kPieceRows);
   rmm::device_uvector<double> c(static_cast<std::size_t>(piece_rows * d), stream, mr);

@@ -1134,13 +1134,13 @@ TEST_CASE(
     float centre;
   };
   auto const sh  = GENERATE(shape{64, 400, 0.f},
-                            shape{64, 400, 3000.f},
-                            shape{100, 400, 0.f},
-                            shape{100, 400, 3000.f},
-                            shape{768, 300, 0.f},
-                            shape{768, 300, 3000.f},
-                            shape{4096, 60, 3000.f},
-                            shape{64, 2300, 0.f});
+                           shape{64, 400, 3000.f},
+                           shape{100, 400, 0.f},
+                           shape{100, 400, 3000.f},
+                           shape{768, 300, 0.f},
+                           shape{768, 300, 3000.f},
+                           shape{4096, 60, 3000.f},
+                           shape{64, 2300, 0.f});
   auto const eps = 10.f;
   INFO("d " << sh.d << " centre " << sh.centre);
   auto const [x, q] =
@@ -1177,8 +1177,8 @@ namespace {
 /// Corpus rows on a 2^-12 grid, far apart, and beside each a probe row q = x + t with q - x = t
 /// exactly: one component of t is 256 + j 2^-12, j in -1..1, and every other is +-257 2^-12, whose
 /// square sits just above half an ulp of the running sum. A sum in component order rounds up at
-/// each term after the big one; the copy path's other lanes add theirs exactly, so the two sums part
-/// by about (d - d / 32) / 2 ulps of the sum.
+/// each term after the big one; the copy path's other lanes add theirs exactly, so the two sums
+/// part by about (d - d / 32) / 2 ulps of the sum.
 std::pair<host_rows, host_rows> round_up_rows(std::int64_t rows, std::int64_t d, unsigned seed)
 {
   std::mt19937 gen(seed);
@@ -1304,9 +1304,8 @@ pair_set copy_path_squared_pairs(host_rows const& queries,
 
 }  // namespace
 
-TEST_CASE(
-  "a squared radius search keeps the pairs the copy path puts within it in every search",
-  "[vss]")
+TEST_CASE("a squared radius search keeps the pairs the copy path puts within it in every search",
+          "[vss]")
 {
   sirius::test::test_current_device_resource const current_device;
   // A squared radius is what a cosine radius join searches with over unit rows (twice eps). Rows
@@ -1346,13 +1345,16 @@ TEST_CASE(
       raft::resource::sync_stream(res);
       return pairs_of(found);
     };
-    auto const cp = search(
-      [&] { return sirius::vss::copy_path_threshold(res, xv, qv, limit, Metric::L2Unexpanded, mr); });
-    auto const again = search(
-      [&] { return sirius::vss::copy_path_threshold(res, xv, qv, limit, Metric::L2Unexpanded, mr); });
-    auto const screened = search(
-      [&] { return sirius::vss::screened_threshold(res, xv, qv, limit, Metric::L2Unexpanded, mr); });
-    auto const exact = search(
+    auto const cp       = search([&] {
+      return sirius::vss::copy_path_threshold(res, xv, qv, limit, Metric::L2Unexpanded, mr);
+    });
+    auto const again    = search([&] {
+      return sirius::vss::copy_path_threshold(res, xv, qv, limit, Metric::L2Unexpanded, mr);
+    });
+    auto const screened = search([&] {
+      return sirius::vss::screened_threshold(res, xv, qv, limit, Metric::L2Unexpanded, mr);
+    });
+    auto const exact    = search(
       [&] { return sirius::vss::exact_threshold(res, xv, qv, limit, Metric::L2Unexpanded, mr); });
     auto const cuvs =
       search([&] { return brute_force_threshold(res, xv, qv, limit, Metric::L2Unexpanded, mr); });

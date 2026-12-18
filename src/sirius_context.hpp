@@ -593,8 +593,9 @@ class SiriusContext : public ClientContextState {
     uint64_t chunks_available = 0;
   };
 
-  /// What the last index join did, for sirius_vector_join_index_stats(): whether its index was built
-  /// in the statement or reused shows in no result set, and neither do the times of its phases.
+  /// What the last index join did, for sirius_vector_join_index_stats(): whether its index was
+  /// built in the statement or reused shows in no result set, and neither do the times of its
+  /// phases.
   struct vector_join_index_stats {
     std::string index_event;  ///< "built" or "reused"; empty before any index join
     double build_convert_seconds = 0;
@@ -742,12 +743,11 @@ class SiriusContext : public ClientContextState {
   /// Replaces the DuckDB physical plan with a Sirius GPU plan when possible.
   /// \brief Sink statement whose SELECT child needs the GPU: keep DuckDB's sink, replace the
   /// child with a GPU operator. Returns whether it did.
-  bool splice_gpu_child_under_sink(
-    ClientContext& context,
-    PreparedStatementData& prepared,
-    unique_ptr<LogicalOperator> logical_plan,
-    sirius::transparent::candidate_origin candidate_source,
-    sirius::transparent::plan_source_policy const& source_policy);
+  bool splice_gpu_child_under_sink(ClientContext& context,
+                                   PreparedStatementData& prepared,
+                                   unique_ptr<LogicalOperator> logical_plan,
+                                   sirius::transparent::candidate_origin candidate_source,
+                                   sirius::transparent::plan_source_policy const& source_policy);
 
   RebindQueryInfo OnFinalizePrepare(ClientContext& context,
                                     PreparedStatementData& prepared_statement,

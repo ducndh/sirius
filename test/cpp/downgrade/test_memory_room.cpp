@@ -135,7 +135,9 @@ struct host_fixture {
   }
 
   void register_batches()
-  { registry.create_for_query(kQueryId)->add_new_repository(1, "out", std::move(unregistered)); }
+  {
+    registry.create_for_query(kQueryId)->add_new_repository(1, "out", std::move(unregistered));
+  }
 
   ~host_fixture()
   {

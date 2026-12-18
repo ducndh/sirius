@@ -435,12 +435,12 @@ std::unique_ptr<operator_data> sirius_physical_vector_topk_join::execute(
   {
     cudf::numeric_scalar<std::int64_t> const first(0, true, stream);
     cudf::numeric_scalar<std::int64_t> const end(n_right, true, stream);
-    auto const bool8   = cudf::data_type{cudf::type_id::BOOL8};
-    auto const from    = cudf::binary_operation(
+    auto const bool8 = cudf::data_type{cudf::type_id::BOOL8};
+    auto const from  = cudf::binary_operation(
       neighbors->view(), first, cudf::binary_operator::GREATER_EQUAL, bool8, stream, mr);
-    auto const below   = cudf::binary_operation(
+    auto const below = cudf::binary_operation(
       neighbors->view(), end, cudf::binary_operator::LESS, bool8, stream, mr);
-    auto const filled  = cudf::binary_operation(
+    auto const filled = cudf::binary_operation(
       from->view(), below->view(), cudf::binary_operator::LOGICAL_AND, bool8, stream, mr);
     auto [mask, nulls] = cudf::bools_to_mask(filled->view(), stream, mr);
     if (nulls > 0) { distances->set_null_mask(std::move(*mask), nulls); }
@@ -534,7 +534,7 @@ std::unique_ptr<operator_data> sirius_physical_vector_topk_join::execute_global(
                                                cudf::data_type{cudf::type_id::BOOL8},
                                                stream,
                                                mr);
-    kept = cudf::apply_boolean_mask(kept->view(), filled->view(), stream, mr);
+    kept              = cudf::apply_boolean_mask(kept->view(), filled->view(), stream, mr);
   }
 
   // Only this pair's k closest candidates can reach the global top-k; drop the rest before

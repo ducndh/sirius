@@ -893,12 +893,11 @@ std::shared_ptr<::cucascade::data_batch> sirius_gpu_scan_operator::read_deferred
 {
   std::lock_guard<std::mutex> one_read(*split.read_lock);
   split.info->restart_scan_stage();
-  auto input = std::make_unique<scan_operator_input>(
-    split.info,
-    nullptr,
-    get_operator_id(),
-    space.get_device_id(),
-    scan_operator_input::prefetch_start::deferred);
+  auto input = std::make_unique<scan_operator_input>(split.info,
+                                                     nullptr,
+                                                     get_operator_id(),
+                                                     space.get_device_id(),
+                                                     scan_operator_input::prefetch_start::deferred);
   input->initialize_prefetch();
   stamp_input(*input);
   input->update(cucascade::io::cache::scan_stage::queued);
@@ -1012,7 +1011,7 @@ std::unique_ptr<op::operator_data> sirius_gpu_scan_operator::execute(
   if (scan_input->deferred_read) {
     auto const& native = static_cast<duckdb_native_scan_info const&>(scan_input->get_scan_info());
     deferred_splits::split split;
-    split.info = std::get<std::shared_ptr<scan_info>>(scan_input->materialization_info);
+    split.info      = std::get<std::shared_ptr<scan_info>>(scan_input->materialization_info);
     split.first_row = native.row_groups.front().row_group_start;
     for (auto const& rg : native.row_groups) {
       split.rows += rg.row_count;

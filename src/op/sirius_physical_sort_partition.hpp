@@ -107,7 +107,10 @@ class sirius_physical_sort_partition : public sirius_physical_operator {
   //! (cluster ids): range i holds the keys in [upper[i-1], upper[i]). No sample operator or range
   //! layout is needed then, so the batches are cut as they are sorted, in the pipeline that
   //! produces them.
-  void set_fixed_boundaries(std::vector<std::int32_t> upper) { _fixed_boundaries = std::move(upper); }
+  void set_fixed_boundaries(std::vector<std::int32_t> upper)
+  {
+    _fixed_boundaries = std::move(upper);
+  }
 
   void sink(const operator_data& output, ::cuda::stream_ref stream) override;
   void on_finalize_operator() override;

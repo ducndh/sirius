@@ -114,7 +114,9 @@ sirius_engine::sirius_engine(duckdb::ClientContext& context,
                              const std::optional<std::string>& query_label,
                              const std::optional<std::string>& session_label)
   : sirius_engine(runtime_for(context), query_id, inputs_for(context), query_label, session_label)
-{ client_context_ = &context; }
+{
+  client_context_ = &context;
+}
 
 sirius_engine::sirius_engine(const duckdb::SiriusContext::ActiveQuery& window,
                              execution_inputs inputs,

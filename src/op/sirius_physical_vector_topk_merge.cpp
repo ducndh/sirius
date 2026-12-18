@@ -203,7 +203,7 @@ std::unique_ptr<operator_data> sirius_physical_vector_topk_merge::execute(
   auto const bool8   = cudf::data_type{cudf::type_id::BOOL8};
   auto const stacked = n_parts * part_rows;
   cudf::numeric_scalar<std::int64_t> const unfilled(stacked, true, stream);
-  auto const from  = cudf::binary_operation(
+  auto const from = cudf::binary_operation(
     merged.neighbors->view(), zero64, cudf::binary_operator::GREATER_EQUAL, bool8, stream, mr);
   auto const below = cudf::binary_operation(
     merged.neighbors->view(), unfilled, cudf::binary_operator::LESS, bool8, stream, mr);
@@ -218,7 +218,7 @@ std::unique_ptr<operator_data> sirius_physical_vector_topk_merge::execute(
                                       mr)
                            ->release()
                            .front());
-  auto keep = cudf::is_valid(found->view(), stream, mr);
+  auto keep  = cudf::is_valid(found->view(), stream, mr);
   right_rows = cudf::copy_if_else(right_rows->view(), unfilled, keep->view(), stream, mr);
   if (join_type == duckdb::JoinType::LEFT) {
     auto slot = cudf::sequence(static_cast<cudf::size_type>(part_rows), zero, one, stream, mr);
@@ -226,8 +226,8 @@ std::unique_ptr<operator_data> sirius_physical_vector_topk_merge::execute(
       static_cast<cudf::size_type>(k), true, stream);
     auto const in_row = cudf::binary_operation(
       slot->view(), width, cudf::binary_operator::MOD, slot->type(), stream, mr);
-    auto const first_slot = cudf::binary_operation(
-      in_row->view(), zero, cudf::binary_operator::EQUAL, bool8, stream, mr);
+    auto const first_slot =
+      cudf::binary_operation(in_row->view(), zero, cudf::binary_operator::EQUAL, bool8, stream, mr);
     keep = cudf::binary_operation(
       keep->view(), first_slot->view(), cudf::binary_operator::LOGICAL_OR, bool8, stream, mr);
   }

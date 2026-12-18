@@ -598,9 +598,8 @@ std::vector<late_mat::unique_verdict> materialize_pin_batches(
     }
     std::optional<decoded_batch> ready;
     if (in_flight.size() == depth) { ready = take_oldest(); }
-    in_flight.push_back(std::async(
-      std::launch::async,
-      [&timed_decode, gpu_id, b = std::move(batch)]() mutable {
+    in_flight.push_back(
+      std::async(std::launch::async, [&timed_decode, gpu_id, b = std::move(batch)]() mutable {
         return timed_decode(std::move(b), gpu_id);
       }));
     if (ready) { timed_finish(std::move(*ready)); }

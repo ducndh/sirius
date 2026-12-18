@@ -33,7 +33,7 @@ namespace {
 template <typename Read>
 double tightest_quota(std::string const& mount, std::string path, Read const& read_level)
 {
-  double best = 0.0;
+  double best     = 0.0;
   auto const take = [&](double cpus) {
     if (cpus > 0.0 && (best == 0.0 || cpus < best)) { best = cpus; }
   };
@@ -51,7 +51,7 @@ double cgroup2_cpus(std::string const& dir)
 {
   double cpus = 0.0;
   if (std::FILE* f = std::fopen((dir + "/cpu.max").c_str(), "r")) {
-    char quota[64] = {};
+    char quota[64]   = {};
     long long period = 0;
     if (std::fscanf(f, "%63s %lld", quota, &period) == 2 && std::string_view{quota} != "max" &&
         period > 0) {
@@ -108,7 +108,8 @@ std::size_t count_usable_cpus()
         }
       }
       if (quota > 0.0) {
-        cpus = std::min<std::size_t>(cpus, static_cast<std::size_t>(std::max(1.0, std::ceil(quota))));
+        cpus =
+          std::min<std::size_t>(cpus, static_cast<std::size_t>(std::max(1.0, std::ceil(quota))));
       }
     }
     std::fclose(f);

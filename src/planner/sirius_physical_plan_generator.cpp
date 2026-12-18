@@ -482,7 +482,7 @@ void populate_parquet_table_info(sirius::op::scan::parquet_ingestible_table_info
 
   info->approximate_batch_size =
     scan_op.batch_bytes > 0 ? scan_op.batch_bytes : op_params.scan_task_batch_size;
-  info->read_views             = scan_op.read_views;
+  info->read_views = scan_op.read_views;
 }
 
 std::unique_ptr<sirius::op::scan::parquet_ingestible_table_info> build_parquet_table_info(
@@ -1110,10 +1110,10 @@ build_duckdb_native_table_info(sirius::op::sirius_physical_table_scan& scan_op,
   info->context = &context;
   info->db_path = table.GetStorage().GetAttached().GetStorageManager().GetDBPath();
   // Derive the cache identity from the resolved entry on both pin and scan paths.
-  info->catalog_name           = table.ParentCatalog().GetName().GetIdentifierName();
-  info->schema_name            = table.ParentSchema().name.GetIdentifierName();
-  info->table_name             = table.name.GetIdentifierName();
-  info->table_identity         = {table.oid, table.GetStorage().GetRowGroupCollection()};
+  info->catalog_name   = table.ParentCatalog().GetName().GetIdentifierName();
+  info->schema_name    = table.ParentSchema().name.GetIdentifierName();
+  info->table_name     = table.name.GetIdentifierName();
+  info->table_identity = {table.oid, table.GetStorage().GetRowGroupCollection()};
   info->approximate_batch_size =
     scan_op.batch_bytes > 0 ? scan_op.batch_bytes : op_params.scan_task_batch_size;
 

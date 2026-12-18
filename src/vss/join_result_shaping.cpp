@@ -70,7 +70,8 @@ bool all_true(cudf::column_view const& mask, ::cuda::stream_ref stream)
                                 *cudf::make_all_aggregation<cudf::reduce_aggregation>(),
                                 cudf::data_type{cudf::type_id::BOOL8},
                                 stream);
-  return all->is_valid(stream) && static_cast<cudf::numeric_scalar<bool> const&>(*all).value(stream);
+  return all->is_valid(stream) &&
+         static_cast<cudf::numeric_scalar<bool> const&>(*all).value(stream);
 }
 
 // A slot no corpus row filled (id -1) is no pair: the row has fewer than k answers.
@@ -141,14 +142,13 @@ shaped_join_result shape_global_top_k(cudf::column_view const& neighbors,
   auto const take      = static_cast<cudf::size_type>(std::min(k_global, available));
   auto const winners   = cudf::slice(order->view(), {0, take}).front();
 
-  return drop_unfilled(
-    from_table(cudf::gather(triple_view(left_rows->view(), neighbors, distances),
-                            winners,
-                            cudf::out_of_bounds_policy::DONT_CHECK,
-                            stream,
-                            mr)),
-    stream,
-    mr);
+  return drop_unfilled(from_table(cudf::gather(triple_view(left_rows->view(), neighbors, distances),
+                                               winners,
+                                               cudf::out_of_bounds_policy::DONT_CHECK,
+                                               stream,
+                                               mr)),
+                       stream,
+                       mr);
 }
 
 shaped_join_result shape_threshold(cudf::column_view const& neighbors,

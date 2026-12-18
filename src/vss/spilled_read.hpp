@@ -151,7 +151,7 @@ inline void copy_file_to_device_impl(int fd,
   std::array<bool, 2> pending{false, false};
   std::size_t piece = 0;
   for (std::size_t at = base; at < end; at += kPiece, ++piece) {
-    auto const slot = piece % 2;
+    auto const slot      = piece % 2;
     auto const wait_from = std::chrono::steady_clock::now();
     if (pending[slot]) { CUDF_CUDA_TRY(cudaEventSynchronize(buffers.landed[slot])); }
     auto const read_from = std::chrono::steady_clock::now();
@@ -174,10 +174,9 @@ inline void copy_file_to_device_impl(int fd,
       if (r <= 0) { throw std::runtime_error("reading spilled batch " + what + " failed"); }
       got += static_cast<std::size_t>(r);
     }
-    sink.file_ns += static_cast<std::uint64_t>(
-      std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() -
-                                                           read_from)
-        .count());
+    sink.file_ns += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                 std::chrono::steady_clock::now() - read_from)
+                                                 .count());
     // Copy the requested part of this piece: a direct first piece starts before offset.
     auto const from = std::max(at, offset);
     auto const to   = std::min(at + need, end);
@@ -192,10 +191,9 @@ inline void copy_file_to_device_impl(int fd,
   auto const last_from = std::chrono::steady_clock::now();
   stream.sync();
   auto& times = sink;
-  times.copy_ns += static_cast<std::uint64_t>(
-    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() -
-                                                         last_from)
-      .count());
+  times.copy_ns += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                std::chrono::steady_clock::now() - last_from)
+                                                .count());
   times.bytes += size;
   ++times.calls;
 }

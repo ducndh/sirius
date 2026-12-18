@@ -551,8 +551,7 @@ TEST_CASE("centroid_labeler under cosine picks the centroid of largest cosine", 
     auto const c     = static_cast<std::int64_t>(gen() % n_cents);
     auto const scale = std::pow(10.f, log_norm(gen));
     for (std::int64_t j = 0; j < dim; ++j) {
-      auto const near_center = centers[static_cast<std::size_t>(c * dim + j)] *
-                               (1.f + noise(gen));
+      auto const near_center = centers[static_cast<std::size_t>(c * dim + j)] * (1.f + noise(gen));
       rows[static_cast<std::size_t>(r * dim + j)] =
         r % 3 == 0 ? near_center * scale : uniform(gen) * scale;
     }
@@ -806,8 +805,11 @@ std::vector<std::int32_t> routed(raft::device_resources const& res,
     stream,
     cudf::get_current_device_resource_ref());
   std::vector<std::int32_t> host(ids.size());
-  CUDF_CUDA_TRY(cudaMemcpyAsync(
-    host.data(), ids.data(), host.size() * sizeof(std::int32_t), cudaMemcpyDeviceToHost, stream.get()));
+  CUDF_CUDA_TRY(cudaMemcpyAsync(host.data(),
+                                ids.data(),
+                                host.size() * sizeof(std::int32_t),
+                                cudaMemcpyDeviceToHost,
+                                stream.get()));
   stream.sync();
   return host;
 }
@@ -856,7 +858,7 @@ TEST_CASE("nearest_centroid_ids ranks a row the same whichever rows are routed w
   CUDF_CUDA_TRY(cudaMemcpyAsync(
     d_rows.data(), rows.data(), rows.size() * sizeof(float), cudaMemcpyHostToDevice, stream.get()));
   auto const expected = ranked_by_hand(rows, centers, dim, k);
-  auto const whole    = routed(res, d_rows, centroids->view(), dim, 0, n_rows, k, Metric::L2Expanded);
+  auto const whole = routed(res, d_rows, centroids->view(), dim, 0, n_rows, k, Metric::L2Expanded);
   CHECK(whole == expected);
   for (std::int64_t piece : {1, 64, 256, 1000, 1999}) {
     std::vector<std::int32_t> joined;
@@ -949,7 +951,8 @@ TEST_CASE("nearest_centroid_ids ranks rows of many equal distances and every met
     return v;
   };
   // Cosine ranks unit rows by L2: compare with the order of the FP64 cosine but at near-equals.
-  auto const cos_ids = routed(res, d_rows, centroids->view(), dim, 0, n_rows, k, Metric::CosineExpanded);
+  auto const cos_ids =
+    routed(res, d_rows, centroids->view(), dim, 0, n_rows, k, Metric::CosineExpanded);
   auto const ur = unit(rows), uc = unit(centers);
   std::int64_t off = 0;
   for (std::int64_t r = 0; r < n_rows; ++r) {

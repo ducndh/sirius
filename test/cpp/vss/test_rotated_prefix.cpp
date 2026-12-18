@@ -275,7 +275,8 @@ coded_side code(pca_rotation::device_basis const& basis,
   sirius::vss::half_rows_norms(
     x.data(), s.half.data(), s.rows, d, s.sq.data(), s.error.data(), nullptr, nullptr, stream());
   rmm::device_uvector<float> wide(rows.size(), stream());
-  sirius::vss::widen_float16(s.half.data(), static_cast<int64_t>(rows.size()), wide.data(), stream());
+  sirius::vss::widen_float16(
+    s.half.data(), static_cast<int64_t>(rows.size()), wide.data(), stream());
   s.prefix.resize(s.rows * w, stream());
   s.prefix_error.resize(s.rows, stream());
   s.prefix_sq.resize(s.rows, stream());
@@ -314,8 +315,8 @@ double fp32_distance(coded_side const& a, int64_t i, coded_side const& b, int64_
   return s;
 }
 
-double coded_distance(std::vector<double> const& a, int64_t i, std::vector<double> const& b,
-                      int64_t j, int64_t w)
+double coded_distance(
+  std::vector<double> const& a, int64_t i, std::vector<double> const& b, int64_t j, int64_t w)
 {
   double s = 0;
   for (int64_t c = 0; c < w; ++c) {
@@ -412,8 +413,9 @@ struct prefix_case {
                                             float const* probe_sq = nullptr)
   {
     auto const mr = cudf::get_current_device_resource_ref();
-    auto f = std::make_unique<f16_prefix_filter>(width, stream(), mr, min_pairs, scratch);
-    f->set_probe(p.prefix.data(), probe_sq != nullptr ? probe_sq : p.prefix_sq.data(), limit1.data());
+    auto f        = std::make_unique<f16_prefix_filter>(width, stream(), mr, min_pairs, scratch);
+    f->set_probe(
+      p.prefix.data(), probe_sq != nullptr ? probe_sq : p.prefix_sq.data(), limit1.data());
     f->set_corpus(x.half.data(), n, d, x.prefix.data(), x.prefix_sq.data());
     return f;
   }
@@ -538,9 +540,8 @@ TEST_CASE("a row's projection is within its error of its pairs' distances", "[vs
         }
       }
     }
-    WARN(name_of(kind) << ": largest (|h'_q - h'_x| - |q - x|) / (e'_q + e'_x) = " << worst
-                       << "; " << c.rotation.prefix_variance()
-                       << " of the variance in the prefix");
+    WARN(name_of(kind) << ": largest (|h'_q - h'_x| - |q - x|) / (e'_q + e'_x) = " << worst << "; "
+                       << c.rotation.prefix_variance() << " of the variance in the prefix");
   }
 }
 
@@ -626,7 +627,7 @@ TEST_CASE("rows with an infinite limit are searched in one stage", "[vss][prefix
     auto const two_stage = c.single(f.get());
     REQUIRE(c.missing(two_stage) == 0);
     c.check_same(one_stage, two_stage);
-    auto const t        = f->counts();
+    auto const t           = f->counts();
     int64_t const rows_inf = (c.m + 3) / 7;
     CHECK(t.infinite_rows == rows_inf);
     CHECK(t.pairs == (c.m - rows_inf) * c.n);
@@ -639,8 +640,7 @@ TEST_CASE("rows with an infinite limit are searched in one stage", "[vss][prefix
   }
 }
 
-TEST_CASE("stage 1 given the full norms in place of the projections' drops pairs",
-          "[vss][prefix]")
+TEST_CASE("stage 1 given the full norms in place of the projections' drops pairs", "[vss][prefix]")
 {
   sirius::test::test_current_device_resource const current_device;
   // The completeness checks above would catch a mix-up of the norms stage 1 reads: with the
@@ -670,8 +670,7 @@ TEST_CASE("the prefix filter switches itself off where the first components do n
   CHECK(t.survivors * f16_prefix_filter::kOffRatio > t.pairs);
 }
 
-TEST_CASE("the prefix filter stays on where the first components carry the spread",
-          "[vss][prefix]")
+TEST_CASE("the prefix filter stays on where the first components carry the spread", "[vss][prefix]")
 {
   sirius::test::test_current_device_resource const current_device;
   prefix_case c(shape::principal, 256, 64, 200, 6000, 9u);
@@ -700,7 +699,7 @@ TEST_CASE("two-stage against one-stage filter time on a decaying spectrum", "[.]
   auto const* env = std::getenv("SIRIUS_VSS_BENCH_N");
   int64_t const n = env != nullptr ? std::atoll(env) : 262'144;
   int64_t const m = 8192, d = 1024, w = 384;
-  auto const mr   = cudf::get_current_device_resource_ref();
+  auto const mr = cudf::get_current_device_resource_ref();
   raft::device_resources res{stream()};
   std::mt19937 gen(17);
   std::normal_distribution<float> g;
@@ -733,23 +732,26 @@ TEST_CASE("two-stage against one-stage filter time on a decaying spectrum", "[.]
   auto const p       = code(basis, ps, d, false, res);
   {
     rmm::device_uvector<float> wide(xs.size(), stream());
-    sirius::vss::widen_float16(x.half.data(), static_cast<int64_t>(xs.size()), wide.data(), stream());
+    sirius::vss::widen_float16(
+      x.half.data(), static_cast<int64_t>(xs.size()), wide.data(), stream());
     rmm::device_uvector<uint16_t> out(n * w, stream());
     sirius::vss::prefix_rows_out o;
-    sirius::vss::rotate_prefix_rows(basis, wide.data(), n, x.error.data(), out.data(), o, res, stream(), mr);
+    sirius::vss::rotate_prefix_rows(
+      basis, wide.data(), n, x.error.data(), out.data(), o, res, stream(), mr);
     stream().sync();
     auto const t1 = std::chrono::steady_clock::now();
-    sirius::vss::rotate_prefix_rows(basis, wide.data(), n, x.error.data(), out.data(), o, res, stream(), mr);
+    sirius::vss::rotate_prefix_rows(
+      basis, wide.data(), n, x.error.data(), out.data(), o, res, stream(), mr);
     stream().sync();
     auto const s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count();
-    WARN("projections: " << 1e3 * s * 1e6 / static_cast<double>(n) << " ms per million rows ("
-                         << d << " to " << w << ", FP64, pedantic math); the fit "
+    WARN("projections: " << 1e3 * s * 1e6 / static_cast<double>(n) << " ms per million rows (" << d
+                         << " to " << w << ", FP64, pedantic math); the fit "
                          << rotation.fit_seconds() << " s on " << rotation.fit_rows()
                          << " rows; coding the corpus here " << coded_s << " s");
   }
   std::vector<int64_t> all(m);
   std::iota(all.begin(), all.end(), 0);
-  auto const rows      = to_device(all);
+  auto const rows       = to_device(all);
   float const row_error = *std::max_element(x.h_error.begin(), x.h_error.end());
   float const row_norm  = std::sqrt(*std::max_element(x.h_sq.begin(), x.h_sq.end()));
   float const pre_error = *std::max_element(x.h_prefix_error.begin(), x.h_prefix_error.end());
@@ -771,8 +773,15 @@ TEST_CASE("two-stage against one-stage filter time on a decaying spectrum", "[.]
     }
     auto const d_bound = to_device(bound);
     rmm::device_uvector<float> limit(m, stream()), limit1(m, stream());
-    sirius::vss::float16_bound_limit(
-      d_bound.data(), p.sq.data(), p.error.data(), row_error, row_norm, d, m, limit.data(), stream());
+    sirius::vss::float16_bound_limit(d_bound.data(),
+                                     p.sq.data(),
+                                     p.error.data(),
+                                     row_error,
+                                     row_norm,
+                                     d,
+                                     m,
+                                     limit.data(),
+                                     stream());
     sirius::vss::float16_bound_limit(d_bound.data(),
                                      p.prefix_sq.data(),
                                      p.prefix_error.data(),
@@ -825,8 +834,8 @@ TEST_CASE("two-stage against one-stage filter time on a decaying spectrum", "[.]
     auto const [two_ms, two_count] = timed(true);
     WARN("m " << m << " n " << n << " d " << d << " prefix " << w << " ("
               << rotation.prefix_variance() << " of the variance), bound at z = " << z
-              << ": one-stage " << one_ms << " ms (" << one_count << " pairs), two-stage "
-              << two_ms << " ms (" << two_count << " pairs; " << t.survivors << " of " << t.pairs
+              << ": one-stage " << one_ms << " ms (" << one_count << " pairs), two-stage " << two_ms
+              << " ms (" << two_count << " pairs; " << t.survivors << " of " << t.pairs
               << " passed the prefix, " << t.launches << " pieces, " << t.redone
               << " redone): " << one_ms / two_ms << "x");
     CHECK(two_count >= one_count * 99 / 100);

@@ -70,11 +70,8 @@ __global__ void key_edges_kernel(int32_t const* clusters,
 }
 
 // led[c] = 1 for every cluster that leads some row's list.
-__global__ void led_clusters_kernel(int32_t const* clusters,
-                                    int64_t n_rows,
-                                    int64_t n_probes,
-                                    int32_t n_clusters,
-                                    uint8_t* led)
+__global__ void led_clusters_kernel(
+  int32_t const* clusters, int64_t n_rows, int64_t n_probes, int32_t n_clusters, uint8_t* led)
 {
   auto const r = blockIdx.x * static_cast<int64_t>(blockDim.x) + threadIdx.x;
   if (r >= n_rows) { return; }
@@ -82,13 +79,10 @@ __global__ void led_clusters_kernel(int32_t const* clusters,
   if (c >= 0 && c < n_clusters) { led[c] = 1; }
 }
 
-// Each row's cluster of the smallest order[] moves to the front of its list, in exchange for the one
-// that was there.
-__global__ void lead_with_first_kernel(int32_t* clusters,
-                                       int64_t n_rows,
-                                       int64_t n_probes,
-                                       int32_t n_clusters,
-                                       int32_t const* order)
+// Each row's cluster of the smallest order[] moves to the front of its list, in exchange for the
+// one that was there.
+__global__ void lead_with_first_kernel(
+  int32_t* clusters, int64_t n_rows, int64_t n_probes, int32_t n_clusters, int32_t const* order)
 {
   auto const r = blockIdx.x * static_cast<int64_t>(blockDim.x) + threadIdx.x;
   if (r >= n_rows) { return; }
@@ -214,14 +208,14 @@ keyed_edges key_routed_edges(rmm::device_uvector<int32_t> clusters,
                                 cudaMemcpyHostToDevice,
                                 stream.get()));
   key_edges_kernel<<<grid_for(n_rows), kBlock, 0, stream.get()>>>(clusters.data(),
-                                                                    device_cluster_rows.data(),
-                                                                    n_rows,
-                                                                    n_probes,
-                                                                    out.n_clusters,
-                                                                    std::max<int64_t>(k, 1),
-                                                                    out.keys->data(),
-                                                                    nearest.data(),
-                                                                    first_refused.data());
+                                                                  device_cluster_rows.data(),
+                                                                  n_rows,
+                                                                  n_probes,
+                                                                  out.n_clusters,
+                                                                  std::max<int64_t>(k, 1),
+                                                                  out.keys->data(),
+                                                                  nearest.data(),
+                                                                  first_refused.data());
   CUDF_CHECK_CUDA(stream.get());
   int32_t refused = none;
   CUDF_CUDA_TRY(cudaMemcpyAsync(

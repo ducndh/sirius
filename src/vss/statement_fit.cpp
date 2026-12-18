@@ -98,7 +98,9 @@ std::uint64_t thread_storage_read_bytes()
 }
 
 double seconds_since(std::chrono::steady_clock::time_point t0)
-{ return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); }
+{
+  return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+}
 
 }  // namespace
 
@@ -390,12 +392,12 @@ std::shared_ptr<statement_clustering> register_statement_clustering(duckdb::Clie
   spec.connection       = context.GetConnectionId();
   auto const part       = [](std::string const& identifier) {
     return duckdb::KeywordHelper::RequiresQuotes(identifier)
-             ? duckdb::KeywordHelper::WriteQuotedAndEscaped(identifier, '"')
-             : identifier;
+                   ? duckdb::KeywordHelper::WriteQuotedAndEscaped(identifier, '"')
+                   : identifier;
   };
-  spec.name       = std::string{kStatementPrefix} + std::to_string(spec.connection) + "_" +
-                    part(spec.catalog) + "." + part(spec.schema) + "." + part(spec.table) + "." +
-                    part(column) + "_" + metric;
+  spec.name = std::string{kStatementPrefix} + std::to_string(spec.connection) + "_" +
+              part(spec.catalog) + "." + part(spec.schema) + "." + part(spec.table) + "." +
+              part(column) + "_" + metric;
   spec.table_rows = table_rows;
   auto& registry  = ids();
   std::lock_guard<std::mutex> lock(registry.mutex);
@@ -459,23 +461,23 @@ void run_statement_fits(duckdb::ClientContext* client,
     auto const* centroids = statement_centroids(ctx, *handle);
     handle->fitted.store(false);
     auto const t0 = std::chrono::steady_clock::now();
-    auto& entry = duckdb::Catalog::GetEntry(context,
+    auto& entry   = duckdb::Catalog::GetEntry(context,
                                             duckdb::CatalogType::TABLE_ENTRY,
                                             duckdb::QualifiedName(duckdb::Identifier(spec.catalog),
                                                                   duckdb::Identifier(spec.schema),
                                                                   duckdb::Identifier(spec.table)));
-    auto* table = dynamic_cast<duckdb::DuckTableEntry*>(&entry);
+    auto* table   = dynamic_cast<duckdb::DuckTableEntry*>(&entry);
     if (table == nullptr) {
       throw std::runtime_error("vector join: '" + spec.table + "' is no longer a stored table");
     }
     auto const physical   = table->GetColumn(duckdb::Identifier(spec.column)).Physical().index;
     auto const table_rows = live_table_rows(*table);
     auto const sample     = sample_table_rows(context,
-                                              *table,
-                                              static_cast<std::uint64_t>(physical),
-                                              spec.dim,
-                                              resolve_train_rows(0, table_rows, spec.n_clusters),
-                                              2 * spec.n_clusters);
+                                          *table,
+                                          static_cast<std::uint64_t>(physical),
+                                          spec.dim,
+                                          resolve_train_rows(0, table_rows, spec.n_clusters),
+                                          2 * spec.n_clusters);
     if (sample.n_rows < spec.n_clusters) {
       throw std::runtime_error("vector join: sampled " + std::to_string(sample.n_rows) +
                                " rows of '" + spec.table + "' to fit " +
@@ -617,9 +619,13 @@ const cudf::column* statement_centroids(duckdb::SiriusContext& ctx,
 }
 
 std::int64_t statement_clustering_clusters(statement_clustering const& clustering)
-{ return clustering.n_clusters; }
+{
+  return clustering.n_clusters;
+}
 
 bool statement_clustering_fitted(statement_clustering const& clustering)
-{ return clustering.fitted.load(); }
+{
+  return clustering.fitted.load();
+}
 
 }  // namespace sirius::vss

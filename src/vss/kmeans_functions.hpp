@@ -55,7 +55,7 @@ struct kmeans_fit_request {
   std::string schema;   ///< Resolved schema
   std::string table;    ///< Base table holding the vectors to cluster
   sirius::duckdb_table_identity table_identity;  ///< Which incarnation of it a pin must hold
-  std::string column;   ///< Vector column
+  std::string column;                            ///< Vector column
   std::int64_t dim{0};  ///< Vector dimensionality, from the column's ARRAY type
   std::string metric{"l2"};
   clustering_spec spec;

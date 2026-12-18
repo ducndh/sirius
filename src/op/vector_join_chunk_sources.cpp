@@ -16,7 +16,6 @@
 
 #include "op/vector_join_chunk_sources.hpp"
 
-#include "vss/sirius_physical_vector_join_stream.hpp"
 #include "creator/task_creator.hpp"
 #include "cuda/vss/brute_force_search.hpp"
 #include "cuda/vss/brute_force_threshold.hpp"
@@ -56,10 +55,12 @@
 #include "vss/pinned_column.hpp"
 #include "vss/routed_edges.hpp"
 #include "vss/run_preset.hpp"
+#include "vss/sirius_physical_vector_join_stream.hpp"
 #include "vss/size_limits.hpp"
 #include "vss/spilled_read.hpp"
 #include "vss/staging_shortfall.hpp"
 #include "vss/vector_clustering.hpp"
+
 #include <cudf/binaryop.hpp>
 #include <cudf/column/column.hpp>
 #include <cudf/column/column_factories.hpp>
@@ -77,12 +78,16 @@
 #include <cudf/table/table_view.hpp>
 #include <cudf/unary.hpp>
 #include <cudf/utilities/traits.hpp>
+
 #include <raft/core/device_resources.hpp>
+
 #include <rmm/aligned.hpp>
 #include <rmm/cuda_stream.hpp>
 #include <rmm/device_buffer.hpp>
 #include <rmm/device_uvector.hpp>
+
 #include <nvtx3/nvtx3.hpp>
+
 #include <cucascade/cudf/gpu_data_representation.hpp>
 #include <cucascade/cudf/host_data_representation.hpp>
 #include <cucascade/data/data_batch.hpp>
@@ -93,6 +98,7 @@
 #include <fcntl.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -389,12 +395,16 @@ void widen_half_chunk(std::int32_t const* offsets,
     stream.sync();
     return;
   }
-  CUDF_CUDA_TRY(cudaMemcpyAsync(
-    out.data(), offsets, (rows + 1) * sizeof(std::int32_t), cudaMemcpyDeviceToDevice, stream.get()));
-  vss::widen_float16(half,
-                     static_cast<std::int64_t>(values),
-                     reinterpret_cast<float*>(static_cast<std::byte*>(out.data()) + layout.values_at),
-                     stream);
+  CUDF_CUDA_TRY(cudaMemcpyAsync(out.data(),
+                                offsets,
+                                (rows + 1) * sizeof(std::int32_t),
+                                cudaMemcpyDeviceToDevice,
+                                stream.get()));
+  vss::widen_float16(
+    half,
+    static_cast<std::int64_t>(values),
+    reinterpret_cast<float*>(static_cast<std::byte*>(out.data()) + layout.values_at),
+    stream);
   stream.sync();
 }
 
@@ -409,11 +419,12 @@ cudf::column_view widened_chunk_view(rmm::device_buffer const& buffer,
                                        buffer.data(),
                                        nullptr,
                                        0};
-  cudf::column_view const values_view{cudf::data_type{cudf::type_id::FLOAT32},
-                                      static_cast<cudf::size_type>(values),
-                                      static_cast<std::byte const*>(buffer.data()) + layout.values_at,
-                                      nullptr,
-                                      0};
+  cudf::column_view const values_view{
+    cudf::data_type{cudf::type_id::FLOAT32},
+    static_cast<cudf::size_type>(values),
+    static_cast<std::byte const*>(buffer.data()) + layout.values_at,
+    nullptr,
+    0};
   return cudf::column_view{cudf::data_type{cudf::type_id::LIST},
                            static_cast<cudf::size_type>(rows),
                            nullptr,
@@ -593,16 +604,16 @@ class materialized_chunk_source : public vector_chunk_source {
                                std::to_string(_dim) + " FLOATs each");
     };
     for (std::size_t first = 0; first < rows.size();) {
-      auto last = first;
+      auto last            = first;
       std::int64_t largest = 0;
       for (; last < rows.size() && rows[last].chunk == rows[first].chunk; ++last) {
         largest = std::max(largest, rows[last].row);
       }
-      auto const chunk = rows[first].chunk;
-      auto const n     = last - first;
-      auto* const to   = reinterpret_cast<std::byte*>(out) + first * row_size;
-      auto batch       = fetch(_batch_ids.at(chunk));
-      auto ro          = batch->to_read_only();
+      auto const chunk          = rows[first].chunk;
+      auto const n              = last - first;
+      auto* const to            = reinterpret_cast<std::byte*>(out) + first * row_size;
+      auto batch                = fetch(_batch_ids.at(chunk));
+      auto ro                   = batch->to_read_only();
       auto const list_of_floats = [&](cucascade::memory::column_metadata const& meta) {
         return static_cast<cudf::type_id>(meta.type_id) == cudf::type_id::LIST &&
                meta.children.size() == 2 && meta.children[1].has_data &&
@@ -612,8 +623,10 @@ class materialized_chunk_source : public vector_chunk_source {
                largest < meta.num_rows;
       };
       if (ro.get_current_tier() == cucascade::memory::Tier::GPU) {
-        auto const view = sirius::get_cudf_table_view(ro).column(static_cast<cudf::size_type>(column));
-        if (view.type().id() != cudf::type_id::LIST || view.offset() != 0 || largest >= view.size()) {
+        auto const view =
+          sirius::get_cudf_table_view(ro).column(static_cast<cudf::size_type>(column));
+        if (view.type().id() != cudf::type_id::LIST || view.offset() != 0 ||
+            largest >= view.size()) {
           refuse(chunk);
         }
         auto const values = cudf::lists_column_view{view}.child();
@@ -640,12 +653,13 @@ class materialized_chunk_source : public vector_chunk_source {
                          static_cast<std::int64_t>(n),
                          gathered.data(),
                          stream);
-        CUDF_CUDA_TRY(cudaMemcpyAsync(
-          to, gathered.data(), n * row_size, cudaMemcpyDeviceToHost, stream.get()));
+        CUDF_CUDA_TRY(
+          cudaMemcpyAsync(to, gathered.data(), n * row_size, cudaMemcpyDeviceToHost, stream.get()));
         stream.sync();
       } else if (ro.get_current_tier() == cucascade::memory::Tier::DISK) {
-        auto const& table = ro.get_data()->cast<cucascade::disk_data_representation>().get_disk_table();
-        auto const& meta  = table.columns.at(column);
+        auto const& table =
+          ro.get_data()->cast<cucascade::disk_data_representation>().get_disk_table();
+        auto const& meta = table.columns.at(column);
         if (!list_of_floats(meta)) { refuse(chunk); }
         // Direct where the filesystem allows, as the chunk reads are: the rows' pages are read
         // once and would only crowd the page cache.
@@ -668,9 +682,13 @@ class materialized_chunk_source : public vector_chunk_source {
                  rows[first + j].row - rows[first + j - 1].row <= shape.gap_rows &&
                  rows[first + j].row - rows[first + i].row < shape.span_rows;
                ++j) {}
-          reads.push_back(
-            {fd, direct, &table.file_path, meta.children[1].data_offset, first + i, first + j,
-             to + i * row_size});
+          reads.push_back({fd,
+                           direct,
+                           &table.file_path,
+                           meta.children[1].data_offset,
+                           first + i,
+                           first + j,
+                           to + i * row_size});
           i = j;
         }
         note_read(n * row_size);
@@ -682,8 +700,8 @@ class materialized_chunk_source : public vector_chunk_source {
         auto const blocks     = table.allocation->get_blocks();
         auto const block_size = table.allocation->block_size();
         for (std::size_t i = 0; i < n; ++i) {
-          auto at = meta.children[1].data_offset +
-                    static_cast<std::size_t>(rows[first + i].row) * row_size;
+          auto at =
+            meta.children[1].data_offset + static_cast<std::size_t>(rows[first + i].row) * row_size;
           for (std::size_t done = 0; done < row_size;) {
             auto const within = at % block_size;
             auto const piece  = std::min(row_size - done, block_size - within);
@@ -727,8 +745,9 @@ class materialized_chunk_source : public vector_chunk_source {
             } while (r < 0 && errno == EINTR);
             if (r >= static_cast<ssize_t>(need)) {
               for (auto j = read.first; j < read.last; ++j) {
-                std::memcpy(
-                  read.to + (j - read.first) * row_size, block + (offset_of(read, j) - base), row_size);
+                std::memcpy(read.to + (j - read.first) * row_size,
+                            block + (offset_of(read, j) - base),
+                            row_size);
               }
               done = true;
             }
@@ -797,12 +816,14 @@ class materialized_chunk_source : public vector_chunk_source {
   {
     static bool const timed = std::getenv("SIRIUS_VECTOR_JOIN_PHASE_DEBUG") != nullptr;
     if (!timed) { return resident_untimed(i, space, stream, own_reservation, defer); }
-    auto const from  = std::chrono::steady_clock::now();
+    auto const from   = std::chrono::steady_clock::now();
     std::size_t where = 0;
     {
       auto batch      = fetch(_batch_ids.at(i));
       auto const tier = batch->to_read_only().get_current_tier();
-      where = tier == cucascade::memory::Tier::GPU ? 0 : tier == cucascade::memory::Tier::DISK ? 1 : 2;
+      where           = tier == cucascade::memory::Tier::GPU    ? 0
+                        : tier == cucascade::memory::Tier::DISK ? 1
+                                                                : 2;
     }
     auto out    = resident_untimed(i, space, stream, own_reservation, defer);
     auto& times = staging_times();
@@ -837,7 +858,7 @@ class materialized_chunk_source : public vector_chunk_source {
   {
     auto batch = fetch(_batch_ids.at(i));
     if (_to_disk_first) { write_to_disk(batch, stream); }
-    auto ro    = batch->to_read_only();
+    auto ro = batch->to_read_only();
     if (ro.get_current_tier() == cucascade::memory::Tier::GPU) {
       note_read(0);
       return widened(borrowed(std::move(ro)), space, stream, own_reservation);
@@ -851,9 +872,9 @@ class materialized_chunk_source : public vector_chunk_source {
     // stays there; a shape that read does not take comes back to host through the engine.
     if (ro.get_current_tier() == cucascade::memory::Tier::DISK) {
       if (auto const layout = spilled_layout(ro, _column_index)) {
-        bool const half = static_cast<cudf::type_id>(layout->values->type_id) ==
-                            cudf::type_id::INT16 &&
-                          layout->offsets != nullptr;
+        bool const half =
+          static_cast<cudf::type_id>(layout->values->type_id) == cudf::type_id::INT16 &&
+          layout->offsets != nullptr;
         auto const rows   = half && layout->offsets->num_rows > 0
                               ? static_cast<std::size_t>(layout->offsets->num_rows) - 1
                               : 0;
@@ -908,8 +929,9 @@ class materialized_chunk_source : public vector_chunk_source {
           out.half_values_at = layout->values_at;
           return out;
         }
-        staged_vector_chunk out{
-          spilled_column_view(ro, _column_index, *layout, *buffer), nullptr, std::move(reservation)};
+        staged_vector_chunk out{spilled_column_view(ro, _column_index, *layout, *buffer),
+                                nullptr,
+                                std::move(reservation)};
         if (defer != nullptr) {
           // The read lock goes with the read: it is what keeps the file in place.
           *defer = [reader = std::make_shared<cucascade::read_only_data_batch>(std::move(ro)),
@@ -960,7 +982,8 @@ class materialized_chunk_source : public vector_chunk_source {
     }
     auto const table = sirius::get_cudf_table_view(*staged);
     return widened(
-      staged_vector_chunk{table.column(0), std::move(staged), std::move(reservation), std::move(ro)},
+      staged_vector_chunk{
+        table.column(0), std::move(staged), std::move(reservation), std::move(ro)},
       space,
       stream,
       own_reservation);
@@ -989,14 +1012,17 @@ class materialized_chunk_source : public vector_chunk_source {
         space, wide, "[sirius_physical_vector_join_stream] half-stored batch");
     }
     auto fp32 = std::make_unique<rmm::device_buffer>(
-      wide, stream, reservation ? reservation->get_memory_resource() : space.get_default_allocator());
+      wide,
+      stream,
+      reservation ? reservation->get_memory_resource() : space.get_default_allocator());
     widen_half_chunk(lists.offsets().data<std::int32_t>(),
                      reinterpret_cast<std::uint16_t const*>(lists.child().data<std::int16_t>()),
                      rows,
                      values,
                      *fp32,
                      stream);
-    staged_vector_chunk out{widened_chunk_view(*fp32, rows, values), nullptr, std::move(reservation)};
+    staged_vector_chunk out{
+      widened_chunk_view(*fp32, rows, values), nullptr, std::move(reservation)};
     out.buffer = std::move(fp32);
     // The halves it was made from go now, the staged copy's own reservation with them.
     if (chunk.owner) { chunk.owner->to_mutable().rebind_stream(stream); }
@@ -1171,8 +1197,9 @@ std::size_t check_deferred_splits(std::vector<op::scan::deferred_splits::split> 
   auto const* native =
     dynamic_cast<op::scan::duckdb_native_gpu_ingestible const*>(&scan.get_ingestible());
   if (native == nullptr) {
-    throw std::logic_error("[sirius_physical_vector_join_stream] deferred probe splits of a scan "
-                           "that does not read a stored DuckDB table");
+    throw std::logic_error(
+      "[sirius_physical_vector_join_stream] deferred probe splits of a scan "
+      "that does not read a stored DuckDB table");
   }
   std::size_t not_one_run = 0;
   std::vector<std::pair<std::uint64_t, std::uint64_t>> row_groups;
@@ -1246,7 +1273,9 @@ std::unique_ptr<vector_chunk_source> make_gpu_pinned_chunk_source(
 
 std::unique_ptr<vector_chunk_source> make_cluster_lists_chunk_source(
   const vss::cluster_lists& lists, duckdb::SiriusContext* ctx)
-{ return std::make_unique<cluster_lists_chunk_source>(lists, /*exact_rows=*/false, ctx); }
+{
+  return std::make_unique<cluster_lists_chunk_source>(lists, /*exact_rows=*/false, ctx);
+}
 
 std::unique_ptr<vector_chunk_source> make_host_pinned_chunk_source(
   const sirius::scan_manager::pinned_entry& pin,

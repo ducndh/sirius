@@ -138,7 +138,8 @@ struct access_path_cost {
     double const values = s.corpus_rows * s.dim;
     double const train =
       std::min(s.corpus_rows, static_cast<double>(default_train_rows_per_cluster) * s.n_clusters);
-    double const fit = 0.065 + fit_per_value * train * s.dim * std::pow(s.n_clusters / 1024.0, 0.75);
+    double const fit =
+      0.065 + fit_per_value * train * s.dim * std::pow(s.n_clusters / 1024.0, 0.75);
     double const assign = 2.0 * values * s.n_clusters / assign_gemm;
     return fit + assign +
            (s.list_bytes_per_value == 1 ? write_per_value_u8 : write_per_value_f16) * values;
@@ -252,7 +253,8 @@ namespace detail {
 /// and its doublings up to 16 times the reference with at least 256 rows a cluster, with the least
 /// estimated build plus search for @p shape's probe rows, each count N searched through
 /// scaled_probes(@p c, N). The candidates start below the reference because a statement pays for
-/// its own build: on MS MARCO's 1M, 3M and 10M rows, a quarter of it was fastest in four of five cells.
+/// its own build: on MS MARCO's 1M, 3M and 10M rows, a quarter of it was fastest in four of five
+/// cells.
 [[nodiscard]] inline cluster_count_choice choose_cluster_count(access_path_cost const& cost,
                                                                access_path_shape shape,
                                                                double c)

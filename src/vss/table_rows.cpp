@@ -46,11 +46,13 @@ constexpr std::size_t kAlign = 4096;
 constexpr std::uint64_t kAlprdVector = 1024;
 /// An ALPRD vector whose exception count is this holds its values as they are.
 constexpr std::uint16_t kAlprdUncompressed = 0xffff;
-/// Bytes a cached ALPRD layout takes besides its offsets: the struct, its map entry and control block.
+/// Bytes a cached ALPRD layout takes besides its offsets: the struct, its map entry and control
+/// block.
 constexpr std::size_t kLayoutEntryBytes = 160;
 /// The cached ALPRD layouts are all dropped when they would pass the cap. The cap is what every
 /// recorded segment's layout takes, at least 256 MiB and at most 16 GiB; a row read whose
-/// segment's layout is not cached costs two more file reads. SIRIUS_VSS_TABLE_LAYOUT_CACHE_MB sets it.
+/// segment's layout is not cached costs two more file reads. SIRIUS_VSS_TABLE_LAYOUT_CACHE_MB sets
+/// it.
 std::size_t layout_cache_cap(std::size_t need)
 {
   static long long const forced = [] {
@@ -70,8 +72,8 @@ long long env_number(char const* name, long long fallback)
 // ~370k on 128, none more on 256. SIRIUS_VSS_TABLE_READ_THREADS overrides.
 std::size_t read_threads()
 {
-  static std::size_t const n =
-    static_cast<std::size_t>(std::max<long long>(1, env_number("SIRIUS_VSS_TABLE_READ_THREADS", 128)));
+  static std::size_t const n = static_cast<std::size_t>(
+    std::max<long long>(1, env_number("SIRIUS_VSS_TABLE_READ_THREADS", 128)));
   return n;
 }
 
@@ -83,7 +85,8 @@ std::size_t read_threads()
 // each call.
 std::size_t read_gap_bytes()
 {
-  return static_cast<std::size_t>(std::max<long long>(0, env_number("SIRIUS_VSS_TABLE_READ_GAP_KB", 16)))
+  return static_cast<std::size_t>(
+           std::max<long long>(0, env_number("SIRIUS_VSS_TABLE_READ_GAP_KB", 16)))
          << 10;
 }
 
@@ -91,7 +94,8 @@ std::size_t read_gap_bytes()
 // SIRIUS_VSS_TABLE_READ_SPAN_KB overrides.
 std::size_t read_span_bytes()
 {
-  return static_cast<std::size_t>(std::max<long long>(4, env_number("SIRIUS_VSS_TABLE_READ_SPAN_KB", 1024)))
+  return static_cast<std::size_t>(
+           std::max<long long>(4, env_number("SIRIUS_VSS_TABLE_READ_SPAN_KB", 1024)))
          << 10;
 }
 
@@ -313,7 +317,7 @@ void table_rows::add_row_group(std::uint64_t first_row,
                                std::uint64_t rows,
                                std::vector<segment> segments)
 {
-  std::size_t need = 0;
+  std::size_t need    = 0;
   std::uint64_t alprd = 0;
   for (auto const& s : segments) {
     if (s.kind != codec::alprd) { continue; }
@@ -472,16 +476,17 @@ void table_rows::plan_row(
 
 void table_rows::decode(piece const& pc, std::uint8_t const* bytes, float* out) const
 {
-  auto* dst = reinterpret_cast<std::uint32_t*>(out + static_cast<std::size_t>(pc.row) * static_cast<std::size_t>(_dim) + pc.done);
+  auto* dst = reinterpret_cast<std::uint32_t*>(
+    out + static_cast<std::size_t>(pc.row) * static_cast<std::size_t>(_dim) + pc.done);
   if (!pc.layout) {
     std::memcpy(dst, bytes, pc.size);
     return;
   }
-  auto const& layout = *pc.layout;
-  auto const n       = std::uint64_t{pc.n};
-  auto const from    = std::uint64_t{pc.from};
-  auto const take    = std::uint64_t{pc.take};
-  auto const* p      = bytes;
+  auto const& layout       = *pc.layout;
+  auto const n             = std::uint64_t{pc.n};
+  auto const from          = std::uint64_t{pc.from};
+  auto const take          = std::uint64_t{pc.take};
+  auto const* p            = bytes;
   std::uint16_t exceptions = 0;
   std::memcpy(&exceptions, p, sizeof(exceptions));
   p += sizeof(exceptions);
@@ -552,8 +557,8 @@ double table_rows::read(std::vector<std::int64_t> const& rowids, float* out) con
   // segments not cached, and without ALPRD segments takes a thread per 4096 rows. Whether the
   // file opened for direct reads decides the gap below.
   constexpr std::size_t kPlanRows = 64;
-  auto const runs    = (rowids.size() + kPlanRows - 1) / kPlanRows;
-  auto const workers = std::min(read_threads(), runs);
+  auto const runs                 = (rowids.size() + kPlanRows - 1) / kPlanRows;
+  auto const workers              = std::min(read_threads(), runs);
   auto const planners =
     _layout_segments > 0 ? workers : std::min(workers, (rowids.size() + 4095) / 4096);
   std::vector<std::vector<piece>> planned(runs);
@@ -609,12 +614,12 @@ double table_rows::read(std::vector<std::int64_t> const& rowids, float* out) con
     auto lo = pieces.front().offset;
     auto hi = lo + pieces.front().size;
     for (std::size_t i = 1; i < pieces.size(); ++i) {
-      auto const& p   = pieces[i];
-      auto const end  = std::max(hi, p.offset + p.size);
+      auto const& p  = pieces[i];
+      auto const end = std::max(hi, p.offset + p.size);
       if (p.offset > hi + gap || end - lo > span) {
         read_begin.push_back(i);
-        lo  = p.offset;
-        hi  = p.offset + p.size;
+        lo = p.offset;
+        hi = p.offset + p.size;
         continue;
       }
       hi = end;
@@ -666,20 +671,27 @@ std::string table_rows::stats() const
   char line[768];
   std::uint64_t const rows = _rows_read, reads = _file_reads, bytes = _bytes_read;
   auto const row_bytes = static_cast<double>(rows) * static_cast<double>(_dim) * sizeof(float);
-  std::snprintf(line, sizeof(line),
-                "%llu rows in %llu file reads (%.3f a row) of %.1f MiB (%.2fx the rows' bytes; gap %zu "
-                "KiB, span %zu KiB); ALPRD layouts: %llu hits, %llu misses, %llu clears, %.1f MiB held "
-                "of a %.1f MiB cap, %.1f MiB for all %llu segments; %zu threads",
-                static_cast<unsigned long long>(rows), static_cast<unsigned long long>(reads),
-                rows == 0 ? 0.0 : static_cast<double>(reads) / static_cast<double>(rows),
-                static_cast<double>(bytes) / 1048576.0,
-                row_bytes == 0 ? 0.0 : static_cast<double>(bytes) / row_bytes, read_gap_bytes() >> 10,
-                read_span_bytes() >> 10,
-                static_cast<unsigned long long>(_layout_hits.load()),
-                static_cast<unsigned long long>(_layout_misses.load()),
-                static_cast<unsigned long long>(_layout_clears.load()), held / 1048576.0,
-                layout_cap() / 1048576.0, _layout_need / 1048576.0,
-                static_cast<unsigned long long>(_layout_segments.load()), read_threads());
+  std::snprintf(
+    line,
+    sizeof(line),
+    "%llu rows in %llu file reads (%.3f a row) of %.1f MiB (%.2fx the rows' bytes; gap %zu "
+    "KiB, span %zu KiB); ALPRD layouts: %llu hits, %llu misses, %llu clears, %.1f MiB held "
+    "of a %.1f MiB cap, %.1f MiB for all %llu segments; %zu threads",
+    static_cast<unsigned long long>(rows),
+    static_cast<unsigned long long>(reads),
+    rows == 0 ? 0.0 : static_cast<double>(reads) / static_cast<double>(rows),
+    static_cast<double>(bytes) / 1048576.0,
+    row_bytes == 0 ? 0.0 : static_cast<double>(bytes) / row_bytes,
+    read_gap_bytes() >> 10,
+    read_span_bytes() >> 10,
+    static_cast<unsigned long long>(_layout_hits.load()),
+    static_cast<unsigned long long>(_layout_misses.load()),
+    static_cast<unsigned long long>(_layout_clears.load()),
+    held / 1048576.0,
+    layout_cap() / 1048576.0,
+    _layout_need / 1048576.0,
+    static_cast<unsigned long long>(_layout_segments.load()),
+    read_threads());
   return line;
 }
 

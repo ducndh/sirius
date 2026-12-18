@@ -37,9 +37,9 @@ std::size_t flush_scratch(
   auto const gap =
     std::max(vss::gap_rescore_bound_scratch(pending, n_left, k),
              rows * 2 * sizeof(std::int32_t) + vss::keep_within_row_limit_scratch(pending));
-  auto const rescore = pin_rescore ? vss::exact_distances_pin_scratch(pending) : std::size_t{0};
-  auto const merge   = vss::merge_bound_candidates_scratch(n_left, k, pending);
-  auto const log = half_intervals ? 41 * std::min(n, kHalfLogPart) : 0;
+  auto const rescore    = pin_rescore ? vss::exact_distances_pin_scratch(pending) : std::size_t{0};
+  auto const merge      = vss::merge_bound_candidates_scratch(n_left, k, pending);
+  auto const log        = half_intervals ? 41 * std::min(n, kHalfLogPart) : 0;
   auto const kept_aside = half_intervals ? n * sizeof(float) : 0;
   // The gap trim's limits, kept for the block from its first flush on, and the selections' own
   // temporaries, a few KB each, rounded up.
@@ -59,7 +59,9 @@ bool topk_settle_beside_planned(std::int64_t blocks_beside,
 }
 
 std::size_t whole_device_slack(std::size_t max)
-{ return std::max<std::size_t>(std::size_t{64} << 20, max / 100); }
+{
+  return std::max<std::size_t>(std::size_t{64} << 20, max / 100);
+}
 
 double block_planner::pair_block_row_bytes(bool building) const
 {

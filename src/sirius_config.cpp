@@ -519,9 +519,9 @@ try {
   if (auto const* pools = host.initial_number_pools.get_if()) {
     impl->host_cfg.initial_number_pools = *pools;
   }
-  impl->host_cfg.register_pools   = host.register_pools.get();
-  impl->host_cfg.huge_pages       = host.huge_pages.get();
-  impl->host_cfg.prefault_threads = host.prefault_threads.get();
+  impl->host_cfg.register_pools      = host.register_pools.get();
+  impl->host_cfg.huge_pages          = host.huge_pages.get();
+  impl->host_cfg.prefault_threads    = host.prefault_threads.get();
   auto const& disk                   = user.memory.disk;
   impl->disk_cfg.id                  = disk.disk_id.get();
   impl->disk_cfg.capacity_bytes      = disk.capacity_bytes.get().count();

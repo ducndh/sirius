@@ -2022,7 +2022,7 @@ void SiriusConnectionState::keep_delim_joins_for_vector_statement(ClientContext&
 {
   try {
     constexpr idx_t setting_index = DelimJoinAsCteSetting::SettingIndex;
-    auto& local = ClientConfig::GetConfig(context).user_settings;
+    auto& local                   = ClientConfig::GetConfig(context).user_settings;
     if (local.IsSet(setting_index) ||
         DBConfig::GetConfig(context).user_settings.IsSet(setting_index)) {
       return;
@@ -2058,7 +2058,8 @@ void SiriusConnectionState::restore_delim_join_setting(ClientContext& context) n
   if (!delim_join_setting_overridden_) { return; }
   delim_join_setting_overridden_ = false;
   try {
-    ClientConfig::GetConfig(context).user_settings.ClearSetting(DelimJoinAsCteSetting::SettingIndex);
+    ClientConfig::GetConfig(context).user_settings.ClearSetting(
+      DelimJoinAsCteSetting::SettingIndex);
   } catch (...) {
   }
 }
@@ -2352,15 +2353,15 @@ void SiriusContext::record_vector_join_prune(uint64_t pairs_scored,
 SiriusContext::vector_join_pair_stats SiriusContext::get_vector_join_pair_stats() const noexcept
 {
   return vector_join_pair_stats{
-    .corpus_stages      = vector_join_corpus_stages_.load(std::memory_order_relaxed),
-    .corpus_moved       = vector_join_corpus_moved_.load(std::memory_order_relaxed),
-    .corpus_bytes_moved = vector_join_corpus_bytes_moved_.load(std::memory_order_relaxed),
+    .corpus_stages       = vector_join_corpus_stages_.load(std::memory_order_relaxed),
+    .corpus_moved        = vector_join_corpus_moved_.load(std::memory_order_relaxed),
+    .corpus_bytes_moved  = vector_join_corpus_bytes_moved_.load(std::memory_order_relaxed),
     .corpus_staged_ahead = vector_join_corpus_staged_ahead_.load(std::memory_order_relaxed),
-    .corpus_read_ahead  = vector_join_corpus_read_ahead_.load(std::memory_order_relaxed),
-    .blocks_built       = vector_join_blocks_built_.load(std::memory_order_relaxed),
-    .pair_attempts      = vector_join_pair_attempts_.load(std::memory_order_relaxed),
-    .pairs_finished     = vector_join_pairs_finished_.load(std::memory_order_relaxed),
-    .pairs_cut_short    = vector_join_pairs_cut_short_.load(std::memory_order_relaxed),
+    .corpus_read_ahead   = vector_join_corpus_read_ahead_.load(std::memory_order_relaxed),
+    .blocks_built        = vector_join_blocks_built_.load(std::memory_order_relaxed),
+    .pair_attempts       = vector_join_pair_attempts_.load(std::memory_order_relaxed),
+    .pairs_finished      = vector_join_pairs_finished_.load(std::memory_order_relaxed),
+    .pairs_cut_short     = vector_join_pairs_cut_short_.load(std::memory_order_relaxed),
   };
 }
 
@@ -2380,16 +2381,24 @@ void SiriusContext::record_vector_join_corpus_staged_ahead(bool read_from_disk) 
 }
 
 void SiriusContext::record_vector_join_block_built() noexcept
-{ vector_join_blocks_built_.fetch_add(1, std::memory_order_relaxed); }
+{
+  vector_join_blocks_built_.fetch_add(1, std::memory_order_relaxed);
+}
 
 void SiriusContext::record_vector_join_pair_attempt() noexcept
-{ vector_join_pair_attempts_.fetch_add(1, std::memory_order_relaxed); }
+{
+  vector_join_pair_attempts_.fetch_add(1, std::memory_order_relaxed);
+}
 
 void SiriusContext::record_vector_join_pair_finished() noexcept
-{ vector_join_pairs_finished_.fetch_add(1, std::memory_order_relaxed); }
+{
+  vector_join_pairs_finished_.fetch_add(1, std::memory_order_relaxed);
+}
 
 void SiriusContext::record_vector_join_pair_cut_short() noexcept
-{ vector_join_pairs_cut_short_.fetch_add(1, std::memory_order_relaxed); }
+{
+  vector_join_pairs_cut_short_.fetch_add(1, std::memory_order_relaxed);
+}
 
 SiriusContext::vector_join_block_stats SiriusContext::get_vector_join_block_stats() const noexcept
 {
@@ -2859,10 +2868,10 @@ RebindQueryInfo SiriusContext::OnFinalizePrepare(ClientContext& context,
   // DuckDB's own sink and gets a GPU operator spliced in as its child, but only when that child
   // could not run on the CPU anyway: the vector join has no CPU implementation, so without this
   // the whole statement lands on a stub that throws.
-  bool const sink_statement = !sirius_runs_it &&
-                              (statement_type == StatementType::CREATE_STATEMENT ||
-                               statement_type == StatementType::COPY_STATEMENT ||
-                               statement_type == StatementType::INSERT_STATEMENT);
+  bool const sink_statement =
+    !sirius_runs_it && (statement_type == StatementType::CREATE_STATEMENT ||
+                        statement_type == StatementType::COPY_STATEMENT ||
+                        statement_type == StatementType::INSERT_STATEMENT);
   if (!sirius_runs_it && !sink_statement) {
     // A plain EXPLAIN keeps a rewritten plan: it describes what the GPU is given and executes
     // nothing. A statement that executes (EXPLAIN ANALYZE, DML with RETURNING, a COPY Sirius does

@@ -581,9 +581,9 @@ TEST_CASE("INT8 code limits hold every pair the FP32 re-score has within a bound
           auto const fill = [&](std::vector<float>& v) {
             for (std::size_t i = 0; i < v.size(); ++i) {
               auto const g = normal(gen);
-              v[i] = shape == 0   ? g
-                     : shape == 1 ? 8000.f + 0.25f * std::rint(4.f * g)
-                                  : g * (i % static_cast<std::size_t>(d) == 0 ? 3000.f : 1.f);
+              v[i]         = shape == 0   ? g
+                             : shape == 1 ? 8000.f + 0.25f * std::rint(4.f * g)
+                                          : g * (i % static_cast<std::size_t>(d) == 0 ? 3000.f : 1.f);
             }
           };
           fill(rows);

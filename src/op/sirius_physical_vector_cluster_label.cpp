@@ -163,7 +163,7 @@ std::unique_ptr<operator_data> sirius_physical_vector_cluster_label::execute(
       if (!labeler) { labeler.emplace(res, _centroids->view(), _dim, _metric, mr); }
       labeler->label(input_view.column(static_cast<cudf::size_type>(_vector_column)), ids.data());
     }
-    auto const label_bytes = rows * sizeof(std::int32_t);
+    auto const label_bytes               = rows * sizeof(std::int32_t);
     std::shared_ptr<cudf::column> labels = std::make_shared<cudf::column>(
       std::move(ids), cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, task_stream, mr), 0);
 
@@ -215,8 +215,7 @@ std::unique_ptr<operator_data> sirius_physical_vector_cluster_label::execute(
         }
       }
       auto* const bits = reinterpret_cast<std::uint16_t*>(half.data());
-      vss::narrow_to_float16(
-        values.data<float>(), static_cast<std::int64_t>(n), bits, task_stream);
+      vss::narrow_to_float16(values.data<float>(), static_cast<std::int64_t>(n), bits, task_stream);
       rmm::device_uvector<float> errors(_keep_exact ? rows : 0, task_stream, mr);
       vss::half_rows_norms(values.data<float>(),
                            bits,
@@ -262,13 +261,14 @@ std::unique_ptr<operator_data> sirius_physical_vector_cluster_label::execute(
         rmm::device_uvector<std::int16_t>(0, task_stream, mr),
         cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, task_stream, mr),
         0);
-      half_vectors.emplace(cudf::data_type{cudf::type_id::LIST},
-                           0,
-                           nullptr,
-                           nullptr,
-                           0,
-                           0,
-                           std::vector<cudf::column_view>{half_offsets->view(), half_values->view()});
+      half_vectors.emplace(
+        cudf::data_type{cudf::type_id::LIST},
+        0,
+        nullptr,
+        nullptr,
+        0,
+        0,
+        std::vector<cudf::column_view>{half_offsets->view(), half_values->view()});
     }
 
     std::optional<std::uint32_t> side_number;
@@ -322,9 +322,9 @@ std::unique_ptr<operator_data> sirius_physical_vector_cluster_label::execute(
             while (last + 1 < rows && host[last + 1] == host[last] + 1) {
               ++last;
             }
-            in_table = host[first] >= 0 &&
-                       _table_rows->covers(static_cast<std::uint64_t>(host[first]),
-                                           static_cast<std::uint64_t>(host[last]));
+            in_table =
+              host[first] >= 0 && _table_rows->covers(static_cast<std::uint64_t>(host[first]),
+                                                      static_cast<std::uint64_t>(host[last]));
             first = last + 1;
           }
           if (in_table) {
@@ -377,14 +377,16 @@ std::unique_ptr<operator_data> sirius_physical_vector_cluster_label::execute(
           std::move(ids),
           cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, task_stream, mr),
           0};
-        values = cudf::cast(as_ints.view(), cudf::data_type{cudf::type_id::FLOAT32}, task_stream, mr);
+        values =
+          cudf::cast(as_ints.view(), cudf::data_type{cudf::type_id::FLOAT32}, task_stream, mr);
       } else {
         values = cudf::make_empty_column(cudf::data_type{cudf::type_id::FLOAT32});
       }
       cudf::numeric_scalar<std::int32_t> const zero{0, true, task_stream, mr};
       cudf::numeric_scalar<std::int32_t> const step{probes, true, task_stream, mr};
-      auto offsets = cudf::sequence(static_cast<cudf::size_type>(rows) + 1, zero, step, task_stream, mr);
-      routes       = cudf::make_lists_column(
+      auto offsets =
+        cudf::sequence(static_cast<cudf::size_type>(rows) + 1, zero, step, task_stream, mr);
+      routes = cudf::make_lists_column(
         static_cast<cudf::size_type>(rows),
         std::move(offsets),
         std::move(values),
@@ -407,9 +409,9 @@ std::unique_ptr<operator_data> sirius_physical_vector_cluster_label::execute(
         struct side_owner {
           cucascade::read_only_data_batch input_lock;
         };
-        auto const vectors    = input_view.column(static_cast<cudf::size_type>(_vector_column));
-        auto const side_bytes = rows * static_cast<std::size_t>(_dim) * sizeof(float) +
-                                (rows + 1) * sizeof(std::int32_t);
+        auto const vectors = input_view.column(static_cast<cudf::size_type>(_vector_column));
+        auto const side_bytes =
+          rows * static_cast<std::size_t>(_dim) * sizeof(float) + (rows + 1) * sizeof(std::int32_t);
         auto side = sirius::make_data_batch_from_view(cudf::table_view({vectors}),
                                                       side_owner{std::move(input_ro)},
                                                       side_bytes,
@@ -418,10 +420,10 @@ std::unique_ptr<operator_data> sirius_physical_vector_cluster_label::execute(
                                                       batch_telemetry());
         _exact_side->put(*side_number, side, [&] {
           auto const pipeline = get_pipeline();
-          auto manager        = _exact_side_context != nullptr && pipeline != nullptr
-                                  ? _exact_side_context->get_data_repository_manager(
-                                      pipeline->get_query_id())
-                                  : nullptr;
+          auto manager =
+            _exact_side_context != nullptr && pipeline != nullptr
+              ? _exact_side_context->get_data_repository_manager(pipeline->get_query_id())
+              : nullptr;
           if (!manager || _exact_side_reader == nullptr) {
             throw invalid_input_exception(
               "[sirius_physical_vector_cluster_label] no repository manager to hold the FP32 "

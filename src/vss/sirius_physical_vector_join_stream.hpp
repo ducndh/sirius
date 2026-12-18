@@ -433,7 +433,9 @@ class vector_join_stream_input : public operator_data {
   /// is across retries, so a retry starts where the task did.
   void set_pair_step(vss::pair_schedule::step step) { _pair_step = step; }
   [[nodiscard]] std::optional<vss::pair_schedule::step> const& pair_step() const
-  { return _pair_step; }
+  {
+    return _pair_step;
+  }
 
  private:
   std::optional<vss::pair_schedule::step> _pair_step;
@@ -683,7 +685,9 @@ class sirius_physical_vector_join_stream : public sirius_physical_partition_cons
   /// (sirius_physical_vector_cluster_label::fit_rotation()). The answer is the one-stage filter's;
   /// a block filters in one stage when the basis was not fitted.
   void prefix_rotation(std::shared_ptr<sirius::vss::pca_rotation> rotation)
-  { _prefix_rotation = std::move(rotation); }
+  {
+    _prefix_rotation = std::move(rotation);
+  }
 
   /// A self-join whose probe reads the corpus scan's half-precision batches with the FP32 rows
   /// beside them (half_corpus_side()): each batch carries in @p route_column each row's
@@ -704,7 +708,6 @@ class sirius_physical_vector_join_stream : public sirius_physical_partition_cons
   [[nodiscard]] vss::fp32_row_reader fp32_rows() const;
 
  public:
-
  private:
   /// A threshold task's pairs, a task's probe rows and what its search holds across corpus chunks,
   /// the task's steps over them, and the clustered search among those steps. Defined beside
@@ -757,7 +760,7 @@ class sirius_physical_vector_join_stream : public sirius_physical_partition_cons
                                                     bool with_routing = true) const;
   /// The same estimate for a task over @p n_left probe rows.
   [[nodiscard]] std::size_t estimate_for_rows(std::size_t n_left,
-                                              bool with_routing      = true,
+                                              bool with_routing     = true,
                                               bool planning_a_block = false) const;
   using block_bytes = op::block_bytes;
   [[nodiscard]] block_bytes scanned_block_estimate(std::size_t n_left, std::size_t k) const;

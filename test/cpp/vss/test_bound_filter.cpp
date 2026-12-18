@@ -734,8 +734,18 @@ struct merge_case {
 /// (an inner-product join's), +inf (a miss's) and a NaN.
 float tied_value(std::mt19937& gen)
 {
-  static constexpr std::array<float, 12> values{
-    0.f, -0.f, 1.f, 1.f, 2.f, 2.f, 3.f, -1.f, -2.5f, 7.f, INFINITY, std::numeric_limits<float>::quiet_NaN()};
+  static constexpr std::array<float, 12> values{0.f,
+                                                -0.f,
+                                                1.f,
+                                                1.f,
+                                                2.f,
+                                                2.f,
+                                                3.f,
+                                                -1.f,
+                                                -2.5f,
+                                                7.f,
+                                                INFINITY,
+                                                std::numeric_limits<float>::quiet_NaN()};
   std::uniform_int_distribution<std::size_t> pick(0, values.size() - 1);
   // NaN rarely: once in a few hundred draws.
   auto v = values[pick(gen)];
@@ -972,10 +982,10 @@ TEST_CASE("the gap trim's scratch holds the sorted path's second buffer of codes
 TEST_CASE("merge throughput, full against row merge", "[.][vss_bench]")
 {
   sirius::test::test_current_device_resource const current_device;
-  auto const mr                  = cudf::get_current_device_resource_ref();
-  auto const* env                = std::getenv("SIRIUS_VSS_BENCH_ROWS");
-  int64_t const n_rows           = env != nullptr ? std::atoll(env) : 6'306'709;
-  int64_t const k                = 10;
+  auto const mr        = cudf::get_current_device_resource_ref();
+  auto const* env      = std::getenv("SIRIUS_VSS_BENCH_ROWS");
+  int64_t const n_rows = env != nullptr ? std::atoll(env) : 6'306'709;
+  int64_t const k      = 10;
   std::mt19937 gen(3);
   // A sorted accumulator of distinct distances in [0, 1).
   std::vector<float> acc_d(n_rows * k);
@@ -1015,9 +1025,9 @@ TEST_CASE("merge throughput, full against row merge", "[.][vss_bench]")
     float ms[2]     = {0, 0};
     for (int which = 0; which < 2; ++which) {
       for (int rep = 0; rep < 4; ++rep) {
-        auto d  = to_device(acc_d);
-        auto n  = to_device(acc_n);
-        auto b  = to_device(bound);
+        auto d = to_device(acc_d);
+        auto n = to_device(acc_n);
+        auto b = to_device(bound);
         stream().sync();
         cudaEventRecord(start, stream().get());
         if (which == 0) {

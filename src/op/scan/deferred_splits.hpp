@@ -62,9 +62,8 @@ class deferred_splits {
   void add(split s)
   {
     std::lock_guard<std::mutex> lg(_mutex);
-    if (std::any_of(_splits.begin(), _splits.end(), [&](split const& t) {
-          return t.info == s.info;
-        })) {
+    if (std::any_of(
+          _splits.begin(), _splits.end(), [&](split const& t) { return t.info == s.info; })) {
       return;
     }
     _splits.push_back(std::move(s));

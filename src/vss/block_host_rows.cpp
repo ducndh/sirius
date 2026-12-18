@@ -358,8 +358,8 @@ void block_host_rows::gather_rows(Row const* rows, std::size_t n, float* out)
       // One thread copies a few GB/s of rows scattered over the part; below a few MB each the
       // threads cost more than they copy.
       constexpr std::size_t kBytesPerThread = std::size_t{4} << 20;
-      auto const threads =
-        std::min(_gather_threads, std::max<std::size_t>(1, (end - i) * _row_bytes / kBytesPerThread));
+      auto const threads                    = std::min(
+        _gather_threads, std::max<std::size_t>(1, (end - i) * _row_bytes / kBytesPerThread));
       if (threads < 2) {
         copy(i, end);
       } else {
@@ -367,7 +367,8 @@ void block_host_rows::gather_rows(Row const* rows, std::size_t n, float* out)
         std::vector<std::jthread> helpers;
         helpers.reserve(threads - 1);
         for (std::size_t t = 1; t < threads; ++t) {
-          helpers.emplace_back(copy, std::min(end, i + t * each), std::min(end, i + (t + 1) * each));
+          helpers.emplace_back(
+            copy, std::min(end, i + t * each), std::min(end, i + (t + 1) * each));
         }
         copy(i, std::min(end, i + each));
       }

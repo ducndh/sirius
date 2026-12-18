@@ -73,10 +73,7 @@ class block_host_rows {
   [[nodiscard]] bool make_room_for_rows();
 
   /// Rows appended so far.
-  [[nodiscard]] std::int64_t rows_held() const noexcept
-  {
-    return _appended;
-  }
+  [[nodiscard]] std::int64_t rows_held() const noexcept { return _appended; }
 
   /// Appends @p rows device rows in order, complete when the call returns. False, with no error,
   /// when the pool has no room for them. A host shortage is not reported as rmm::out_of_memory,

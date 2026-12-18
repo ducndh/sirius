@@ -869,8 +869,8 @@ cluster_lists_result build_lists(duckdb::SiriusContext& ctx,
   auto const mr             = c.space->get_default_allocator();
   auto& index_cache         = ctx.get_cuvs_index_cache();
 
-  auto const n_rows     = c.n_rows();
-  auto const dim        = req.dim;
+  auto const n_rows = c.n_rows();
+  auto const dim    = req.dim;
   if (n_rows == 0) {
     throw duckdb::InvalidInputException(fn + ": table '" + req.table + "' is empty");
   }
@@ -1262,11 +1262,11 @@ cluster_lists_result build_lists(duckdb::SiriusContext& ctx,
 
   lists.pin = c.pin.get();
   if (c.pin) { lists.pin_snapshot = c.pin->snapshot_identity; }
-  lists.table          = req.table;
-  lists.column         = req.column;
-  lists.n_rows         = n_rows;
-  lists.dim            = dim;
-  lists.n_clusters     = n_clusters;
+  lists.table      = req.table;
+  lists.column     = req.column;
+  lists.n_rows     = n_rows;
+  lists.dim        = dim;
+  lists.n_clusters = n_clusters;
   lists.offsets.assign(static_cast<std::size_t>(n_clusters) + 1, 0);
   std::vector<std::vector<std::int64_t>> start = hist;
   {
@@ -1742,7 +1742,7 @@ cluster_lists_result build_lists(duckdb::SiriusContext& ctx,
       auto staged     = walk.take(i);
       auto const rows = static_cast<std::int64_t>(staged.view.size());
       if (rows == 0) { continue; }
-      auto const vectors       = list_column_as_dataset_view(staged.view, dim);
+      auto const vectors = list_column_as_dataset_view(staged.view, dim);
 
       auto const runs_owner = std::make_shared<std::vector<run>>();
       if (grouped_copies) {
@@ -1961,8 +1961,7 @@ cluster_lists_result build_lists(duckdb::SiriusContext& ctx,
   }
   if (encoding == list_encoding::float16 || encoding == list_encoding::int8) {
     unsigned long long tiny = 0;
-    CUDF_CUDA_TRY(cudaMemcpy(
-      &tiny, tiny_components.data(), sizeof(tiny), cudaMemcpyDeviceToHost));
+    CUDF_CUDA_TRY(cudaMemcpy(&tiny, tiny_components.data(), sizeof(tiny), cudaMemcpyDeviceToHost));
     if (tiny != 0) {
       throw duckdb::InvalidInputException(
         fn + ": " + std::to_string(tiny) +
@@ -2105,18 +2104,18 @@ cluster_lists_result run_kmeans_build_lists(duckdb::SiriusContext& ctx,
   auto const metric          = entry->meta.metric;
   auto const n_clusters      = entry->meta.n_lists;
   auto result                = build_lists(ctx,
-                                           fn,
-                                           req,
-                                           storage,
-                                           host_tier,
-                                           unit_rows,
-                                           c,
-                                           centroids,
-                                           n_clusters,
-                                           metric,
-                                           lists,
-                                           reserved_bytes,
-                                           int8_if_float16);
+                            fn,
+                            req,
+                            storage,
+                            host_tier,
+                            unit_rows,
+                            c,
+                            centroids,
+                            n_clusters,
+                            metric,
+                            lists,
+                            reserved_bytes,
+                            int8_if_float16);
 
   index_metadata meta;
   meta.kind           = index_kind::cluster_lists;
@@ -2141,9 +2140,9 @@ statement_lists build_statement_lists(duckdb::SiriusContext& ctx,
                                       std::int64_t n_clusters)
 {
   static const std::string fn = "vector join";
-  auto& memory_manager = ctx.get_memory_manager();
-  auto gpu_spaces      = memory_manager.get_memory_spaces_for_tier(cucascade::memory::Tier::GPU);
-  auto host_spaces     = memory_manager.get_memory_spaces_for_tier(cucascade::memory::Tier::HOST);
+  auto& memory_manager        = ctx.get_memory_manager();
+  auto gpu_spaces  = memory_manager.get_memory_spaces_for_tier(cucascade::memory::Tier::GPU);
+  auto host_spaces = memory_manager.get_memory_spaces_for_tier(cucascade::memory::Tier::HOST);
   if (gpu_spaces.empty() || host_spaces.empty()) {
     throw duckdb::InvalidInputException(fn + ": no GPU or HOST memory space available");
   }
@@ -2153,22 +2152,21 @@ statement_lists build_statement_lists(duckdb::SiriusContext& ctx,
 
   // What build_lists_in_query asks of a pinned column: the fit's defaults, and lists that answer
   // exactly, FLOAT16 for the metrics that score from them.
-  bool const cosine = metric == "cosine";
-  auto const storage =
-    cosine || metric == "ip" ? list_storage::float16 : list_storage::exact;
+  bool const cosine  = metric == "cosine";
+  auto const storage = cosine || metric == "ip" ? list_storage::float16 : list_storage::exact;
   kmeans_assign_request assign;
   assign.column = "vector";
   assign.dim    = dim;
   check_lists_storage(fn, assign, storage, cosine);
 
   kmeans_fit_request fit;
-  fit.column          = assign.column;
-  fit.dim             = dim;
-  fit.spec.n_clusters = std::clamp<std::int64_t>(n_clusters, 1, std::max<std::int64_t>(c.n_rows(), 1));
+  fit.column = assign.column;
+  fit.dim    = dim;
+  fit.spec.n_clusters =
+    std::clamp<std::int64_t>(n_clusters, 1, std::max<std::int64_t>(c.n_rows(), 1));
   statement_lists out;
-  auto const fitted =
-    fit_centroids(ctx, fn, fit, c, /*erase_named=*/false, out.centroids);
-  auto const build = [&](list_storage as) {
+  auto const fitted = fit_centroids(ctx, fn, fit, c, /*erase_named=*/false, out.centroids);
+  auto const build  = [&](list_storage as) {
     if (auto const* v = std::getenv("SIRIUS_VSS_TEST_LISTS_DECLINE");
         v != nullptr && std::string_view{v} == "float16" && as != list_storage::float32) {
       throw std::runtime_error("SIRIUS_VSS_TEST_LISTS_DECLINE=float16");
@@ -2176,17 +2174,17 @@ statement_lists build_statement_lists(duckdb::SiriusContext& ctx,
     out.lists                  = std::make_unique<cluster_lists>();
     std::size_t reserved_bytes = 0;
     out.result                 = build_lists(ctx,
-                                             fn,
-                                             assign,
-                                             as,
-                                             /*host_tier=*/false,
-                                             cosine,
-                                             c,
-                                             out.centroids.get(),
-                                             fitted.n_clusters,
-                                             ann_distance_type_from_metric(fit.metric),
-                                             *out.lists,
-                                             reserved_bytes);
+                             fn,
+                             assign,
+                             as,
+                             /*host_tier=*/false,
+                             cosine,
+                             c,
+                             out.centroids.get(),
+                             fitted.n_clusters,
+                             ann_distance_type_from_metric(fit.metric),
+                             *out.lists,
+                             reserved_bytes);
   };
   // FLOAT16 lists keep an FP32 copy of the rows on the host, and stage it there as they are
   // built. Where the host pool cannot hold that beside the scanned corpus, FP32 lists on the

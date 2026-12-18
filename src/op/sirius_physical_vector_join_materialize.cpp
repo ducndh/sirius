@@ -51,6 +51,7 @@
 #include <rmm/error.hpp>
 #include <rmm/resource_ref.hpp>
 
+#include <cuda_runtime.h>
 #include <nvtx3/nvtx3.hpp>
 
 #include <cucascade/cudf/gpu_data_representation.hpp>
@@ -62,8 +63,6 @@
 #include <cucascade/memory/memory_space.hpp>
 #include <fcntl.h>
 #include <unistd.h>
-
-#include <cuda_runtime.h>
 
 #include <algorithm>
 #include <cstddef>
@@ -414,7 +413,7 @@ void sirius_physical_vector_join_materialize::ensure_initialized(
 
   auto left_pin  = _probe_side ? nullptr
                                : _scan_manager->find_pinned_entry_for_duckdb_table(
-                                   left.catalog, left.schema, left.table, left.table_identity);
+                                  left.catalog, left.schema, left.table, left.table_identity);
   auto right_pin = _build_side ? nullptr
                                : _scan_manager->find_pinned_entry_for_duckdb_table(
                                    right.catalog, right.schema, right.table, right.table_identity);
@@ -777,7 +776,8 @@ std::unique_ptr<operator_data> sirius_physical_vector_join_materialize::execute(
       }
       merged = cudf::concatenate(views, stream, space->get_default_allocator());
     }
-    batches.push_back(sirius::make_data_batch(std::move(merged), *space, stream, batch_telemetry()));
+    batches.push_back(
+      sirius::make_data_batch(std::move(merged), *space, stream, batch_telemetry()));
     small.clear();
     small_rows = 0;
   };

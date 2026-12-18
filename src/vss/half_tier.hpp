@@ -97,10 +97,10 @@ inline bound radius_bound(float eps)
 
 /// A top-k join's bound for one probe row before its pairs are ranked: none is in, and a pair is
 /// out when its FP32 distance exceeds the root of @p kth, the row's k-th smallest upper end (a
-/// squared FP32 distance, so k pairs are within it), or reaches the root of @p cap, the squared FP32
-/// distance of k pairs already read, which it could only tie. Squared FP32 distances are discrete:
-/// one below cap has a root below sqrt(cap) by far more than the root's double rounding. A cap at
-/// or below zero puts every pair out; an infinite or missing one bounds nothing.
+/// squared FP32 distance, so k pairs are within it), or reaches the root of @p cap, the squared
+/// FP32 distance of k pairs already read, which it could only tie. Squared FP32 distances are
+/// discrete: one below cap has a root below sqrt(cap) by far more than the root's double rounding.
+/// A cap at or below zero puts every pair out; an infinite or missing one bounds nothing.
 CUDF_HOST_DEVICE inline bound row_bound(float kth, float cap)
 {
   double reject = kth < INFINITY ? ::nextafter(::sqrt(static_cast<double>(kth > 0.f ? kth : 0.f)),

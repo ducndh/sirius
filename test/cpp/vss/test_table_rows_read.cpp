@@ -111,7 +111,7 @@ struct stored_rows {
       for (std::uint64_t v = 0; v < s.count; ++v) {
         auto const at = s.start + v;
         out[v]        = value_of(first + static_cast<std::int64_t>(at) / kDim,
-                                 static_cast<std::int64_t>(at) % kDim);
+                          static_cast<std::int64_t>(at) % kDim);
       }
       table_rows::segment seg;
       seg.block_id     = block[i];
@@ -266,7 +266,7 @@ TEST_CASE("table rows of an ALPRD column come back as DuckDB returns them", "[vs
 {
   constexpr std::int64_t kDim  = 48;
   constexpr std::int64_t kRows = 125000;
-  auto const path = std::filesystem::temp_directory_path() /
+  auto const path              = std::filesystem::temp_directory_path() /
                     ("sirius_table_rows_alprd_" + std::to_string(::getpid()) + ".duckdb");
   std::filesystem::remove(path);
   std::vector<float> truth(static_cast<std::size_t>(kRows * kDim));

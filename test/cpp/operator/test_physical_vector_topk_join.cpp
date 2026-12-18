@@ -470,13 +470,13 @@ TEST_CASE("vector top-k join: LEFT over several right batches keeps a row with n
   li.push_back(103);
   lv.push_back({3e19F, 3e19F, 3e19F});
   li.push_back(104);
-  auto ops     = make_ops(/*k=*/3, "l2", /*is_similarity=*/false, 1 << 20, duckdb::JoinType::LEFT);
-  auto batches = run_batches(
-    ops,
-    {make_left_batch(lv, li)},
-    {make_right_batch(slice_of(RIGHT_VECS, 0, 2), slice_of(RIGHT_IDS, 0, 2)),
-     make_right_batch(slice_of(RIGHT_VECS, 2, 4), slice_of(RIGHT_IDS, 2, 4)),
-     make_right_batch(slice_of(RIGHT_VECS, 4, 6), slice_of(RIGHT_IDS, 4, 6))});
+  auto ops = make_ops(/*k=*/3, "l2", /*is_similarity=*/false, 1 << 20, duckdb::JoinType::LEFT);
+  auto batches =
+    run_batches(ops,
+                {make_left_batch(lv, li)},
+                {make_right_batch(slice_of(RIGHT_VECS, 0, 2), slice_of(RIGHT_IDS, 0, 2)),
+                 make_right_batch(slice_of(RIGHT_VECS, 2, 4), slice_of(RIGHT_IDS, 2, 4)),
+                 make_right_batch(slice_of(RIGHT_VECS, 4, 6), slice_of(RIGHT_IDS, 4, 6))});
   std::map<int32_t, std::vector<int32_t>> named;
   std::map<int32_t, int> unnamed;
   for (auto const& b : batches) {

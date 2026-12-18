@@ -802,21 +802,22 @@ class corpus_lists_chooser {
     bool const int8_ok =
       !scanned && !cosine && !ip && req.mode == vector_join_mode::per_row_top_k &&
       bound_filter_f16_supports(req.dim) && bound_filter_int8_supports(req.dim, /*rescored=*/true);
-    auto choice       = scanned ? std::nullopt
-                                : find_exact_lists(_context,
-                                                   *sirius_ctx,
-                                                   catalog,
-                                                   schema,
-                                                   table_name,
-                                                   column,
-                                                   cosine,
-                                                   static_cast<std::int64_t>(rows),
-                                                   1,
-                                                   ip,
-                                                   int8_ok);
-    auto pin          = scanned ? nullptr
-                                : sirius_ctx->get_scan_manager().find_pinned_entry_for_duckdb_table(
-                           catalog, schema, table_name, sirius::vss::table_identity_of(*pinned_table));
+    auto choice = scanned ? std::nullopt
+                          : find_exact_lists(_context,
+                                             *sirius_ctx,
+                                             catalog,
+                                             schema,
+                                             table_name,
+                                             column,
+                                             cosine,
+                                             static_cast<std::int64_t>(rows),
+                                             1,
+                                             ip,
+                                             int8_ok);
+    auto pin    = scanned
+                    ? nullptr
+                    : sirius_ctx->get_scan_manager().find_pinned_entry_for_duckdb_table(
+                     catalog, schema, table_name, sirius::vss::table_identity_of(*pinned_table));
     access_path_shape shape;
     shape.probe_rows       = std::max(probe_rows, 1.0);
     shape.corpus_rows      = static_cast<double>(rows);
@@ -827,11 +828,11 @@ class corpus_lists_chooser {
     auto describe      = [&](exact_lists_choice const& c) {
       shape.list_bytes_per_value =
         c.encoding == list_encoding::uint8 || c.encoding == list_encoding::int8 ? 1
-        : c.encoding == list_encoding::float16                                  ? 2
-                                                                                : 4;
-      shape.lists_on_device      = c.on_device;
-      shape.n_clusters           = static_cast<double>(c.n_clusters);
-      shape.inexact_unseeded     = c.encoding == list_encoding::float16 && !c.seeded;
+             : c.encoding == list_encoding::float16                                  ? 2
+                                                                                     : 4;
+      shape.lists_on_device  = c.on_device;
+      shape.n_clusters       = static_cast<double>(c.n_clusters);
+      shape.inexact_unseeded = c.encoding == list_encoding::float16 && !c.seeded;
     };
     if (!choice) {
       auto const* build_env = std::getenv("SIRIUS_VSS_BUILD_IN_QUERY");
@@ -982,12 +983,11 @@ class corpus_lists_chooser {
                                                               std::int64_t n_clusters)
   {
     req.statement_clusters = std::max<std::int64_t>(n_clusters, 1);
-    return exact_lists_choice{
-      std::string{"(built by the join over its scan)"},
-      req.statement_clusters,
-      list_encoding::float16,
-      true,
-      n_clusters == 1};
+    return exact_lists_choice{std::string{"(built by the join over its scan)"},
+                              req.statement_clusters,
+                              list_encoding::float16,
+                              true,
+                              n_clusters == 1};
   }
 
   /// Fits a clustering of the pinned column into @p n_clusters and writes its lists, under @p name,
@@ -1015,18 +1015,18 @@ class corpus_lists_chooser {
       fit.table          = table;
       fit.table_identity = table_identity;
       fit.column         = column;
-      fit.dim     = req.dim;
+      fit.dim            = req.dim;
       fit.spec.n_clusters =
         std::clamp<std::int64_t>(n_clusters, 1, static_cast<std::int64_t>(rows));
       run_kmeans_fit(ctx, fit);
       kmeans_assign_request lists;
-      lists.clustering = name;
-      lists.catalog    = catalog;
-      lists.schema     = schema;
-      lists.table      = table;
+      lists.clustering     = name;
+      lists.catalog        = catalog;
+      lists.schema         = schema;
+      lists.table          = table;
       lists.table_identity = table_identity;
-      lists.column     = column;
-      lists.dim        = req.dim;
+      lists.column         = column;
+      lists.dim            = req.dim;
       // Inner-product lists are FLOAT16 like cosine's, but of the rows as they are.
       run_kmeans_build_lists(
         ctx,
@@ -1619,14 +1619,14 @@ class rewriter {
         op->Cast<duckdb::LogicalJoin>().right_projection_map.clear();
       }
     }
-    auto& dj_join                = dj.Cast<duckdb::LogicalJoin>();
+    auto& dj_join = dj.Cast<duckdb::LogicalJoin>();
     dj_join.left_projection_map.assign(maps[0].begin(), maps[0].end());
     dj_join.right_projection_map.assign(maps[1].begin(), maps[1].end());
-    auto lateral                 = std::move(*at);
-    auto path                    = std::move(dj.children[sub_child]);
-    dj.children[sub_child]       = std::move(lateral);
-    *at                          = std::move(slot);
-    slot                         = std::move(path);
+    auto lateral           = std::move(*at);
+    auto path              = std::move(dj.children[sub_child]);
+    dj.children[sub_child] = std::move(lateral);
+    *at                    = std::move(slot);
+    slot                   = std::move(path);
     resolve_types_bottom_up(*slot);
     duckdb::vector<unique_ptr<Expression>> exprs;
     for (std::size_t i = 0; i < _slot_bindings.size(); ++i) {
@@ -1835,8 +1835,9 @@ class rewriter {
     auto const field_col = [&](const Expression& f) {
       auto const& b = f.Cast<duckdb::BoundColumnRefExpression>().Binding();
       auto const at = vec_at(b);
-      return at < delim_bindings.size() ? join_col{false, ColumnBinding{}, call->kind, delim_cols[at]}
-                                        : join_col{false, b, call->kind};
+      return at < delim_bindings.size()
+               ? join_col{false, ColumnBinding{}, call->kind, delim_cols[at]}
+               : join_col{false, b, call->kind};
     };
     for (auto const& f : fields) {
       if (auto const fc = as_distance_call(*f); fc && same_pair(*fc, delim_vec, corpus_vec)) {
@@ -2020,8 +2021,8 @@ class rewriter {
     bool const corpus_left = dgi == 1;
     auto const& corpus_e   = corpus_left ? cond.GetLHS() : cond.GetRHS();
     auto const& delim_e    = corpus_left ? cond.GetRHS() : cond.GetLHS();
-    auto const cmp = corpus_left ? cond.GetComparisonType()
-                                 : duckdb::FlipComparisonExpression(cond.GetComparisonType());
+    auto const cmp         = corpus_left ? cond.GetComparisonType()
+                                         : duckdb::FlipComparisonExpression(cond.GetComparisonType());
     if (corpus_e.GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF ||
         delim_e.GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
       return 34;
@@ -2434,11 +2435,12 @@ class rewriter {
               returned_names.push_back(rn[j]);
             }
             pinned = true;
-            corpus_lists_chooser{_context}.use_lists(req,
-                      *table,
-                      *name_of(corpus_vec),
-                      right_rows,
-                      static_cast<double>(probe->EstimateCardinality(_context)));
+            corpus_lists_chooser{_context}.use_lists(
+              req,
+              *table,
+              *name_of(corpus_vec),
+              right_rows,
+              static_cast<double>(probe->EstimateCardinality(_context)));
           } catch (std::exception& e) {
             SIRIUS_LOG_DEBUG("[vector_join_rewrite] top-k pinned corpus declined: {}", e.what());
           }
@@ -3414,8 +3416,8 @@ void drop_kept_for_stale_pins(duckdb::ClientContext& context,
         if (auto const why =
               pinned_rows_mismatch(context, *pin, table->Cast<duckdb::DuckTableEntry>())) {
           std::size_t dropped = 0;
-          auto const names = table->GetColumns().GetColumnNames();
-          auto const types = table->GetColumns().GetColumnTypes();
+          auto const names    = table->GetColumns().GetColumnNames();
+          auto const types    = table->GetColumns().GetColumnTypes();
           for (std::size_t i = 0; i < names.size(); ++i) {
             if (types[i].id() != duckdb::LogicalTypeId::ARRAY) { continue; }
             for (auto const& clustering : ctx.get_cuvs_index_cache().names_on_column(

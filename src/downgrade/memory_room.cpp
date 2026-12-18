@@ -105,7 +105,9 @@ memory_room::stop_scope::stop_scope(std::function<bool()> stopped) noexcept
 memory_room::stop_scope::~stop_scope() { thread_stop = _previous; }
 
 std::function<bool()> memory_room::stop_scope::bound()
-{ return thread_stop != nullptr ? *thread_stop : std::function<bool()>{}; }
+{
+  return thread_stop != nullptr ? *thread_stop : std::function<bool()>{};
+}
 
 memory_room::memory_room(executors const* all,
                          std::chrono::milliseconds warn_every,

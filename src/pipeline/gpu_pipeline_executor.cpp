@@ -55,7 +55,10 @@ namespace {
 /// dispatch gives it back too.
 class tasks_in_flight_count {
  public:
-  explicit tasks_in_flight_count(std::atomic<size_t>& count) : _count(&count) { count.fetch_add(1); }
+  explicit tasks_in_flight_count(std::atomic<size_t>& count) : _count(&count)
+  {
+    count.fetch_add(1);
+  }
   tasks_in_flight_count(tasks_in_flight_count&& other) noexcept
     : _count(std::exchange(other._count, nullptr))
   {
@@ -70,7 +73,6 @@ class tasks_in_flight_count {
   std::atomic<size_t>* _count;
 };
 }  // namespace
-
 
 gpu_pipeline_executor::gpu_pipeline_executor(
   sirius::exec::query_lifecycle_registry& lifecycle,
@@ -448,10 +450,10 @@ void gpu_pipeline_executor::process_task(
       },
       [this,
        query_id,
-       task       = std::move(pipeline_task),
-       exc_stream = std::move(exc_stream),
-       consumers  = std::move(output_consumers),
-       completion = std::move(completion),
+       task            = std::move(pipeline_task),
+       exc_stream      = std::move(exc_stream),
+       consumers       = std::move(output_consumers),
+       completion      = std::move(completion),
        tasks_in_flight = std::move(tasks_in_flight),
        pipeline]() mutable {
         // The enclosing leased callable retains all captures through this error boundary.

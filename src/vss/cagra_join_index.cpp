@@ -43,7 +43,9 @@ namespace sirius::vss {
 namespace {
 
 std::string cache_key(cagra_index_target const& t)
-{ return build_ann_index_cache_key(t.catalog, t.schema, t.table, t.column, "cagra"); }
+{
+  return build_ann_index_cache_key(t.catalog, t.schema, t.table, t.column, "cagra");
+}
 
 double gib(std::size_t bytes) { return static_cast<double>(bytes) / 1073741824.0; }
 

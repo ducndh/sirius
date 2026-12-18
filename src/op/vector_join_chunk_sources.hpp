@@ -90,10 +90,10 @@ bool chunk_read_ahead_on();
 /// HOST-tier pin: each chunk is copied device-side on demand through the same converter
 /// the scan path uses, and freed when the caller drops the returned owner. Peak device
 /// memory is therefore set by the chunks in flight, not by the corpus size.
-/// The FP32 rows of a corpus whose batches hold half-precision rows and keep the FP32 ones elsewhere
-/// (beside the corpus or in its stored table), as chunks of the half source's rows: each chunk read
-/// row by row through @p read. For a block the bounded half-precision search cannot take (a probe
-/// row outside half's range), which then searches in FP32 as over a corpus stored in FP32.
+/// The FP32 rows of a corpus whose batches hold half-precision rows and keep the FP32 ones
+/// elsewhere (beside the corpus or in its stored table), as chunks of the half source's rows: each
+/// chunk read row by row through @p read. For a block the bounded half-precision search cannot take
+/// (a probe row outside half's range), which then searches in FP32 as over a corpus stored in FP32.
 class gathered_exact_chunk_source : public vector_chunk_source {
  public:
   using reader = std::function<void(
@@ -139,10 +139,10 @@ class gathered_exact_chunk_source : public vector_chunk_source {
     staged_vector_chunk out;
     if (own_reservation &&
         !vss::make_staging_room(nullptr, space, stream, chunk_bytes(i), out.reservation)) {
-      vss::throw_staging_shortfall(space,
-                                   chunk_bytes(i),
-                                   "[sirius_physical_vector_join_stream] FP32 rows of chunk " +
-                                     std::to_string(i));
+      vss::throw_staging_shortfall(
+        space,
+        chunk_bytes(i),
+        "[sirius_physical_vector_join_stream] FP32 rows of chunk " + std::to_string(i));
     }
     auto const mr =
       out.reservation ? out.reservation->get_memory_resource() : space.get_default_allocator();
@@ -282,7 +282,7 @@ class source_chunk_source : public vector_chunk_source {
         oom != nullptr && std::string_view{oom} == "1") {
       throw rmm::out_of_memory("injected out of memory reading a probe split");
     }
-    auto const start = std::chrono::steady_clock::now();
+    auto const start  = std::chrono::steady_clock::now();
     auto const& split = _splits[i];
     auto batch        = _scan.read_deferred(split, space, ::cuda::stream_ref{stream.get()});
     auto const table  = sirius::get_cudf_table_view(*batch);
@@ -297,8 +297,8 @@ class source_chunk_source : public vector_chunk_source {
     if (_output_columns > 0 && !_columns->has(i)) {
       std::vector<cudf::size_type> keep(_output_columns);
       std::iota(keep.begin(), keep.end(), cudf::size_type{1});
-      auto copy = std::make_unique<cudf::table>(
-        table.select(keep), stream, space.get_default_allocator());
+      auto copy =
+        std::make_unique<cudf::table>(table.select(keep), stream, space.get_default_allocator());
       auto kept = sirius::make_data_batch(std::move(copy), space, stream, _telemetry_info);
       if (_ctx != nullptr) {
         auto const hosts =
@@ -383,11 +383,15 @@ class cluster_lists_chunk_source : public vector_chunk_source {
   staged_vector_chunk stage(std::size_t i,
                             cucascade::memory::memory_space& space,
                             ::cuda::stream_ref stream) override
-  { return staged_chunk(i, space, stream, /*own_reservation=*/true); }
+  {
+    return staged_chunk(i, space, stream, /*own_reservation=*/true);
+  }
   staged_vector_chunk stage_for_task(std::size_t i,
                                      cucascade::memory::memory_space& space,
                                      ::cuda::stream_ref stream) override
-  { return staged_chunk(i, space, stream, /*own_reservation=*/false); }
+  {
+    return staged_chunk(i, space, stream, /*own_reservation=*/false);
+  }
   void count_reads() override { _count_reads = true; }
 
  private:
@@ -415,7 +419,7 @@ class cluster_lists_chunk_source : public vector_chunk_source {
     }
     auto const mr =
       reservation ? reservation->get_memory_resource() : space.get_default_allocator();
-    auto buffer   = std::make_unique<rmm::device_buffer>(
+    auto buffer = std::make_unique<rmm::device_buffer>(
       static_cast<std::size_t>(rows) * float_row_bytes(), stream, mr);
     if (_exact_rows) {
       // Layout rows [first, first + rows) of the kept FP32 rows, which the re-score reads too.
@@ -608,7 +612,7 @@ class chunk_read_ahead {
       _wake.wait(lock, [this] { return _stop || !_reads.empty(); });
       if (_reads.empty()) { return; }
       auto const busy_from = std::chrono::steady_clock::now();
-      auto read = std::move(_reads.front());
+      auto read            = std::move(_reads.front());
       _reads.pop_front();
       lock.unlock();
       std::exception_ptr error;
@@ -618,7 +622,7 @@ class chunk_read_ahead {
       } catch (...) {
         error = std::current_exception();
       }
-      read = nullptr;  // drops the batch's read lock before the task is told
+      read               = nullptr;  // drops the batch's read lock before the task is told
       auto const busy_to = std::chrono::steady_clock::now();
       _idle_ns += static_cast<std::uint64_t>(
         std::chrono::duration_cast<std::chrono::nanoseconds>(busy_from - idle_from).count());

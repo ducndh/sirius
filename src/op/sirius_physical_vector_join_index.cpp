@@ -59,7 +59,9 @@ namespace sirius::op {
 namespace {
 
 double seconds_since(std::chrono::steady_clock::time_point start)
-{ return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count(); }
+{
+  return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+}
 
 bool phase_debug() { return std::getenv("SIRIUS_VECTOR_JOIN_PHASE_DEBUG") != nullptr; }
 
@@ -233,8 +235,8 @@ vss::shaped_join_result sirius_physical_vector_join_stream::index_join_task(
           if (auto const* parts =
                 dynamic_cast<vss::cagra_partitioned_index const*>(state.entry->index.get())) {
             rmm::cuda_stream probe_stream;
-            ::cuda::stream_ref const probe_view    = probe_stream;
-            std::int64_t probe_rows                = 0;
+            ::cuda::stream_ref const probe_view = probe_stream;
+            std::int64_t probe_rows             = 0;
             for (std::size_t i = 0; i < _num_left; ++i) {
               probe_rows += static_cast<std::int64_t>(_probe->chunk_rows(i));
             }
@@ -316,15 +318,15 @@ vss::shaped_join_result sirius_physical_vector_join_stream::index_join_task(
   auto const exact_source = rows_map->view();
 
   auto neighbors_col    = cudf::make_numeric_column(cudf::data_type{cudf::type_id::INT64},
-                                                    static_cast<cudf::size_type>(n_left * k_join),
-                                                    cudf::mask_state::UNALLOCATED,
-                                                    stream,
-                                                    mr);
+                                                 static_cast<cudf::size_type>(n_left * k_join),
+                                                 cudf::mask_state::UNALLOCATED,
+                                                 stream,
+                                                 mr);
   auto distances_col    = cudf::make_numeric_column(cudf::data_type{cudf::type_id::FLOAT32},
-                                                    static_cast<cudf::size_type>(n_left * k_join),
-                                                    cudf::mask_state::UNALLOCATED,
-                                                    stream,
-                                                    mr);
+                                                 static_cast<cudf::size_type>(n_left * k_join),
+                                                 cudf::mask_state::UNALLOCATED,
+                                                 stream,
+                                                 mr);
   auto* const ids       = neighbors_col->mutable_view().data<std::int64_t>();
   auto* const distances = distances_col->mutable_view().data<float>();
 

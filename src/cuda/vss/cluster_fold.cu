@@ -586,8 +586,8 @@ __global__ void half_rows_norms_kernel(float const* x,
       // A difference below 2^-75 squares to a denormal or to nothing: each term may lose up to
       // 2^-149, the sum's root up to sqrt(d) 2^-74.5. A row with any inexact value gets that
       // much more, so its error is zero only when the row equals its half copy.
-      float const e = sqrtf(err) * (1.f + 1e-6f) +
-                      (inexact != 0 ? sqrtf(static_cast<float>(d)) * 0x1p-74f : 0.f);
+      float const e =
+        sqrtf(err) * (1.f + 1e-6f) + (inexact != 0 ? sqrtf(static_cast<float>(d)) * 0x1p-74f : 0.f);
       if (row_error != nullptr) { row_error[r] = e; }
       if (max_error_bits != nullptr) { atomicMax(max_error_bits, __float_as_uint(e)); }
       if (max_norm_bits != nullptr) { atomicMax(max_norm_bits, __float_as_uint(acc)); }
@@ -733,8 +733,8 @@ __global__ void half_verdicts_kernel(float const* d,
         half_tier::interval_of(d[i], e, widening),
         half_tier::row_bound(join.kth[r], join.cap != nullptr ? join.cap[r] : INFINITY));
     } else if (e == 0.f) {
-      v = half_tier::within_radius(d[i], join.eps) ? half_tier::verdict::in
-                                                   : half_tier::verdict::out;
+      v =
+        half_tier::within_radius(d[i], join.eps) ? half_tier::verdict::in : half_tier::verdict::out;
     } else {
       v = half_tier::decide(half_tier::interval_of(d[i], e, widening), radius);
       if (open_in && v == half_tier::verdict::in) { v = half_tier::verdict::open; }
@@ -1550,7 +1550,9 @@ orthogonality_defect rotation_defect(double const* q,
                                      int64_t d,
                                      ::cuda::stream_ref stream,
                                      rmm::device_async_resource_ref mr)
-{ return defect_of_rows(q, d, stream, mr); }
+{
+  return defect_of_rows(q, d, stream, mr);
+}
 
 orthogonality_defect rotation_defect(float const* q,
                                      int64_t d,
@@ -2259,8 +2261,7 @@ void code_topk_merge(int32_t const* rows,
   rmm::device_uvector<int32_t> per_row(static_cast<std::size_t>(n_rows + 1), stream, mr);
   rmm::device_uvector<int64_t> before(static_cast<std::size_t>(n_rows + 1), stream, mr);
   rmm::device_uvector<float> out(static_cast<std::size_t>(n_rows * k), stream, mr);
-  CUDF_CUDA_TRY(
-    cudaMemsetAsync(per_row.data(), 0, per_row.size() * sizeof(int32_t), stream.get()));
+  CUDF_CUDA_TRY(cudaMemsetAsync(per_row.data(), 0, per_row.size() * sizeof(int32_t), stream.get()));
   gap_count_kernel<<<std::min(grid_for(n), 65535), kBlock, 0, stream.get()>>>(
     rows, n, per_row.data());
   CUDF_CUDA_TRY(cudaGetLastError());
@@ -2503,17 +2504,17 @@ void half_verdicts(float const* d,
   if (n == 0) { return; }
   auto const grid = std::min(grid_for(n), 65535);
   half_verdicts_kernel<<<grid, kBlock, 0, stream.get()>>>(d,
-                                                         ids,
-                                                         id_base,
-                                                         row_error,
-                                                         rows,
-                                                         probe_error,
-                                                         widening,
-                                                         bound,
-                                                         half_tier::radius_bound(bound.eps),
-                                                         open_in,
-                                                         verdict,
-                                                         n);
+                                                          ids,
+                                                          id_base,
+                                                          row_error,
+                                                          rows,
+                                                          probe_error,
+                                                          widening,
+                                                          bound,
+                                                          half_tier::radius_bound(bound.eps),
+                                                          open_in,
+                                                          verdict,
+                                                          n);
   CUDF_CHECK_CUDA(stream.get());
 }
 

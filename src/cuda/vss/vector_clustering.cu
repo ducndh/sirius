@@ -299,11 +299,8 @@ bool settles_nearest(cuvs::distance::DistanceType metric)
 
 // A zero row has no direction: under cosine every centroid is as near, and it takes the first
 // k, the lowest-numbered.
-__global__ void zero_rows_take_first_kernel(float const* rows,
-                                            std::int64_t m,
-                                            std::int64_t d,
-                                            std::int64_t k,
-                                            std::int32_t* ids)
+__global__ void zero_rows_take_first_kernel(
+  float const* rows, std::int64_t m, std::int64_t d, std::int64_t k, std::int32_t* ids)
 {
   for (std::int64_t r = blockIdx.x * static_cast<std::int64_t>(blockDim.x) + threadIdx.x; r < m;
        r += static_cast<std::int64_t>(gridDim.x) * blockDim.x) {
@@ -351,7 +348,8 @@ rmm::device_uvector<std::int32_t> settled_nearest_ids(raft::device_resources con
     mr);
   constexpr std::int64_t block = 256;
   auto const grid = static_cast<int>(std::clamp<std::int64_t>((m + block - 1) / block, 1, 65535));
-  zero_rows_take_first_kernel<<<grid, block, 0, stream.get()>>>(unit_rows.data(), m, d, k, out.data());
+  zero_rows_take_first_kernel<<<grid, block, 0, stream.get()>>>(
+    unit_rows.data(), m, d, k, out.data());
   CUDF_CHECK_CUDA(stream.get());
   stream.sync();
   return out;
@@ -428,7 +426,9 @@ rmm::device_uvector<std::int32_t> nearest_centroid_ids(raft::device_resources co
   auto const centers = list_column_as_dataset_view(centroids, dim);
   auto const edges   = static_cast<std::int64_t>(queries.extent(0)) * n_probes;
   column_size(edges, "vector join routing");
-  if (settles_nearest(metric)) { return settled_nearest_ids(res, centers, queries, n_probes, metric, stream, mr); }
+  if (settles_nearest(metric)) {
+    return settled_nearest_ids(res, centers, queries, n_probes, metric, stream, mr);
+  }
   auto const knn = nearest_centroids(res, centers, queries, n_probes, metric, mr);
   rmm::device_uvector<std::int32_t> out(static_cast<std::size_t>(edges), stream, mr);
   constexpr std::int64_t block = 256;
@@ -874,10 +874,8 @@ void centroid_labeler::label(cudf::column_view const& vectors, std::int32_t* lab
   auto const dim    = s.dim;
   if (!s.seeds) {
     for (std::int64_t at = 0; at < total; at += kLabelBatch) {
-      s.nearest(queries.data_handle() + at * dim,
-                std::min(kLabelBatch, total - at),
-                labels + at,
-                false);
+      s.nearest(
+        queries.data_handle() + at * dim, std::min(kLabelBatch, total - at), labels + at, false);
     }
     return;
   }

@@ -123,11 +123,11 @@
 #ifdef SIRIUS_WITH_MELD_UNITS
 #include "meld/meld_units_pass.hpp"
 #endif
-#include "util/segfault_backtrace.hpp"
-#include "vss/cluster_lists.hpp"
 #include "telemetry/data_batch_probe.hpp"
+#include "util/segfault_backtrace.hpp"
 #include "vss/cagra_join_index.hpp"
 #include "vss/cagra_partitions.hpp"
+#include "vss/cluster_lists.hpp"
 #include "vss/cuvs_index_cache.hpp"
 #include "vss/distance_metric.hpp"
 #include "vss/kmeans_functions.hpp"
@@ -1863,12 +1863,16 @@ static unique_ptr<FunctionData> VectorJoinIndexStatsBind(ClientContext&,
     return_types.push_back(std::move(type));
   };
   column("index_event", LogicalType::VARCHAR);
-  for (auto const* name :
-       {"build_convert_s", "build_s", "probe_convert_s", "search_s", "rescore_s", "route_s", "move_s"}) {
+  for (auto const* name : {"build_convert_s",
+                           "build_s",
+                           "probe_convert_s",
+                           "search_s",
+                           "rescore_s",
+                           "route_s",
+                           "move_s"}) {
     column(name, LogicalType::DOUBLE);
   }
-  for (auto const* name :
-       {"build_peak_bytes", "index_bytes", "batches", "probe_rows", "misses"}) {
+  for (auto const* name : {"build_peak_bytes", "index_bytes", "batches", "probe_rows", "misses"}) {
     column(name, LogicalType::BIGINT);
   }
   return make_uniq<TableFunctionData>();
@@ -1924,7 +1928,8 @@ static void add_cagra_options(TypedKwargs& options)
   options.Add("partition_probes", LogicalType::BIGINT);
 }
 
-//! Takes one CAGRA option into @p settings, noting its name in @p given. False if @p key is not one.
+//! Takes one CAGRA option into @p settings, noting its name in @p given. False if @p key is not
+//! one.
 static bool parse_cagra_option(std::string const& fn,
                                std::string const& key,
                                Value const& value,
@@ -1987,8 +1992,7 @@ static bool parse_cagra_option(std::string const& fn,
   return true;
 }
 
-static void check_cagra_settings(std::string const& fn,
-                                 sirius::vss::cagra_join_settings const& s)
+static void check_cagra_settings(std::string const& fn, sirius::vss::cagra_join_settings const& s)
 {
   auto const positive = [&](char const* name, int64_t v) {
     if (v < 1) { throw BinderException(fn + ": " + name + " must be >= 1"); }
@@ -2203,16 +2207,16 @@ static void SiriusCreateAnnIndexFunction(ClientContext& context,
     if (data.cagra.build.partitions > 1) {
       auto const host_spaces =
         memory_manager.get_memory_spaces_for_tier(cucascade::memory::Tier::HOST);
-      static_cast<void>(sirius::vss::build_partitioned_cagra_index_for_pin(
-        "sirius_create_ann_index",
-        sirius_ctx->get_cuvs_index_cache(),
-        target,
-        pin_owner,
-        data.cagra.build,
-        *target_space,
-        *host_spaces.front(),
-        telemetry_info,
-        report));
+      static_cast<void>(
+        sirius::vss::build_partitioned_cagra_index_for_pin("sirius_create_ann_index",
+                                                           sirius_ctx->get_cuvs_index_cache(),
+                                                           target,
+                                                           pin_owner,
+                                                           data.cagra.build,
+                                                           *target_space,
+                                                           *host_spaces.front(),
+                                                           telemetry_info,
+                                                           report));
     } else {
       static_cast<void>(sirius::vss::build_cagra_index_for_pin("sirius_create_ann_index",
                                                                sirius_ctx->get_cuvs_index_cache(),
@@ -2309,8 +2313,8 @@ static void SiriusCreateAnnIndexFunction(ClientContext& context,
                                                    data.column_name,
                                                    metric,
                                                    sirius::vss::index_kind::ivf_flat) > 0;
-    released_first = true;
-    reservation    = index_cache.reserve_index_memory(footprint, target_gpu);
+    released_first   = true;
+    reservation      = index_cache.reserve_index_memory(footprint, target_gpu);
     if (!reservation) {
       // Still not enough memory
       auto const avail = target_space->get_available_memory();
@@ -2818,9 +2822,9 @@ static int64_t ResolveVectorColumn(ClientContext& context,
                                    std::string& out_schema,
                                    std::string& out_table)
 {
-  auto const qname          = QualifiedName::Parse(table_arg);
-  auto const schema_name    = !qname.Schema().empty() ? qname.Schema() : Identifier(schema_arg);
-  auto& entry_base          = Catalog::GetEntry(
+  auto const qname       = QualifiedName::Parse(table_arg);
+  auto const schema_name = !qname.Schema().empty() ? qname.Schema() : Identifier(schema_arg);
+  auto& entry_base       = Catalog::GetEntry(
     context, CatalogType::TABLE_ENTRY, QualifiedName(qname.Catalog(), schema_name, qname.Name()));
   auto& entry = entry_base.Cast<DuckTableEntry>();
   out_catalog = entry.ParentCatalog().GetName().GetIdentifierName();
@@ -3244,8 +3248,9 @@ static void refuse_for_index_join(sirius::vss::vector_join_request const& req,
     throw BinderException("sirius_knn_join: search_mode => 'index' " + what);
   };
   if (eps_is_set || (join_mode_is_set && req.mode == vector_join_mode::threshold)) {
-    refuse("answers top-k per row, and a graph walk cannot prove a threshold join's pairs "
-           "complete; use search_mode => 'exact' or 'approx' with eps");
+    refuse(
+      "answers top-k per row, and a graph walk cannot prove a threshold join's pairs "
+      "complete; use search_mode => 'exact' or 'approx' with eps");
   }
   if (join_mode_is_set && req.mode != vector_join_mode::per_row_top_k) {
     refuse("answers top-k per row, not join_mode => 'global'");
@@ -3261,8 +3266,9 @@ static void refuse_for_index_join(sirius::vss::vector_join_request const& req,
     refuse("does not take clustering, cluster_column or n_probes, which belong to 'approx'");
   }
   if (req.build_from_scan) {
-    refuse("keeps one index per table and column, so it needs the corpus pinned, not "
-           "build_source => 'scan'");
+    refuse(
+      "keeps one index per table and column, so it needs the corpus pinned, not "
+      "build_source => 'scan'");
   }
 }
 
@@ -3347,7 +3353,8 @@ static unique_ptr<FunctionData> VectorJoinBindImpl(ClientContext& context,
       } else {
         throw BinderException(
           "sirius_knn_join: search_mode must be 'exact' or 'approx', or 'index' for a join through "
-          "a CAGRA index (also accepted: 'exact-gemm' and 'exact-direct', both the same as 'exact')");
+          "a CAGRA index (also accepted: 'exact-gemm' and 'exact-direct', both the same as "
+          "'exact')");
       }
     } else if (key == "join_mode") {
       auto const jm = StringUtil::Lower(kv.second.ToString());
@@ -3548,25 +3555,25 @@ static unique_ptr<FunctionData> VectorJoinBindImpl(ClientContext& context,
 
   vector<string> side_names;
   auto const left_dim  = relational ? sirius::vss::resolve_relational_probe_side(
-                                        input.input_table_types,
-                                        IdentifiersToStrings(input.input_table_names),
-                                        left_column,
-                                        left_out_cols,
-                                        req.left,
-                                        return_types,
-                                        side_names)
+                                       input.input_table_types,
+                                       IdentifiersToStrings(input.input_table_names),
+                                       left_column,
+                                       left_out_cols,
+                                       req.left,
+                                       return_types,
+                                       side_names)
                                     : resolve_vector_join_side(context,
-                                                               *sirius_ctx,
-                                                               "left",
-                                                               left_table,
-                                                               left_column,
-                                                               left_schema,
-                                                               left_out_cols,
-                                                               /*require_pin=*/!req.probe_from_scan,
-                                                               req.left,
-                                                               return_types,
-                                                               side_names,
-                                                               result->left_rows);
+                                                              *sirius_ctx,
+                                                              "left",
+                                                              left_table,
+                                                              left_column,
+                                                              left_schema,
+                                                              left_out_cols,
+                                                              /*require_pin=*/!req.probe_from_scan,
+                                                              req.left,
+                                                              return_types,
+                                                              side_names,
+                                                              result->left_rows);
   auto const right_dim = resolve_vector_join_side(context,
                                                   *sirius_ctx,
                                                   "right",
@@ -3676,7 +3683,7 @@ static unique_ptr<FunctionData> VectorJoinBindImpl(ClientContext& context,
                                              QualifiedName(Identifier(req.right.catalog),
                                                            Identifier(req.right.schema),
                                                            Identifier(req.right.table)));
-      corpus_columns = corpus_entry.Cast<DuckTableEntry>().GetColumns().GetColumnNames();
+      corpus_columns     = corpus_entry.Cast<DuckTableEntry>().GetColumns().GetColumnNames();
     }
     if (std::find(corpus_columns.begin(), corpus_columns.end(), req.build_cluster_column) ==
         corpus_columns.end()) {
@@ -4226,7 +4233,7 @@ void SiriusRegistration::RegisterGPUFunctions(DatabaseInstance& instance)
     add_cagra_options(options);
   };
   vector_join.GetSignature().WithTypedKwargs("options", vector_join_options);
-  vector_join.cardinality                              = SiriusVectorJoinCardinality;
+  vector_join.cardinality = SiriusVectorJoinCardinality;
   // Lets DuckDB narrow column_ids to what the query reads. create_plan_knn_join drops the rest
   // before the corpus's output columns are concatenated, which is where the cost is.
   vector_join.projection_pushdown     = true;

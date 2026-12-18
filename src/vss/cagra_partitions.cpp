@@ -49,12 +49,16 @@ namespace sirius::vss {
 namespace {
 
 double seconds_since(std::chrono::steady_clock::time_point start)
-{ return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count(); }
+{
+  return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+}
 
 double gib(std::size_t bytes) { return static_cast<double>(bytes) / 1073741824.0; }
 
 std::string cache_key(cagra_index_target const& t)
-{ return build_ann_index_cache_key(t.catalog, t.schema, t.table, t.column, "cagra"); }
+{
+  return build_ann_index_cache_key(t.catalog, t.schema, t.table, t.column, "cagra");
+}
 
 /// Rows the sample that fits the centres and offsets takes: enough for a boundary to be placed to
 /// about a percent, a small part of any table this path is for.
@@ -117,10 +121,14 @@ void cagra_partitioned_index::search(void const*,
                                      std::uint32_t*,
                                      float*,
                                      ::cuda::stream_ref) const
-{ throw std::logic_error("[vss] a partitioned CAGRA index is searched through its partitions"); }
+{
+  throw std::logic_error("[vss] a partitioned CAGRA index is searched through its partitions");
+}
 
 void cagra_partitioned_index::copy_graph_to_host(std::uint32_t*, ::cuda::stream_ref) const
-{ throw std::logic_error("[vss] a partitioned CAGRA index has a graph per partition"); }
+{
+  throw std::logic_error("[vss] a partitioned CAGRA index has a graph per partition");
+}
 
 std::vector<float> tune_partition_offsets(std::vector<float> const& distances,
                                           std::int64_t m,
@@ -221,9 +229,9 @@ std::shared_ptr<const pinned_index_entry> build_partitioned_cagra_index_for_pin(
   }
 
   rmm::cuda_stream stream_owner;
-  ::cuda::stream_ref const stream    = stream_owner;
-  auto const mr                      = space.get_default_allocator();
-  auto const stride                  = cagra_row_stride_bytes(dim, settings.row_type);
+  ::cuda::stream_ref const stream = stream_owner;
+  auto const mr                   = space.get_default_allocator();
+  auto const stride               = cagra_row_stride_bytes(dim, settings.row_type);
   auto index = std::make_unique<cagra_partitioned_index>(n_rows, dim, settings, true);
   index->partitions.resize(static_cast<std::size_t>(P));
 
@@ -352,7 +360,7 @@ std::shared_ptr<const pinned_index_entry> build_partitioned_cagra_index_for_pin(
     }
     auto const need = cagra_resident_bytes(part.n_rows, dim, settings) +
                       cagra_build_scratch_bytes(part.n_rows, dim, settings);
-    peak            = std::max(peak, need);
+    peak = std::max(peak, need);
     rmm::cuda_stream part_stream;
     ::cuda::stream_ref const view = part_stream;
     scoped_stream_reservation const charge(

@@ -403,11 +403,8 @@ float host_distance(float const* q, float const* x, std::int64_t d, bool ip)
 }
 
 // Every query's k nearest by key: the nearest, then the other k - 1 in ascending id.
-std::vector<std::int32_t> host_nearest_ids(std::vector<float> const& x,
-                                           std::vector<float> const& q,
-                                           std::int64_t d,
-                                           std::int64_t k,
-                                           bool ip)
+std::vector<std::int32_t> host_nearest_ids(
+  std::vector<float> const& x, std::vector<float> const& q, std::int64_t d, std::int64_t k, bool ip)
 {
   auto const n = static_cast<std::int64_t>(x.size()) / d;
   auto const m = static_cast<std::int64_t>(q.size()) / d;
@@ -416,8 +413,8 @@ std::vector<std::int32_t> host_nearest_ids(std::vector<float> const& x,
     std::vector<std::uint64_t> keys(static_cast<std::size_t>(n));
     for (std::int64_t r = r0; r < r1; ++r) {
       for (std::int64_t c = 0; c < n; ++c) {
-        keys[static_cast<std::size_t>(c)] =
-          host_key(host_distance(q.data() + r * d, x.data() + c * d, d, ip), static_cast<std::int32_t>(c));
+        keys[static_cast<std::size_t>(c)] = host_key(
+          host_distance(q.data() + r * d, x.data() + c * d, d, ip), static_cast<std::int32_t>(c));
       }
       std::partial_sort(keys.begin(), keys.begin() + k, keys.end());
       auto* o = out.data() + r * k;
@@ -427,12 +424,15 @@ std::vector<std::int32_t> host_nearest_ids(std::vector<float> const& x,
       std::sort(o + 1, o + k);
     }
   };
-  auto const workers = static_cast<std::int64_t>(std::clamp(std::thread::hardware_concurrency(), 1u, 16u));
+  auto const workers =
+    static_cast<std::int64_t>(std::clamp(std::thread::hardware_concurrency(), 1u, 16u));
   std::vector<std::thread> pool;
   for (std::int64_t w = 0; w < workers; ++w) {
     pool.emplace_back(rank, m * w / workers, m * (w + 1) / workers);
   }
-  for (auto& t : pool) { t.join(); }
+  for (auto& t : pool) {
+    t.join();
+  }
   return out;
 }
 
@@ -449,9 +449,16 @@ float on_grid(double v, double step) { return static_cast<float>(std::round(v / 
 // (permuted, sign-flipped copies of one grid vector), `outer` farther ones; queries are the group
 // point and copies one ulp off in a few components. All values sit on a grid exact in FP32, so
 // the order at position k is decided by the direct chain's rounding alone.
-ranking_case shell_case(std::string name, std::uint32_t seed, std::int64_t d, std::int64_t k,
-                        std::int64_t groups, std::int64_t shell, std::int64_t outer,
-                        std::int64_t per_group, double offset, double step)
+ranking_case shell_case(std::string name,
+                        std::uint32_t seed,
+                        std::int64_t d,
+                        std::int64_t k,
+                        std::int64_t groups,
+                        std::int64_t shell,
+                        std::int64_t outer,
+                        std::int64_t per_group,
+                        double offset,
+                        double step)
 {
   std::mt19937 gen(seed);
   std::normal_distribution<double> g(0.0, 1.0);
@@ -459,8 +466,12 @@ ranking_case shell_case(std::string name, std::uint32_t seed, std::int64_t d, st
   std::vector<std::vector<float>> xs;
   for (std::int64_t gi = 0; gi < groups; ++gi) {
     std::vector<double> centre(static_cast<std::size_t>(d)), w(static_cast<std::size_t>(d));
-    for (auto& v : centre) { v = on_grid(offset + 3.0 * g(gen), step); }
-    for (auto& v : w) { v = on_grid(g(gen) / std::sqrt(static_cast<double>(d)), step); }
+    for (auto& v : centre) {
+      v = on_grid(offset + 3.0 * g(gen), step);
+    }
+    for (auto& v : w) {
+      v = on_grid(g(gen) / std::sqrt(static_cast<double>(d)), step);
+    }
     auto const around = [&](double spread) {
       std::vector<float> row(static_cast<std::size_t>(d));
       for (std::int64_t j = 0; j < d; ++j) {
@@ -470,7 +481,9 @@ ranking_case shell_case(std::string name, std::uint32_t seed, std::int64_t d, st
       }
       return row;
     };
-    for (std::int64_t i = 0; i + 1 < k; ++i) { xs.push_back(around(0.5)); }
+    for (std::int64_t i = 0; i + 1 < k; ++i) {
+      xs.push_back(around(0.5));
+    }
     std::vector<std::int64_t> perm(static_cast<std::size_t>(d));
     for (std::int64_t s = 0; s < shell; ++s) {
       std::iota(perm.begin(), perm.end(), 0);
@@ -478,12 +491,15 @@ ranking_case shell_case(std::string name, std::uint32_t seed, std::int64_t d, st
       std::vector<float> row(static_cast<std::size_t>(d));
       for (std::int64_t j = 0; j < d; ++j) {
         double const sign = (gen() & 1u) ? 1.0 : -1.0;
-        row[static_cast<std::size_t>(j)] = static_cast<float>(
-          centre[static_cast<std::size_t>(j)] + sign * w[static_cast<std::size_t>(perm[static_cast<std::size_t>(j)])]);
+        row[static_cast<std::size_t>(j)] =
+          static_cast<float>(centre[static_cast<std::size_t>(j)] +
+                             sign * w[static_cast<std::size_t>(perm[static_cast<std::size_t>(j)])]);
       }
       xs.push_back(row);
     }
-    for (std::int64_t i = 0; i < outer; ++i) { xs.push_back(around(2.0)); }
+    for (std::int64_t i = 0; i < outer; ++i) {
+      xs.push_back(around(2.0));
+    }
     for (std::int64_t t = 0; t < per_group; ++t) {
       for (std::int64_t j = 0; j < d; ++j) {
         auto v = static_cast<float>(centre[static_cast<std::size_t>(j)]);
@@ -493,7 +509,9 @@ ranking_case shell_case(std::string name, std::uint32_t seed, std::int64_t d, st
     }
   }
   std::shuffle(xs.begin(), xs.end(), gen);
-  for (auto const& row : xs) { c.x.insert(c.x.end(), row.begin(), row.end()); }
+  for (auto const& row : xs) {
+    c.x.insert(c.x.end(), row.begin(), row.end());
+  }
   return c;
 }
 
@@ -502,10 +520,18 @@ std::vector<ranking_case> ranking_cases()
   std::vector<ranking_case> cases;
   std::mt19937 gen(5);
   std::normal_distribution<float> g(0.f, 1.f);
-  auto const clustered = [&](std::string name, std::int64_t d, std::int64_t n, std::int64_t m,
-                             std::int64_t k, float offset, float noise) {
-    ranking_case c{std::move(name), d, k, false, std::vector<float>(static_cast<std::size_t>(n * d)), {}};
-    for (auto& v : c.x) { v = offset + g(gen); }
+  auto const clustered = [&](std::string name,
+                             std::int64_t d,
+                             std::int64_t n,
+                             std::int64_t m,
+                             std::int64_t k,
+                             float offset,
+                             float noise) {
+    ranking_case c{
+      std::move(name), d, k, false, std::vector<float>(static_cast<std::size_t>(n * d)), {}};
+    for (auto& v : c.x) {
+      v = offset + g(gen);
+    }
     for (std::int64_t r = 0; r < m; ++r) {
       for (std::int64_t j = 0; j < d; ++j) {
         c.q.push_back(c.x[static_cast<std::size_t>((r % n) * d + j)] + noise * g(gen));
@@ -515,14 +541,21 @@ std::vector<ranking_case> ranking_cases()
   };
   cases.push_back(clustered("centred d768", 768, 2048, 2048, 32, 0.f, 0.5f));
   cases.push_back(clustered("offset 1e5 d128", 128, 2048, 4096, 16, 1.0e5f, 0.5f));
-  cases.push_back(shell_case("rank-k shell d128 offset 1e3", 1, 128, 8, 64, 24, 8, 8, 1000.0, std::ldexp(1.0, -10)));
-  cases.push_back(shell_case("rank-k shell d768 offset 1e4", 2, 768, 32, 12, 48, 8, 8, 1.0e4, std::ldexp(1.0, -8)));
-  cases.push_back(shell_case("rank-k shell d128 centred", 4, 128, 8, 40, 24, 8, 8, 0.0, std::ldexp(1.0, -13)));
+  cases.push_back(shell_case(
+    "rank-k shell d128 offset 1e3", 1, 128, 8, 64, 24, 8, 8, 1000.0, std::ldexp(1.0, -10)));
+  cases.push_back(shell_case(
+    "rank-k shell d768 offset 1e4", 2, 768, 32, 12, 48, 8, 8, 1.0e4, std::ldexp(1.0, -8)));
+  cases.push_back(
+    shell_case("rank-k shell d128 centred", 4, 128, 8, 40, 24, 8, 8, 0.0, std::ldexp(1.0, -13)));
   {
     std::uniform_int_distribution<int> small(-3, 3);
     ranking_case c{"grid ties offset 1e5 d64", 64, 16, false, {}, {}};
-    for (int i = 0; i < 2048 * 64; ++i) { c.x.push_back(1.0e5f + static_cast<float>(small(gen)) / 8.f); }
-    for (int i = 0; i < 4096 * 64; ++i) { c.q.push_back(1.0e5f + static_cast<float>(small(gen)) / 8.f); }
+    for (int i = 0; i < 2048 * 64; ++i) {
+      c.x.push_back(1.0e5f + static_cast<float>(small(gen)) / 8.f);
+    }
+    for (int i = 0; i < 4096 * 64; ++i) {
+      c.q.push_back(1.0e5f + static_cast<float>(small(gen)) / 8.f);
+    }
     cases.push_back(c);
     c.name = "grid ties offset 1e5 d64 k1";
     c.k    = 1;
@@ -531,15 +564,21 @@ std::vector<ranking_case> ranking_cases()
   {
     std::uniform_int_distribution<int> small(-2, 2);
     ranking_case c{"grid ties inner product", 64, 16, true, {}, {}};
-    for (int i = 0; i < 1024 * 64; ++i) { c.x.push_back(static_cast<float>(small(gen)) * 4.f + 64.f); }
-    for (int i = 0; i < 3000 * 64; ++i) { c.q.push_back(static_cast<float>(small(gen)) * 4.f + 64.f); }
+    for (int i = 0; i < 1024 * 64; ++i) {
+      c.x.push_back(static_cast<float>(small(gen)) * 4.f + 64.f);
+    }
+    for (int i = 0; i < 3000 * 64; ++i) {
+      c.q.push_back(static_cast<float>(small(gen)) * 4.f + 64.f);
+    }
     cases.push_back(std::move(c));
   }
   {
     // Every centroid four times, three copies one ulp off in one component, far from the origin.
     ranking_case c{"ulp copies offset 1e4", 64, 8, false, {}, {}};
     std::vector<float> base(256 * 64);
-    for (auto& v : base) { v = 1.0e4f + g(gen); }
+    for (auto& v : base) {
+      v = 1.0e4f + g(gen);
+    }
     for (int b = 0; b < 256; ++b) {
       for (int t = 0; t < 4; ++t) {
         for (int j = 0; j < 64; ++j) {
@@ -550,7 +589,9 @@ std::vector<ranking_case> ranking_cases()
       }
     }
     for (int r = 0; r < 2048; ++r) {
-      for (int j = 0; j < 64; ++j) { c.q.push_back(base[static_cast<std::size_t>((r / 8) * 64 + j)] + 0.05f * g(gen)); }
+      for (int j = 0; j < 64; ++j) {
+        c.q.push_back(base[static_cast<std::size_t>((r / 8) * 64 + j)] + 0.05f * g(gen));
+      }
     }
     cases.push_back(std::move(c));
   }
@@ -558,68 +599,100 @@ std::vector<ranking_case> ranking_cases()
     // Two far groups: the mean falls between them, so the bound is large against local gaps.
     ranking_case c{"mean cancels at 1e5", 32, 8, false, {}, {}};
     for (int i = 0; i < 2048; ++i) {
-      for (int j = 0; j < 32; ++j) { c.x.push_back(g(gen) + (j == 0 ? (i < 1024 ? 1.0e5f : -1.0e5f) : 0.f)); }
+      for (int j = 0; j < 32; ++j) {
+        c.x.push_back(g(gen) + (j == 0 ? (i < 1024 ? 1.0e5f : -1.0e5f) : 0.f));
+      }
     }
     std::uniform_int_distribution<int> pick(0, 2047);
     for (int r = 0; r < 2000; ++r) {
       auto const p = pick(gen);
-      for (int j = 0; j < 32; ++j) { c.q.push_back(c.x[static_cast<std::size_t>(p * 32 + j)] + 0.3f * g(gen)); }
+      for (int j = 0; j < 32; ++j) {
+        c.q.push_back(c.x[static_cast<std::size_t>(p * 32 + j)] + 0.3f * g(gen));
+      }
     }
     cases.push_back(std::move(c));
   }
   {
     // Near overflow: some rows settle, some norms overflow, some distances overflow.
     ranking_case c{"huge values", 64, 8, false, {}, {}};
-    for (int i = 0; i < 1024 * 64; ++i) { c.x.push_back(g(gen) * 4.0e17f); }
+    for (int i = 0; i < 1024 * 64; ++i) {
+      c.x.push_back(g(gen) * 4.0e17f);
+    }
     std::uniform_int_distribution<int> pick(0, 1023);
     for (int r = 0; r < 1000; ++r) {
       auto const p = pick(gen);
-      for (int j = 0; j < 64; ++j) { c.q.push_back(c.x[static_cast<std::size_t>(p * 64 + j)] + 1.0e17f * g(gen)); }
+      for (int j = 0; j < 64; ++j) {
+        c.q.push_back(c.x[static_cast<std::size_t>(p * 64 + j)] + 1.0e17f * g(gen));
+      }
     }
-    for (int r = 0; r < 500 * 64; ++r) { c.q.push_back(g(gen) * 2.0e19f); }
-    for (int r = 0; r < 500 * 64; ++r) { c.q.push_back(g(gen) * 3.0e18f); }
+    for (int r = 0; r < 500 * 64; ++r) {
+      c.q.push_back(g(gen) * 2.0e19f);
+    }
+    for (int r = 0; r < 500 * 64; ++r) {
+      c.q.push_back(g(gen) * 3.0e18f);
+    }
     cases.push_back(c);
     c.name = "huge values, one centroid norm past FP32";
-    for (int j = 0; j < 64; ++j) { c.x[static_cast<std::size_t>(5 * 64 + j)] *= 50.f; }
+    for (int j = 0; j < 64; ++j) {
+      c.x[static_cast<std::size_t>(5 * 64 + j)] *= 50.f;
+    }
     c.q.resize(1000 * 64);
     cases.push_back(std::move(c));
   }
   {
     ranking_case c{"tiny values", 32, 8, false, {}, {}};
-    for (int i = 0; i < 512 * 32; ++i) { c.x.push_back(g(gen) * 1.0e-21f); }
+    for (int i = 0; i < 512 * 32; ++i) {
+      c.x.push_back(g(gen) * 1.0e-21f);
+    }
     std::uniform_int_distribution<int> pick(0, 511);
     for (int r = 0; r < 1000; ++r) {
       auto const p = pick(gen);
-      for (int j = 0; j < 32; ++j) { c.q.push_back(c.x[static_cast<std::size_t>(p * 32 + j)] + 2.0e-22f * g(gen)); }
+      for (int j = 0; j < 32; ++j) {
+        c.q.push_back(c.x[static_cast<std::size_t>(p * 32 + j)] + 2.0e-22f * g(gen));
+      }
     }
     cases.push_back(c);
     c.name = "subnormal components";
-    for (std::size_t i = 0; i < c.x.size(); ++i) { c.x[i] = (i % 2 == 0) ? g(gen) * 1.0e-40f : g(gen); }
-    for (std::size_t i = 0; i < c.q.size(); ++i) { c.q[i] = (i % 2 == 0) ? g(gen) * 1.0e-40f : c.x[i % c.x.size()] + 0.1f * g(gen); }
+    for (std::size_t i = 0; i < c.x.size(); ++i) {
+      c.x[i] = (i % 2 == 0) ? g(gen) * 1.0e-40f : g(gen);
+    }
+    for (std::size_t i = 0; i < c.q.size(); ++i) {
+      c.q[i] = (i % 2 == 0) ? g(gen) * 1.0e-40f : c.x[i % c.x.size()] + 0.1f * g(gen);
+    }
     cases.push_back(std::move(c));
   }
   {
     ranking_case c{"non-finite rows and centroids", 48, 8, false, {}, {}};
-    for (int i = 0; i < 700 * 48; ++i) { c.x.push_back(g(gen)); }
-    for (int r = 0; r < 1200; ++r) {
-      for (int j = 0; j < 48; ++j) { c.q.push_back(c.x[static_cast<std::size_t>((r % 700) * 48 + j)] + 0.2f * g(gen)); }
+    for (int i = 0; i < 700 * 48; ++i) {
+      c.x.push_back(g(gen));
     }
-    c.q[3 * 48 + 7]  = NAN;
-    c.q[10 * 48]     = INFINITY;
+    for (int r = 0; r < 1200; ++r) {
+      for (int j = 0; j < 48; ++j) {
+        c.q.push_back(c.x[static_cast<std::size_t>((r % 700) * 48 + j)] + 0.2f * g(gen));
+      }
+    }
+    c.q[3 * 48 + 7]   = NAN;
+    c.q[10 * 48]      = INFINITY;
     c.q[11 * 48 + 47] = -INFINITY;
-    for (int r = 500; r < 510; ++r) { c.q[static_cast<std::size_t>(r * 48 + 5)] = NAN; }
+    for (int r = 500; r < 510; ++r) {
+      c.q[static_cast<std::size_t>(r * 48 + 5)] = NAN;
+    }
     cases.push_back(c);
-    c.name             = "an infinite and a NaN centroid";
-    c.x[100 * 48 + 3]  = INFINITY;
-    c.x[200 * 48 + 9]  = NAN;
+    c.name            = "an infinite and a NaN centroid";
+    c.x[100 * 48 + 3] = INFINITY;
+    c.x[200 * 48 + 9] = NAN;
     cases.push_back(std::move(c));
   }
   {
     // 0/1 components: many exactly equal distances, so the id decides.
     std::bernoulli_distribution bit(0.5);
     ranking_case c{"0/1 ties", 128, 32, false, {}, {}};
-    for (int i = 0; i < 1024 * 128; ++i) { c.x.push_back(bit(gen) ? 1.f : 0.f); }
-    for (int i = 0; i < 2048 * 128; ++i) { c.q.push_back(bit(gen) ? 1.f : 0.f); }
+    for (int i = 0; i < 1024 * 128; ++i) {
+      c.x.push_back(bit(gen) ? 1.f : 0.f);
+    }
+    for (int i = 0; i < 2048 * 128; ++i) {
+      c.q.push_back(bit(gen) ? 1.f : 0.f);
+    }
     cases.push_back(std::move(c));
   }
   return cases;
@@ -639,26 +712,36 @@ TEST_CASE("gemm_nearest_ids ranks every row as the direct distance does, by each
     auto const n = static_cast<std::int64_t>(c.x.size()) / c.d;
     auto const m = static_cast<std::int64_t>(c.q.size()) / c.d;
     rmm::device_uvector<float> x_d(c.x.size(), stream), q_d(c.q.size(), stream);
-    CUDF_CUDA_TRY(cudaMemcpy(x_d.data(), c.x.data(), c.x.size() * sizeof(float), cudaMemcpyHostToDevice));
-    CUDF_CUDA_TRY(cudaMemcpy(q_d.data(), c.q.data(), c.q.size() * sizeof(float), cudaMemcpyHostToDevice));
-    auto const xv = raft::make_device_matrix_view<const float, int64_t, raft::row_major>(x_d.data(), n, c.d);
-    auto const qv = raft::make_device_matrix_view<const float, int64_t, raft::row_major>(q_d.data(), m, c.d);
+    CUDF_CUDA_TRY(
+      cudaMemcpy(x_d.data(), c.x.data(), c.x.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CUDF_CUDA_TRY(
+      cudaMemcpy(q_d.data(), c.q.data(), c.q.size() * sizeof(float), cudaMemcpyHostToDevice));
+    auto const xv =
+      raft::make_device_matrix_view<const float, int64_t, raft::row_major>(x_d.data(), n, c.d);
+    auto const qv =
+      raft::make_device_matrix_view<const float, int64_t, raft::row_major>(q_d.data(), m, c.d);
     auto const metric = c.ip ? Metric::InnerProduct : Metric::L2Expanded;
     auto const ids_of = [&](nearest_ranking how) {
-      auto ids = gemm_nearest_ids(res, xv, qv, c.k, metric, cudf::get_current_device_resource_ref(), how);
+      auto ids =
+        gemm_nearest_ids(res, xv, qv, c.k, metric, cudf::get_current_device_resource_ref(), how);
       std::vector<std::int32_t> h(ids.size());
-      CUDF_CUDA_TRY(cudaMemcpy(h.data(), ids.data(), h.size() * sizeof(std::int32_t), cudaMemcpyDeviceToHost));
+      CUDF_CUDA_TRY(
+        cudaMemcpy(h.data(), ids.data(), h.size() * sizeof(std::int32_t), cudaMemcpyDeviceToHost));
       return h;
     };
     INFO(c.name << ": d=" << c.d << " centroids=" << n << " rows=" << m << " k=" << c.k);
     auto const want = host_nearest_ids(c.x, c.q, c.d, c.k, c.ip);
-    for (auto const how : {nearest_ranking::settled, nearest_ranking::candidates, nearest_ranking::every_row}) {
+    for (auto const how :
+         {nearest_ranking::settled, nearest_ranking::candidates, nearest_ranking::every_row}) {
       INFO("path " << static_cast<int>(how));
       auto const got = ids_of(how);
       REQUIRE(got.size() == want.size());
       std::int64_t wrong = 0;
       for (std::int64_t r = 0; r < m; ++r) {
-        wrong += std::equal(got.begin() + r * c.k, got.begin() + (r + 1) * c.k, want.begin() + r * c.k) ? 0 : 1;
+        wrong +=
+          std::equal(got.begin() + r * c.k, got.begin() + (r + 1) * c.k, want.begin() + r * c.k)
+            ? 0
+            : 1;
       }
       CHECK(wrong == 0);
     }
@@ -696,15 +779,15 @@ TEST_CASE("gemm_nearest_ids takes a row's candidates under the limit its count t
   for (int a = 1100; a < 1440 && plants.size() < 4; ++a) {
     for (int b = 0; b < 300 && plants.size() < 4; ++b) {
       for (int far = 2700; far < 2890 && plants.size() < 4; ++far) {
-        auto const qq = std::int64_t{a} * a + std::int64_t{b} * b;
-        float const root    = std::sqrt(static_cast<float>(qq));
-        float const x_reach = static_cast<float>(far) * inflate;
-        float const v1      = -static_cast<float>(qq);
+        auto const qq          = std::int64_t{a} * a + std::int64_t{b} * b;
+        float const root       = std::sqrt(static_cast<float>(qq));
+        float const x_reach    = static_cast<float>(far) * inflate;
+        float const v1         = -static_cast<float>(qq);
         volatile float product = root * inflate;
-        float const fused = limit(std::fmaf(root, inflate, x_reach), v1);
-        float const split = limit(product + x_reach, v1);
-        float const high  = std::max(fused, split);
-        auto& taken = fused > split ? fused_high : split_high;
+        float const fused      = limit(std::fmaf(root, inflate, x_reach), v1);
+        float const split      = limit(product + x_reach, v1);
+        float const high       = std::max(fused, split);
+        auto& taken            = fused > split ? fused_high : split_high;
         if (fused != split && high == std::floor(high) && taken < 2) {
           ++taken;
           plants.push_back({a, b, far, static_cast<std::int64_t>(high) + qq});
@@ -722,7 +805,7 @@ TEST_CASE("gemm_nearest_ids takes a row's candidates under the limit its count t
           auto const rest = p.on - i * i - j * j - l * l;
           auto const m    = static_cast<int>(std::lround(std::sqrt(static_cast<double>(rest))));
           if (std::int64_t{m} * m == rest) {
-            e           = {i, j, l, m};
+            e             = {i, j, l, m};
             squares_found = true;
           }
         }
@@ -735,20 +818,29 @@ TEST_CASE("gemm_nearest_ids takes a row's candidates under the limit its count t
     std::vector<float> x;
     for (auto const* row : {&x1, &x2, &far}) {
       for (float const sign : {1.f, -1.f}) {
-        for (float const v : *row) { x.push_back(sign * v); }
+        for (float const v : *row) {
+          x.push_back(sign * v);
+        }
       }
     }
     rmm::device_uvector<float> x_d(x.size(), stream), q_d(x1.size(), stream);
-    CUDF_CUDA_TRY(cudaMemcpy(x_d.data(), x.data(), x.size() * sizeof(float), cudaMemcpyHostToDevice));
-    CUDF_CUDA_TRY(cudaMemcpy(q_d.data(), x1.data(), x1.size() * sizeof(float), cudaMemcpyHostToDevice));
-    auto const xv = raft::make_device_matrix_view<const float, int64_t, raft::row_major>(x_d.data(), 6, d);
-    auto const qv = raft::make_device_matrix_view<const float, int64_t, raft::row_major>(q_d.data(), 1, d);
-    INFO("q (" << p.a << ", " << p.b << ", 0, 0), farthest centroid " << p.far << ", |x2 - q|^2 " << p.on);
-    for (auto const how : {nearest_ranking::settled, nearest_ranking::candidates, nearest_ranking::every_row}) {
+    CUDF_CUDA_TRY(
+      cudaMemcpy(x_d.data(), x.data(), x.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CUDF_CUDA_TRY(
+      cudaMemcpy(q_d.data(), x1.data(), x1.size() * sizeof(float), cudaMemcpyHostToDevice));
+    auto const xv =
+      raft::make_device_matrix_view<const float, int64_t, raft::row_major>(x_d.data(), 6, d);
+    auto const qv =
+      raft::make_device_matrix_view<const float, int64_t, raft::row_major>(q_d.data(), 1, d);
+    INFO("q (" << p.a << ", " << p.b << ", 0, 0), farthest centroid " << p.far << ", |x2 - q|^2 "
+               << p.on);
+    for (auto const how :
+         {nearest_ranking::settled, nearest_ranking::candidates, nearest_ranking::every_row}) {
       INFO("path " << static_cast<int>(how));
       std::int32_t got = -1;
       REQUIRE_NOTHROW([&] {
-        auto ids = gemm_nearest_ids(res, xv, qv, 1, Metric::L2Expanded, cudf::get_current_device_resource_ref(), how);
+        auto ids = gemm_nearest_ids(
+          res, xv, qv, 1, Metric::L2Expanded, cudf::get_current_device_resource_ref(), how);
         CUDF_CUDA_TRY(cudaMemcpy(&got, ids.data(), sizeof(got), cudaMemcpyDeviceToHost));
       }());
       CHECK(got == 0);
@@ -756,14 +848,16 @@ TEST_CASE("gemm_nearest_ids takes a row's candidates under the limit its count t
   }
 }
 
-TEST_CASE("gemm_nearest_ids allocates no more than gemm_nearest_ids_bytes", "[vss][nearest_ranking]")
+TEST_CASE("gemm_nearest_ids allocates no more than gemm_nearest_ids_bytes",
+          "[vss][nearest_ranking]")
 {
   using sirius::vss::gemm_nearest_ids;
   using sirius::vss::gemm_nearest_ids_bytes;
   using sirius::vss::nearest_ranking;
   ::cuda::stream_ref stream = cudf::get_default_stream();
   rmm::mr::cuda_memory_resource cuda_mr;
-  rmm::mr::statistics_resource_adaptor counted{cuda::mr::any_resource<cuda::mr::device_accessible>{cuda_mr}};
+  rmm::mr::statistics_resource_adaptor counted{
+    cuda::mr::any_resource<cuda::mr::device_accessible>{cuda_mr}};
   // The current resource too, so the selection's workspace from res is counted.
   struct current_resource {
     cuda::mr::any_resource<cuda::mr::device_accessible> previous;
@@ -782,22 +876,31 @@ TEST_CASE("gemm_nearest_ids allocates no more than gemm_nearest_ids_bytes", "[vs
                                            shape{131072, 1024, 128, 16, 1000.f},
                                            shape{20000, 20000, 32, 64, 0.f}}) {
     std::vector<float> x(static_cast<std::size_t>(n * d)), q(static_cast<std::size_t>(m * d));
-    for (auto& v : x) { v = offset + g(gen); }
+    for (auto& v : x) {
+      v = offset + g(gen);
+    }
     for (std::int64_t r = 0; r < m; ++r) {
       for (std::int64_t j = 0; j < d; ++j) {
-        q[static_cast<std::size_t>(r * d + j)] = x[static_cast<std::size_t>((r % n) * d + j)] + 0.5f * g(gen);
+        q[static_cast<std::size_t>(r * d + j)] =
+          x[static_cast<std::size_t>((r % n) * d + j)] + 0.5f * g(gen);
       }
     }
     rmm::device_uvector<float> x_d(x.size(), stream), q_d(q.size(), stream);
-    CUDF_CUDA_TRY(cudaMemcpy(x_d.data(), x.data(), x.size() * sizeof(float), cudaMemcpyHostToDevice));
-    CUDF_CUDA_TRY(cudaMemcpy(q_d.data(), q.data(), q.size() * sizeof(float), cudaMemcpyHostToDevice));
-    auto const xv = raft::make_device_matrix_view<const float, int64_t, raft::row_major>(x_d.data(), n, d);
-    auto const qv = raft::make_device_matrix_view<const float, int64_t, raft::row_major>(q_d.data(), m, d);
+    CUDF_CUDA_TRY(
+      cudaMemcpy(x_d.data(), x.data(), x.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CUDF_CUDA_TRY(
+      cudaMemcpy(q_d.data(), q.data(), q.size() * sizeof(float), cudaMemcpyHostToDevice));
+    auto const xv =
+      raft::make_device_matrix_view<const float, int64_t, raft::row_major>(x_d.data(), n, d);
+    auto const qv =
+      raft::make_device_matrix_view<const float, int64_t, raft::row_major>(q_d.data(), m, d);
     auto const bound = gemm_nearest_ids_bytes(m, n, d, k);
-    for (auto const how : {nearest_ranking::settled, nearest_ranking::candidates, nearest_ranking::every_row}) {
+    for (auto const how :
+         {nearest_ranking::settled, nearest_ranking::candidates, nearest_ranking::every_row}) {
       counted.push_counters();
       {
-        auto ids = gemm_nearest_ids(res, xv, qv, k, Metric::L2Expanded, rmm::device_async_resource_ref{counted}, how);
+        auto ids = gemm_nearest_ids(
+          res, xv, qv, k, Metric::L2Expanded, rmm::device_async_resource_ref{counted}, how);
         stream.sync();
       }
       auto const peak = static_cast<std::size_t>(counted.get_bytes_counter().peak);

@@ -15,10 +15,9 @@
  */
 
 #include <catch.hpp>
+#include <unistd.h>
 #include <vss/access_path_cost.hpp>
 #include <vss/device_rates.hpp>
-
-#include <unistd.h>
 
 #include <cmath>
 #include <cstdlib>

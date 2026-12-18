@@ -44,10 +44,10 @@ validated_gpu_plan validate_gpu_plan(
   duckdb::SiriusConnectionState* conn_state,
   bool no_cpu_form)
 {
-  auto physical_original_views = prepared.physical_plan && !no_cpu_form
-                                   ? op::scan::capture_bound_read_views(
-                                                            prepared.physical_plan->Root(), context)
-                                                        : std::vector<op::scan::bound_read_view>{};
+  auto physical_original_views =
+    prepared.physical_plan && !no_cpu_form
+      ? op::scan::capture_bound_read_views(prepared.physical_plan->Root(), context)
+      : std::vector<op::scan::bound_read_view>{};
   auto planner =
     conn_state
       ? std::make_unique<planner::sirius_physical_plan_generator>(

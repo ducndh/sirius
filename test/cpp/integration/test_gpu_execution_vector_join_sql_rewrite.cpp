@@ -500,8 +500,8 @@ TEST_CASE_METHOD(SqlRewriteFixture,
 }
 
 // Known change, not fixed here: a statement that names a vector distance is bound with
-// delim_join_as_cte = false, so its correlated subquery without a vector is a delim join too. Sirius
-// no longer has a delim join operator, so this query runs on DuckDB.
+// delim_join_as_cte = false, so its correlated subquery without a vector is a delim join too.
+// Sirius no longer has a delim join operator, so this query runs on DuckDB.
 // [!shouldfail] flags the day it runs on the GPU again; the case after it checks the answer.
 TEST_CASE_METHOD(SqlRewriteFixture,
                  "a top-k rewritten under a correlated subquery keeps DuckDB's answer",
@@ -727,9 +727,9 @@ TEST_CASE_METHOD(SqlRewriteFixture,
   // No clustering exists for the corpus: the setting has the rewrite fit one and write its lists
   // inside the statement, then search ceil(c * sqrt(N)) of them: for 4,000 rows the cost model
   // weighs a quarter of sqrt(4,000) = 63 up to 63 (more would leave a cluster under 256 rows), and
-  // 30 probe rows cannot repay more than the fewest, 15; c = 0.25 is ceil(0.25 * 3.87) = 1 of them. The lists
-  // stay, so the table function over the auto-built clustering returns the same answer, and a c
-  // that reaches every cluster (c >= sqrt(N)) is DuckDB's.
+  // 30 probe rows cannot repay more than the fewest, 15; c = 0.25 is ceil(0.25 * 3.87) = 1 of them.
+  // The lists stay, so the table function over the auto-built clustering returns the same answer,
+  // and a c that reaches every cluster (c >= sqrt(N)) is DuckDB's.
   SqlRewriteTables tables(*this);
   auto const bytes = [](const std::string& seed) {
     return "list_transform(range(16), lambda d: (hash(i * 100 + d + " + seed +

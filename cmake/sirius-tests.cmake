@@ -18,8 +18,8 @@ set_target_properties(
              LINKER_TYPE BFD)
 
 # The host oracles there follow the device's FP32 rounding step for step.
-set_source_files_properties(test/cpp/vss/test_brute_force_search.cpp PROPERTIES COMPILE_OPTIONS
-                                                                       -ffp-contract=off)
+set_source_files_properties(test/cpp/vss/test_brute_force_search.cpp
+                            PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
 add_executable(sirius_unittest ${TEST_SOURCES} src/sirius_extension_entry.cpp
                                test/cpp/utils/sirius_extension_loader.cpp)
 # Export DuckDB's host API for third-party extensions such as Iceberg.

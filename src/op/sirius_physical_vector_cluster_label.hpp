@@ -79,9 +79,13 @@ class sirius_physical_vector_cluster_label : public sirius_physical_operator {
   /// The statement clustering whose centroids it labels by, held for the life of the plan: each
   /// execution fits it before any row is labelled (vss::run_statement_fits).
   void fit_in_statement(std::shared_ptr<vss::statement_clustering> clustering)
-  { _statement = std::move(clustering); }
+  {
+    _statement = std::move(clustering);
+  }
   [[nodiscard]] std::shared_ptr<vss::statement_clustering> const& statement() const
-  { return _statement; }
+  {
+    return _statement;
+  }
 
   /// Emit the vector column in half precision: each value's IEEE half bits in an INT16 child, which
   /// the join's chunk source widens as it stages a chunk. The join then reads half the bytes on
@@ -126,7 +130,10 @@ class sirius_physical_vector_cluster_label : public sirius_physical_operator {
   /// With store_half_with_exact() or store_half_beside(): the first batch with rows fits
   /// @p rotation (vss::pca_rotation) from its FP32 rows, for the join's prefix filter. What the
   /// batches carry does not change.
-  void fit_rotation(std::shared_ptr<vss::pca_rotation> rotation) { _rotation = std::move(rotation); }
+  void fit_rotation(std::shared_ptr<vss::pca_rotation> rotation)
+  {
+    _rotation = std::move(rotation);
+  }
 
   /// Each batch also carries, last, each row's @p probes nearest centroids from its FP32 row,
   /// nearest first, as a FLOAT list (ids below 2^24 are exact): the clusters a join routes the row

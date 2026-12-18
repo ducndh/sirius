@@ -24,9 +24,9 @@
 #include "sirius/exception.hpp"
 #include "telemetry/nvtx.hpp"
 
-#include <algorithm>
-
 #include <cudf/copying.hpp>
+
+#include <algorithm>
 
 namespace sirius {
 namespace op {
@@ -170,7 +170,8 @@ std::unique_ptr<operator_data> sirius_physical_merge_sort::execute(const operato
       for (auto const& piece : cudf::split(view, cuts, stream)) {
         if (piece.num_rows() == 0) { continue; }
         auto table = std::make_unique<cudf::table>(piece, stream, space->get_default_allocator());
-        outputs.push_back(sirius::make_data_batch(std::move(table), *space, stream, batch_telemetry()));
+        outputs.push_back(
+          sirius::make_data_batch(std::move(table), *space, stream, batch_telemetry()));
       }
     } else if (_final_projections.empty()) {
       outputs.push_back(std::move(merged_batch));
@@ -191,7 +192,7 @@ std::size_t sirius_physical_merge_sort::no_history_peak_memory_estimate(
   // its output; a nested column's merger also concatenates both sides before it gathers. Measured
   // peak above the input for a LIST payload over 3+ batches: 2.98-3.00x, past the default of 2x.
   // Every other input keeps the default factor of 2.
-  bool const nested = std::any_of(types.begin(), types.end(), [](auto const& t) {
+  bool const nested        = std::any_of(types.begin(), types.end(), [](auto const& t) {
     return t.id() == type_id::LIST || t.id() == type_id::ARRAY || t.id() == type_id::STRUCT;
   });
   std::size_t const factor = nested && stats.num_batches > 2 ? 3 : 2;

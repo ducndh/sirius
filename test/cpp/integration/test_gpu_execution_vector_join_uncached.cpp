@@ -166,7 +166,8 @@ TEST_CASE_METHOD(UncachedFixture,
     UNSCOPED_INFO("query: " << sql);
     CHECK(any_line_has(run.log, "built 1 float16 lists over the 6000 scanned corpus rows"));
     REQUIRE_FALSE(run.rows.empty());
-    // The table function runs on the GPU only; its plain-SQL forms above are checked against DuckDB.
+    // The table function runs on the GPU only; its plain-SQL forms above are checked against
+    // DuckDB.
     if (sql.find("sirius_knn_join") == std::string::npos) {
       CHECK(rows_match(run.rows, on_duckdb(*con, sql)));
     }
@@ -178,7 +179,8 @@ TEST_CASE_METHOD(UncachedFixture,
     auto const cached = run_on_gpu(*con, pinned_form(queries[i]));
     UNSCOPED_INFO("query: " << queries[i]);
     CHECK_FALSE(any_line_has(cached.log, "scanned corpus rows"));
-    CHECK(any_line_has(cached.log, "through the lists of clustering '__sirius_auto_codes_uc_corpus"));
+    CHECK(
+      any_line_has(cached.log, "through the lists of clustering '__sirius_auto_codes_uc_corpus"));
     // The same codes, the same bound and the same FP32 re-score: the same pairs, the same scores.
     CHECK(cached.rows == uncached[i].rows);
   }

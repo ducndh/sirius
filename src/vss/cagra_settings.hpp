@@ -71,10 +71,14 @@ struct cagra_join_settings {
 };
 
 [[nodiscard]] inline char const* cagra_row_type_name(cagra_row_type type)
-{ return type == cagra_row_type::float16 ? "float16" : "float32"; }
+{
+  return type == cagra_row_type::float16 ? "float16" : "float32";
+}
 
 [[nodiscard]] inline std::size_t cagra_value_bytes(cagra_row_type type)
-{ return type == cagra_row_type::float16 ? 2 : 4; }
+{
+  return type == cagra_row_type::float16 ? 2 : 4;
+}
 
 /// cuVS requires a padded dataset's rows on 16-byte boundaries.
 [[nodiscard]] inline std::size_t cagra_row_stride_bytes(std::int64_t dim, cagra_row_type type)
