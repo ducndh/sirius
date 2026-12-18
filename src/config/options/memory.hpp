@@ -118,6 +118,21 @@ struct host_memory_options : block_base<host_memory_options> {
       .mark_production()
       .describe("pinned host pools pre-allocated at startup")
       .build();
+  /// Where each pool's memory comes from: true touches the pages on prefault_threads threads and
+  /// registers them with CUDA; false keeps cucascade's cudaHostAlloc.
+  config_option<bool> register_pools = option<bool>("register_pools")
+                                         .fallback(false)
+                                         .describe("register touched host pages for the pools")
+                                         .build();
+  config_option<bool> huge_pages = option<bool>("huge_pages")
+                                     .fallback(true)
+                                     .describe("back registered host pools with huge pages")
+                                     .build();
+  config_option<unsigned> prefault_threads =
+    option<unsigned>("prefault_threads")
+      .fallback(8U)
+      .describe("threads that touch a registered host pool's pages")
+      .build();
 
   auto fields()
   {
@@ -127,7 +142,10 @@ struct host_memory_options : block_base<host_memory_options> {
                       downgrade_stop_fraction,
                       block_size,
                       pool_size,
-                      initial_number_pools);
+                      initial_number_pools,
+                      register_pools,
+                      huge_pages,
+                      prefault_threads);
   }
 
   void validate(std::string_view path) const

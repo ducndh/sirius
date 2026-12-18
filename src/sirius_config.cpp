@@ -24,6 +24,7 @@
 #include "exec/thread_defaults.hpp"
 #include "exec/thread_util.hpp"
 #include "log/logging.hpp"
+#include "memory/registered_host_memory_resource.hpp"
 #include "memory/size_arithmetic.hpp"
 
 #include <cuda_runtime_api.h>
@@ -249,6 +250,11 @@ struct host_mem_config {
   std::size_t pool_size{cucascade::memory::default_pool_size};
   // Omitted: 10% of NUMA RAM in whole pools, capped by the host capacity.
   std::optional<std::size_t> initial_number_pools;
+  // Where each pool's memory comes from: true touches the pages on prefault_threads threads and
+  // registers them with CUDA; false keeps cucascade's cudaHostAlloc.
+  bool register_pools{false};
+  bool huge_pages{true};
+  unsigned prefault_threads{8};
 
   void setup_configurator(cucascade::memory::reservation_manager_configurator& builder) const
   {
@@ -274,6 +280,13 @@ struct host_mem_config {
     // (block_size, pool_size, initial_number_pools). Its setter requires a positive count.
     // build() only creates configs; resolve() replaces this temporary count before allocation.
     builder.set_host_pool_features(block_size, pool_size, 1);
+    if (register_pools) {
+      builder.set_host_memory_resource_factory(
+        [huge = huge_pages, threads = prefault_threads](int numa_node, std::size_t) {
+          return ::cuda::mr::any_resource<::cuda::mr::device_accessible>{
+            sirius::memory::registered_host_memory_resource{numa_node, huge, threads}};
+        });
+    }
   }
 };
 
@@ -505,6 +518,9 @@ try {
   if (auto const* pools = host.initial_number_pools.get_if()) {
     impl->host_cfg.initial_number_pools = *pools;
   }
+  impl->host_cfg.register_pools   = host.register_pools.get();
+  impl->host_cfg.huge_pages       = host.huge_pages.get();
+  impl->host_cfg.prefault_threads = host.prefault_threads.get();
   auto const& disk                   = user.memory.disk;
   impl->disk_cfg.id                  = disk.disk_id.get();
   impl->disk_cfg.capacity_bytes      = disk.capacity_bytes.get().count();

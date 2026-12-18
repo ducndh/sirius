@@ -75,7 +75,7 @@ Production settings (a setting with two spellings, such as `usage_limit_fraction
 | Block | Keys |
 |---|---|
 | `sirius.memory.gpu` | `usage_limit_fraction`, `reservation_limit_fraction`, `downgrade_trigger_fraction`, `downgrade_stop_fraction` |
-| `sirius.memory.host` | `capacity_bytes`, `capacity_fraction`, `reservation_limit_fraction`, `downgrade_trigger_fraction`, `downgrade_stop_fraction`, `block_size`, `pool_size`, `initial_number_pools` |
+| `sirius.memory.host` | `capacity_bytes`, `capacity_fraction`, `reservation_limit_fraction`, `downgrade_trigger_fraction`, `downgrade_stop_fraction`, `block_size`, `pool_size`, `initial_number_pools`, `register_pools`, `huge_pages`, `prefault_threads` |
 | `sirius.memory.disk` | `disk_id`, `capacity_bytes`, `downgrade_root_dirs` |
 | `sirius.executor.task_creator`, `.pipeline`, `.downgrade` | `num_threads` |
 | `sirius.executor.scan_manager` | `num_threads`, `backend`, `rest_n_reactors`, `max_readahead_scans` |
@@ -279,6 +279,9 @@ Controls pinned host memory pools. One pool group is created per NUMA node (auto
 | `block_size` | bytes (**> 0**) | 1Mi | Size of each allocation block in the pool. Larger blocks reduce allocation overhead but waste memory on small allocations. |
 | `pool_size` | int (**> 0**) | 128 | Number of blocks per pool. Total pool capacity = `block_size × pool_size`. |
 | `initial_number_pools` | int | auto | When omitted, pre-allocate 10% of each backing NUMA node's total RAM, capped by host capacity and rounded down to whole pools (possibly zero). Requires discovered host RAM capacity. An explicit count overrides automatic sizing. Additional pools are created on demand. Initial host footprint = aligned `block_size × pool_size × initial_number_pools`. |
+| `register_pools` | bool | false | Take each pool's memory from pages touched on `prefault_threads` threads and then registered with CUDA, instead of `cudaHostAlloc`. Faster to start for large pools. |
+| `huge_pages` | bool | true | Ask for transparent huge pages for registered pools. Only read with `register_pools: true`. |
+| `prefault_threads` | int | 8 | Threads that touch a registered pool's pages. Only read with `register_pools: true`. |
 
 ### Disk Memory (`sirius.memory.disk`)
 
