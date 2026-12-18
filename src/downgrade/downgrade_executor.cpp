@@ -244,6 +244,42 @@ void downgrade_executor::set_fs_cache(cucascade::io::cache::fs_cache* cache)
   _fs_cache = cache;
 }
 
+namespace {
+/// Failed conversions in a row after which spilling pauses, and for how long. Every candidate is
+/// copied off its tier before the write that fails, so retrying the whole candidate list for
+/// every request kept a query whose tasks wait on those requests retrying for hours.
+constexpr std::uint32_t kFailedConversionsToPause = 64;
+constexpr std::chrono::seconds kSpillPause{30};
+
+std::int64_t steady_now_ns()
+{
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(
+           std::chrono::steady_clock::now().time_since_epoch())
+    .count();
+}
+}  // namespace
+
+bool downgrade_executor::spill_paused() const noexcept
+{
+  return steady_now_ns() < _spill_paused_until_ns.load();
+}
+
+void downgrade_executor::note_failed_conversion(char const* what)
+{
+  auto const failed = _failed_conversions.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (failed % kFailedConversionsToPause != 0) { return; }
+  _spill_paused_until_ns.store(
+    steady_now_ns() + std::chrono::duration_cast<std::chrono::nanoseconds>(kSpillPause).count());
+  SIRIUS_LOG_ERROR(
+    "[downgrade] [{}] {} conversions in a row failed (last: {}); spilling paused for {} s, so "
+    "queries waiting for memory fail instead of retrying. A full or unwritable disk tier fails "
+    "every conversion this way.",
+    _source_label,
+    failed,
+    what,
+    kSpillPause.count());
+}
+
 void downgrade_executor::processing_loop()
 {
   while (_running.load()) {
@@ -253,6 +289,18 @@ void downgrade_executor::processing_loop()
     auto& req = request;
 
     auto t_start = std::chrono::steady_clock::now();
+
+    // While spilling is paused a request is answered at once, unless this space has a file cache:
+    // returning cache memory writes nothing, so those passes still run (see can_convert below).
+    bool const cache_can_help = _space_id.tier == cucascade::memory::Tier::HOST && _fs_cache;
+    if (steady_now_ns() < _spill_paused_until_ns.load() && !cache_can_help) {
+      if (req->is_monitor_request) {
+        _monitor_request_stalled.store(false, std::memory_order_relaxed);
+        _monitor_request_enqueued.store(false, std::memory_order_release);
+      }
+      req->result.set_value(0);
+      continue;
+    }
 
     // Per-source tracking (repos vs pipeline_queue)
     struct source_stats {
@@ -354,7 +402,9 @@ void downgrade_executor::processing_loop()
       // A HOST source without DISK has nothing to convert into: TIER 1/2 would size, borrow and
       // dispatch repository batches, and extract and requeue tasks, without freeing anything.
       // Only the fs_cache passes can relieve that space.
-      bool const can_convert = !target_spaces.empty();
+      // Nor does anything convert while spilling is paused after conversions that kept failing.
+      bool const can_convert =
+        !target_spaces.empty() && steady_now_ns() >= _spill_paused_until_ns.load();
 
       // === TIER 0: default-local fs_cache (HOST only, idle chunks first) ===
       // Return unused staging buffers before spilling repository data. Credit both the
@@ -456,7 +506,8 @@ void downgrade_executor::processing_loop()
 
             _pool->dispatch(
               std::move(slot),
-              [cand       = std::move(candidate),
+              [this,
+               cand       = std::move(candidate),
                req_ptr    = req.get(),
                &res_mgr   = _reservation_manager,
                &targets   = target_spaces,
@@ -477,6 +528,7 @@ void downgrade_executor::processing_loop()
                     cand->convert(targets, ::cuda::stream_ref{exc_stream.get()}, res_mgr, false);
                   if (result) {
                     std::move(rollback).Cancel();
+                    _failed_conversions.store(0, std::memory_order_relaxed);
                     req_ptr->bytes_freed.fetch_add(candidate_bytes, std::memory_order_relaxed);
                     req_ptr->batches_downgraded.fetch_add(1, std::memory_order_relaxed);
                     repo_stats.batches.fetch_add(1, std::memory_order_relaxed);
@@ -495,8 +547,10 @@ void downgrade_executor::processing_loop()
                   }
                 } catch (const std::exception& e) {
                   SIRIUS_LOG_ERROR("[downgrade] convert failed from data repository: {}", e.what());
+                  note_failed_conversion(e.what());
                 } catch (...) {
                   SIRIUS_LOG_ERROR("[downgrade] convert failed from data repository");
+                  note_failed_conversion("unknown exception");
                 }
               });
           }
@@ -540,7 +594,8 @@ void downgrade_executor::processing_loop()
 
           _pool->dispatch(
             std::move(slot),
-            [cand       = std::move(candidate),
+            [this,
+             cand       = std::move(candidate),
              req_ptr    = req.get(),
              &res_mgr   = _reservation_manager,
              &targets   = target_spaces,
@@ -565,6 +620,7 @@ void downgrade_executor::processing_loop()
                   cand->convert(targets, ::cuda::stream_ref{exc_stream.get()}, res_mgr, false);
                 if (result) {
                   std::move(rollback).Cancel();
+                  _failed_conversions.store(0, std::memory_order_relaxed);
                   // A task may move only some of its source-space batches (the target filled up,
                   // a batch was locked); credit what left the source space, not the task total.
                   auto const moved_bytes =
@@ -594,8 +650,10 @@ void downgrade_executor::processing_loop()
                 }
               } catch (const std::exception& e) {
                 SIRIUS_LOG_ERROR("[downgrade] convert failed from task queue: {}", e.what());
+                note_failed_conversion(e.what());
               } catch (...) {
                 SIRIUS_LOG_ERROR("[downgrade] convert failed from task queue");
+                note_failed_conversion("unknown exception");
               }
             });
         }
@@ -849,8 +907,12 @@ void downgrade_executor::monitor_loop()
       }
     }
 
+    // Not while spilling is paused, unless a file cache can still return memory: the request would
+    // be answered at once, and logged each period.
     if (_memory_space && _memory_space->should_downgrade_memory() && !enqueued &&
-        std::chrono::steady_clock::now() >= next_request) {
+        std::chrono::steady_clock::now() >= next_request &&
+        (steady_now_ns() >= _spill_paused_until_ns.load() ||
+         (_space_id.tier == cucascade::memory::Tier::HOST && _fs_cache))) {
       // Stateless viability gate: only issue a downgrade request when one could plausibly free
       // memory. When idle GPU batches' only lower tier is a full HOST and no DISK is configured,
       // re-firing would just re-scan every repository and the task queue, free nothing, and spam
@@ -883,7 +945,10 @@ void downgrade_executor::monitor_loop()
             amount,
             issued);
           // Fire-and-forget: monitor does not wait for the result
-          _request_queue.push(std::move(req));
+          if (!_request_queue.push(std::move(req))) {
+            _monitor_request_enqueued.store(false, std::memory_order_relaxed);
+            awaiting_outcome = false;
+          }
         }
       } else {
         // The viability gate now holds the monitor off; a later stall starts from monitor_period.

@@ -62,12 +62,15 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
+#include <functional>
 #include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace sirius::op::scan {
@@ -707,12 +710,58 @@ void batched_h2d(std::vector<void*> const& dst,
 #endif
 }
 
+/// A reservation of @p bytes of host staging, preferring the HOST space on @p numa_node. When it
+/// does not fit, @p room moves data out of the space, then the call waits while other work holds
+/// the memory, until @p cancelled. Reservations carry no owner, so a wait cannot tell memory
+/// another statement will release from memory this statement holds while it waits here; only a
+/// request larger than every HOST space's whole limit is known never to be granted, and that one
+/// fails at once instead of waiting. @p host_capacity is the largest configured HOST capacity: a
+/// limit below it was set by the reservation limit, which the message then names.
+std::unique_ptr<cucascade::memory::reservation> reserve_host_staging(
+  cucascade::memory::memory_reservation_manager& host_mem_mgr,
+  sirius::parallel::memory_room const& room,
+  std::function<bool()> const& cancelled,
+  int numa_node,
+  std::size_t bytes,
+  std::size_t row_groups,
+  std::size_t host_capacity)
+{
+  namespace ccm = cucascade::memory;
+  std::size_t largest{0};
+  for (auto const* space : host_mem_mgr.get_memory_spaces_for_tier(ccm::Tier::HOST)) {
+    largest = std::max(largest, space->get_max_memory());
+  }
+  if (bytes > largest) {
+    auto const mib = [](std::size_t b) {
+      char text[32];
+      std::snprintf(text, sizeof(text), "%.1f", static_cast<double>(b) / (1 << 20));
+      return std::string{text};
+    };
+    bool const by_limit = largest < host_capacity;
+    throw std::runtime_error(
+      std::string(kTag) + " a split of " + std::to_string(row_groups) + " row groups stages " +
+      mib(bytes) + " MiB of stored column data in the host pool at once, more than the " +
+      mib(largest) + " MiB " +
+      (by_limit ? "its reservation limit lets reservations take. Raise "
+                  "memory.host.reservation_limit_bytes (or reservation_limit_fraction)"
+                : "of its capacity. Raise memory.host.capacity_bytes") +
+      " above " + mib(bytes) + " MiB plus what the pool holds for other work");
+  }
+  ccm::any_memory_space_in_tier_with_preference host_req(ccm::Tier::HOST,
+                                                         static_cast<std::size_t>(numa_node));
+  return room.reserve(host_mem_mgr, host_req, bytes, cancelled);
+}
+
 void submit_and_await(rmm::device_buffer& device_buf,
                       staging_state const& s,
                       cucascade::io::datasource& datasource,
                       cucascade::memory::memory_reservation_manager& host_mem_mgr,
+                      sirius::parallel::memory_room const& room,
+                      std::function<bool()> const& cancelled,
                       int host_numa_node,
                       std::size_t coalesce_max_gap,
+                      std::size_t row_groups,
+                      std::size_t host_capacity,
                       ::cuda::stream_ref stream)
 {
   namespace ccm = cucascade::memory;
@@ -783,9 +832,8 @@ void submit_and_await(rmm::device_buffer& device_buf,
   // back to another host space; guard that it shares the block size the pieces were laid out
   // against, otherwise the per-block offsets would be wrong.
   std::size_t const host_bytes = (cur_block + 1) * bsz;
-  ccm::any_memory_space_in_tier_with_preference host_req(ccm::Tier::HOST,
-                                                         static_cast<std::size_t>(host_numa_node));
-  auto reservation = host_mem_mgr.request_reservation(host_req, host_bytes);
+  auto reservation = reserve_host_staging(
+    host_mem_mgr, room, cancelled, host_numa_node, host_bytes, row_groups, host_capacity);
   if (!reservation) {
     throw std::runtime_error(std::string(kTag) + " failed to reserve " +
                              std::to_string(host_bytes) + " bytes of host staging memory");
@@ -1074,13 +1122,24 @@ std::unique_ptr<cudf::table> decode_duckdb_native_split(
     // them into one sequential read without pulling the larger unprojected-column waste
     // that sits between row groups.
     std::size_t const coalesce_max_gap = sf_bm->GetBlockHeaderSize();
-    submit_and_await(device_buf,
-                     staging,
-                     *datasource,
-                     sirius_st->get_memory_manager(),
-                     host_numa,
-                     coalesce_max_gap,
-                     stream);
+    std::size_t host_capacity{0};
+    for (auto const& space : sirius_st->get_config().get_memory_space_configs()) {
+      if (auto const* host = std::get_if<cucascade::memory::host_memory_space_config>(&space)) {
+        host_capacity = std::max(host_capacity, host->memory_capacity);
+      }
+    }
+    submit_and_await(
+      device_buf,
+      staging,
+      *datasource,
+      sirius_st->get_memory_manager(),
+      sirius_st->get_memory_room(),
+      [&context] { return context.IsInterrupted(); },
+      host_numa,
+      coalesce_max_gap,
+      row_groups.size(),
+      host_capacity,
+      stream);
   } else if (!staging.host_copies.empty()) {
     // All-host split: no file io, no staging blocks, no SiriusContext needed.
     submit_host_only_and_await(device_buf, staging, stream);

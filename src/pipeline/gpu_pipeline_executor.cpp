@@ -21,6 +21,7 @@
 #include "cuda/device_health.hpp"
 #include "cuda_runtime_api.h"
 #include "downgrade/downgrade_executor.hpp"
+#include "downgrade/memory_room.hpp"
 #include "exec/leased_callable.hpp"
 #include "log/logging.hpp"
 #include "op/sirius_physical_operator.hpp"
@@ -35,6 +36,7 @@
 #include <util/stream_check_wrapper.hpp>
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <exception>
 #include <format>
@@ -42,9 +44,31 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 namespace sirius {
 namespace pipeline {
+
+namespace {
+/// One count on the executor's dispatched tasks, carried by the task's callable so that a refused
+/// dispatch gives it back too.
+class tasks_in_flight_count {
+ public:
+  explicit tasks_in_flight_count(std::atomic<size_t>& count) : _count(&count) { count.fetch_add(1); }
+  tasks_in_flight_count(tasks_in_flight_count&& other) noexcept
+    : _count(std::exchange(other._count, nullptr))
+  {
+  }
+  tasks_in_flight_count& operator=(tasks_in_flight_count&&) = delete;
+  ~tasks_in_flight_count()
+  {
+    if (_count != nullptr) { _count->fetch_sub(1); }
+  }
+
+ private:
+  std::atomic<size_t>* _count;
+};
+}  // namespace
 
 gpu_pipeline_executor::gpu_pipeline_executor(
   sirius::exec::query_lifecycle_registry& lifecycle,
@@ -245,7 +269,7 @@ void gpu_pipeline_executor::process_task(
           _memory_space != nullptr ? _memory_space->get_device_id() : -1,
           bytes_needs);
       }
-      reservation = _memory_space->make_reservation(bytes_needs);
+      reservation = wait_for_reservation(bytes_needs);
     }
     if (!reservation) {
       SIRIUS_LOG_ERROR("GPU Pipeline Executor: Failed to acquire memory reservation for task {}",
@@ -330,7 +354,7 @@ void gpu_pipeline_executor::process_task(
         reservation = std::move(new_reservation);
       } else {
         // Predicate never succeeded — try one final reservation attempt
-        reservation = _memory_space->make_reservation(bytes_needs);
+        reservation = wait_for_reservation(bytes_needs);
       }
 
       // One INFO line per executor-driven (reserve-path) downgrade. The shortfall
@@ -406,8 +430,9 @@ void gpu_pipeline_executor::process_task(
     // shared_ptr also keeps the handler alive past the owning sirius_engine, which is destroyed
     // before query cleanup drains the queues. Copied (not moved) into the lambda so the catch
     // blocks below still have it if dispatch itself throws.
-    auto completion = iteration_completion;
-    auto work       = pipeline_task->take_work_lease();
+    auto completion      = iteration_completion;
+    auto work            = pipeline_task->take_work_lease();
+    auto tasks_in_flight = tasks_in_flight_count{_tasks_in_flight};
     exec::dispatch_with_work(
       *_bounded_pool,
       std::move(slot),
@@ -423,8 +448,15 @@ void gpu_pipeline_executor::process_task(
        exc_stream = std::move(exc_stream),
        consumers  = std::move(output_consumers),
        completion = std::move(completion),
+       tasks_in_flight = std::move(tasks_in_flight),
        pipeline]() mutable {
         // The enclosing leased callable retains all captures through this error boundary.
+        // Counted until the task is done with its memory: its reservation goes back when
+        // execute() returns or throws.
+        tasks_in_flight_count const in_flight{std::move(tasks_in_flight)};
+        // Bound to the registry, not this executor: threads the task starts may copy it.
+        parallel::memory_room::stop_scope const stop_waits{
+          [&lc = _query_lifecycle, query_id] { return !lc.accepts_work(query_id); }};
         try {
           try {
             if (completion) completion->record_task_started();
@@ -640,6 +672,17 @@ void gpu_pipeline_executor::process_task(
       SIRIUS_LOG_ERROR("GPU Pipeline Executor: unknown error while preparing task for dispatch");
     });
   }
+}
+
+std::unique_ptr<cucascade::memory::reservation> gpu_pipeline_executor::wait_for_reservation(
+  std::size_t bytes)
+{
+  while (_running.load()) {
+    if (auto reservation = _memory_space->make_reservation_or_null(bytes)) { return reservation; }
+    if (_tasks_in_flight.load() == 0) { return _memory_space->make_reservation_upto(bytes); }
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  return nullptr;
 }
 
 gpu_pipeline_task* gpu_pipeline_executor::cast_to_gpu_pipeline_task(sirius::parallel::itask* task)

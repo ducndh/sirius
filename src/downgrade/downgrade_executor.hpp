@@ -189,6 +189,9 @@ class downgrade_executor {
    */
   bool has_disk_tier() const;
 
+  /// Whether spilling is paused after failed conversions; requests are answered at once meanwhile.
+  [[nodiscard]] bool spill_paused() const noexcept;
+
   /**
    * @brief Number of downgrade requests the monitor loop has issued (test-only).
    *
@@ -249,6 +252,13 @@ class downgrade_executor {
   std::thread _processing_thread;
   std::thread _monitor_thread;
   std::atomic<bool> _monitor_request_enqueued{false};
+  /// Conversions that threw since the last one that succeeded. A long run of them means the target
+  /// tier cannot be written -- a full or unwritable disk tier -- and spilling pauses for a while.
+  std::atomic<std::uint32_t> _failed_conversions{0};
+  /// steady_clock time (ns) until which requests are answered without converting anything.
+  std::atomic<std::int64_t> _spill_paused_until_ns{0};
+  /// Count a conversion that threw with @p what, pausing spilling after a long enough run.
+  void note_failed_conversion(char const* what);
   // Whether the last completed monitor request made no progress; read by the monitor's back-off.
   std::atomic<bool> _monitor_request_stalled{false};
   std::atomic<bool> _running{false};

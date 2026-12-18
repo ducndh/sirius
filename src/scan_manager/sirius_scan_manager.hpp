@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include "downgrade/memory_room.hpp"
 #include "duckdb/planner/table_filter.hpp"
 #include "duckdb_table_identity.hpp"
 #include "event/query_event_publisher.hpp"
@@ -980,6 +981,9 @@ class sirius_scan_manager {
     _query_event_publisher = publisher.shared_from_this();
   }
 
+  /// Where host staging that does not fit asks for room. Set once at startup.
+  void set_memory_room(parallel::memory_room room) noexcept { _memory_room = room; }
+
   /// @p planned, when set, is the S3 configuration to open with instead of the path's current one.
   [[nodiscard]] std::shared_ptr<cucascade::io::datasource> create_datasource(
     std::string_view path,
@@ -1280,6 +1284,7 @@ class sirius_scan_manager {
   exec::query_lifecycle_registry& _query_lifecycle;
   scan_manager_config _config;
   cucascade::memory::memory_reservation_manager& _reservation_manager;
+  parallel::memory_room _memory_room;
   /// Hardware GPU/NUMA topology, shared with the prefetching cache.  Source of
   /// the GPU id set fed to the round-robin scan-balancing strategy.
   std::shared_ptr<const sirius::memory::topology_index> _topology_index;
