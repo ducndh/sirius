@@ -6034,10 +6034,10 @@ TEST_CASE("the prefix filter gives the general mode's answer",
 
 TEST_CASE("a scanned join's answer and merge time, for comparing merges", "[.][vss_merge_ab]")
 {
-  // Run twice, with and without SIRIUS_VSS_FULL_MERGE=1 (and SIRIUS_VSS_TIER_HALF as wanted): the
-  // fingerprints must agree; the phase lines give each block's merges and their time. The corpus
-  // goes through the scan's own clustering, as a disk-tier corpus does; its values are multiples
-  // of 1/256, which half precision holds exactly.
+  // Run twice with different settings, such as SIRIUS_VSS_TIER_HALF: the fingerprints must
+  // agree; the phase lines give each block's merges and their time. The corpus goes through the
+  // scan's own clustering, as a disk-tier corpus does; its values are multiples of 1/256, which
+  // half precision holds exactly.
   auto const* rows_env = std::getenv("SIRIUS_VSS_AB_ROWS");
   int const n          = rows_env != nullptr ? std::atoi(rows_env) : 400000;
   sirius::test::scratch_dir scratch{"merge_ab"};

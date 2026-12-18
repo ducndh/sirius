@@ -833,16 +833,45 @@ bound_candidates upload_candidates(merge_case const& c, int64_t from, int64_t n)
 }
 
 template <class T>
-bool same_bytes(rmm::device_uvector<T> const& a, rmm::device_uvector<T> const& b)
+bool same_bytes(std::vector<T> const& a, rmm::device_uvector<T> const& b)
 {
-  auto const ha = to_host(a, a.size());
   auto const hb = to_host(b, b.size());
-  return ha.size() == hb.size() && std::memcmp(ha.data(), hb.data(), ha.size() * sizeof(T)) == 0;
+  return a.size() == hb.size() && std::memcmp(a.data(), hb.data(), a.size() * sizeof(T)) == 0;
+}
+
+/// merge_bound_candidates() as one stable sort of each row's accumulator entries followed by its
+/// candidates in their order, keeping the first k and lowering the bound to the k-th distance.
+void merge_on_host(merge_case& c, int64_t from, int64_t n)
+{
+  auto const rank = [](float d) {
+    uint32_t bits;
+    std::memcpy(&bits, &d, sizeof(bits));
+    return (bits & 0x80000000u) != 0 ? ~bits : (bits | 0x80000000u);
+  };
+  std::vector<std::vector<std::pair<float, int64_t>>> rows(c.n_rows);
+  for (int64_t r = 0; r < c.n_rows; ++r) {
+    for (int64_t j = 0; j < c.k; ++j) {
+      rows[r].emplace_back(c.acc_d[r * c.k + j], c.acc_n[r * c.k + j]);
+    }
+  }
+  for (int64_t i = from; i < from + n; ++i) {
+    rows[c.c_rows[i]].emplace_back(c.c_d[i], c.c_ids[i]);
+  }
+  for (int64_t r = 0; r < c.n_rows; ++r) {
+    std::stable_sort(rows[r].begin(), rows[r].end(), [&](auto const& a, auto const& b) {
+      return rank(a.first) < rank(b.first);
+    });
+    for (int64_t j = 0; j < c.k; ++j) {
+      c.acc_d[r * c.k + j] = rows[r][j].first;
+      c.acc_n[r * c.k + j] = rows[r][j].second;
+    }
+    c.bound[r] = std::fmin(c.bound[r], rows[r][c.k - 1].first);
+  }
 }
 
 }  // namespace
 
-TEST_CASE("the row merge leaves the accumulator and bounds as the full merge does", "[vss]")
+TEST_CASE("the row merge leaves the accumulator and bounds as one sort of each row does", "[vss]")
 {
   auto const mr = cudf::get_current_device_resource_ref();
   std::mt19937 gen(11);
@@ -853,19 +882,10 @@ TEST_CASE("the row merge leaves the accumulator and bounds as the full merge doe
         // candidates too.
         for (int64_t const piece : {int64_t{0}, int64_t{64}}) {
           auto c    = make_merge_case(n_rows, k, 3 * n_cand, gen);
-          auto full = upload(c);
           auto rows = upload(c);
           for (int call = 0; call < 3; ++call) {
             auto const cand = upload_candidates(c, call * n_cand, n_cand);
-            sirius::vss::merge_bound_candidates_full(full.acc_d.data(),
-                                                     full.acc_n.data(),
-                                                     n_rows,
-                                                     k,
-                                                     cand,
-                                                     n_cand,
-                                                     full.bound.data(),
-                                                     stream(),
-                                                     mr);
+            merge_on_host(c, call * n_cand, n_cand);
             sirius::vss::merge_bound_candidates(rows.acc_d.data(),
                                                 rows.acc_n.data(),
                                                 n_rows,
@@ -878,9 +898,9 @@ TEST_CASE("the row merge leaves the accumulator and bounds as the full merge doe
                                                 piece);
             INFO("k " << k << ", rows " << n_rows << ", candidates " << n_cand << ", piece "
                       << piece << ", call " << call);
-            CHECK(same_bytes(full.acc_d, rows.acc_d));
-            CHECK(same_bytes(full.acc_n, rows.acc_n));
-            CHECK(same_bytes(full.bound, rows.bound));
+            CHECK(same_bytes(c.acc_d, rows.acc_d));
+            CHECK(same_bytes(c.acc_n, rows.acc_n));
+            CHECK(same_bytes(c.bound, rows.bound));
           }
         }
       }
@@ -979,7 +999,7 @@ TEST_CASE("the gap trim's scratch holds the sorted path's second buffer of codes
   CHECK(sirius::vss::gap_rescore_bound_scratch(n, rows, 128) == sorted);
 }
 
-TEST_CASE("merge throughput, full against row merge", "[.][vss_bench]")
+TEST_CASE("merge throughput", "[.][vss_bench]")
 {
   sirius::test::test_current_device_resource const current_device;
   auto const mr        = cudf::get_current_device_resource_ref();
@@ -1022,34 +1042,26 @@ TEST_CASE("merge throughput, full against row merge", "[.][vss_bench]")
       c.c_d[i]    = unit(gen);
     }
     auto const cand = upload_candidates(c, 0, n_cand);
-    float ms[2]     = {0, 0};
-    for (int which = 0; which < 2; ++which) {
-      for (int rep = 0; rep < 4; ++rep) {
-        auto d = to_device(acc_d);
-        auto n = to_device(acc_n);
-        auto b = to_device(bound);
-        stream().sync();
-        cudaEventRecord(start, stream().get());
-        if (which == 0) {
-          sirius::vss::merge_bound_candidates_full(
-            d.data(), n.data(), n_rows, k, cand, n_cand, b.data(), stream(), mr);
-        } else {
-          sirius::vss::merge_bound_candidates(
-            d.data(), n.data(), n_rows, k, cand, n_cand, b.data(), stream(), mr);
-        }
-        cudaEventRecord(stop, stream().get());
-        cudaEventSynchronize(stop);
-        float t = 0;
-        cudaEventElapsedTime(&t, start, stop);
-        if (rep > 0) { ms[which] += t / 3; }
-      }
+    float ms        = 0;
+    for (int rep = 0; rep < 4; ++rep) {
+      auto d = to_device(acc_d);
+      auto n = to_device(acc_n);
+      auto b = to_device(bound);
+      stream().sync();
+      cudaEventRecord(start, stream().get());
+      sirius::vss::merge_bound_candidates(
+        d.data(), n.data(), n_rows, k, cand, n_cand, b.data(), stream(), mr);
+      cudaEventRecord(stop, stream().get());
+      cudaEventSynchronize(stop);
+      float t = 0;
+      cudaEventElapsedTime(&t, start, stop);
+      if (rep > 0) { ms += t / 3; }
     }
-    std::printf("merge rows %lld k %lld candidates %lld: full %.3f ms, row merge %.3f ms\n",
+    std::printf("merge rows %lld k %lld candidates %lld: %.3f ms\n",
                 static_cast<long long>(n_rows),
                 static_cast<long long>(k),
                 static_cast<long long>(n_cand),
-                ms[0],
-                ms[1]);
+                ms);
   }
   cudaEventDestroy(start);
   cudaEventDestroy(stop);

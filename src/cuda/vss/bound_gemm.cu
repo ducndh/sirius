@@ -1277,70 +1277,6 @@ __global__ void map_ids_kernel(int64_t* ids, int64_t n, int64_t const* __restric
   }
 }
 
-__global__ void merge_keys_kernel(float const* acc_d,
-                                  int64_t acc_n,
-                                  int64_t k,
-                                  int32_t const* cand_rows,
-                                  float const* cand_d,
-                                  int64_t n_cand,
-                                  uint64_t* keys,
-                                  int64_t* order,
-                                  int32_t* per_row)
-{
-  auto const total = acc_n + n_cand;
-  for (int64_t i = blockIdx.x * static_cast<int64_t>(blockDim.x) + threadIdx.x; i < total;
-       i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
-    uint64_t row;
-    float d;
-    if (i < acc_n) {
-      row = static_cast<uint64_t>(i / k);
-      d   = acc_d[i];
-    } else {
-      row = static_cast<uint64_t>(cand_rows[i - acc_n]);
-      d   = cand_d[i - acc_n];
-      atomicAdd(per_row + row, 1);
-    }
-    // The bits flipped so that they order as unsigned integers for any sign (an inner-product
-    // join's distances are negative); for d >= 0 (+inf included) the order is the bits' own.
-    auto const bits = __float_as_uint(d);
-    keys[i]         = (row << 32) | ((bits & 0x80000000u) != 0 ? ~bits : (bits | 0x80000000u));
-    order[i]        = i;
-  }
-}
-
-__global__ void merge_take_kernel(int64_t const* sorted_order,
-                                  int32_t const* cand_before,
-                                  int64_t n_rows,
-                                  int64_t k,
-                                  float const* old_d,
-                                  int64_t const* old_n,
-                                  float const* cand_d,
-                                  int64_t const* cand_ids,
-                                  float* acc_d,
-                                  int64_t* acc_n,
-                                  float* bound)
-{
-  auto const total = n_rows * k;
-  for (int64_t i = blockIdx.x * static_cast<int64_t>(blockDim.x) + threadIdx.x; i < total;
-       i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
-    auto const r   = i / k;
-    auto const src = sorted_order[i + cand_before[r]];
-    float d;
-    int64_t id;
-    if (src < total) {
-      d  = old_d[src];
-      id = old_n[src];
-    } else {
-      d  = cand_d[src - total];
-      id = cand_ids[src - total];
-    }
-    acc_d[i] = d;
-    acc_n[i] = id;
-    // A row still short of k is not unbounded: the bound it searched under still holds.
-    if (i - r * k == k - 1) { bound[r] = fminf(bound[r], d); }
-  }
-}
-
 // The merge's rank of a distance within a row: its bits flipped so that they order as unsigned
 // integers for any sign (an inner-product join's distances are negative).
 __device__ __forceinline__ uint32_t merge_rank_bits(float d)
@@ -2426,15 +2362,6 @@ namespace {
 // Candidates the row merge sorts at a time, which bounds its scratch (24 bytes a candidate).
 constexpr int64_t kMergePieceCandidates = int64_t{1} << 24;
 
-bool full_merge_forced()
-{
-  static bool const on = [] {
-    auto const* v = std::getenv("SIRIUS_VSS_FULL_MERGE");
-    return v != nullptr && std::string_view{v} == "1";
-  }();
-  return on;
-}
-
 int merge_row_bits(int64_t n_rows)
 {
   int row_bits = 1;
@@ -2468,11 +2395,6 @@ void merge_bound_candidates(float* acc_distances,
                             int64_t piece_candidates)
 {
   if (n_candidates == 0) { return; }
-  if (full_merge_forced()) {
-    merge_bound_candidates_full(
-      acc_distances, acc_neighbors, n_rows, k, candidates, n_candidates, bound, stream, mr);
-    return;
-  }
   // Pieces merged one after another rank as one merge does: each merge's result is in rank order
   // with entries before candidates on ties, and the candidates keep their order.
   auto const piece =
@@ -2508,122 +2430,12 @@ void merge_bound_candidates(float* acc_distances,
   CUDF_CUDA_TRY(cudaGetLastError());
 }
 
-void merge_bound_candidates_full(float* acc_distances,
-                                 int64_t* acc_neighbors,
-                                 int64_t n_rows,
-                                 int64_t k,
-                                 bound_candidates const& candidates,
-                                 int64_t n_candidates,
-                                 float* bound,
-                                 ::cuda::stream_ref stream,
-                                 rmm::device_async_resource_ref mr)
-{
-  if (n_candidates == 0) { return; }
-  auto const acc_n = n_rows * k;
-  auto const total = acc_n + n_candidates;
-  rmm::device_uvector<uint64_t> keys(total, stream, mr), keys_sorted(total, stream, mr);
-  rmm::device_uvector<int64_t> order(total, stream, mr), order_sorted(total, stream, mr);
-  rmm::device_uvector<int32_t> per_row(n_rows + 1, stream, mr);
-  CUDF_CUDA_TRY(cudaMemsetAsync(per_row.data(), 0, per_row.size() * sizeof(int32_t), stream.get()));
-  merge_keys_kernel<<<grid_for(total), 256, 0, stream.get()>>>(acc_distances,
-                                                               acc_n,
-                                                               k,
-                                                               candidates.rows.data(),
-                                                               candidates.distances.data(),
-                                                               n_candidates,
-                                                               keys.data(),
-                                                               order.data(),
-                                                               per_row.data());
-  CUDF_CUDA_TRY(cudaGetLastError());
-
-  // Radix sort is stable and the accumulator entries come first, so they win ties.
-  int row_bits = 1;
-  while ((int64_t{1} << row_bits) < n_rows) {
-    ++row_bits;
-  }
-  std::size_t sort_bytes = 0, scan_bytes = 0;
-  CUDF_CUDA_TRY(cub::DeviceRadixSort::SortPairs(nullptr,
-                                                sort_bytes,
-                                                keys.data(),
-                                                keys_sorted.data(),
-                                                order.data(),
-                                                order_sorted.data(),
-                                                total,
-                                                0,
-                                                32 + row_bits,
-                                                stream.get()));
-  rmm::device_uvector<int32_t> cand_before(n_rows + 1, stream, mr);
-  CUDF_CUDA_TRY(cub::DeviceScan::ExclusiveSum(
-    nullptr, scan_bytes, per_row.data(), cand_before.data(), n_rows + 1, stream.get()));
-  rmm::device_buffer temp(std::max(sort_bytes, scan_bytes), stream, mr);
-  CUDF_CUDA_TRY(cub::DeviceRadixSort::SortPairs(temp.data(),
-                                                sort_bytes,
-                                                keys.data(),
-                                                keys_sorted.data(),
-                                                order.data(),
-                                                order_sorted.data(),
-                                                total,
-                                                0,
-                                                32 + row_bits,
-                                                stream.get()));
-  CUDF_CUDA_TRY(cub::DeviceScan::ExclusiveSum(
-    temp.data(), scan_bytes, per_row.data(), cand_before.data(), n_rows + 1, stream.get()));
-
-  rmm::device_uvector<float> old_d(acc_n, stream, mr);
-  rmm::device_uvector<int64_t> old_n(acc_n, stream, mr);
-  CUDF_CUDA_TRY(cudaMemcpyAsync(
-    old_d.data(), acc_distances, acc_n * sizeof(float), cudaMemcpyDeviceToDevice, stream.get()));
-  CUDF_CUDA_TRY(cudaMemcpyAsync(
-    old_n.data(), acc_neighbors, acc_n * sizeof(int64_t), cudaMemcpyDeviceToDevice, stream.get()));
-  merge_take_kernel<<<grid_for(acc_n), 256, 0, stream.get()>>>(order_sorted.data(),
-                                                               cand_before.data(),
-                                                               n_rows,
-                                                               k,
-                                                               old_d.data(),
-                                                               old_n.data(),
-                                                               candidates.distances.data(),
-                                                               candidates.ids.data(),
-                                                               acc_distances,
-                                                               acc_neighbors,
-                                                               bound);
-  CUDF_CUDA_TRY(cudaGetLastError());
-}
-
-std::size_t merge_bound_candidates_scratch(int64_t n_rows, int64_t k, int64_t n_candidates)
+std::size_t merge_bound_candidates_scratch(int64_t n_rows, int64_t /*k*/, int64_t n_candidates)
 {
   if (n_candidates <= 0 || n_rows <= 0) { return 0; }
-  if (!full_merge_forced()) {
-    auto const piece = std::min(n_candidates, kMergePieceCandidates);
-    return static_cast<std::size_t>(piece) * 2 * (sizeof(uint64_t) + sizeof(int32_t)) +
-           row_merge_sort_bytes(piece, merge_row_bits(n_rows));
-  }
-  auto const acc_n = n_rows * k;
-  auto const total = acc_n + n_candidates;
-  int row_bits     = 1;
-  while ((int64_t{1} << row_bits) < n_rows) {
-    ++row_bits;
-  }
-  std::size_t sort_bytes = 0, scan_bytes = 0;
-  CUDF_CUDA_TRY(cub::DeviceRadixSort::SortPairs(static_cast<void*>(nullptr),
-                                                sort_bytes,
-                                                static_cast<uint64_t const*>(nullptr),
-                                                static_cast<uint64_t*>(nullptr),
-                                                static_cast<int64_t const*>(nullptr),
-                                                static_cast<int64_t*>(nullptr),
-                                                total,
-                                                0,
-                                                32 + row_bits));
-  CUDF_CUDA_TRY(cub::DeviceScan::ExclusiveSum(static_cast<void*>(nullptr),
-                                              scan_bytes,
-                                              static_cast<int32_t const*>(nullptr),
-                                              static_cast<int32_t*>(nullptr),
-                                              n_rows + 1));
-  // Keys and order, each sorted out of place; per-row counts and their scan; the accumulator's
-  // copy the take reads.
-  return static_cast<std::size_t>(total) * 2 * (sizeof(uint64_t) + sizeof(int64_t)) +
-         static_cast<std::size_t>(n_rows + 1) * 2 * sizeof(int32_t) +
-         std::max(sort_bytes, scan_bytes) +
-         static_cast<std::size_t>(acc_n) * (sizeof(float) + sizeof(int64_t));
+  auto const piece = std::min(n_candidates, kMergePieceCandidates);
+  return static_cast<std::size_t>(piece) * 2 * (sizeof(uint64_t) + sizeof(int32_t)) +
+         row_merge_sort_bytes(piece, merge_row_bits(n_rows));
 }
 
 void kth_distance_bound(
