@@ -846,6 +846,86 @@ std::pair<std::vector<float>, std::vector<float>> off_centre_set(std::int64_t di
 // Routing in pieces of any size, as probe blocks and GEMM tiles of any shape do, must give every
 // row the same clusters: the row's own nearest by the direct FP32 distance, and those of an FP64
 // ranking but where two centroids are within that distance's rounding of each other.
+TEST_CASE("nearness_chain is the greedy nearest-neighbour chain whatever the centroids' ids",
+          "[vss][kmeans]")
+{
+  constexpr std::int64_t dim = 16, n = 600;
+  std::mt19937 gen(5);
+  std::normal_distribution<float> value(0.f, 1.f);
+  std::vector<float> centers(static_cast<std::size_t>(n * dim));
+  for (auto& v : centers) {
+    v = value(gen);
+  }
+  // The greedy chain by hand: from the centroid farthest from the mean, the nearest not taken.
+  auto const distance = [&](std::vector<float> const& c, std::int64_t a, std::int64_t b) {
+    double sum = 0.0;
+    for (std::int64_t t = 0; t < dim; ++t) {
+      double const e =
+        c[static_cast<std::size_t>(a * dim + t)] - c[static_cast<std::size_t>(b * dim + t)];
+      sum += e * e;
+    }
+    return sum;
+  };
+  std::vector<double> mean(dim, 0.0);
+  for (std::int64_t c = 0; c < n; ++c) {
+    for (std::int64_t t = 0; t < dim; ++t) {
+      mean[static_cast<std::size_t>(t)] += centers[static_cast<std::size_t>(c * dim + t)] / n;
+    }
+  }
+  std::int64_t current = 0;
+  double farthest      = -1.0;
+  for (std::int64_t c = 0; c < n; ++c) {
+    double sum = 0.0;
+    for (std::int64_t t = 0; t < dim; ++t) {
+      double const e =
+        centers[static_cast<std::size_t>(c * dim + t)] - mean[static_cast<std::size_t>(t)];
+      sum += e * e;
+    }
+    if (sum > farthest) {
+      farthest = sum;
+      current  = c;
+    }
+  }
+  std::vector<std::int32_t> expected;
+  std::vector<bool> taken(static_cast<std::size_t>(n), false);
+  for (std::int64_t step = 0; step < n; ++step) {
+    expected.push_back(static_cast<std::int32_t>(current));
+    taken[static_cast<std::size_t>(current)] = true;
+    std::int64_t next                        = -1;
+    double best                              = 0.0;
+    for (std::int64_t c = 0; c < n; ++c) {
+      if (taken[static_cast<std::size_t>(c)]) { continue; }
+      auto const d = distance(centers, current, c);
+      if (next < 0 || d < best) {
+        best = d;
+        next = c;
+      }
+    }
+    current = next;
+  }
+
+  auto const stream = cudf::get_default_stream();
+  auto const chain  = sirius::vss::nearness_chain(make_vectors(centers, dim)->view(), dim, stream);
+  CHECK(chain == expected);
+
+  // The same centroids under other ids: row r of the copy is centroid moved[r].
+  std::vector<std::int32_t> moved(static_cast<std::size_t>(n));
+  std::iota(moved.begin(), moved.end(), 0);
+  std::shuffle(moved.begin(), moved.end(), gen);
+  std::vector<float> shuffled(centers.size());
+  for (std::int64_t r = 0; r < n; ++r) {
+    std::copy_n(
+      centers.begin() + moved[static_cast<std::size_t>(r)] * dim, dim, shuffled.begin() + r * dim);
+  }
+  auto const other = sirius::vss::nearness_chain(make_vectors(shuffled, dim)->view(), dim, stream);
+  REQUIRE(other.size() == chain.size());
+  std::vector<std::int32_t> as_before(other.size());
+  for (std::size_t i = 0; i < other.size(); ++i) {
+    as_before[i] = moved[static_cast<std::size_t>(other[i])];
+  }
+  CHECK(as_before == chain);
+}
+
 TEST_CASE("nearest_centroid_ids ranks a row the same whichever rows are routed with it",
           "[vss][kmeans]")
 {

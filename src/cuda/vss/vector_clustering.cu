@@ -521,18 +521,22 @@ std::vector<std::int32_t> nearness_chain(cudf::column_view const& centroids,
     order.push_back(static_cast<std::int32_t>(current));
     taken[static_cast<std::size_t>(current)] = 1;
     if (static_cast<std::int64_t>(order.size()) == n) { break; }
+    // The nearest few come as a set (after the nearest, by id): the next is the nearest of those
+    // not taken, by its distance here.
     std::int64_t next = -1;
+    float best        = std::numeric_limits<float>::infinity();
     for (std::int64_t i = 0; i < few; ++i) {
       auto const c = near[static_cast<std::size_t>(current * few + i)];
-      if (taken[static_cast<std::size_t>(c)] == 0) {
+      if (taken[static_cast<std::size_t>(c)] != 0) { continue; }
+      auto const d = distance(current, c);
+      if (d < best || (d == best && c < next)) {
+        best = d;
         next = c;
-        break;
       }
     }
     if (next < 0) {
       // Every one of its nearest few is taken: the nearest of those left, by a scan of them.
       std::erase_if(left, [&](std::int32_t c) { return taken[static_cast<std::size_t>(c)] != 0; });
-      float best = std::numeric_limits<float>::infinity();
       for (auto const c : left) {
         auto const d = distance(current, c);
         if (d < best || (d == best && c < next)) {

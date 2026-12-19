@@ -240,9 +240,9 @@ struct strided_rows {
 /// The order of @p centroids as a greedy nearest-neighbour chain under L2: from the centroid
 /// farthest from their mean, each next one the nearest not yet taken (the lowest-numbered of
 /// equals). Consecutive clusters in this order are near each other, which cluster ids from a fit
-/// need not be. Each step looks through the step's centroid's nearest few, ranked on the device,
-/// and only when all of them are taken through every centroid not yet taken. Returns the
-/// centroids' ids in chain order.
+/// need not be. Each step takes the nearest not taken among the step's centroid's nearest few,
+/// found on the device, and only when all of them are taken scans every centroid not yet taken.
+/// Returns the centroids' ids in chain order.
 [[nodiscard]] std::vector<std::int32_t> nearness_chain(cudf::column_view const& centroids,
                                                        std::int64_t dim,
                                                        ::cuda::stream_ref stream);
