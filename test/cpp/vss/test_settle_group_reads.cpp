@@ -18,6 +18,8 @@
 #include "vss/table_rows.hpp"
 
 #include <catch.hpp>
+#include <cucascade/memory/fixed_size_host_memory_resource.hpp>
+#include <cucascade/memory/numa_region_pinned_host_allocator.hpp>
 
 #include <atomic>
 #include <chrono>
@@ -32,6 +34,7 @@
 namespace {
 
 using sirius::op::settle_group_reads;
+using sirius::op::settle_row_cache;
 using sirius::op::staging_rows;
 using sirius::vss::fp32_row_reader;
 using sirius::vss::table_rows;
@@ -234,4 +237,75 @@ TEST_CASE("a settle off the walk that cannot start leaves none running",
   settler.start([&] { ran = true; });
   CHECK(settler.wait());
   CHECK(ran);
+}
+
+TEST_CASE("a settle row cache keeps rows up to its cap and finds each as it was kept",
+          "[vss][vector_join][pair_settler]")
+{
+  constexpr std::size_t width = 4;
+  constexpr std::size_t block = 1024;
+  cucascade::memory::numa_region_pinned_host_memory_resource upstream(0);
+  cucascade::memory::fixed_size_host_memory_resource pool(
+    0, upstream, block * 64, block * 64, block, 16, 1);
+  auto const row_of = [](std::int64_t id) {
+    std::vector<float> row(width);
+    for (std::size_t d = 0; d < width; ++d) {
+      row[d] = static_cast<float>(id) + 0.25f * static_cast<float>(d);
+    }
+    return row;
+  };
+  auto const rows_per_block = block / (width * sizeof(float));
+
+  SECTION("rows past the cap are not kept, and those kept stay as they were")
+  {
+    settle_row_cache cache(&pool, width, 3 * block);
+    CHECK(cache.room_rows() == 3 * rows_per_block);
+    // Ids far apart and out of order, each kept twice: the second keep changes nothing.
+    std::vector<std::int64_t> ids;
+    for (std::int64_t i = 0; i < 400; ++i) {
+      ids.push_back((i * 7919) % 400 * 1000003);
+    }
+    for (auto const id : ids) {
+      cache.keep(id, row_of(id).data());
+      cache.keep(id, row_of(id + 1).data());
+    }
+    CHECK(cache.rows_held() == 3 * rows_per_block);
+    CHECK(cache.room_rows() == 0);
+    CHECK(cache.bytes_held() == 3 * block);
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+      auto const* kept = cache.find(ids[i]);
+      if (i < 3 * rows_per_block) {
+        REQUIRE(kept != nullptr);
+        CHECK(std::vector<float>(kept, kept + width) == row_of(ids[i]));
+      } else {
+        CHECK(kept == nullptr);
+      }
+    }
+  }
+
+  SECTION("when the pool gives no block, rows already kept stay and no more are")
+  {
+    settle_row_cache cache(&pool, width, 128 * block);
+    std::int64_t id = 0;
+    for (; cache.room_rows() > 0 && id < 1000000; ++id) {
+      cache.keep(id, row_of(id).data());
+    }
+    CHECK(cache.room_rows() == 0);
+    CHECK(cache.bytes_held() <= 64 * block);
+    REQUIRE(cache.rows_held() > 0);
+    for (std::int64_t k = 0; k < static_cast<std::int64_t>(cache.rows_held()); ++k) {
+      auto const* kept = cache.find(k);
+      REQUIRE(kept != nullptr);
+      CHECK(std::vector<float>(kept, kept + width) == row_of(k));
+    }
+    CHECK(cache.find(id) == nullptr);
+  }
+
+  SECTION("without a pool nothing is kept")
+  {
+    settle_row_cache cache(nullptr, width, 128 * block);
+    cache.keep(5, row_of(5).data());
+    CHECK(cache.rows_held() == 0);
+    CHECK(cache.find(5) == nullptr);
+  }
 }
