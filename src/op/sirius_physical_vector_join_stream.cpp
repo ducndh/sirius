@@ -2167,6 +2167,9 @@ void sirius_physical_vector_join_stream::ensure_cluster_index(
   // fold needs is chunk-local rows -- a corpus row index would have to be undone again.
   std::vector<std::int32_t> labels;
   std::int64_t row_base = 0;
+  // Chunks that start below the highest label of the chunks before them, and their rows: chunks
+  // come in the order the build finished them, which need not be cluster order (debug only).
+  std::int64_t highest_label = -1, chunks_behind = 0, rows_behind = 0;
   for (std::size_t j = 0; j < n_chunks; ++j) {
     _chunk_row_base[j] = row_base;
 
@@ -2288,6 +2291,12 @@ void sirius_physical_vector_join_stream::ensure_cluster_index(
     // coalesces them into chunks joins spans in the order they finish, so a chunk can be two
     // sorted runs back to back. Only a corpus never put in cluster order is refused: its runs
     // are a few rows long, and the search would visit it a few rows at a time.
+    if (labels.front() < highest_label) {
+      ++chunks_behind;
+      rows_behind += static_cast<std::int64_t>(rows);
+    }
+    highest_label =
+      std::max<std::int64_t>(highest_label, *std::max_element(labels.begin(), labels.end()));
     auto const runs_before = _chunk_cluster_runs[j].size();
     std::size_t start      = 0;
     for (std::size_t i = 1; i <= rows; ++i) {
@@ -2331,6 +2340,14 @@ void sirius_physical_vector_join_stream::ensure_cluster_index(
   }
 
   _cluster_index_built = true;
+  if (std::getenv("SIRIUS_VECTOR_JOIN_PHASE_DEBUG") != nullptr) {
+    std::fprintf(stderr,
+                 "[vecjoin-phase] corpus chunk order: %lld of %zu chunks (%lld rows) start below "
+                 "a label of a chunk before them\n",
+                 static_cast<long long>(chunks_behind),
+                 _chunk_cluster_runs.size(),
+                 static_cast<long long>(rows_behind));
+  }
 
   if (build_errors && std::getenv("SIRIUS_VECTOR_JOIN_PHASE_DEBUG") != nullptr) {
     std::size_t inexact = 0;

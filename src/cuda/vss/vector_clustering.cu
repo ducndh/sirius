@@ -38,6 +38,7 @@
 #include <cudf/types.hpp>
 #include <cudf/unary.hpp>
 #include <cudf/utilities/error.hpp>
+#include <cudf/utilities/memory_resource.hpp>
 
 #include <raft/core/device_mdspan.hpp>
 #include <raft/core/device_resources.hpp>
@@ -438,6 +439,131 @@ rmm::device_uvector<std::int32_t> nearest_centroid_ids(raft::device_resources co
   CUDF_CHECK_CUDA(stream.get());
   stream.sync();
   return out;
+}
+
+std::vector<std::int32_t> nearness_chain(cudf::column_view const& centroids,
+                                         std::int64_t dim,
+                                         ::cuda::stream_ref stream)
+{
+  auto const n = static_cast<std::int64_t>(centroids.size());
+  if (n <= 2) {
+    std::vector<std::int32_t> order(static_cast<std::size_t>(n));
+    for (std::int64_t c = 0; c < n; ++c) {
+      order[static_cast<std::size_t>(c)] = static_cast<std::int32_t>(c);
+    }
+    return order;
+  }
+  auto const width = static_cast<std::size_t>(dim);
+  auto const view  = list_column_as_dataset_view(centroids, dim);
+  std::vector<float> rows(static_cast<std::size_t>(n) * width);
+  CUDF_CUDA_TRY(cudaMemcpyAsync(rows.data(),
+                                view.data_handle(),
+                                rows.size() * sizeof(float),
+                                cudaMemcpyDeviceToHost,
+                                stream.get()));
+  // Each centroid's nearest few, itself among them.
+  auto const few = std::min<std::int64_t>(n, 64);
+  std::vector<std::int32_t> near(static_cast<std::size_t>(n * few));
+  {
+    raft::device_resources res{stream};
+    auto const ids = nearest_centroid_ids(res,
+                                          view,
+                                          centroids,
+                                          dim,
+                                          few,
+                                          cuvs::distance::DistanceType::L2Expanded,
+                                          stream,
+                                          cudf::get_current_device_resource_ref());
+    CUDF_CUDA_TRY(cudaMemcpyAsync(near.data(),
+                                  ids.data(),
+                                  near.size() * sizeof(std::int32_t),
+                                  cudaMemcpyDeviceToHost,
+                                  stream.get()));
+    stream.sync();
+  }
+  auto const distance = [&](std::int64_t a, std::int64_t b) {
+    float const* x = rows.data() + static_cast<std::size_t>(a) * width;
+    float const* y = rows.data() + static_cast<std::size_t>(b) * width;
+    float sum      = 0.f;
+    for (std::size_t d = 0; d < width; ++d) {
+      auto const diff = x[d] - y[d];
+      sum += diff * diff;
+    }
+    return sum;
+  };
+  std::vector<double> mean(width, 0.0);
+  for (std::int64_t c = 0; c < n; ++c) {
+    for (std::size_t d = 0; d < width; ++d) {
+      mean[d] += rows[static_cast<std::size_t>(c) * width + d];
+    }
+  }
+  std::int64_t current = 0;
+  double farthest      = -1.0;
+  for (std::int64_t c = 0; c < n; ++c) {
+    double sum = 0.0;
+    for (std::size_t d = 0; d < width; ++d) {
+      auto const diff = rows[static_cast<std::size_t>(c) * width + d] - mean[d] / n;
+      sum += diff * diff;
+    }
+    if (sum > farthest) {
+      farthest = sum;
+      current  = c;
+    }
+  }
+  std::vector<std::uint8_t> taken(static_cast<std::size_t>(n), 0);
+  std::vector<std::int32_t> left(static_cast<std::size_t>(n));
+  for (std::int64_t c = 0; c < n; ++c) {
+    left[static_cast<std::size_t>(c)] = static_cast<std::int32_t>(c);
+  }
+  std::vector<std::int32_t> order;
+  order.reserve(static_cast<std::size_t>(n));
+  while (true) {
+    order.push_back(static_cast<std::int32_t>(current));
+    taken[static_cast<std::size_t>(current)] = 1;
+    if (static_cast<std::int64_t>(order.size()) == n) { break; }
+    std::int64_t next = -1;
+    for (std::int64_t i = 0; i < few; ++i) {
+      auto const c = near[static_cast<std::size_t>(current * few + i)];
+      if (taken[static_cast<std::size_t>(c)] == 0) {
+        next = c;
+        break;
+      }
+    }
+    if (next < 0) {
+      // Every one of its nearest few is taken: the nearest of those left, by a scan of them.
+      std::erase_if(left, [&](std::int32_t c) { return taken[static_cast<std::size_t>(c)] != 0; });
+      float best = std::numeric_limits<float>::infinity();
+      for (auto const c : left) {
+        auto const d = distance(current, c);
+        if (d < best || (d == best && c < next)) {
+          best = d;
+          next = c;
+        }
+      }
+    }
+    current = next;
+  }
+  return order;
+}
+
+std::unique_ptr<cudf::column> nearness_ordered_centroids(cudf::column_view const& centroids,
+                                                         std::int64_t dim,
+                                                         ::cuda::stream_ref stream)
+{
+  auto const order = nearness_chain(centroids, dim, stream);
+  auto map         = cudf::make_numeric_column(cudf::data_type{cudf::type_id::INT32},
+                                       static_cast<cudf::size_type>(order.size()),
+                                       cudf::mask_state::UNALLOCATED,
+                                       stream);
+  CUDF_CUDA_TRY(cudaMemcpyAsync(map->mutable_view().data<std::int32_t>(),
+                                order.data(),
+                                order.size() * sizeof(std::int32_t),
+                                cudaMemcpyHostToDevice,
+                                stream.get()));
+  auto gathered = cudf::gather(
+    cudf::table_view{{centroids}}, map->view(), cudf::out_of_bounds_policy::DONT_CHECK, stream);
+  stream.sync();
+  return std::move(gathered->release().front());
 }
 
 cluster_assignment assign_to_centroids(raft::device_resources const& res,

@@ -79,8 +79,11 @@
 #include "vss/sirius_physical_vector_join_stream.hpp"
 #include "vss/statement_fit.hpp"
 #include "vss/table_rows.hpp"
+#include "vss/vector_clustering.hpp"
 #include "vss/vector_join.hpp"
 #include "vss/vector_join_binding.hpp"
+
+#include <cudf/utilities/default_stream.hpp>
 
 #include <cucascade/io/uri_parser.hpp>
 
@@ -2099,6 +2102,8 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
     // A clustering the statement fits for itself: held by its label operator, which keeps the
     // centroids every operator here borrows alive for the life of the plan.
     std::shared_ptr<sirius::vss::statement_clustering> statement_clustering;
+    // The centroids in nearness order, when the plan labels its corpus by a copy of its own.
+    std::shared_ptr<const cudf::column> ordered_centroids;
     // Borrowed for the life of the query: the context is the session's, the clustered path
     // reports what it pruned to it, and a streamed corpus asks its downgrade executor for room.
     auto sirius_ctx = context.registered_state->Get<duckdb::SiriusContext>("sirius_state");
@@ -2123,6 +2128,23 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
         throw duckdb::InvalidInputException("sirius_knn_join: no clustering named '" +
                                             req.clustering + "'; run sirius_kmeans_fit first");
       }
+      // A corpus labelled as it is scanned is stored in cluster order, and its probe blocks and
+      // chunks are runs of that order: a block wants every chunk holding a cluster its rows probe.
+      // Ids from a fit carry no nearness, so the plan labels by a copy of the centroids in
+      // nearest-neighbour chain order. Those ids never leave the plan.
+      if (statement_clustering == nullptr && req.build_from_scan && req.cluster_on_ingest) {
+        auto const from   = std::chrono::steady_clock::now();
+        ordered_centroids = sirius::vss::nearness_ordered_centroids(
+          centroids->view(), static_cast<std::int64_t>(req.dim), cudf::get_default_stream());
+        centroids = ordered_centroids.get();
+        if (std::getenv("SIRIUS_VECTOR_JOIN_PHASE_DEBUG") != nullptr) {
+          std::fprintf(
+            stderr,
+            "[vecjoin-phase] centroids in nearness order: %d clusters in %.3f s\n",
+            static_cast<int>(centroids->size()),
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - from).count());
+        }
+      }
     }
     // A pushed-down count(*) emits one BIGINT a piece, the pairs it counted.
     auto stream_types =
@@ -2138,6 +2160,7 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
                                                                         probe_side,
                                                                         centroids,
                                                                         prune_stats);
+    if (ordered_centroids) { stream_op->hold_centroids(ordered_centroids); }
     // The same contract wiring create_plan(LogicalGet&) gives a scan.
     auto wired_side_scan = [&](duckdb::unique_ptr<sirius::op::sirius_physical_operator> plan) {
       auto& scan                        = plan->Cast<sirius::op::sirius_physical_table_scan>();
@@ -2219,6 +2242,7 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
                                                               /*exact_unexpanded=*/false),
         cardinality);
       label->fit_in_statement(statement_clustering);
+      if (ordered_centroids) { label->hold_centroids(ordered_centroids); }
       auto* label_ptr = label.get();
       // SIRIUS_VSS_TIER_HALF=2: the corpus goes to the tiers in half precision, each batch also
       // carrying its FP32 rows and their rounding errors after its other columns

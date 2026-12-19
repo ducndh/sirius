@@ -515,6 +515,12 @@ class sirius_physical_vector_join_stream : public sirius_physical_partition_cons
     return sirius::OrderPreservationType::NO_ORDER;
   }
 
+  /// Holds the centroids it borrows when the plan made them for itself, for the life of the plan.
+  void hold_centroids(std::shared_ptr<const cudf::column> centroids)
+  {
+    _held_centroids = std::move(centroids);
+  }
+
   /// @param build_side  When non-null the corpus comes from this operator's build port -- a
   ///                    child scan materialized by the build phase -- instead of a pinned
   ///                    catalog table, and the buffer is the row order both this operator and
@@ -887,6 +893,7 @@ class sirius_physical_vector_join_stream : public sirius_physical_partition_cons
   /// What @c _centroids and @c _lists point at when this join built them over its scanned corpus,
   /// rather than borrowing them from the index cache.
   std::shared_ptr<const cudf::column> _statement_centroids;
+  std::shared_ptr<const cudf::column> _held_centroids;
   std::shared_ptr<const sirius::vss::cluster_lists> _statement_lists;
   /// Probe blocks' FP32 rows while their tasks run, registered the same way under port "host_rows".
   /// Each task's vss::block_host_rows owns its entries. The sweep takes this operator's ports in

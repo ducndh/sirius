@@ -87,6 +87,12 @@ class sirius_physical_vector_cluster_label : public sirius_physical_operator {
     return _statement;
   }
 
+  /// Holds the centroids it borrows when the plan made them for itself, for the life of the plan.
+  void hold_centroids(std::shared_ptr<const cudf::column> centroids)
+  {
+    _held_centroids = std::move(centroids);
+  }
+
   /// Emit the vector column in half precision: each value's IEEE half bits in an INT16 child, which
   /// the join's chunk source widens as it stages a chunk. The join then reads half the bytes on
   /// every pass. The batch also carries, after its other columns, the
@@ -155,6 +161,7 @@ class sirius_physical_vector_cluster_label : public sirius_physical_operator {
   std::size_t _label_index;
   const cudf::column* _centroids;
   std::shared_ptr<vss::statement_clustering> _statement;
+  std::shared_ptr<const cudf::column> _held_centroids;
   std::int64_t _dim;
   cuvs::distance::DistanceType _metric;
   bool _sort_by_label{false};

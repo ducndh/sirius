@@ -237,6 +237,21 @@ struct strided_rows {
   ::cuda::stream_ref stream,
   rmm::device_async_resource_ref mr);
 
+/// The order of @p centroids as a greedy nearest-neighbour chain under L2: from the centroid
+/// farthest from their mean, each next one the nearest not yet taken (the lowest-numbered of
+/// equals). Consecutive clusters in this order are near each other, which cluster ids from a fit
+/// need not be. Each step looks through the step's centroid's nearest few, ranked on the device,
+/// and only when all of them are taken through every centroid not yet taken. Returns the
+/// centroids' ids in chain order.
+[[nodiscard]] std::vector<std::int32_t> nearness_chain(cudf::column_view const& centroids,
+                                                       std::int64_t dim,
+                                                       ::cuda::stream_ref stream);
+
+/// A copy of @p centroids with its rows in @ref nearness_chain order: row i of the copy is
+/// centroid order[i].
+[[nodiscard]] std::unique_ptr<cudf::column> nearness_ordered_centroids(
+  cudf::column_view const& centroids, std::int64_t dim, ::cuda::stream_ref stream);
+
 /// Whether @ref nearest_centroid_ids under @p metric puts first the centroid
 /// @ref centroid_labeler labels a row with, so that routing a row also labels it.
 [[nodiscard]] bool routes_lead_with_label(cuvs::distance::DistanceType metric);
