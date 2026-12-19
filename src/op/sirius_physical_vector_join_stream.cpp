@@ -5953,6 +5953,29 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     return probe;
   }
 
+  /// This block's settle_row_cache, made at its first settle: up to a share of what the host pool
+  /// has free then, as many shares as blocks can hold one at once (each block that walks, and one
+  /// that settles beside the next walk), and half the pool's free bytes left to the rest.
+  settle_row_cache& row_cache()
+  {
+    if (!row_cache_rows) {
+      cucascade::memory::fixed_size_host_memory_resource* pool = nullptr;
+      if (_op._sirius_ctx != nullptr) {
+        auto const hosts = _op._sirius_ctx->get_memory_manager().get_memory_spaces_for_tier(
+          cucascade::memory::Tier::HOST);
+        if (!hosts.empty()) {
+          pool = hosts.front()
+                   ->get_memory_resource_as<cucascade::memory::fixed_size_host_memory_resource>();
+        }
+      }
+      auto const shares = 2 * (scanned_block_tasks() + 1);
+      row_cache_rows.emplace(pool,
+                             static_cast<std::size_t>(dim),
+                             pool != nullptr ? pool->get_available_memory() / shares : 0);
+    }
+    return *row_cache_rows;
+  }
+
   /// read_exact() over @p log, on stream @p on; with @p pre, in those buffers instead of buffers
   /// allocated per piece.
   void read_exact_on(std::vector<std::uint32_t>& pairs,
@@ -5964,6 +5987,12 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     auto& ids           = log.ids;
     auto& dist          = log.distances;
     auto const probe_at = settle_probe();
+    // A block that holds its rows' half copies (carried_routes()) reads both its probe rows and
+    // its corpus rows from the table by corpus row id; each read row is kept in the block's cache,
+    // which every settle of the block uses for both, until it is full.
+    settle_row_cache* const cache = probe_at.carried() ? &row_cache() : nullptr;
+    std::unique_lock<std::mutex> cache_lock;
+    if (cache != nullptr) { cache_lock = std::unique_lock<std::mutex>{cache->mutex()}; }
     // By where the corpus row's FP32 copy is (its corpus row, or its place in the side batches):
     // a row several probe rows ask for is read once, and a batch's rows together.
     auto const reader     = _op.fp32_rows();
@@ -6061,39 +6090,35 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
                             pinned_floats);
     std::vector<float> exact;
     std::vector<std::int32_t> probe_slot, distinct_probe;
-    // A block that holds its rows' half copies (carried_routes()) reads their FP32 rows as corpus
-    // rows: each distinct one once for all the pairs here, while that stays within 4 GiB, since
-    // the pairs come by corpus row and a probe row recurs across their pieces.
-    std::vector<std::int32_t> cached_probe, cached_slot;
-    std::unique_ptr<float[]> cached_rows;
-    if (probe_at.carried()) {
+    // The probe rows the cache lacks, each read once for all the pairs here, in the order they
+    // are stored, while the cache has room for them: the pairs come by corpus row, and a probe row
+    // recurs across their pieces.
+    if (cache != nullptr && cache->room_rows() > 0) {
       auto const& corpus_ids = *probe_at.corpus_ids;
-      cached_probe.reserve(pairs.size());
+      std::vector<std::int64_t> missing;
+      missing.reserve(pairs.size());
       for (auto const i : pairs) {
-        cached_probe.push_back(rows[i]);
+        missing.push_back(corpus_ids[static_cast<std::size_t>(rows[i])]);
       }
-      std::sort(cached_probe.begin(), cached_probe.end());
-      cached_probe.erase(std::unique(cached_probe.begin(), cached_probe.end()), cached_probe.end());
-      if (cached_probe.size() * row_floats * sizeof(float) <= (std::size_t{4} << 30)) {
-        // In the order they are stored, so they are read straight into place.
-        auto const stored = [&](std::int32_t r) {
-          return reader.place(corpus_ids[static_cast<std::size_t>(r)]);
-        };
-        std::sort(cached_probe.begin(), cached_probe.end(), [&](std::int32_t a, std::int32_t b) {
-          return stored(a) < stored(b);
-        });
-        cached_slot.assign(probe_at.n, -1);
-        std::vector<std::int64_t> ids(cached_probe.size());
-        for (std::size_t p = 0; p < ids.size(); ++p) {
-          ids[p] = corpus_ids[static_cast<std::size_t>(cached_probe[p])];
-          cached_slot[static_cast<std::size_t>(cached_probe[p])] = static_cast<std::int32_t>(p);
+      std::sort(missing.begin(), missing.end());
+      missing.erase(std::unique(missing.begin(), missing.end()), missing.end());
+      std::erase_if(missing, [&](std::int64_t id) { return cache->find(id) != nullptr; });
+      std::sort(missing.begin(), missing.end(), [&](std::int64_t a, std::int64_t b) {
+        return reader.place(a) < reader.place(b);
+      });
+      missing.resize(std::min(missing.size(), cache->room_rows()));
+      std::vector<float> read_rows(std::min(missing.size(), piece_rows) * row_floats);
+      std::vector<std::int64_t> part;
+      nvtx_scoped_range const range{"vj exact read"};
+      for (std::size_t at = 0; at < missing.size() && cache->room_rows() > 0; at += piece_rows) {
+        auto const n = std::min(piece_rows, missing.size() - at);
+        part.assign(missing.begin() + static_cast<std::ptrdiff_t>(at),
+                    missing.begin() + static_cast<std::ptrdiff_t>(at + n));
+        w.reads.seconds += probe_at.read(part, read_rows.data());
+        w.reads.probe_rows += static_cast<std::int64_t>(n);
+        for (std::size_t p = 0; p < n; ++p) {
+          cache->keep(part[p], read_rows.data() + p * row_floats);
         }
-        cached_rows.reset(new float[ids.size() * row_floats]);
-        nvtx_scoped_range const range{"vj exact read"};
-        w.reads.seconds += probe_at.read(ids, cached_rows.get());
-        w.reads.probe_rows += static_cast<std::int64_t>(ids.size());
-      } else {
-        cached_probe.clear();
       }
     }
     // Reads go by group: the pairs of up to piece_rows distinct corpus rows, whatever their probe
@@ -6122,12 +6147,41 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       gr.g     = group_size(at);
       gr.slot.resize(gr.g);
       auto const g = gr.g;
+      if (cache == nullptr) {
+        for (std::size_t p = 0; p < g; ++p) {
+          auto const id = ids[pairs[gr.at + p]];
+          if (p == 0 || id != ids[pairs[gr.at + p - 1]]) { reader.add(gr.plan, id); }
+          gr.slot[p] = static_cast<std::int64_t>(gr.plan.rows() - 1);
+        }
+        gr.rows->resize(gr.plan.rows() * row_floats);
+        return;
+      }
+      // Rows the cache holds go after the rows read, numbered from -1 down until the reads are
+      // counted.
+      std::int64_t row_slot = 0;
       for (std::size_t p = 0; p < g; ++p) {
         auto const id = ids[pairs[gr.at + p]];
-        if (p == 0 || id != ids[pairs[gr.at + p - 1]]) { reader.add(gr.plan, id); }
-        gr.slot[p] = static_cast<std::int64_t>(gr.plan.rows() - 1);
+        if (p == 0 || id != ids[pairs[gr.at + p - 1]]) {
+          if (auto const* kept = cache->find(id)) {
+            gr.cached.push_back(kept);
+            row_slot = -static_cast<std::int64_t>(gr.cached.size());
+          } else {
+            reader.add(gr.plan, id);
+            gr.read_ids.push_back(id);
+            row_slot = static_cast<std::int64_t>(gr.read_ids.size()) - 1;
+          }
+        }
+        gr.slot[p] = row_slot;
       }
-      gr.rows->resize(gr.plan.rows() * row_floats);
+      auto const read = static_cast<std::int64_t>(gr.plan.rows());
+      for (auto& slot : gr.slot) {
+        if (slot < 0) { slot = read - 1 - slot; }
+      }
+      gr.rows->resize((gr.plan.rows() + gr.cached.size()) * row_floats);
+      auto* const to = gr.rows->data() + gr.plan.rows() * row_floats;
+      for (std::size_t c = 0; c < gr.cached.size(); ++c) {
+        std::memcpy(to + c * row_floats, gr.cached[c], row_floats * sizeof(float));
+      }
     };
     // Group @p i's rows in its buffer: the table's from its read ahead, if one ran, the rest here.
     auto const finish = [&](std::size_t i) {
@@ -6141,6 +6195,12 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       if (!gr.plan.refs.empty()) {
         auto* const to = gr.rows->data() + gr.plan.table_rowids.size() * row_floats;
         w.reads.seconds += reader.read_batches(gr.plan, to, on, mr);
+      }
+      if (cache != nullptr) {
+        for (std::size_t r = 0; r < gr.read_ids.size(); ++r) {
+          cache->keep(gr.read_ids[r], gr.rows->data() + r * row_floats);
+        }
+        w.reads.cached_rows += static_cast<std::int64_t>(gr.cached.size());
       }
       w.reads.rows += static_cast<std::int64_t>(gr.plan.rows());
       w.reads.pairs += static_cast<std::int64_t>(gr.g);
@@ -6236,21 +6296,32 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
         }
         if (probe_at.staged()) {
           probe_rows.resize(distinct_probe.size() * row_floats);
-          if (!cached_probe.empty()) {
+          if (cache != nullptr) {
+            // From the cache, the rest read for this piece and kept while there is room.
+            std::vector<std::int64_t> missing;
+            std::vector<std::size_t> missing_at;
             for (std::size_t p = 0; p < distinct_probe.size(); ++p) {
-              auto const c =
-                static_cast<std::size_t>(cached_slot[static_cast<std::size_t>(distinct_probe[p])]);
-              std::copy_n(
-                cached_rows.get() + c * row_floats, row_floats, probe_rows.data() + p * row_floats);
+              auto const id = (*probe_at.corpus_ids)[static_cast<std::size_t>(distinct_probe[p])];
+              if (auto const* kept = cache->find(id)) {
+                std::memcpy(probe_rows.data() + p * row_floats, kept, row_floats * sizeof(float));
+              } else {
+                missing.push_back(id);
+                missing_at.push_back(p);
+              }
             }
-          } else if (probe_at.carried()) {
-            std::vector<std::int64_t> ids(distinct_probe.size());
-            for (std::size_t p = 0; p < ids.size(); ++p) {
-              ids[p] = (*probe_at.corpus_ids)[static_cast<std::size_t>(distinct_probe[p])];
+            w.reads.cached_rows +=
+              static_cast<std::int64_t>(distinct_probe.size() - missing.size());
+            if (!missing.empty()) {
+              std::vector<float> read_rows(missing.size() * row_floats);
+              w.reads.seconds += probe_at.read(missing, read_rows.data());
+              w.reads.probe_rows += static_cast<std::int64_t>(missing.size());
+              for (std::size_t m = 0; m < missing.size(); ++m) {
+                auto const* row = read_rows.data() + m * row_floats;
+                std::memcpy(
+                  probe_rows.data() + missing_at[m] * row_floats, row, row_floats * sizeof(float));
+                cache->keep(missing[m], row);
+              }
             }
-            auto const seconds = probe_at.read(ids, probe_rows.data());
-            w.reads.seconds += seconds;
-            w.reads.probe_rows += static_cast<std::int64_t>(ids.size());
           } else {
             probe_at.host->gather(distinct_probe.data(), distinct_probe.size(), probe_rows.data());
           }
@@ -9402,10 +9473,25 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     job.seconds = 0;
   }
 
+  /// The block's settle_row_cache, where its settles made one (debug only).
+  void report_row_cache() const
+  {
+    if (!dbg || !row_cache_rows) { return; }
+    std::fprintf(stderr,
+                 "[vecjoin-phase] settle row cache: %zu rows kept in %.1f MiB of a %.1f MiB cap, "
+                 "%lld rows taken from it, %lld probe rows read\n",
+                 row_cache_rows->rows_held(),
+                 static_cast<double>(row_cache_rows->bytes_held()) / 1048576.0,
+                 static_cast<double>(row_cache_rows->cap_bytes()) / 1048576.0,
+                 static_cast<long long>(w.reads.cached_rows),
+                 static_cast<long long>(w.reads.probe_rows));
+  }
+
   /// What this task's radius join over half-rounded rows logged and settled (debug only).
   void report_half_radius() const
   {
     if (!dbg) { return; }
+    report_row_cache();
     std::fprintf(
       stderr,
       "[vecjoin-phase] half radius: %lld candidates, %lld in, %lld open, %lld open "
@@ -9691,6 +9777,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
         static_cast<long long>(w.log.cap_dropped),
         w.log.cap_seconds,
         static_cast<long long>(w.log.cap_backoffs));
+      report_row_cache();
       if (_op._half_table != nullptr) {
         std::fprintf(
           stderr, "[vecjoin-phase] table rows so far: %s\n", _op._half_table->stats().c_str());
@@ -9962,6 +10049,8 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   std::optional<vss::pair_schedule::step> stopped_at;
   /// The block's rows as corpus rows, for the settle's reads of their FP32 rows (read_exact()).
   std::vector<std::int64_t> settle_probe_rows;
+  /// The FP32 rows this block's settles read by id (carried routes), made by its first settle.
+  std::optional<settle_row_cache> row_cache_rows;
   /// The settle off the walk (start_settle_off_walk()). Declared last: it goes first, and its
   /// destructor waits for a settle still running, which reads the members above.
   off_walk_settler settle_off;

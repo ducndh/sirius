@@ -32,6 +32,7 @@
 #include <functional>
 #include <future>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <vector>
 
@@ -58,6 +59,51 @@ class staging_rows {
   std::size_t _capacity;
   std::size_t _size{0};
   std::vector<float> _fallback;
+};
+
+/**
+ * @brief The FP32 rows a probe block's settles have read, by corpus row id, in blocks of the host
+ * pool: a row a later settle of the block needs again, as a probe row or as a corpus row, is copied
+ * from here instead of being read again.
+ *
+ * Rows are kept while the cache is within its cap and the pool gives it blocks; past that a row is
+ * not kept and is read again when it is needed. Kept rows never move, so a pointer find() returns
+ * stays valid while the cache lives. Not thread-safe: the caller holds mutex() around its use.
+ */
+class settle_row_cache {
+ public:
+  /// Rows of @p dim floats in blocks of @p pool, up to @p cap_bytes of them; none without a pool.
+  settle_row_cache(cucascade::memory::fixed_size_host_memory_resource* pool,
+                   std::size_t dim,
+                   std::size_t cap_bytes);
+
+  /// Corpus row @p id's FP32 row, or null when it is not kept.
+  [[nodiscard]] float const* find(std::int64_t id) const;
+  /// Keeps a copy of @p row as corpus row @p id's, unless it is kept already or there is no room.
+  void keep(std::int64_t id, float const* row);
+  /// Rows that can still be kept under the cap (the pool may give fewer).
+  [[nodiscard]] std::size_t room_rows() const;
+  [[nodiscard]] std::size_t rows_held() const { return _rows; }
+  [[nodiscard]] std::size_t bytes_held() const;
+  [[nodiscard]] std::size_t cap_bytes() const { return _cap_bytes; }
+  [[nodiscard]] std::mutex& mutex() { return _mutex; }
+
+ private:
+  [[nodiscard]] float* slot(std::size_t s) const;
+  void grow_index();
+
+  cucascade::memory::fixed_size_host_memory_resource* _pool;
+  std::size_t _dim;
+  std::size_t _cap_bytes;
+  std::size_t _rows_per_block{0};
+  std::size_t _rows{0};
+  bool _full{false};
+  std::vector<cucascade::memory::fixed_multiple_blocks_allocation> _allocations;
+  std::vector<float*> _blocks;
+  /// Open addressing by id: _keys[i] < 0 is an empty place, else _slots[i] is its row's slot.
+  std::vector<std::int64_t> _keys;
+  std::vector<std::uint32_t> _slots;
+  std::mutex _mutex;
 };
 
 /// The device buffers of one settle piece (read_exact_on()): exact sizes per piece on the
@@ -115,6 +161,8 @@ struct settle_reads {
   std::int64_t table_rows{0};
   double table_seconds{0};
   std::int64_t probe_rows{0};
+  /// Rows, probe and corpus, copied from the block's settle_row_cache instead of read.
+  std::int64_t cached_rows{0};
   double sort_seconds{0}, order_seconds{0}, probe_seconds{0}, kernel_seconds{0}, wait_seconds{0};
   std::int64_t pieces{0}, groups{0}, probe_rows_moved{0};
 };
@@ -138,6 +186,10 @@ class settle_group_reads {
     vss::fp32_row_reader::read_plan plan;
     std::vector<std::int64_t> slot;
     staging_rows* rows{nullptr};
+    /// With a settle_row_cache: the corpus ids of the rows the plan reads, in its order, and the
+    /// cached rows that follow them in the buffer.
+    std::vector<std::int64_t> read_ids;
+    std::vector<float const*> cached;
   };
   /// Takes a buffer back for later settles.
   using give_back = std::function<void(std::shared_ptr<void>)>;

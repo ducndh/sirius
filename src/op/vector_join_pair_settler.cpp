@@ -16,11 +16,114 @@
 
 #include "op/vector_join_pair_settler.hpp"
 
+#include <algorithm>
 #include <chrono>
+#include <cstring>
+#include <exception>
 #include <system_error>
 #include <utility>
 
 namespace sirius::op {
+
+namespace {
+
+/// Places of the cache's index for an id: a multiplicative hash, for ids that come in runs.
+std::size_t index_of(std::int64_t id, std::size_t mask)
+{
+  return static_cast<std::size_t>((static_cast<std::uint64_t>(id) * 0x9E3779B97F4A7C15ull) >> 17) &
+         mask;
+}
+
+}  // namespace
+
+settle_row_cache::settle_row_cache(cucascade::memory::fixed_size_host_memory_resource* pool,
+                                   std::size_t dim,
+                                   std::size_t cap_bytes)
+  : _pool(pool), _dim(dim), _cap_bytes(pool != nullptr ? cap_bytes : 0)
+{
+  if (_pool != nullptr && dim > 0) {
+    _rows_per_block = _pool->get_block_size() / (dim * sizeof(float));
+  }
+  if (_rows_per_block == 0) { _cap_bytes = 0; }
+}
+
+float* settle_row_cache::slot(std::size_t s) const
+{
+  return _blocks[s / _rows_per_block] + (s % _rows_per_block) * _dim;
+}
+
+float const* settle_row_cache::find(std::int64_t id) const
+{
+  if (_rows == 0) { return nullptr; }
+  auto const mask = _keys.size() - 1;
+  for (auto i = index_of(id, mask);; i = (i + 1) & mask) {
+    if (_keys[i] == id) { return slot(_slots[i]); }
+    if (_keys[i] < 0) { return nullptr; }
+  }
+}
+
+void settle_row_cache::grow_index()
+{
+  auto const size = std::max<std::size_t>(std::size_t{1} << 16, _keys.size() * 2);
+  std::vector<std::int64_t> keys(size, -1);
+  std::vector<std::uint32_t> slots(size);
+  auto const mask = size - 1;
+  for (std::size_t j = 0; j < _keys.size(); ++j) {
+    if (_keys[j] < 0) { continue; }
+    auto i = index_of(_keys[j], mask);
+    while (keys[i] >= 0) {
+      i = (i + 1) & mask;
+    }
+    keys[i]  = _keys[j];
+    slots[i] = _slots[j];
+  }
+  _keys.swap(keys);
+  _slots.swap(slots);
+}
+
+std::size_t settle_row_cache::room_rows() const
+{
+  if (_full || _rows_per_block == 0) { return 0; }
+  auto const blocks = _cap_bytes / _pool->get_block_size();
+  return blocks * _rows_per_block - _rows;
+}
+
+std::size_t settle_row_cache::bytes_held() const
+{
+  return _pool != nullptr ? _blocks.size() * _pool->get_block_size() : 0;
+}
+
+void settle_row_cache::keep(std::int64_t id, float const* row)
+{
+  if (room_rows() == 0 || find(id) != nullptr) { return; }
+  if (_rows == _blocks.size() * _rows_per_block) {
+    // Blocks a few at a time, so the cap is taken only as rows come.
+    constexpr std::size_t kBlocksAtOnce = 64;
+    auto const cap_blocks               = _cap_bytes / _pool->get_block_size();
+    auto const take                     = std::min(kBlocksAtOnce, cap_blocks - _blocks.size());
+    try {
+      auto allocation = _pool->allocate_multiple_blocks(take * _pool->get_block_size());
+      for (std::size_t b = 0; b < allocation->size(); ++b) {
+        _blocks.push_back(reinterpret_cast<float*>(allocation->at(b).data()));
+      }
+      _allocations.push_back(std::move(allocation));
+    } catch (std::exception const&) {
+      // The pool is short: the rows already kept stay, no more are.
+      _full = true;
+      return;
+    }
+  }
+  if ((_rows + 1) * 2 > _keys.size()) { grow_index(); }
+  auto const mask = _keys.size() - 1;
+  auto i          = index_of(id, mask);
+  while (_keys[i] >= 0) {
+    i = (i + 1) & mask;
+  }
+  _keys[i]  = id;
+  _slots[i] = static_cast<std::uint32_t>(_rows);
+  std::memcpy(slot(_rows), row, _dim * sizeof(float));
+  ++_rows;
+}
 
 settle_group_reads::settle_group_reads(vss::fp32_row_reader const& reader,
                                        staging_rows& first,
@@ -49,6 +152,8 @@ settle_group_reads::group& settle_group_reads::remake(std::size_t i)
   _table[i] = {};
   auto& gr  = _groups[i];
   gr.plan.clear();
+  gr.read_ids.clear();
+  gr.cached.clear();
   gr.rows = i == 0 ? &_first : &_ahead_rows;
   return gr;
 }
