@@ -14,11 +14,14 @@
  * limitations under the License.
  */
 #include "op/vector_join_pair_settler.hpp"
+#include "operator/operator_test_utils.hpp"
 #include "vss/fp32_row_reader.hpp"
 #include "vss/table_rows.hpp"
 
 #include <catch.hpp>
 #include <cucascade/memory/fixed_size_host_memory_resource.hpp>
+#include <cucascade/memory/memory_reservation.hpp>
+#include <cucascade/memory/memory_space.hpp>
 #include <cucascade/memory/numa_region_pinned_host_allocator.hpp>
 
 #include <atomic>
@@ -321,5 +324,69 @@ TEST_CASE("a settle row cache keeps rows up to its cap and finds each as it was 
     cache.keep(5, row_of(5).data());
     CHECK(cache.rows_held() == 0);
     CHECK(cache.find(5) == nullptr);
+  }
+}
+
+TEST_CASE("a settle row cache grows its reservation up to its cap and keeps no more when refused",
+          "[vss][vector_join][pair_settler]")
+{
+  auto manager = sirius::test::operator_utils::initialize_memory_manager();
+  auto* host   = const_cast<cucascade::memory::memory_space*>(
+    manager->get_memory_space(cucascade::memory::Tier::HOST, 0));
+  REQUIRE(host != nullptr);
+  auto* pool = host->get_memory_resource_as<cucascade::memory::fixed_size_host_memory_resource>();
+  REQUIRE(pool != nullptr);
+  constexpr std::size_t width = 256;
+  auto const block            = pool->get_block_size();
+  auto const cap              = 18432 + 24 * block;
+  std::vector<float> row(width, 1.5f);
+  std::size_t grows = 0;
+  auto const grow   = [&](bool allow) {
+    return [&grows, allow](cucascade::memory::reservation& r, std::size_t bytes) {
+      ++grows;
+      return allow && r.grow_by(bytes);
+    };
+  };
+
+  SECTION("the reservation grows as rows come and never past the cap")
+  {
+    auto room = host->make_reservation_or_null(block);
+    REQUIRE(room != nullptr);
+    auto const* held = room.get();
+    std::atomic<std::size_t> live{0};
+    settle_row_cache cache(pool, width, cap, std::move(room), grow(true), &live);
+    auto const fits = cache.room_rows();
+    REQUIRE(fits > block / (width * sizeof(float)));
+    for (std::size_t id = 0; id < 2 * fits; ++id) {
+      row[0] = static_cast<float>(id);
+      cache.keep(static_cast<std::int64_t>(id), row.data());
+    }
+    CHECK(grows > 0);
+    CHECK(cache.rows_held() == fits);
+    CHECK(held->size() <= cap);
+    CHECK(held->size() >= cache.bytes_held());
+    CHECK(live.load() == held->size());
+    for (std::size_t id = 0; id < 2 * fits; ++id) {
+      auto const* kept = cache.find(static_cast<std::int64_t>(id));
+      CHECK((kept != nullptr) == (id < fits));
+      if (kept != nullptr) { CHECK(kept[0] == static_cast<float>(id)); }
+    }
+  }
+
+  SECTION("a refused growth keeps what fits in the first reservation and no more")
+  {
+    auto room = host->make_reservation_or_null(3 * block);
+    REQUIRE(room != nullptr);
+    settle_row_cache cache(pool, width, cap, std::move(room), grow(false));
+    auto const ids = static_cast<std::int64_t>(3 * cap / (width * sizeof(float)));
+    for (std::int64_t id = 0; id < ids; ++id) {
+      cache.keep(id, row.data());
+    }
+    CHECK(grows > 0);
+    CHECK(cache.rows_held() > 0);
+    CHECK(cache.bytes_held() <= 3 * block);
+    CHECK(cache.room_rows() == 0);
+    CHECK(cache.find(0) != nullptr);
+    CHECK(cache.find(ids - 1) == nullptr);
   }
 }

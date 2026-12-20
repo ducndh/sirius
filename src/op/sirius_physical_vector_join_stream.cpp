@@ -6041,12 +6041,30 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
           auto* const ctx              = _op._sirius_ctx;
           constexpr std::size_t kFirst = std::size_t{256} << 20;
           auto const first             = std::min(cap, kFirst);
-          room                         = spills ? ctx->get_memory_room().try_reserve(*host, first)
-                                                : host->make_reservation_or_null(first);
+          // A failure to make room leaves the cache without one: its rows are read as they come.
+          try {
+            room = spills ? ctx->get_memory_room().try_reserve(*host, first)
+                          : host->make_reservation_or_null(first);
+          } catch (std::exception const&) {
+            room = nullptr;
+          }
           grow = [ctx, host, spills](cucascade::memory::reservation& r, std::size_t bytes) {
             if (r.grow_by(bytes)) { return true; }
-            return spills &&
-                   ctx->get_memory_room().make_room(*host, [&] { return r.grow_by(bytes); });
+            if (!spills) { return false; }
+            // The downgrade workers test the predicate concurrently: it grows the reservation
+            // once.
+            std::mutex m;
+            bool grown = false;
+            try {
+              return ctx->get_memory_room().make_room(*host, [&] {
+                std::lock_guard<std::mutex> const lock(m);
+                if (!grown) { grown = r.grow_by(bytes); }
+                return grown;
+              });
+            } catch (std::exception const&) {
+              std::lock_guard<std::mutex> const lock(m);
+              return grown;
+            }
           };
         }
       }

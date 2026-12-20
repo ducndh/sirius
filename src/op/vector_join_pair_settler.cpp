@@ -139,18 +139,27 @@ void settle_row_cache::keep(std::int64_t id, float const* row)
     constexpr std::size_t kBlocksAtOnce = 64;
     auto const block_size               = _pool->get_block_size();
     auto const want_blocks              = (_max_rows + _rows_per_block - 1) / _rows_per_block;
-    auto const take                     = std::min(kBlocksAtOnce, want_blocks - _blocks.size());
+    auto take                           = std::min(kBlocksAtOnce, want_blocks - _blocks.size());
     if (_room != nullptr) {
-      auto const blocks = _blocks.size() + take;
-      auto const need =
-        blocks * block_size + index_bytes(std::min(blocks * _rows_per_block, _max_rows));
+      auto const need_for = [&](std::size_t t) {
+        auto const blocks = _blocks.size() + t;
+        return blocks * block_size + index_bytes(std::min(blocks * _rows_per_block, _max_rows));
+      };
+      auto const need = need_for(take);
       if (need > _room->size()) {
         auto const step = std::max(need - _room->size(), _cap_bytes / 16);
         auto const grow =
           std::min(step, _cap_bytes > _room->size() ? _cap_bytes - _room->size() : 0);
         if (grow < need - _room->size() || !_grow || !_grow(*_room, grow)) {
-          _full = true;
-          return;
+          // Refused: the cache ends with the blocks its reservation already holds.
+          while (take > 0 && need_for(take) > _room->size()) {
+            --take;
+          }
+          if (take == 0) {
+            _full = true;
+            return;
+          }
+          _max_rows = std::min(_max_rows, (_blocks.size() + take) * _rows_per_block);
         }
         count();
       }

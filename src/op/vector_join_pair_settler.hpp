@@ -116,7 +116,7 @@ class settle_row_cache {
 
   cucascade::memory::fixed_size_host_memory_resource* _pool;
   std::size_t _dim;
-  std::size_t _cap_bytes;
+  std::size_t _cap_bytes{0};
   std::size_t _rows_per_block{0};
   std::size_t _rows{0};
   std::size_t _max_rows{0};
