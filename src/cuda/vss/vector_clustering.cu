@@ -44,13 +44,17 @@
 #include <raft/core/device_resources.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
 
+#include <rmm/device_buffer.hpp>
 #include <rmm/device_uvector.hpp>
+
+#include <cub/device/device_radix_sort.cuh>
 
 #include <cuvs/cluster/kmeans.hpp>
 
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
@@ -900,6 +904,147 @@ __global__ void take_labels_kernel(unsigned long long const* best,
   }
 }
 
+// bound[r] = the largest of row r's FP32 distances to its k seeds, raised by the sum's rounding:
+// k distinct centroids lie within it, so the k nearest by computed distance do too.
+__global__ void seeds_bound_kernel(float const* x,
+                                   int64_t m,
+                                   int64_t d,
+                                   float const* seeds,
+                                   int32_t const* seed,
+                                   int64_t k,
+                                   float inflate,
+                                   float* bound)
+{
+  for (int64_t r = blockIdx.x * static_cast<int64_t>(blockDim.x) + threadIdx.x; r < m;
+       r += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+    float far = 0.f;
+    for (int64_t j = 0; j < k; ++j) {
+      far = fmaxf(far, direct_sq_distance(x + r * d, seeds + seed[r * k + j] * d, d));
+    }
+    bound[r] = far * inflate;
+  }
+}
+
+// order_keys[i] = (row, FP16-computed distance) of candidate i, so that sorting groups a row's
+// candidates by that distance; a distance that is not finite is counted in *unusable.
+__global__ void route_order_keys_kernel(int32_t const* rows,
+                                        float const* dist,
+                                        unsigned long long const* count,
+                                        unsigned long long capacity,
+                                        unsigned long long* order_keys,
+                                        int32_t* slots,
+                                        unsigned long long* unusable)
+{
+  auto const n = static_cast<int64_t>(min(*count, capacity));
+  for (int64_t i = blockIdx.x * static_cast<int64_t>(blockDim.x) + threadIdx.x; i < n;
+       i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+    float const f = dist[i];
+    if (!(f < INFINITY)) { atomicAdd(unusable, 1ull); }
+    order_keys[i] = (static_cast<unsigned long long>(static_cast<unsigned>(rows[i])) << 32) |
+                    static_cast<unsigned long long>(__float_as_uint(fmaxf(f, 0.f)));
+    slots[i] = static_cast<int32_t>(i);
+  }
+}
+
+// [start[r], end[r]) = row r's run of the sorted candidates.
+__global__ void route_runs_kernel(unsigned long long const* sorted,
+                                  int64_t n,
+                                  int64_t* start,
+                                  int64_t* end)
+{
+  for (int64_t i = blockIdx.x * static_cast<int64_t>(blockDim.x) + threadIdx.x; i < n;
+       i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+    auto const r = static_cast<int64_t>(sorted[i] >> 32);
+    if (i == 0 || (sorted[i - 1] >> 32) != (sorted[i] >> 32)) { start[r] = i; }
+    if (i + 1 == n || (sorted[i + 1] >> 32) != (sorted[i] >> 32)) { end[r] = i + 1; }
+  }
+}
+
+// Each FP16-computed distance is within limit - bound of its row's FP32 one. The k candidates
+// with the smallest FP16 distances are within f_k + (limit - bound), so a candidate past
+// f_k + 2 (limit - bound) is beaten by k others and is not among the k nearest. The cut takes
+// twice that margin, for the error's growth past the bound's scale, and widens it by the FP32
+// sums' rounding; every candidate under it is scored in FP32 as (distance, id). A row with fewer
+// than k candidates is counted in *unusable.
+__global__ void route_keys_kernel(float const* x,
+                                  int64_t d,
+                                  float const* centers,
+                                  unsigned long long const* sorted,
+                                  int32_t const* slots,
+                                  int64_t const* ids,
+                                  int64_t const* start,
+                                  int64_t const* end,
+                                  float const* bound,
+                                  float const* limit,
+                                  int64_t k,
+                                  float widen,
+                                  int64_t n,
+                                  unsigned long long* keys,
+                                  unsigned long long* unusable)
+{
+  for (int64_t i = blockIdx.x * static_cast<int64_t>(blockDim.x) + threadIdx.x; i < n;
+       i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+    auto const r = static_cast<int64_t>(sorted[i] >> 32);
+    keys[i]      = ~0ull;
+    if (end[r] - start[r] < k) {
+      if (i == start[r]) { atomicAdd(unusable, 1ull); }
+      continue;
+    }
+    float const f_k = __uint_as_float(static_cast<unsigned>(sorted[start[r] + k - 1]));
+    float const f   = __uint_as_float(static_cast<unsigned>(sorted[i]));
+    float const cut = (f_k + 4.f * (limit[r] - bound[r])) * widen;
+    if (!(f <= cut)) { continue; }
+    auto const id = ids[slots[i]];
+    keys[i] =
+      distance_id_key(direct_sq_distance(x + r * d, centers + id * d, d), static_cast<int32_t>(id));
+  }
+}
+
+// routes row r: its nearest, then the other k - 1 of its k smallest keys by id, as
+// gemm_nearest_ids orders them; one warp a row.
+__global__ void route_take_kernel(unsigned long long const* keys,
+                                  int64_t const* start,
+                                  int64_t const* end,
+                                  int64_t m,
+                                  int64_t k,
+                                  int32_t* routes,
+                                  unsigned long long* unusable)
+{
+  constexpr int warp = 32;
+  auto const warps   = static_cast<int64_t>(gridDim.x) * (blockDim.x / warp);
+  auto const lane    = static_cast<int64_t>(threadIdx.x % warp);
+  for (int64_t r = blockIdx.x * (blockDim.x / warp) + threadIdx.x / warp; r < m; r += warps) {
+    auto* o                 = routes + r * k;
+    unsigned long long prev = 0;
+    for (int64_t t = 0; t < k; ++t) {
+      auto best = ~0ull;
+      for (int64_t p = start[r] + lane; p < end[r]; p += warp) {
+        auto const v = keys[p];
+        if ((t == 0 || v > prev) && v < best) { best = v; }
+      }
+      for (int offset = warp / 2; offset > 0; offset /= 2) {
+        auto const other = __shfl_xor_sync(0xffffffffu, best, offset);
+        best             = other < best ? other : best;
+      }
+      prev = best;
+      if (lane == 0) {
+        if (best == ~0ull) { atomicAdd(unusable, 1ull); }
+        o[t] = static_cast<int32_t>(best & 0xffffffffull);
+      }
+    }
+    if (lane == 0) {
+      for (int64_t a = 2; a < k; ++a) {
+        auto const v = o[a];
+        auto b       = a;
+        for (; b > 1 && o[b - 1] > v; --b) {
+          o[b] = o[b - 1];
+        }
+        o[b] = v;
+      }
+    }
+  }
+}
+
 __global__ void zero_rows_to_first_kernel(float const* row_sq, std::int64_t n, std::int32_t* labels)
 {
   auto const r = blockIdx.x * static_cast<std::int64_t>(blockDim.x) + threadIdx.x;
@@ -942,6 +1087,13 @@ struct centroid_labeler::impl {
   std::int64_t n_seeds{0};
   float half_error{0}, half_norm{0};
   bool settled{false};
+  std::uint64_t filtered_batches{0}, ranked_batches{0};
+  // SIRIUS_VSS_CHECK_ROUTES=1: every filtered batch's routes compared with the FP32 ranking's.
+  bool check_routes{[] {
+    auto const* v = std::getenv("SIRIUS_VSS_CHECK_ROUTES");
+    return v != nullptr && std::string_view{v} == "1";
+  }()};
+  std::uint64_t checked_rows{0}, differing_rows{0};
 
   void predict(float const* x, std::int64_t m, float const* to, std::int64_t n_to, int* labels)
   {
@@ -1053,7 +1205,19 @@ centroid_labeler::centroid_labeler(raft::device_resources const& res,
   s.half_sq.emplace(std::move(half_sq));
 }
 
-centroid_labeler::~centroid_labeler() = default;
+centroid_labeler::~centroid_labeler()
+{
+  auto const& s = *_impl;
+  if (s.check_routes && s.filtered_batches + s.ranked_batches > 0) {
+    std::fprintf(stderr,
+                 "[vecjoin-routes] %llu batches filtered, %llu ranked in FP32; %llu rows checked, "
+                 "%llu differ\n",
+                 static_cast<unsigned long long>(s.filtered_batches),
+                 static_cast<unsigned long long>(s.ranked_batches),
+                 static_cast<unsigned long long>(s.checked_rows),
+                 static_cast<unsigned long long>(s.differing_rows));
+  }
+}
 
 void centroid_labeler::label(cudf::column_view const& vectors, std::int32_t* labels)
 {
@@ -1185,6 +1349,218 @@ void centroid_labeler::label(cudf::column_view const& vectors, std::int32_t* lab
           x_sq.data(), m, labels + at);
         CUDF_CHECK_CUDA(stream.get());
         stream.sync();
+      }
+    }
+  }
+}
+
+void centroid_labeler::route(cudf::column_view const& vectors, std::int64_t k, std::int32_t* routes)
+{
+  auto& s            = *_impl;
+  auto const queries = list_column_as_dataset_view(vectors, s.dim);
+  auto const total   = static_cast<std::int64_t>(queries.extent(0));
+  if (total == 0) { return; }
+  auto const stream = raft::resource::get_cuda_stream(s.res);
+  auto const dim    = s.dim;
+  auto const mr     = s.mr;
+  auto const ranked = [&](float const* x, std::int64_t m, std::int32_t* out) {
+    auto const ids =
+      nearest_centroid_ids(s.res,
+                           raft::make_device_matrix_view<float const, std::int64_t>(x, m, dim),
+                           s.centroids,
+                           dim,
+                           k,
+                           s.metric,
+                           stream,
+                           mr);
+    CUDF_CUDA_TRY(cudaMemcpyAsync(
+      out, ids.data(), ids.size() * sizeof(std::int32_t), cudaMemcpyDeviceToDevice, stream.get()));
+    stream.sync();
+  };
+  static bool const filtered_on = [] {
+    auto const* v = std::getenv("SIRIUS_VSS_FILTERED_ROUTES");
+    return v == nullptr || std::string_view{v} != "0";
+  }();
+  bool const filtered = filtered_on && s.seeds && is_l2(s.metric) && !s.unit_centers && k >= 1 &&
+                        k <= s.n_seeds && k < s.n_centers;
+  // Rows per launch, so the candidate buffer is the labeler's whatever k.
+  auto const per_row = 4 * kSeedStride * k + 16;
+  auto const batch =
+    std::clamp<std::int64_t>(kLabelBatch * kCandidatesPerRow / per_row, 1024, kLabelBatch);
+  if (!filtered) {
+    for (std::int64_t at = 0; at < total; at += kLabelBatch) {
+      ranked(queries.data_handle() + at * dim, std::min(kLabelBatch, total - at), routes + at * k);
+    }
+    return;
+  }
+  auto const rows_cap = std::min(total, batch);
+  if (!s.identity || static_cast<std::int64_t>(s.identity->size()) < rows_cap) {
+    std::vector<std::int64_t> rows(static_cast<std::size_t>(rows_cap));
+    for (std::int64_t i = 0; i < rows_cap; ++i) {
+      rows[static_cast<std::size_t>(i)] = i;
+    }
+    s.identity.emplace(rows.size(), stream, mr);
+    CUDF_CUDA_TRY(cudaMemcpyAsync(s.identity->data(),
+                                  rows.data(),
+                                  rows.size() * sizeof(std::int64_t),
+                                  cudaMemcpyHostToDevice,
+                                  stream.get()));
+    stream.sync();
+  }
+  auto const rows_sz = static_cast<std::size_t>(rows_cap);
+  rmm::device_uvector<float> bound(rows_sz, stream, mr), limit(rows_sz, stream, mr);
+  rmm::device_uvector<float> x_sq(rows_sz, stream, mr), x_error(rows_sz, stream, mr);
+  rmm::device_uvector<std::uint16_t> x_half(static_cast<std::size_t>(rows_cap * dim), stream, mr);
+  rmm::device_uvector<std::int64_t> start(rows_sz, stream, mr), end(rows_sz, stream, mr);
+  rmm::device_uvector<unsigned long long> unusable(1, stream, mr);
+  bound_candidates candidates(rows_cap * per_row, stream, mr);
+  auto const capacity = static_cast<unsigned long long>(candidates.capacity());
+  rmm::device_uvector<unsigned long long> order_in(capacity, stream, mr),
+    order_out(capacity, stream, mr);
+  rmm::device_uvector<std::int32_t> slot_in(capacity, stream, mr), slot_out(capacity, stream, mr);
+  rmm::device_uvector<unsigned long long> keys(capacity, stream, mr);
+  float const gamma = 2.f * static_cast<float>(dim) * 5.9604645e-8f;
+  int row_bits      = 1;
+  while ((std::int64_t{1} << row_bits) < rows_cap) {
+    ++row_bits;
+  }
+  std::size_t sort_bytes = 0;
+  CUDF_CUDA_TRY(cub::DeviceRadixSort::SortPairs(nullptr,
+                                                sort_bytes,
+                                                order_in.data(),
+                                                order_out.data(),
+                                                slot_in.data(),
+                                                slot_out.data(),
+                                                static_cast<std::int64_t>(capacity),
+                                                0,
+                                                32 + row_bits,
+                                                stream.get()));
+  rmm::device_buffer sort_scratch(sort_bytes, stream, mr);
+  auto const seeds =
+    raft::make_device_matrix_view<float const, std::int64_t>(s.seeds->data(), s.n_seeds, dim);
+
+  for (std::int64_t at = 0; at < total; at += rows_cap) {
+    auto const m  = std::min(rows_cap, total - at);
+    auto const* x = queries.data_handle() + at * dim;
+    auto* out     = routes + at * k;
+    auto const seed =
+      settled_nearest_ids(s.res,
+                          seeds,
+                          raft::make_device_matrix_view<float const, std::int64_t>(x, m, dim),
+                          k,
+                          cuvs::distance::DistanceType::L2Expanded,
+                          stream,
+                          mr);
+    seeds_bound_kernel<<<label_grid(m), kLabelBlock, 0, stream.get()>>>(
+      x, m, dim, s.seeds->data(), seed.data(), k, 1.f + 2.f * gamma, bound.data());
+    CUDF_CHECK_CUDA(stream.get());
+    narrow_to_float16(x, m * dim, x_half.data(), stream);
+    half_rows_norms(
+      x, x_half.data(), m, dim, x_sq.data(), x_error.data(), nullptr, nullptr, stream);
+    float16_bound_limit(bound.data(),
+                        x_sq.data(),
+                        x_error.data(),
+                        s.half_error,
+                        s.half_norm,
+                        dim,
+                        m,
+                        limit.data(),
+                        stream);
+    CUDF_CUDA_TRY(
+      cudaMemsetAsync(candidates.count.data(), 0, sizeof(unsigned long long), stream.get()));
+    CUDF_CUDA_TRY(cudaMemsetAsync(unusable.data(), 0, sizeof(unsigned long long), stream.get()));
+    CUDF_CUDA_TRY(cudaMemsetAsync(start.data(), 0, rows_sz * sizeof(std::int64_t), stream.get()));
+    CUDF_CUDA_TRY(cudaMemsetAsync(end.data(), 0, rows_sz * sizeof(std::int64_t), stream.get()));
+    bound_filter_f16(s.half->data(),
+                     s.half_sq->data(),
+                     s.n_centers,
+                     0,
+                     x_half.data(),
+                     x_sq.data(),
+                     s.identity->data(),
+                     m,
+                     dim,
+                     limit.data(),
+                     float16_slack{},
+                     candidates,
+                     stream);
+    unsigned long long passed = 0;
+    CUDF_CUDA_TRY(cudaMemcpyAsync(
+      &passed, candidates.count.data(), sizeof(passed), cudaMemcpyDeviceToHost, stream.get()));
+    stream.sync();
+    // More candidates than the buffer holds, a value past half's range, or a row the filter
+    // could not settle: this batch is ranked in FP32 over every centroid.
+    if (passed > capacity) {
+      ranked(x, m, out);
+      ++s.ranked_batches;
+      continue;
+    }
+    auto const n    = static_cast<std::int64_t>(passed);
+    auto const grid = label_grid(std::max<std::int64_t>(n, 1));
+    route_order_keys_kernel<<<grid, kLabelBlock, 0, stream.get()>>>(candidates.rows.data(),
+                                                                    candidates.distances.data(),
+                                                                    candidates.count.data(),
+                                                                    capacity,
+                                                                    order_in.data(),
+                                                                    slot_in.data(),
+                                                                    unusable.data());
+    CUDF_CHECK_CUDA(stream.get());
+    CUDF_CUDA_TRY(cub::DeviceRadixSort::SortPairs(sort_scratch.data(),
+                                                  sort_bytes,
+                                                  order_in.data(),
+                                                  order_out.data(),
+                                                  slot_in.data(),
+                                                  slot_out.data(),
+                                                  n,
+                                                  0,
+                                                  32 + row_bits,
+                                                  stream.get()));
+    route_runs_kernel<<<grid, kLabelBlock, 0, stream.get()>>>(
+      order_out.data(), n, start.data(), end.data());
+    route_keys_kernel<<<grid, kLabelBlock, 0, stream.get()>>>(x,
+                                                              dim,
+                                                              s.centers,
+                                                              order_out.data(),
+                                                              slot_out.data(),
+                                                              candidates.ids.data(),
+                                                              start.data(),
+                                                              end.data(),
+                                                              bound.data(),
+                                                              limit.data(),
+                                                              k,
+                                                              1.f + 4.f * gamma + 1e-6f,
+                                                              n,
+                                                              keys.data(),
+                                                              unusable.data());
+    route_take_kernel<<<label_grid(m * 32), kLabelBlock, 0, stream.get()>>>(
+      keys.data(), start.data(), end.data(), m, k, out, unusable.data());
+    CUDF_CHECK_CUDA(stream.get());
+    unsigned long long bad = 0;
+    CUDF_CUDA_TRY(
+      cudaMemcpyAsync(&bad, unusable.data(), sizeof(bad), cudaMemcpyDeviceToHost, stream.get()));
+    stream.sync();
+    if (bad != 0) {
+      ranked(x, m, out);
+      ++s.ranked_batches;
+      continue;
+    }
+    ++s.filtered_batches;
+    if (s.check_routes) {
+      rmm::device_uvector<std::int32_t> want(static_cast<std::size_t>(m * k), stream, mr);
+      ranked(x, m, want.data());
+      std::vector<std::int32_t> a(want.size()), b(want.size());
+      CUDF_CUDA_TRY(cudaMemcpyAsync(
+        a.data(), out, a.size() * sizeof(std::int32_t), cudaMemcpyDeviceToHost, stream.get()));
+      CUDF_CUDA_TRY(cudaMemcpyAsync(b.data(),
+                                    want.data(),
+                                    b.size() * sizeof(std::int32_t),
+                                    cudaMemcpyDeviceToHost,
+                                    stream.get()));
+      stream.sync();
+      for (std::int64_t r = 0; r < m; ++r) {
+        s.checked_rows += 1;
+        s.differing_rows +=
+          !std::equal(a.begin() + r * k, a.begin() + (r + 1) * k, b.begin() + r * k);
       }
     }
   }

@@ -298,6 +298,13 @@ class centroid_labeler {
   /// candidates fit is only known once it has run.
   void label(cudf::column_view const& vectors, std::int32_t* labels);
 
+  /// Each row's @p k nearest centroids into the device array @p routes [rows x k], exactly as
+  /// nearest_centroid_ids() gives them: the rows' FP16 distances to the centroids, bounded by
+  /// their k nearest seeds, leave the candidates, and those that can be among the k are ranked
+  /// in FP32. L2 only; any other metric, or a batch the filter cannot settle, is ranked as
+  /// nearest_centroid_ids() does. Blocks. SIRIUS_VSS_FILTERED_ROUTES=0 always ranks.
+  void route(cudf::column_view const& vectors, std::int64_t k, std::int32_t* routes);
+
  private:
   struct impl;
   std::unique_ptr<impl> _impl;

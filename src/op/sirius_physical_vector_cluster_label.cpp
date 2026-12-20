@@ -119,7 +119,8 @@ std::unique_ptr<operator_data> sirius_physical_vector_cluster_label::execute(
   raft::device_resources res{task_stream};
   bool handles = false;
   std::optional<vss::centroid_labeler> labeler;
-  // Carried routes put each row's own cluster first, so the labeler is not needed.
+  // Carried routes put each row's own cluster first, so the labeler ranks the routes and its
+  // label is their first.
   bool const routes_label = _route_probes > 0 && vss::routes_lead_with_label(_metric);
 
   std::vector<std::shared_ptr<cucascade::data_batch>> output_batches;
@@ -141,15 +142,11 @@ std::unique_ptr<operator_data> sirius_physical_vector_cluster_label::execute(
     rmm::device_uvector<std::int32_t> ids(rows, task_stream, mr);
     std::optional<rmm::device_uvector<std::int32_t>> route_ids;
     if (rows > 0 && routes_label) {
-      auto const vectors = input_view.column(static_cast<cudf::size_type>(_vector_column));
-      route_ids.emplace(vss::nearest_centroid_ids(res,
-                                                  vss::list_column_as_dataset_view(vectors, _dim),
-                                                  _centroids->view(),
-                                                  _dim,
-                                                  _route_probes,
-                                                  _metric,
-                                                  task_stream,
-                                                  mr));
+      if (!labeler) { labeler.emplace(res, _centroids->view(), _dim, _metric, mr); }
+      route_ids.emplace(rows * static_cast<std::size_t>(_route_probes), task_stream, mr);
+      labeler->route(input_view.column(static_cast<cudf::size_type>(_vector_column)),
+                     _route_probes,
+                     route_ids->data());
       auto const pitch = static_cast<std::size_t>(_route_probes) * sizeof(std::int32_t);
       CUDF_CUDA_TRY(cudaMemcpy2DAsync(ids.data(),
                                       sizeof(std::int32_t),

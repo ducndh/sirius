@@ -20,6 +20,8 @@
 #include <catch.hpp>
 
 // sirius
+#include <cuda/vss/cudf_raft_interop.hpp>
+
 #include <vss/cluster_lists.hpp>
 #include <vss/routed_edges.hpp>
 #include <vss/vector_clustering.hpp>
@@ -504,6 +506,77 @@ TEST_CASE("centroid_labeler returns the centroid at the smallest FP32 distance",
   }
   CHECK(different == 0);
   CHECK(std::count(labels.begin(), labels.end(), 300) == 0);
+}
+
+// The filtered routing must give what the FP32 ranking gives, in its order, ties included: rows
+// that are a centroid, centroids that are equal, and rows equally near several.
+TEST_CASE("centroid_labeler routes rows to the centroids nearest_centroid_ids ranks",
+          "[vss][kmeans]")
+{
+  sirius::test::test_current_device_resource const current_device;
+  auto const stream = cudf::get_default_stream();
+  auto const mr     = cudf::get_current_device_resource_ref();
+  for (cudf::size_type const dim : {16, 128}) {
+    constexpr std::int64_t n_rows  = 70'000;
+    constexpr std::int64_t n_cents = 2048;
+    std::mt19937 gen(11 + dim);
+    std::uniform_real_distribution<float> uniform(-1.f, 1.f);
+    std::vector<float> centers(static_cast<std::size_t>(n_cents * dim));
+    for (auto& v : centers) {
+      v = uniform(gen);
+    }
+    for (std::int64_t c : {300, 301, 302}) {
+      std::copy_n(centers.begin() + 7 * dim, dim, centers.begin() + c * dim);
+    }
+    std::vector<float> rows(static_cast<std::size_t>(n_rows * dim));
+    std::normal_distribution<float> noise(0.f, 0.05f);
+    for (std::int64_t r = 0; r < n_rows; ++r) {
+      auto const c = r % 997 == 0 ? 7 : static_cast<std::int64_t>(gen() % n_cents);
+      for (std::int64_t j = 0; j < dim; ++j) {
+        rows[static_cast<std::size_t>(r * dim + j)] =
+          r % 1000 == 0 ? centers[static_cast<std::size_t>(c * dim + j)]
+          : r % 5 == 0  ? centers[static_cast<std::size_t>(c * dim + j)] + noise(gen)
+                        : uniform(gen);
+      }
+    }
+    auto const vectors   = make_vectors(rows, dim);
+    auto const centroids = make_vectors(centers, dim);
+    raft::device_resources res{stream};
+    sirius::vss::centroid_labeler labeler{res, centroids->view(), dim, Metric::L2Expanded, mr};
+    for (std::int64_t const k : {1, 4, 16}) {
+      DYNAMIC_SECTION("dim " << dim << ", k " << k)
+      {
+        auto const want = sirius::vss::nearest_centroid_ids(
+          res,
+          sirius::vss::list_column_as_dataset_view(vectors->view(), dim),
+          centroids->view(),
+          dim,
+          k,
+          Metric::L2Expanded,
+          stream,
+          mr);
+        rmm::device_uvector<std::int32_t> got(want.size(), stream);
+        labeler.route(vectors->view(), k, got.data());
+        std::vector<std::int32_t> a(want.size()), b(want.size());
+        CUDF_CUDA_TRY(cudaMemcpyAsync(a.data(),
+                                      got.data(),
+                                      a.size() * sizeof(std::int32_t),
+                                      cudaMemcpyDeviceToHost,
+                                      stream.get()));
+        CUDF_CUDA_TRY(cudaMemcpyAsync(b.data(),
+                                      want.data(),
+                                      b.size() * sizeof(std::int32_t),
+                                      cudaMemcpyDeviceToHost,
+                                      stream.get()));
+        stream.sync();
+        std::int64_t different = 0;
+        for (std::int64_t r = 0; r < n_rows; ++r) {
+          different += !std::equal(a.begin() + r * k, a.begin() + (r + 1) * k, b.begin() + r * k);
+        }
+        CHECK(different == 0);
+      }
+    }
+  }
 }
 
 // A row past half's range cannot be bounded on the tensor cores; its batch is ranked in FP32.
