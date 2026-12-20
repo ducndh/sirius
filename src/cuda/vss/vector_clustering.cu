@@ -960,12 +960,12 @@ __global__ void route_runs_kernel(unsigned long long const* sorted,
   }
 }
 
-// Each FP16-computed distance is within limit - bound of its row's FP32 one. The k candidates
-// with the smallest FP16 distances are within f_k + (limit - bound), so a candidate past
-// f_k + 2 (limit - bound) is beaten by k others and is not among the k nearest. The cut takes
-// twice that margin, for the error's growth past the bound's scale, and widens it by the FP32
-// sums' rounding; every candidate under it is scored in FP32 as (distance, id). A row with fewer
-// than k candidates is counted in *unusable.
+// Within the bound, a candidate's FP16-computed distance is within limit - bound of its FP32 one.
+// A centroid c among the row's k nearest that is not among the k smallest FP16 distances has one
+// of those k, j, whose FP32 distance is at least c's, so f_c - f_k <= f_c - f_j <= 2 (limit -
+// bound): no candidate past f_k + 2 (limit - bound) can be among the k nearest. The cut takes
+// twice that margin and widens it by the FP32 sums' rounding; every candidate under it is scored
+// in FP32 as (distance, id). A row with fewer than k candidates is counted in *unusable.
 __global__ void route_keys_kernel(float const* x,
                                   int64_t d,
                                   float const* centers,
@@ -1205,6 +1205,8 @@ centroid_labeler::centroid_labeler(raft::device_resources const& res,
   s.half_sq.emplace(std::move(half_sq));
 }
 
+std::uint64_t centroid_labeler::filtered_route_batches() const { return _impl->filtered_batches; }
+
 centroid_labeler::~centroid_labeler()
 {
   auto const& s = *_impl;
@@ -1352,6 +1354,37 @@ void centroid_labeler::label(cudf::column_view const& vectors, std::int32_t* lab
       }
     }
   }
+}
+
+std::size_t centroid_labeler_route_bytes(std::int64_t rows,
+                                         std::int64_t centroids,
+                                         std::int64_t dim,
+                                         std::int64_t k,
+                                         cuvs::distance::DistanceType metric)
+{
+  if (rows <= 0 || centroids <= 0 || k <= 0) { return 0; }
+  auto const d       = static_cast<std::size_t>(dim);
+  auto const n       = static_cast<std::size_t>(centroids);
+  auto const n_seeds = (centroids + kSeedStride - 1) / kSeedStride;
+  // The labeler's FP16 centroids, their norms and the seeds.
+  auto const own = n * d * 2 + n * 4 + static_cast<std::size_t>(n_seeds) * d * 4 +
+                   static_cast<std::size_t>(kLabelBatch) * sizeof(std::int64_t);
+  auto const ranked_alone =
+    nearest_centroid_ids_bytes(std::min(rows, kLabelBatch), centroids, dim, k, metric);
+  if (!is_l2(metric) || k > n_seeds || k >= centroids) { return own + ranked_alone; }
+  auto const per_row  = 4 * kSeedStride * k + 16;
+  auto const rows_cap = std::min(
+    rows, std::clamp<std::int64_t>(kLabelBatch * kCandidatesPerRow / per_row, 1024, kLabelBatch));
+  auto const slots = static_cast<std::size_t>(rows_cap * per_row);
+  // Per slot: the candidate (row, id, distance), the sort's keys and slots in and out, the
+  // (distance, id) key, and the sort's scratch.
+  auto const filtered = slots * (16 + 16 + 8 + 8 + 12) +
+                        static_cast<std::size_t>(rows_cap) * (6 * sizeof(float) + 2 * d);
+  // A batch's seed ranking is held while it falls back to the FP32 ranking.
+  auto const seeds = gemm_nearest_ids_bytes(rows_cap, n_seeds, dim, k) +
+                     static_cast<std::size_t>(rows_cap * k) * sizeof(std::int32_t);
+  auto const ranked = nearest_centroid_ids_bytes(rows_cap, centroids, dim, k, metric);
+  return own + std::max(ranked_alone, filtered + seeds + ranked);
 }
 
 void centroid_labeler::route(cudf::column_view const& vectors, std::int64_t k, std::int32_t* routes)

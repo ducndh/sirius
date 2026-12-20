@@ -283,6 +283,14 @@ constexpr std::int64_t nearness_chain_max_centroids = 32768;
  * same FP32 distance through vss::gemm_nearest_ids, so a label is a function of the row and the
  * centroids alone. Other metrics, or SIRIUS_VSS_GEMM_TOPK=0, go to cuVS's k-means predict.
  */
+/// The device bytes centroid_labeler::route() holds for @p rows rows against @p centroids, the
+/// labeler's own copies included, and a batch's FP32 ranking when the filter cannot settle it.
+[[nodiscard]] std::size_t centroid_labeler_route_bytes(std::int64_t rows,
+                                                       std::int64_t centroids,
+                                                       std::int64_t dim,
+                                                       std::int64_t k,
+                                                       cuvs::distance::DistanceType metric);
+
 class centroid_labeler {
  public:
   centroid_labeler(raft::device_resources const& res,
@@ -304,6 +312,9 @@ class centroid_labeler {
   /// in FP32. L2 only; any other metric, or a batch the filter cannot settle, is ranked as
   /// nearest_centroid_ids() does. Blocks. SIRIUS_VSS_FILTERED_ROUTES=0 always ranks.
   void route(cudf::column_view const& vectors, std::int64_t k, std::int32_t* routes);
+
+  /// The batches route() has ranked on the filter, not in FP32.
+  [[nodiscard]] std::uint64_t filtered_route_batches() const;
 
  private:
   struct impl;

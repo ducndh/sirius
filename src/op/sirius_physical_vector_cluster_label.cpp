@@ -95,9 +95,12 @@ std::size_t sirius_physical_vector_cluster_label::no_history_peak_memory_estimat
                       : (_sort_by_label ? memory::saturating_mul(stats.bytes, 2) : stats.bytes);
   if (_route_probes <= 0 || d == 0) { return kept + fitting; }
   // Routing ranks the batch while it is held, at most one row per vector's FP32 values.
-  auto const rows    = static_cast<std::int64_t>(stats.bytes / (d * sizeof(float)));
-  auto const routing = vss::nearest_centroid_ids_bytes(
-    rows, static_cast<std::int64_t>(_centroids->size()), _dim, _route_probes, _metric);
+  auto const rows = static_cast<std::int64_t>(stats.bytes / (d * sizeof(float)));
+  // The routes themselves, and what the labeler holds to rank them.
+  auto const routing =
+    static_cast<std::size_t>(rows * _route_probes) * sizeof(std::int32_t) +
+    vss::centroid_labeler_route_bytes(
+      rows, static_cast<std::int64_t>(_centroids->size()), _dim, _route_probes, _metric);
   return std::max(kept, stats.bytes + routing) + fitting;
 }
 
