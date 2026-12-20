@@ -9402,11 +9402,11 @@ TEST_CASE("a cluster-ordered self-join answers the same whatever the order of it
 {
   // The plan stores the scanned corpus in a nearest-neighbour chain of the centroids and sorts the
   // corpus batches by their labels; a row's label is its nearest centroid and the routes it
-  // carries its n_probes nearest, ranked by FP32 distances in expanded form, equal ones by id. So
-  // the same centroids in another row order give the same pairs, and in the fit's own order without
-  // the chain (SIRIUS_VSS_NEARNESS_ORDER=0) pairs differ only where the ids decide: a corpus row
-  // whose two nearest centroids, or a probe row whose 4th and 5th, are within that form's FP32
-  // rounding of each other, and in top-k a pair at its row's k-th distance.
+  // carries its n_probes nearest, ranked by the FP32 sum of squared differences in component
+  // order, equal sums by id. So the same centroids in another row order give the same pairs, and
+  // in the fit's own order without the chain (SIRIUS_VSS_NEARNESS_ORDER=0) pairs differ only where
+  // the ids decide: a corpus row whose two nearest centroids, or a probe row whose 4th and 5th,
+  // are at exactly equal sums, and in top-k a pair at its row's k-th distance.
   // The general+routes preset's switches, set here so they go with the test.
   scoped_env vars;
   vars.set("SIRIUS_VSS_TIER_HALF", "2");
@@ -9439,38 +9439,39 @@ TEST_CASE("a cluster-ordered self-join answers the same whatever the order of it
     ok_rows(con, std::string{"SELECT * FROM unpin_table('"} + cents + "');");
   }
   auto const vectors = [&](std::string const& table) {
-    std::map<long long, std::vector<double>> out;
+    std::map<long long, std::vector<float>> out;
     for (auto const& r : ok_rows(con, "SELECT id, vec::VARCHAR FROM " + table + ";")) {
-      auto& v          = out[std::stoll(r.at(0))];
-      auto const& text = r.at(1);
-      for (std::size_t at = 1; at < text.size();) {
-        std::size_t used = 0;
-        v.push_back(std::stod(text.substr(at), &used));
-        at += used + 2;
+      auto& v        = out[std::stoll(r.at(0))];
+      char const* at = r.at(1).c_str() + 1;
+      while (*at != '\0' && *at != ']') {
+        char* next = nullptr;
+        v.push_back(std::strtof(at, &next));
+        at = next;
+        while (*at == ',' || *at == ' ') {
+          ++at;
+        }
       }
     }
     return out;
   };
   auto const rows  = vectors("cho_corpus");
   auto const cents = vectors("cho_cents");
-  // Whether row @p id's centroids at ranks @p rank and @p rank + 1 (from 0) are within the FP32
-  // rounding of |x|^2 + |c|^2 - 2 x.c, each of whose dim-term sums errs by at most
-  // dim 2^-24 of its magnitude: twice that, for the two distances.
-  auto const near_tie = [&](long long id, std::size_t rank) {
+  // Whether row @p id's centroids at ranks @p rank and @p rank + 1 (from 0) have equal sums of
+  // squared differences, summed as the device does: in FP32, in component order, one fused
+  // multiply-add a step.
+  auto const tied = [&](long long id, std::size_t rank) {
     auto const& x = rows.at(id);
-    std::vector<std::pair<double, double>> d;
+    std::vector<float> d;
     for (auto const& [c, y] : cents) {
-      double sum = 0, xx = 0, yy = 0, xy = 0;
+      float acc = 0.f;
       for (std::size_t t = 0; t < x.size(); ++t) {
-        sum += (x[t] - y[t]) * (x[t] - y[t]);
-        xx += x[t] * x[t];
-        yy += y[t] * y[t];
-        xy += std::abs(x[t] * y[t]);
+        float const e = x[t] - y[t];
+        acc           = std::fmaf(e, e, acc);
       }
-      d.emplace_back(sum, (xx + yy + 2 * xy) * (static_cast<double>(x.size()) + 2) * 0x1p-24);
+      d.push_back(acc);
     }
     std::sort(d.begin(), d.end());
-    return d[rank + 1].first - d[rank].first <= d[rank].second + d[rank + 1].second;
+    return d[rank] == d[rank + 1];
   };
   using answer     = std::map<std::pair<long long, long long>, double>;
   auto const pairs = [&](std::string const& clustering, std::string const& mode) {
@@ -9531,8 +9532,8 @@ TEST_CASE("a cluster-ordered self-join answers the same whatever the order of it
         for (auto const& [pair, d] : *a) {
           if (b->contains(pair)) { continue; }
           ++moved;
-          bool const at_kth = top_k && d >= kth.at(pair.first) * (1 - 1e-6);
-          if (!at_kth && !near_tie(pair.second, 0) && !near_tie(pair.first, 3)) {
+          bool const at_kth = top_k && d >= kth.at(pair.first);
+          if (!at_kth && !tied(pair.second, 0) && !tied(pair.first, 3)) {
             ++unexplained;
             UNSCOPED_INFO("pair " << pair.first << ", " << pair.second << " at " << d);
           }
