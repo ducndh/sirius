@@ -2132,8 +2132,11 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
       // chunks are runs of that order: a block wants every chunk holding a cluster its rows probe.
       // Ids from a fit carry no nearness, so the plan labels by a copy of the centroids in
       // nearest-neighbour chain order. Those ids never leave the plan.
+      // SIRIUS_VSS_NEARNESS_ORDER=0 keeps the fit's order.
+      auto const* nearness = std::getenv("SIRIUS_VSS_NEARNESS_ORDER");
       if (statement_clustering == nullptr && req.build_from_scan && req.cluster_on_ingest &&
-          centroids->size() <= sirius::vss::nearness_chain_max_centroids) {
+          centroids->size() <= sirius::vss::nearness_chain_max_centroids &&
+          (nearness == nullptr || std::string_view{nearness} != "0")) {
         auto const from   = std::chrono::steady_clock::now();
         ordered_centroids = sirius::vss::nearness_ordered_centroids(
           centroids->view(), static_cast<std::int64_t>(req.dim), cudf::get_default_stream());

@@ -9397,6 +9397,154 @@ TEST_CASE("a general half-tier self-join with and without carried routes answers
   }
 }
 
+TEST_CASE("a cluster-ordered self-join answers the same whatever the order of its centroids",
+          "[vss][kmeans][approx][scan_bounded][isolated_context]")
+{
+  // The plan stores the scanned corpus in a nearest-neighbour chain of the centroids and sorts the
+  // corpus batches by their labels; a row's label is its nearest centroid and the routes it
+  // carries its n_probes nearest, ranked by FP32 distances in expanded form, equal ones by id. So
+  // the same centroids in another row order give the same pairs, and in the fit's own order without
+  // the chain (SIRIUS_VSS_NEARNESS_ORDER=0) pairs differ only where the ids decide: a corpus row
+  // whose two nearest centroids, or a probe row whose 4th and 5th, are within that form's FP32
+  // rounding of each other, and in top-k a pair at its row's k-th distance.
+  // The general+routes preset's switches, set here so they go with the test.
+  scoped_env vars;
+  vars.set("SIRIUS_VSS_TIER_HALF", "2");
+  vars.set("SIRIUS_VSS_HALF_FROM_TABLE", "1");
+  vars.set("SIRIUS_VSS_SELF_JOIN_SHARE", "1");
+  vars.set("SIRIUS_VSS_HALF_ROUTES", "1");
+  vars.set("SIRIUS_VSS_PROBE_BLOCK_ROWS", "8000");
+  sirius::test::scratch_dir scratch{"chain_order"};
+  sirius::test::shared_test_env env(write_block_rows_yaml(scratch, 4000000000, 4000000000, ""));
+  auto con = env.make_connection();
+  ok_rows(con, "ATTACH " + scratch.file_literal("chain_order.db") + " AS cho;");
+  ok_rows(con, "USE cho;");
+  create_scanned_join_tables(con, "cho", 40000, 16, false);
+  ok_rows(
+    con,
+    "CREATE TABLE cho_cents AS SELECT (id / 625)::INTEGER AS id, list_transform(vec, lambda v: "
+    "(v + 0.01 * sin(id * 7.31 + v * 977.0))::FLOAT)::FLOAT[128] AS vec FROM cho_corpus "
+    "WHERE id % 625 = 0;");
+  ok_rows(con,
+          "CREATE TABLE cho_cents_moved AS SELECT row_number() OVER (ORDER BY hash(id + 17))::"
+          "INTEGER - 1 AS id, vec FROM cho_cents ORDER BY hash(id + 17);");
+  ok_rows(con, "CHECKPOINT;");
+  for (auto const* cents : {"cho_cents", "cho_cents_moved"}) {
+    ok_rows(con,
+            std::string{"SELECT * FROM pin_table(name => '"} + cents +
+              "', tier => 'gpu', format => 'duckdb');");
+    ok_rows(con,
+            std::string{"SELECT * FROM sirius_kmeans_fit('"} + cents + "','vec', name => '" +
+              cents + "_c', rows_are_centroids => true);");
+    ok_rows(con, std::string{"SELECT * FROM unpin_table('"} + cents + "');");
+  }
+  auto const vectors = [&](std::string const& table) {
+    std::map<long long, std::vector<double>> out;
+    for (auto const& r : ok_rows(con, "SELECT id, vec::VARCHAR FROM " + table + ";")) {
+      auto& v          = out[std::stoll(r.at(0))];
+      auto const& text = r.at(1);
+      for (std::size_t at = 1; at < text.size();) {
+        std::size_t used = 0;
+        v.push_back(std::stod(text.substr(at), &used));
+        at += used + 2;
+      }
+    }
+    return out;
+  };
+  auto const rows  = vectors("cho_corpus");
+  auto const cents = vectors("cho_cents");
+  // Whether row @p id's centroids at ranks @p rank and @p rank + 1 (from 0) are within the FP32
+  // rounding of |x|^2 + |c|^2 - 2 x.c, each of whose dim-term sums errs by at most
+  // dim 2^-24 of its magnitude: twice that, for the two distances.
+  auto const near_tie = [&](long long id, std::size_t rank) {
+    auto const& x = rows.at(id);
+    std::vector<std::pair<double, double>> d;
+    for (auto const& [c, y] : cents) {
+      double sum = 0, xx = 0, yy = 0, xy = 0;
+      for (std::size_t t = 0; t < x.size(); ++t) {
+        sum += (x[t] - y[t]) * (x[t] - y[t]);
+        xx += x[t] * x[t];
+        yy += y[t] * y[t];
+        xy += std::abs(x[t] * y[t]);
+      }
+      d.emplace_back(sum, (xx + yy + 2 * xy) * (static_cast<double>(x.size()) + 2) * 0x1p-24);
+    }
+    std::sort(d.begin(), d.end());
+    return d[rank + 1].first - d[rank].first <= d[rank].second + d[rank + 1].second;
+  };
+  using answer     = std::map<std::pair<long long, long long>, double>;
+  auto const pairs = [&](std::string const& clustering, std::string const& mode) {
+    answer out;
+    for (auto const& r : ok_rows(con,
+                                 "SELECT left_id, right_id, distance FROM sirius_knn_join("
+                                 "'cho_corpus','vec','cho_corpus','vec', search_mode => 'approx', "
+                                 "metric => 'l2', " +
+                                   mode + ", clustering => '" + clustering +
+                                   "', n_probes => 4, left_output_columns => ['id'], "
+                                   "right_output_columns => ['id'], probe_source => 'scan', "
+                                   "build_source => 'scan');")) {
+      out.emplace(std::pair{std::stoll(r.at(0)), std::stoll(r.at(1))}, std::stod(r.at(2)));
+    }
+    return out;
+  };
+  auto const ids = [](answer const& a) {
+    std::vector<std::pair<long long, long long>> out;
+    for (auto const& [pair, d] : a) {
+      out.push_back(pair);
+    }
+    return out;
+  };
+  // A radius about a row's 5th neighbour's distance: the median of the rows' 5th distances.
+  std::map<long long, double> fifth_of;
+  for (auto const& [pair, d] : pairs("cho_cents_c", "k => 5")) {
+    auto& f = fifth_of[pair.first];
+    f       = std::max(f, d);
+  }
+  std::vector<double> fifths;
+  for (auto const& [row, d] : fifth_of) {
+    fifths.push_back(d);
+  }
+  REQUIRE(!fifths.empty());
+  std::nth_element(fifths.begin(), fifths.begin() + fifths.size() / 2, fifths.end());
+  auto const radius = fifths[fifths.size() / 2];
+  for (auto const& mode :
+       {std::string{"k => 10"}, "join_mode => 'threshold', eps => " + std::to_string(radius)}) {
+    DYNAMIC_SECTION(mode)
+    {
+      bool const top_k   = mode.starts_with("k =>");
+      auto const chained = pairs("cho_cents_c", mode);
+      REQUIRE(chained.size() >= 40000u);
+      CHECK(ids(pairs("cho_cents_moved_c", mode)) == ids(chained));
+      scoped_env fit_order;
+      fit_order.set("SIRIUS_VSS_NEARNESS_ORDER", "0");
+      auto const fitted = pairs("cho_cents_c", mode);
+      std::map<long long, double> kth;
+      for (auto const* a : {&chained, &fitted}) {
+        for (auto const& [pair, d] : *a) {
+          auto& k = kth[pair.first];
+          k       = std::max(k, d);
+        }
+      }
+      std::size_t moved = 0, unexplained = 0;
+      for (auto const* a : {&chained, &fitted}) {
+        auto const* b = a == &chained ? &fitted : &chained;
+        for (auto const& [pair, d] : *a) {
+          if (b->contains(pair)) { continue; }
+          ++moved;
+          bool const at_kth = top_k && d >= kth.at(pair.first) * (1 - 1e-6);
+          if (!at_kth && !near_tie(pair.second, 0) && !near_tie(pair.first, 3)) {
+            ++unexplained;
+            UNSCOPED_INFO("pair " << pair.first << ", " << pair.second << " at " << d);
+          }
+        }
+      }
+      WARN(moved << " pairs differ between the chain's order and the fit's");
+      CHECK(moved * 1000 <= chained.size());
+      CHECK(unexplained == 0);
+    }
+  }
+}
+
 TEST_CASE("a clustered scanned join over a corpus with no rows answers as DuckDB does",
           "[vss][kmeans][approx][scan_bounded][isolated_context]")
 {
