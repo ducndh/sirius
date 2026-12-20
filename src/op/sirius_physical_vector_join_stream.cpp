@@ -1106,8 +1106,9 @@ void sirius_physical_vector_join_stream::initialize_locked()
   // anything reads positions from it, which makes a block a run of consecutive clusters. Any
   // order is a correct corpus order.
   if (_build_side && _request.probe_shares_build && _request.cluster_on_ingest) {
-    auto const ids  = _build_side->ensure_snapshot(*get_port("build")->repo);
-    auto const ends = materialized_column_ends(
+    auto const ordering = std::chrono::steady_clock::now();
+    auto const ids      = _build_side->ensure_snapshot(*get_port("build")->repo);
+    auto const ends     = materialized_column_ends(
       *_build_side, /*column_index=*/1 + _request.right.output_columns.size());
     if (ends && ends->size() == ids.size()) {
       std::vector<std::size_t> order(ids.size());
@@ -1121,6 +1122,13 @@ void sirius_physical_vector_join_stream::initialize_locked()
         sorted.push_back(ids[j]);
       }
       _build_side->reorder_snapshot(std::move(sorted));
+    }
+    if (std::getenv("SIRIUS_VECTOR_JOIN_PHASE_DEBUG") != nullptr) {
+      std::fprintf(
+        stderr,
+        "[vecjoin-phase] corpus batches put in label order: %zu batches in %.3f s\n",
+        ids.size(),
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - ordering).count());
     }
   }
   if (_probe_side) {
