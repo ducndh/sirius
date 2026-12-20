@@ -49,6 +49,7 @@
 #include <cuvs/cluster/kmeans.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -57,6 +58,8 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -481,15 +484,25 @@ std::vector<std::int32_t> nearness_chain(cudf::column_view const& centroids,
                                   stream.get()));
     stream.sync();
   }
+  // Summed in eight lanes, which the compiler can keep in vector registers; one order for every
+  // pair, so a distance does not depend on where its centroids are.
   auto const distance = [&](std::int64_t a, std::int64_t b) {
     float const* x = rows.data() + static_cast<std::size_t>(a) * width;
     float const* y = rows.data() + static_cast<std::size_t>(b) * width;
-    float sum      = 0.f;
-    for (std::size_t d = 0; d < width; ++d) {
-      auto const diff = x[d] - y[d];
-      sum += diff * diff;
+    std::array<float, 8> lane{};
+    std::size_t d = 0;
+    for (; d + 8 <= width; d += 8) {
+      for (std::size_t l = 0; l < 8; ++l) {
+        auto const diff = x[d + l] - y[d + l];
+        lane[l] += diff * diff;
+      }
     }
-    return sum;
+    for (; d < width; ++d) {
+      auto const diff = x[d] - y[d];
+      lane[0] += diff * diff;
+    }
+    return ((lane[0] + lane[1]) + (lane[2] + lane[3])) +
+           ((lane[4] + lane[5]) + (lane[6] + lane[7]));
   };
   std::vector<double> mean(width, 0.0);
   for (std::int64_t c = 0; c < n; ++c) {
@@ -517,6 +530,8 @@ std::vector<std::int32_t> nearness_chain(cudf::column_view const& centroids,
   }
   std::vector<std::int32_t> order;
   order.reserve(static_cast<std::size_t>(n));
+  auto const scan_threads =
+    std::max<std::size_t>(1, std::min(64u, std::thread::hardware_concurrency()));
   while (true) {
     order.push_back(static_cast<std::int32_t>(current));
     taken[static_cast<std::size_t>(current)] = 1;
@@ -535,11 +550,41 @@ std::vector<std::int32_t> nearness_chain(cudf::column_view const& centroids,
       }
     }
     if (next < 0) {
-      // Every one of its nearest few is taken: the nearest of those left, by a scan of them.
+      // Every one of its nearest few is taken: the nearest of those left, by a scan of them, in
+      // parts on threads of their own when they are many.
       std::erase_if(left, [&](std::int32_t c) { return taken[static_cast<std::size_t>(c)] != 0; });
-      for (auto const c : left) {
-        auto const d = distance(current, c);
-        if (d < best || (d == best && c < next)) {
+      constexpr std::size_t kScanPart = 16384;
+      auto const parts =
+        std::min<std::size_t>(scan_threads, (left.size() + kScanPart - 1) / kScanPart);
+      std::vector<std::pair<float, std::int64_t>> part_best(
+        parts, {std::numeric_limits<float>::infinity(), -1});
+      auto const scan = [&](std::size_t part) {
+        auto const from        = left.size() * part / parts;
+        auto const to          = left.size() * (part + 1) / parts;
+        auto& [d_best, c_best] = part_best[part];
+        for (auto i = from; i < to; ++i) {
+          auto const c = left[i];
+          auto const d = distance(current, c);
+          if (d < d_best || (d == d_best && c < c_best)) {
+            d_best = d;
+            c_best = c;
+          }
+        }
+      };
+      std::vector<std::thread> threads;
+      for (std::size_t part = 1; part < parts; ++part) {
+        try {
+          threads.emplace_back(scan, part);
+        } catch (std::system_error const&) {
+          scan(part);
+        }
+      }
+      scan(0);
+      for (auto& t : threads) {
+        t.join();
+      }
+      for (auto const& [d, c] : part_best) {
+        if (c >= 0 && (d < best || (d == best && c < next))) {
           best = d;
           next = c;
         }
