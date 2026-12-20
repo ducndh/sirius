@@ -254,27 +254,30 @@ TEST_CASE("a settle row cache keeps rows up to its cap and finds each as it was 
     }
     return row;
   };
-  auto const rows_per_block = block / (width * sizeof(float));
+  // The cap holds the rows and their index, 72 bytes a row at most and 18 KiB at the least.
+  constexpr std::size_t cap = 18432 + 40 * block;
 
   SECTION("rows past the cap are not kept, and those kept stay as they were")
   {
-    settle_row_cache cache(&pool, width, 3 * block);
-    CHECK(cache.room_rows() == 3 * rows_per_block);
+    settle_row_cache cache(&pool, width, cap);
+    auto const room = cache.room_rows();
+    REQUIRE(room > 0);
+    CHECK(room * (width * sizeof(float) + 72) + 18432 <= cap);
     // Ids far apart and out of order, each kept twice: the second keep changes nothing.
     std::vector<std::int64_t> ids;
-    for (std::int64_t i = 0; i < 400; ++i) {
-      ids.push_back((i * 7919) % 400 * 1000003);
+    for (std::int64_t i = 0; i < static_cast<std::int64_t>(2 * room); ++i) {
+      ids.push_back((i * 7919) % static_cast<std::int64_t>(2 * room) * 1000003);
     }
     for (auto const id : ids) {
       cache.keep(id, row_of(id).data());
       cache.keep(id, row_of(id + 1).data());
     }
-    CHECK(cache.rows_held() == 3 * rows_per_block);
+    CHECK(cache.rows_held() == room);
     CHECK(cache.room_rows() == 0);
-    CHECK(cache.bytes_held() == 3 * block);
+    CHECK(cache.bytes_held() <= cap);
     for (std::size_t i = 0; i < ids.size(); ++i) {
       auto const* kept = cache.find(ids[i]);
-      if (i < 3 * rows_per_block) {
+      if (i < room) {
         REQUIRE(kept != nullptr);
         CHECK(std::vector<float>(kept, kept + width) == row_of(ids[i]));
       } else {
@@ -283,9 +286,20 @@ TEST_CASE("a settle row cache keeps rows up to its cap and finds each as it was 
     }
   }
 
+  SECTION("a negative id is never kept or found")
+  {
+    settle_row_cache cache(&pool, width, cap);
+    cache.keep(-1, row_of(1).data());
+    CHECK(cache.rows_held() == 0);
+    CHECK(cache.find(-1) == nullptr);
+    cache.keep(3, row_of(3).data());
+    CHECK(cache.find(-1) == nullptr);
+    CHECK(cache.find(3) != nullptr);
+  }
+
   SECTION("when the pool gives no block, rows already kept stay and no more are")
   {
-    settle_row_cache cache(&pool, width, 128 * block);
+    settle_row_cache cache(&pool, width, 18432 + 1024 * block);
     std::int64_t id = 0;
     for (; cache.room_rows() > 0 && id < 1000000; ++id) {
       cache.keep(id, row_of(id).data());
@@ -303,7 +317,7 @@ TEST_CASE("a settle row cache keeps rows up to its cap and finds each as it was 
 
   SECTION("without a pool nothing is kept")
   {
-    settle_row_cache cache(nullptr, width, 128 * block);
+    settle_row_cache cache(nullptr, width, cap);
     cache.keep(5, row_of(5).data());
     CHECK(cache.rows_held() == 0);
     CHECK(cache.find(5) == nullptr);

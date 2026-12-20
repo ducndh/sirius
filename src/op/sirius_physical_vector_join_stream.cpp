@@ -151,6 +151,13 @@ constexpr double kListsHostShare = 0.8;
 /// which the host's downgrade monitor stops by default, so they do not spill themselves.
 constexpr double kBlockRowsHostShare = 0.6;
 
+/// A block of carried routes reads the FP32 rows its settles need from the table and keeps them
+/// (settle_row_cache); top-k needs about as many as the block's own rows. So the blocks in flight
+/// plan their rows and those caches on equal shares of the host pool, together at the 80 % the
+/// downgrade monitor stops at.
+constexpr double kCarriedBlockRowsHostShare = 0.4;
+constexpr double kSettleCacheHostShare      = 0.4;
+
 /// A pair task's threshold pairs found no room in the host pool, which takes them outside any
 /// reservation. Thrown in place of the pool's out-of-memory, which the engine would take for the
 /// device's and retry the same task at the same size.
@@ -1636,22 +1643,38 @@ void sirius_physical_vector_join_stream::plan_probe_blocks_locked()
     *rows =
       std::min<std::int64_t>(*rows, column_rows / std::max<std::int64_t>(_request.n_probes, 1));
   }
-  if (block_rows_on_host()) {
-    // The rows live in the host pool. With a disk tier all else there can move out of their way, so
-    // they plan on a share of its size; without one nothing there can leave, so on a share of what
-    // is free now, the rest of which still has to take what the device spills. Never less than the
-    // floor of the budget above: a block that then finds no room keeps its rows on the device.
-    if (_sirius_ctx != nullptr) {
-      auto& memory      = _sirius_ctx->get_memory_manager();
-      auto const hosts  = memory.get_memory_spaces_for_tier(cucascade::memory::Tier::HOST);
-      bool const spills = !memory.get_memory_spaces_for_tier(cucascade::memory::Tier::DISK).empty();
-      if (!hosts.empty()) {
-        auto const room =
-          spills ? hosts.front()->get_max_memory()
-                 : std::min(hosts.front()->get_max_memory(), hosts.front()->get_available_memory());
+  // A block's rows on the host, and a carried-routes block's settle row cache, live in the host
+  // pool. With a disk tier all else there can move out of their way, so they plan on shares of its
+  // size; without one nothing there can leave, so on shares of what is free now, the rest of which
+  // still has to take what the device spills.
+  _settle_cache_bytes = 0;
+  if (_sirius_ctx != nullptr && (block_rows_on_host() || _route_column)) {
+    auto& memory      = _sirius_ctx->get_memory_manager();
+    auto const hosts  = memory.get_memory_spaces_for_tier(cucascade::memory::Tier::HOST);
+    bool const spills = !memory.get_memory_spaces_for_tier(cucascade::memory::Tier::DISK).empty();
+    if (!hosts.empty()) {
+      auto const room = static_cast<double>(
+        spills ? hosts.front()->get_max_memory()
+               : std::min(hosts.front()->get_max_memory(), hosts.front()->get_available_memory()));
+      auto const share_from_env = [](char const* name, double fallback) {
+        auto const* v = std::getenv(name);
+        return v != nullptr ? std::clamp(std::atof(v), 0.0, 0.85) : fallback;
+      };
+      auto const rows_share =
+        share_from_env("SIRIUS_VSS_BLOCK_ROWS_HOST_SHARE",
+                       _route_column ? kCarriedBlockRowsHostShare : kBlockRowsHostShare);
+      auto const cache_share =
+        _route_column ? share_from_env("SIRIUS_VSS_SETTLE_CACHE_HOST_SHARE", kSettleCacheHostShare)
+                      : 0.0;
+      // As many blocks hold their parts at once as walk, and one more that settles beside the next
+      // walk.
+      auto const live     = static_cast<double>(scanned_block_tasks() + 1);
+      _settle_cache_bytes = static_cast<std::size_t>(cache_share * room / live);
+      // Never less than the floor of the budget above: a block that then finds no room keeps its
+      // rows on the device.
+      if (block_rows_on_host()) {
         auto const rows_in_share = [&](std::size_t blocks) {
-          auto const per_task =
-            kBlockRowsHostShare * static_cast<double>(room) / static_cast<double>(blocks);
+          auto const per_task = rows_share * room / static_cast<double>(blocks);
           return std::max(static_cast<std::int64_t>(
                             per_task / (static_cast<double>(_request.dim) * sizeof(float))),
                           std::int64_t{1} << 14);
@@ -5970,25 +5993,47 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     return probe;
   }
 
-  /// This block's settle_row_cache, made at its first settle: up to a share of what the host pool
-  /// has free then, as many shares as blocks can hold one at once (each block that walks, and one
-  /// that settles beside the next walk), and half the pool's free bytes left to the rest.
+  /// This block's settle_row_cache, made at its first settle, up to the pool bytes planned for it
+  /// with the blocks, in a reservation that grows as rows come. A block whose rows are on the host
+  /// planned its rows and its cache together, so room for the cache is made by moving out what the
+  /// engine may move; any other block takes only what is free, and leaves the corpus batches on the
+  /// host to its walks. Where no room is to be had, the cache keeps no more rows.
   settle_row_cache& row_cache()
   {
+    std::lock_guard const made{row_cache_made};
     if (!row_cache_rows) {
       cucascade::memory::fixed_size_host_memory_resource* pool = nullptr;
-      if (_op._sirius_ctx != nullptr) {
+      std::unique_ptr<cucascade::memory::reservation> room;
+      settle_row_cache::grow_room grow;
+      auto const cap = _op._settle_cache_bytes;
+      if (_op._sirius_ctx != nullptr && cap > 0) {
         auto const hosts = _op._sirius_ctx->get_memory_manager().get_memory_spaces_for_tier(
           cucascade::memory::Tier::HOST);
         if (!hosts.empty()) {
-          pool = hosts.front()
-                   ->get_memory_resource_as<cucascade::memory::fixed_size_host_memory_resource>();
+          auto* const host = const_cast<cucascade::memory::memory_space*>(hosts.front());
+          pool = host->get_memory_resource_as<cucascade::memory::fixed_size_host_memory_resource>();
+          bool const spills =
+            _op._sirius_ctx->get_downgrade_executor(host->get_id()).has_disk_tier() &&
+            st.probe_rows_on_host;
+          auto* const ctx              = _op._sirius_ctx;
+          constexpr std::size_t kFirst = std::size_t{256} << 20;
+          auto const first             = std::min(cap, kFirst);
+          room                         = spills ? ctx->get_memory_room().try_reserve(*host, first)
+                                                : host->make_reservation_or_null(first);
+          grow = [ctx, host, spills](cucascade::memory::reservation& r, std::size_t bytes) {
+            if (r.grow_by(bytes)) { return true; }
+            return spills &&
+                   ctx->get_memory_room().make_room(*host, [&] { return r.grow_by(bytes); });
+          };
         }
       }
-      auto const shares = 2 * (scanned_block_tasks() + 1);
       row_cache_rows.emplace(pool,
                              static_cast<std::size_t>(dim),
-                             pool != nullptr ? pool->get_available_memory() / shares : 0);
+                             room != nullptr ? cap : 0,
+                             std::move(room),
+                             std::move(grow),
+                             &_op._settle_cache_live);
+      report_host_pool(pool);
     }
     return *row_cache_rows;
   }
@@ -6108,33 +6153,48 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     std::vector<float> exact;
     std::vector<std::int32_t> probe_slot, distinct_probe;
     // The probe rows the cache lacks, each read once for all the pairs here, in the order they
-    // are stored, while the cache has room for them: the pairs come by corpus row, and a probe row
-    // recurs across their pieces.
-    if (cache != nullptr && cache->room_rows() > 0) {
+    // are stored: the pairs come by corpus row, and a probe row recurs across their pieces. They
+    // go to the cache while it takes them, and the rest, up to 4 GiB, to this settle alone; only
+    // probe rows past both are read again, piece by piece.
+    std::vector<std::int32_t> local_slot;
+    std::vector<float> local_rows;
+    if (cache != nullptr) {
       auto const& corpus_ids = *probe_at.corpus_ids;
-      std::vector<std::int64_t> missing;
+      std::vector<std::int32_t> missing;
       missing.reserve(pairs.size());
       for (auto const i : pairs) {
-        missing.push_back(corpus_ids[static_cast<std::size_t>(rows[i])]);
+        missing.push_back(rows[i]);
       }
       std::sort(missing.begin(), missing.end());
       missing.erase(std::unique(missing.begin(), missing.end()), missing.end());
-      std::erase_if(missing, [&](std::int64_t id) { return cache->find(id) != nullptr; });
-      std::sort(missing.begin(), missing.end(), [&](std::int64_t a, std::int64_t b) {
-        return reader.place(a) < reader.place(b);
+      auto const id_of = [&](std::int32_t r) { return corpus_ids[static_cast<std::size_t>(r)]; };
+      std::erase_if(missing, [&](std::int32_t r) { return cache->find(id_of(r)) != nullptr; });
+      std::sort(missing.begin(), missing.end(), [&](std::int32_t a, std::int32_t b) {
+        return reader.place(id_of(a)) < reader.place(id_of(b));
       });
-      missing.resize(std::min(missing.size(), cache->room_rows()));
+      auto const local_cap = (std::size_t{4} << 30) / (row_floats * sizeof(float));
+      missing.resize(std::min(missing.size(), cache->room_rows() + local_cap));
       std::vector<float> read_rows(std::min(missing.size(), piece_rows) * row_floats);
       std::vector<std::int64_t> part;
       nvtx_scoped_range const range{"vj exact read"};
-      for (std::size_t at = 0; at < missing.size() && cache->room_rows() > 0; at += piece_rows) {
+      for (std::size_t at = 0; at < missing.size(); at += piece_rows) {
         auto const n = std::min(piece_rows, missing.size() - at);
-        part.assign(missing.begin() + static_cast<std::ptrdiff_t>(at),
-                    missing.begin() + static_cast<std::ptrdiff_t>(at + n));
+        part.resize(n);
+        for (std::size_t p = 0; p < n; ++p) {
+          part[p] = id_of(missing[at + p]);
+        }
         w.reads.seconds += probe_at.read(part, read_rows.data());
         w.reads.probe_rows += static_cast<std::int64_t>(n);
         for (std::size_t p = 0; p < n; ++p) {
-          cache->keep(part[p], read_rows.data() + p * row_floats);
+          auto const* row = read_rows.data() + p * row_floats;
+          cache->keep(part[p], row);
+          if (cache->find(part[p]) != nullptr || local_rows.size() / row_floats >= local_cap) {
+            continue;
+          }
+          if (local_slot.empty()) { local_slot.assign(probe_at.n, -1); }
+          local_slot[static_cast<std::size_t>(missing[at + p])] =
+            static_cast<std::int32_t>(local_rows.size() / row_floats);
+          local_rows.insert(local_rows.end(), row, row + row_floats);
         }
       }
     }
@@ -6318,8 +6378,13 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
             std::vector<std::int64_t> missing;
             std::vector<std::size_t> missing_at;
             for (std::size_t p = 0; p < distinct_probe.size(); ++p) {
-              auto const id = (*probe_at.corpus_ids)[static_cast<std::size_t>(distinct_probe[p])];
-              if (auto const* kept = cache->find(id)) {
+              auto const r     = static_cast<std::size_t>(distinct_probe[p]);
+              auto const id    = (*probe_at.corpus_ids)[r];
+              auto const* kept = cache->find(id);
+              if (kept == nullptr && !local_slot.empty() && local_slot[r] >= 0) {
+                kept = local_rows.data() + static_cast<std::size_t>(local_slot[r]) * row_floats;
+              }
+              if (kept != nullptr) {
                 std::memcpy(probe_rows.data() + p * row_floats, kept, row_floats * sizeof(float));
               } else {
                 missing.push_back(id);
@@ -9504,6 +9569,46 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
                  static_cast<long long>(w.reads.probe_rows));
   }
 
+  /// What fills the host pool when this block's settle row cache is made (debug only): the corpus
+  /// batches there, the settle row caches, and the rest (the blocks' rows on the host, staging).
+  void report_host_pool(cucascade::memory::fixed_size_host_memory_resource const* pool) const
+  {
+    if (!dbg || pool == nullptr) { return; }
+    std::size_t corpus_host = 0, corpus_chunks = 0;
+    if (_op._build_side && _op._build_side->repo() != nullptr && _op._corpus != nullptr) {
+      auto const ids = _op._build_side->batch_ids();
+      for (std::size_t j = 0; j < ids.size() && j < _op._corpus->num_chunks(); ++j) {
+        auto batch = _op._build_side->repo()->get_data_batch_by_id(ids[j], 0);
+        if (batch == nullptr) { continue; }
+        auto ro = batch->to_read_only();
+        if (ro.get_current_tier() != cucascade::memory::Tier::HOST || ro.get_data() == nullptr) {
+          continue;
+        }
+        auto const& table =
+          *ro.get_data()->cast<cucascade::host_data_representation>().get_host_table();
+        if (table.allocation) {
+          corpus_host += table.allocation->get_blocks().size() * table.allocation->block_size();
+        }
+        ++corpus_chunks;
+      }
+    }
+    auto const used   = pool->get_total_allocated_bytes();
+    auto const caches = _op._settle_cache_live.load();
+    auto const gib    = [](std::size_t v) { return static_cast<double>(v) / 1073741824.0; };
+    std::fprintf(stderr,
+                 "[vecjoin-phase] host pool at a settle row cache's start: %.1f GiB allocated, "
+                 "%.1f GiB reserved, %.1f GiB free; corpus batches %.1f GiB (%zu chunks), settle "
+                 "row caches %.1f GiB, the rest %.1f GiB; this cache planned %.1f GiB\n",
+                 gib(used),
+                 gib(pool->get_total_reserved_bytes()),
+                 gib(pool->get_available_memory()),
+                 gib(corpus_host),
+                 corpus_chunks,
+                 gib(caches),
+                 gib(used > corpus_host + caches ? used - corpus_host - caches : 0),
+                 gib(_op._settle_cache_bytes));
+  }
+
   /// What this task's radius join over half-rounded rows logged and settled (debug only).
   void report_half_radius() const
   {
@@ -10068,6 +10173,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   std::vector<std::int64_t> settle_probe_rows;
   /// The FP32 rows this block's settles read by id (carried routes), made by its first settle.
   std::optional<settle_row_cache> row_cache_rows;
+  std::mutex row_cache_made;
   /// The settle off the walk (start_settle_off_walk()). Declared last: it goes first, and its
   /// destructor waits for a settle still running, which reads the members above.
   off_walk_settler settle_off;

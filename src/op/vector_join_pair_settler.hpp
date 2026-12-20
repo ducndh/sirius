@@ -26,7 +26,11 @@
 
 #include <cuda/stream>
 
+#include <cucascade/memory/fixed_size_host_memory_resource.hpp>
+#include <cucascade/memory/memory_reservation.hpp>
+
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -66,16 +70,29 @@ class staging_rows {
  * pool: a row a later settle of the block needs again, as a probe row or as a corpus row, is copied
  * from here instead of being read again.
  *
- * Rows are kept while the cache is within its cap and the pool gives it blocks; past that a row is
- * not kept and is read again when it is needed. Kept rows never move, so a pointer find() returns
- * stays valid while the cache lives. Not thread-safe: the caller holds mutex() around its use.
+ * Rows and the index that finds them are kept within a cap, in a reservation of the pool's that
+ * grows with them: past the cap, or when the reservation cannot grow or the pool refuses blocks, a
+ * row is not kept and is read again when it is needed. The index is on the heap and is counted in
+ * the reservation all the same. Kept rows never
+ * move, so a pointer find() returns stays valid while the cache lives. Not thread-safe: the caller
+ * holds mutex() around its use.
  */
 class settle_row_cache {
  public:
-  /// Rows of @p dim floats in blocks of @p pool, up to @p cap_bytes of them; none without a pool.
+  /// Rows of @p dim floats in blocks of @p pool, the rows and their index within @p cap_bytes.
+  /// With @p room, they are counted in it, and @p grow is asked to grow it as rows come, up to
+  /// the cap; without, they are only capped. None without a pool. The cache's reserved (else
+  /// held) bytes are counted in @p live while it lives, when it is not null.
+  using grow_room = std::function<bool(cucascade::memory::reservation&, std::size_t bytes)>;
   settle_row_cache(cucascade::memory::fixed_size_host_memory_resource* pool,
                    std::size_t dim,
-                   std::size_t cap_bytes);
+                   std::size_t cap_bytes,
+                   std::unique_ptr<cucascade::memory::reservation> room = nullptr,
+                   grow_room grow                                       = {},
+                   std::atomic<std::size_t>* live                       = nullptr);
+  ~settle_row_cache();
+  settle_row_cache(settle_row_cache const&)            = delete;
+  settle_row_cache& operator=(settle_row_cache const&) = delete;
 
   /// Corpus row @p id's FP32 row, or null when it is not kept.
   [[nodiscard]] float const* find(std::int64_t id) const;
@@ -91,13 +108,24 @@ class settle_row_cache {
  private:
   [[nodiscard]] float* slot(std::size_t s) const;
   void grow_index();
+  [[nodiscard]] std::size_t row_bytes() const;
+  /// A bound on the index's bytes for @p rows rows, while it grows too.
+  [[nodiscard]] static std::size_t index_bytes(std::size_t rows);
+  /// Brings @p live to the bytes this cache holds now.
+  void count();
 
   cucascade::memory::fixed_size_host_memory_resource* _pool;
   std::size_t _dim;
   std::size_t _cap_bytes;
   std::size_t _rows_per_block{0};
   std::size_t _rows{0};
+  std::size_t _max_rows{0};
   bool _full{false};
+  grow_room _grow;
+  std::atomic<std::size_t>* _live;
+  std::size_t _counted{0};
+  /// Before the allocations, which go back to it when the cache goes.
+  std::unique_ptr<cucascade::memory::reservation> _room;
   std::vector<cucascade::memory::fixed_multiple_blocks_allocation> _allocations;
   std::vector<float*> _blocks;
   /// Open addressing by id: _keys[i] < 0 is an empty place, else _slots[i] is its row's slot.

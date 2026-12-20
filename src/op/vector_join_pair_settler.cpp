@@ -34,17 +34,56 @@ std::size_t index_of(std::int64_t id, std::size_t mask)
          mask;
 }
 
+constexpr std::size_t kIndexLeastPlaces = 1024;
+// The index's two arrays, 12 bytes a place: at most 4 places a row (a power of two at least twice
+// the rows), and 1.5 times that while it grows; kIndexLeastPlaces at the least.
+constexpr std::size_t kIndexBytesPerRow = 12 * 4 * 3 / 2;
+constexpr std::size_t kIndexLeast       = 12 * kIndexLeastPlaces * 3 / 2;
+
 }  // namespace
 
 settle_row_cache::settle_row_cache(cucascade::memory::fixed_size_host_memory_resource* pool,
                                    std::size_t dim,
-                                   std::size_t cap_bytes)
-  : _pool(pool), _dim(dim), _cap_bytes(pool != nullptr ? cap_bytes : 0)
+                                   std::size_t cap_bytes,
+                                   std::unique_ptr<cucascade::memory::reservation> room,
+                                   grow_room grow,
+                                   std::atomic<std::size_t>* live)
+  : _pool(pool), _dim(dim), _grow(std::move(grow)), _live(live), _room(std::move(room))
 {
-  if (_pool != nullptr && dim > 0) {
-    _rows_per_block = _pool->get_block_size() / (dim * sizeof(float));
+  if (_pool == nullptr || dim == 0) { return; }
+  _cap_bytes      = cap_bytes;
+  _rows_per_block = _pool->get_block_size() / (dim * sizeof(float));
+  if (_rows_per_block == 0) { return; }
+  // Whole blocks: the last may be part empty.
+  if (_cap_bytes > index_bytes(0) + _pool->get_block_size()) {
+    _max_rows =
+      (_cap_bytes - index_bytes(0) - _pool->get_block_size()) / (row_bytes() + kIndexBytesPerRow);
   }
-  if (_rows_per_block == 0) { _cap_bytes = 0; }
+  count();
+}
+
+settle_row_cache::~settle_row_cache()
+{
+  if (_live != nullptr) { _live->fetch_sub(_counted); }
+}
+
+std::size_t settle_row_cache::row_bytes() const
+{
+  return _pool->get_block_size() / _rows_per_block;
+}
+
+std::size_t settle_row_cache::index_bytes(std::size_t rows)
+{
+  return kIndexLeast + kIndexBytesPerRow * rows;
+}
+
+void settle_row_cache::count()
+{
+  if (_live == nullptr) { return; }
+  auto const now = _room != nullptr ? _room->size() : bytes_held();
+  _live->fetch_add(now);
+  _live->fetch_sub(_counted);
+  _counted = now;
 }
 
 float* settle_row_cache::slot(std::size_t s) const
@@ -54,7 +93,7 @@ float* settle_row_cache::slot(std::size_t s) const
 
 float const* settle_row_cache::find(std::int64_t id) const
 {
-  if (_rows == 0) { return nullptr; }
+  if (_rows == 0 || id < 0) { return nullptr; }
   auto const mask = _keys.size() - 1;
   for (auto i = index_of(id, mask);; i = (i + 1) & mask) {
     if (_keys[i] == id) { return slot(_slots[i]); }
@@ -64,7 +103,7 @@ float const* settle_row_cache::find(std::int64_t id) const
 
 void settle_row_cache::grow_index()
 {
-  auto const size = std::max<std::size_t>(std::size_t{1} << 16, _keys.size() * 2);
+  auto const size = std::max<std::size_t>(kIndexLeastPlaces, _keys.size() * 2);
   std::vector<std::int64_t> keys(size, -1);
   std::vector<std::uint32_t> slots(size);
   auto const mask = size - 1;
@@ -83,9 +122,8 @@ void settle_row_cache::grow_index()
 
 std::size_t settle_row_cache::room_rows() const
 {
-  if (_full || _rows_per_block == 0) { return 0; }
-  auto const blocks = _cap_bytes / _pool->get_block_size();
-  return blocks * _rows_per_block - _rows;
+  if (_full || _rows >= _max_rows) { return 0; }
+  return _max_rows - _rows;
 }
 
 std::size_t settle_row_cache::bytes_held() const
@@ -95,18 +133,35 @@ std::size_t settle_row_cache::bytes_held() const
 
 void settle_row_cache::keep(std::int64_t id, float const* row)
 {
-  if (room_rows() == 0 || find(id) != nullptr) { return; }
+  if (id < 0 || room_rows() == 0 || find(id) != nullptr) { return; }
   if (_rows == _blocks.size() * _rows_per_block) {
-    // Blocks a few at a time, so the cap is taken only as rows come.
+    // Blocks a few at a time, so the reservation grows only as rows come.
     constexpr std::size_t kBlocksAtOnce = 64;
-    auto const cap_blocks               = _cap_bytes / _pool->get_block_size();
-    auto const take                     = std::min(kBlocksAtOnce, cap_blocks - _blocks.size());
+    auto const block_size               = _pool->get_block_size();
+    auto const want_blocks              = (_max_rows + _rows_per_block - 1) / _rows_per_block;
+    auto const take                     = std::min(kBlocksAtOnce, want_blocks - _blocks.size());
+    if (_room != nullptr) {
+      auto const blocks = _blocks.size() + take;
+      auto const need =
+        blocks * block_size + index_bytes(std::min(blocks * _rows_per_block, _max_rows));
+      if (need > _room->size()) {
+        auto const step = std::max(need - _room->size(), _cap_bytes / 16);
+        auto const grow =
+          std::min(step, _cap_bytes > _room->size() ? _cap_bytes - _room->size() : 0);
+        if (grow < need - _room->size() || !_grow || !_grow(*_room, grow)) {
+          _full = true;
+          return;
+        }
+        count();
+      }
+    }
     try {
-      auto allocation = _pool->allocate_multiple_blocks(take * _pool->get_block_size());
+      auto allocation = _pool->allocate_multiple_blocks(take * block_size, _room.get());
       for (std::size_t b = 0; b < allocation->size(); ++b) {
         _blocks.push_back(reinterpret_cast<float*>(allocation->at(b).data()));
       }
       _allocations.push_back(std::move(allocation));
+      count();
     } catch (std::exception const&) {
       // The pool is short: the rows already kept stay, no more are.
       _full = true;

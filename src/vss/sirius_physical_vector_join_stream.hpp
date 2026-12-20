@@ -1015,6 +1015,10 @@ class sirius_physical_vector_join_stream : public sirius_physical_partition_cons
   /// after it bounds the pairs it holds between stop checks (block_task::prepare_answer()).
   std::atomic<bool> _pairs_bounded{false};
   std::int64_t _widest_block_rows{0};
+  /// Planned with the blocks: the host pool bytes each block of carried routes may keep its
+  /// settles' FP32 rows in (settle_row_cache), and the pool bytes all such caches hold now.
+  std::size_t _settle_cache_bytes{0};
+  std::atomic<std::size_t> _settle_cache_live{0};
   /// The device bytes the materialize stage keeps for a scanned corpus's output columns, which the
   /// blocks are planned beside.
   std::size_t _answer_columns_bytes{0};
