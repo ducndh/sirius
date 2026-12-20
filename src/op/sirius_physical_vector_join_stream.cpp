@@ -1100,6 +1100,29 @@ void sirius_physical_vector_join_stream::initialize_locked()
   // sides are large in, for example, recommender candidate generation. One task already handles
   // one probe chunk, so the probe streams the way the corpus is staged: stage the chunk this task
   // owns, search the whole corpus against it, release.
+  // A self-join over a corpus labelled and sorted as it was scanned: the sort's batches come in the
+  // order they finished, not in their labels' order, and a probe block is a run of consecutive
+  // chunks. So the snapshot is put in the order of each batch's first and then last label before
+  // anything reads positions from it, which makes a block a run of consecutive clusters. Any
+  // order is a correct corpus order.
+  if (_build_side && _request.probe_shares_build && _request.cluster_on_ingest) {
+    auto const ids  = _build_side->ensure_snapshot(*get_port("build")->repo);
+    auto const ends = materialized_column_ends(
+      *_build_side, /*column_index=*/1 + _request.right.output_columns.size());
+    if (ends && ends->size() == ids.size()) {
+      std::vector<std::size_t> order(ids.size());
+      std::iota(order.begin(), order.end(), std::size_t{0});
+      std::stable_sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
+        return (*ends)[a] < (*ends)[b];
+      });
+      std::vector<std::uint64_t> sorted;
+      sorted.reserve(ids.size());
+      for (auto const j : order) {
+        sorted.push_back(ids[j]);
+      }
+      _build_side->reorder_snapshot(std::move(sorted));
+    }
+  }
   if (_probe_side) {
     // A self-join's probe is the corpus side's own batches, in the snapshot both read.
     auto* port = get_port(_request.probe_shares_build ? "build" : "default");

@@ -1234,6 +1234,88 @@ std::unique_ptr<vector_chunk_source> make_materialized_chunk_source(
     buffer, column_index, dim, telemetry_info, ctx);
 }
 
+std::optional<std::vector<std::array<std::int32_t, 2>>> materialized_column_ends(
+  sirius::vss::materialized_side_buffer const& buffer, std::size_t column_index)
+{
+  auto* const repo = buffer.repo();
+  if (repo == nullptr) { return std::nullopt; }
+  auto const ids = buffer.batch_ids();
+  std::vector<std::array<std::int32_t, 2>> out;
+  out.reserve(ids.size());
+  constexpr auto kEmpty   = std::numeric_limits<std::int32_t>::max();
+  auto const int32_column = [](cucascade::memory::column_metadata const& meta) {
+    return static_cast<cudf::type_id>(meta.type_id) == cudf::type_id::INT32 && meta.has_data &&
+           !(meta.has_null_mask && meta.null_count != 0) &&
+           meta.data_size >= static_cast<std::size_t>(meta.num_rows) * sizeof(std::int32_t);
+  };
+  for (auto const id : ids) {
+    auto batch = repo->get_data_batch_by_id(id, 0);
+    if (batch == nullptr) { return std::nullopt; }
+    auto ro = batch->to_read_only();
+    std::array<std::int32_t, 2> ends{kEmpty, kEmpty};
+    if (ro.get_current_tier() == cucascade::memory::Tier::GPU) {
+      auto const table = sirius::get_cudf_table_view(ro);
+      if (column_index >= static_cast<std::size_t>(table.num_columns())) { return std::nullopt; }
+      auto const col = table.column(static_cast<cudf::size_type>(column_index));
+      if (col.type().id() != cudf::type_id::INT32 || col.null_count() != 0) { return std::nullopt; }
+      if (col.size() > 0) {
+        CUDF_CUDA_TRY(cudaMemcpy(
+          &ends[0], col.data<std::int32_t>(), sizeof(std::int32_t), cudaMemcpyDeviceToHost));
+        CUDF_CUDA_TRY(cudaMemcpy(&ends[1],
+                                 col.data<std::int32_t>() + (col.size() - 1),
+                                 sizeof(std::int32_t),
+                                 cudaMemcpyDeviceToHost));
+      }
+    } else if (ro.get_current_tier() == cucascade::memory::Tier::DISK) {
+      auto const* data = ro.get_data();
+      if (data == nullptr) { return std::nullopt; }
+      auto const& table = data->cast<cucascade::disk_data_representation>().get_disk_table();
+      if (column_index >= table.columns.size()) { return std::nullopt; }
+      auto const& meta = table.columns[column_index];
+      if (!int32_column(meta)) { return std::nullopt; }
+      if (meta.num_rows > 0) {
+        int const fd = ::open(table.file_path.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd < 0) { return std::nullopt; }
+        bool read_all = true;
+        for (int end = 0; end < 2 && read_all; ++end) {
+          auto const row = end == 0 ? 0 : meta.num_rows - 1;
+          auto const at  = meta.data_offset + static_cast<std::size_t>(row) * sizeof(std::int32_t);
+          ssize_t r      = 0;
+          do {
+            r = ::pread(fd, &ends[end], sizeof(std::int32_t), static_cast<off_t>(at));
+          } while (r < 0 && errno == EINTR);
+          read_all = r == static_cast<ssize_t>(sizeof(std::int32_t));
+        }
+        ::close(fd);
+        if (!read_all) { return std::nullopt; }
+      }
+    } else {
+      auto const* data = ro.get_data();
+      if (data == nullptr) { return std::nullopt; }
+      auto const& table = *data->cast<cucascade::host_data_representation>().get_host_table();
+      if (column_index >= table.columns.size()) { return std::nullopt; }
+      auto const& meta = table.columns[column_index];
+      if (!int32_column(meta)) { return std::nullopt; }
+      auto const blocks     = table.allocation->get_blocks();
+      auto const block_size = table.allocation->block_size();
+      for (int end = 0; end < 2 && meta.num_rows > 0; ++end) {
+        auto const row = end == 0 ? 0 : meta.num_rows - 1;
+        auto at        = meta.data_offset + static_cast<std::size_t>(row) * sizeof(std::int32_t);
+        auto* to       = reinterpret_cast<std::byte*>(&ends[end]);
+        for (std::size_t done = 0; done < sizeof(std::int32_t);) {
+          auto const within = at % block_size;
+          auto const piece  = std::min(sizeof(std::int32_t) - done, block_size - within);
+          std::memcpy(to + done, blocks[at / block_size] + within, piece);
+          done += piece;
+          at += piece;
+        }
+      }
+    }
+    out.push_back(ends);
+  }
+  return out;
+}
+
 std::unique_ptr<vector_chunk_source> make_gpu_pinned_chunk_source(
   const sirius::scan_manager::pinned_entry& pin,
   const std::string& column,

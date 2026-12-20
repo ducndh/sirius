@@ -328,6 +328,12 @@ std::unique_ptr<vector_chunk_source> make_materialized_chunk_source(
   const telemetry::batch_telemetry_info& telemetry_info,
   duckdb::SiriusContext* ctx = nullptr);
 
+/// The first and last values of INT32 column @p column_index in each batch of @p buffer's
+/// snapshot, in its order, read where each batch is (an empty batch gives INT32_MAX for both);
+/// none when a batch's column is not a non-null INT32 column or cannot be read.
+std::optional<std::vector<std::array<std::int32_t, 2>>> materialized_column_ends(
+  sirius::vss::materialized_side_buffer const& buffer, std::size_t column_index);
+
 /// How many of one join's tasks may exist at once. Lists kept on the device are outside what the
 /// engine can move to make room. A task that runs out of memory beside them is requeued and the
 /// next ones start, each holding what it has made while it waits for memory none of them can free,

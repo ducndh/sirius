@@ -121,6 +121,21 @@ class materialized_side_buffer {
     return _batch_ids;
   }
 
+  /// Puts the snapshot in the order of @p ids, which must hold the same batches. Only before any
+  /// stage has read positions from it, since a position names a batch by its place here.
+  void reorder_snapshot(std::vector<std::uint64_t> ids)
+  {
+    std::lock_guard<std::mutex> lg(_mutex);
+    auto sorted_new = ids;
+    auto sorted_old = _batch_ids;
+    std::sort(sorted_new.begin(), sorted_new.end());
+    std::sort(sorted_old.begin(), sorted_old.end());
+    if (!_taken || sorted_new != sorted_old) {
+      throw std::logic_error("a reordered snapshot must hold the snapshot's batches");
+    }
+    _batch_ids = std::move(ids);
+  }
+
   [[nodiscard]] bool has_snapshot() const
   {
     std::lock_guard<std::mutex> lg(_mutex);
