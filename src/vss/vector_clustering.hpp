@@ -247,6 +247,11 @@ struct strided_rows {
                                                        std::int64_t dim,
                                                        ::cuda::stream_ref stream);
 
+/// The most centroids a plan puts in @ref nearness_chain order: the chain's scans grow about as
+/// the square of the centroids (0.3 s at 10,496 and 8 s at 100,000 of 768 components), and past
+/// this a plan keeps the fit's order rather than wait for it.
+constexpr std::int64_t nearness_chain_max_centroids = 32768;
+
 /// A copy of @p centroids with its rows in @ref nearness_chain order: row i of the copy is
 /// centroid order[i].
 [[nodiscard]] std::unique_ptr<cudf::column> nearness_ordered_centroids(
