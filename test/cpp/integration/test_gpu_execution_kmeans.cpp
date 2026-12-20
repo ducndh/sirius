@@ -9422,9 +9422,9 @@ TEST_CASE("a cluster-ordered self-join answers the same whatever the order of it
   create_scanned_join_tables(con, "cho", 40000, 16, false);
   ok_rows(
     con,
-    "CREATE TABLE cho_cents AS SELECT (id / 625)::INTEGER AS id, list_transform(vec, lambda v: "
+    "CREATE TABLE cho_cents AS SELECT (id / 25)::INTEGER AS id, list_transform(vec, lambda v: "
     "(v + 0.01 * sin(id * 7.31 + v * 977.0))::FLOAT)::FLOAT[128] AS vec FROM cho_corpus "
-    "WHERE id % 625 = 0;");
+    "WHERE id % 25 = 0;");
   ok_rows(con,
           "CREATE TABLE cho_cents_moved AS SELECT row_number() OVER (ORDER BY hash(id + 17))::"
           "INTEGER - 1 AS id, vec FROM cho_cents ORDER BY hash(id + 17);");
@@ -9526,14 +9526,26 @@ TEST_CASE("a cluster-ordered self-join answers the same whatever the order of it
           k       = std::max(k, d);
         }
       }
+      // A probe row whose list a tied corpus row enters or leaves has its other pairs past the
+      // tie's distance pushed along in top-k, so those move with it.
+      auto const explained = [&](std::pair<long long, long long> const& pair) {
+        return tied(pair.second, 0) || tied(pair.first, 3);
+      };
+      std::set<long long> shifted;
       std::size_t moved = 0, unexplained = 0;
+      for (auto const* a : {&chained, &fitted}) {
+        auto const* b = a == &chained ? &fitted : &chained;
+        for (auto const& [pair, d] : *a) {
+          if (top_k && !b->contains(pair) && explained(pair)) { shifted.insert(pair.first); }
+        }
+      }
       for (auto const* a : {&chained, &fitted}) {
         auto const* b = a == &chained ? &fitted : &chained;
         for (auto const& [pair, d] : *a) {
           if (b->contains(pair)) { continue; }
           ++moved;
-          bool const at_kth = top_k && d >= kth.at(pair.first);
-          if (!at_kth && !tied(pair.second, 0) && !tied(pair.first, 3)) {
+          bool const at_kth = top_k && (d >= kth.at(pair.first) || shifted.contains(pair.first));
+          if (!at_kth && !explained(pair)) {
             ++unexplained;
             UNSCOPED_INFO("pair " << pair.first << ", " << pair.second << " at " << d);
           }

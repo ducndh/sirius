@@ -556,7 +556,9 @@ TEST_CASE("centroid_labeler routes rows to the centroids nearest_centroid_ids ra
           stream,
           mr);
         rmm::device_uvector<std::int32_t> got(want.size(), stream);
+        auto const filtered_before = labeler.filtered_route_batches();
         labeler.route(vectors->view(), k, got.data());
+        CHECK(labeler.filtered_route_batches() > filtered_before);
         std::vector<std::int32_t> a(want.size()), b(want.size());
         CUDF_CUDA_TRY(cudaMemcpyAsync(a.data(),
                                       got.data(),
