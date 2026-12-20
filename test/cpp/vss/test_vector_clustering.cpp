@@ -50,6 +50,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <numeric>
 #include <random>
 #include <stdexcept>
@@ -846,6 +847,67 @@ std::pair<std::vector<float>, std::vector<float>> off_centre_set(std::int64_t di
 // Routing in pieces of any size, as probe blocks and GEMM tiles of any shape do, must give every
 // row the same clusters: the row's own nearest by the direct FP32 distance, and those of an FP64
 // ranking but where two centroids are within that distance's rounding of each other.
+TEST_CASE("nearest_centroid_ids ranks a row the same whichever rows are routed with it",
+          "[vss][kmeans]")
+{
+  constexpr std::int64_t dim = 128, n_cents = 512, n_rows = 2000, k = 32;
+  auto const [centers, rows] = off_centre_set(dim, n_cents, n_rows);
+  auto const stream          = cudf::get_default_stream();
+  raft::device_resources res{stream};
+  auto const centroids = make_vectors(centers, dim);
+  rmm::device_uvector<float> d_rows(rows.size(), stream);
+  CUDF_CUDA_TRY(cudaMemcpyAsync(
+    d_rows.data(), rows.data(), rows.size() * sizeof(float), cudaMemcpyHostToDevice, stream.get()));
+  auto const expected = ranked_by_hand(rows, centers, dim, k);
+  auto const whole = routed(res, d_rows, centroids->view(), dim, 0, n_rows, k, Metric::L2Expanded);
+  CHECK(whole == expected);
+  for (std::int64_t piece : {1, 64, 256, 1000, 1999}) {
+    std::vector<std::int32_t> joined;
+    for (std::int64_t at = 0; at < n_rows; at += piece) {
+      auto const part = routed(res,
+                               d_rows,
+                               centroids->view(),
+                               dim,
+                               at,
+                               std::min(piece, n_rows - at),
+                               k,
+                               Metric::L2SqrtExpanded);
+      joined.insert(joined.end(), part.begin(), part.end());
+    }
+    INFO("piece rows " << piece);
+    CHECK(joined == whole);
+  }
+  // The routed set against FP64: a centroid in one set and not the other must be within the FP32
+  // distance's rounding, (d + 2) 2^-24 of the distance on either side, of the k-th FP64 distance.
+  std::int64_t off = 0;
+  std::vector<std::pair<double, std::int32_t>> exact(static_cast<std::size_t>(n_cents));
+  for (std::int64_t r = 0; r < n_rows; ++r) {
+    for (std::int64_t c = 0; c < n_cents; ++c) {
+      double acc = 0;
+      for (std::int64_t j = 0; j < dim; ++j) {
+        auto const e = static_cast<double>(rows[static_cast<std::size_t>(r * dim + j)]) -
+                       static_cast<double>(centers[static_cast<std::size_t>(c * dim + j)]);
+        acc += e * e;
+      }
+      exact[static_cast<std::size_t>(c)] = {acc, static_cast<std::int32_t>(c)};
+    }
+    std::vector<double> by_id(static_cast<std::size_t>(n_cents));
+    for (auto const& [v, c] : exact) {
+      by_id[static_cast<std::size_t>(c)] = v;
+    }
+    std::nth_element(exact.begin(), exact.begin() + (k - 1), exact.end());
+    auto const kth   = exact[static_cast<std::size_t>(k - 1)].first;
+    auto const slack = 2.0 * static_cast<double>(dim + 2) * std::ldexp(1.0, -24) * kth;
+    for (std::int64_t i = 0; i < k; ++i) {
+      auto const v = by_id[static_cast<std::size_t>(whole[static_cast<std::size_t>(r * k + i)])];
+      off += v > kth + slack;
+    }
+  }
+  CHECK(off == 0);
+}
+
+// Many centroids at one distance leave the screen nothing to order them by: those rows are ranked
+// over every centroid, with the same answer. Inner product and cosine rank the same way.
 TEST_CASE("nearness_chain is the greedy nearest-neighbour chain whatever the centroids' ids",
           "[vss][kmeans]")
 {
@@ -926,67 +988,44 @@ TEST_CASE("nearness_chain is the greedy nearest-neighbour chain whatever the cen
   CHECK(as_before == chain);
 }
 
-TEST_CASE("nearest_centroid_ids ranks a row the same whichever rows are routed with it",
+TEST_CASE("nearness_chain orders every centroid once when distances are not numbers or overflow",
           "[vss][kmeans]")
 {
-  constexpr std::int64_t dim = 128, n_cents = 512, n_rows = 2000, k = 32;
-  auto const [centers, rows] = off_centre_set(dim, n_cents, n_rows);
-  auto const stream          = cudf::get_default_stream();
-  raft::device_resources res{stream};
-  auto const centroids = make_vectors(centers, dim);
-  rmm::device_uvector<float> d_rows(rows.size(), stream);
-  CUDF_CUDA_TRY(cudaMemcpyAsync(
-    d_rows.data(), rows.data(), rows.size() * sizeof(float), cudaMemcpyHostToDevice, stream.get()));
-  auto const expected = ranked_by_hand(rows, centers, dim, k);
-  auto const whole = routed(res, d_rows, centroids->view(), dim, 0, n_rows, k, Metric::L2Expanded);
-  CHECK(whole == expected);
-  for (std::int64_t piece : {1, 64, 256, 1000, 1999}) {
-    std::vector<std::int32_t> joined;
-    for (std::int64_t at = 0; at < n_rows; at += piece) {
-      auto const part = routed(res,
-                               d_rows,
-                               centroids->view(),
-                               dim,
-                               at,
-                               std::min(piece, n_rows - at),
-                               k,
-                               Metric::L2SqrtExpanded);
-      joined.insert(joined.end(), part.begin(), part.end());
-    }
-    INFO("piece rows " << piece);
-    CHECK(joined == whole);
+  constexpr std::int64_t dim = 8, n = 200;
+  std::mt19937 gen(11);
+  std::normal_distribution<float> value(0.f, 1.f);
+  auto const stream = cudf::get_default_stream();
+  auto const check  = [&](std::vector<float> const& centers) {
+    auto const view                  = make_vectors(centers, dim);
+    auto const chain                 = sirius::vss::nearness_chain(view->view(), dim, stream);
+    std::vector<std::int32_t> sorted = chain;
+    std::sort(sorted.begin(), sorted.end());
+    std::vector<std::int32_t> all(static_cast<std::size_t>(n));
+    std::iota(all.begin(), all.end(), 0);
+    CHECK(sorted == all);
+    auto const ordered = sirius::vss::nearness_ordered_centroids(view->view(), dim, stream);
+    CHECK(ordered->size() == n);
+  };
+  std::vector<float> centers(static_cast<std::size_t>(n * dim));
+  for (auto& v : centers) {
+    v = value(gen);
   }
-  // The routed set against FP64: a centroid in one set and not the other must be within the FP32
-  // distance's rounding, (d + 2) 2^-24 of the distance on either side, of the k-th FP64 distance.
-  std::int64_t off = 0;
-  std::vector<std::pair<double, std::int32_t>> exact(static_cast<std::size_t>(n_cents));
-  for (std::int64_t r = 0; r < n_rows; ++r) {
-    for (std::int64_t c = 0; c < n_cents; ++c) {
-      double acc = 0;
-      for (std::int64_t j = 0; j < dim; ++j) {
-        auto const e = static_cast<double>(rows[static_cast<std::size_t>(r * dim + j)]) -
-                       static_cast<double>(centers[static_cast<std::size_t>(c * dim + j)]);
-        acc += e * e;
-      }
-      exact[static_cast<std::size_t>(c)] = {acc, static_cast<std::int32_t>(c)};
-    }
-    std::vector<double> by_id(static_cast<std::size_t>(n_cents));
-    for (auto const& [v, c] : exact) {
-      by_id[static_cast<std::size_t>(c)] = v;
-    }
-    std::nth_element(exact.begin(), exact.begin() + (k - 1), exact.end());
-    auto const kth   = exact[static_cast<std::size_t>(k - 1)].first;
-    auto const slack = 2.0 * static_cast<double>(dim + 2) * std::ldexp(1.0, -24) * kth;
-    for (std::int64_t i = 0; i < k; ++i) {
-      auto const v = by_id[static_cast<std::size_t>(whole[static_cast<std::size_t>(r * k + i)])];
-      off += v > kth + slack;
-    }
+  SECTION("one component not a number")
+  {
+    auto with_nan = centers;
+    with_nan[17]  = std::numeric_limits<float>::quiet_NaN();
+    check(with_nan);
   }
-  CHECK(off == 0);
+  SECTION("components whose squared differences overflow")
+  {
+    auto large = centers;
+    for (auto& v : large) {
+      v *= 3e19f;
+    }
+    check(large);
+  }
 }
 
-// Many centroids at one distance leave the screen nothing to order them by: those rows are ranked
-// over every centroid, with the same answer. Inner product and cosine rank the same way.
 TEST_CASE("nearest_centroid_ids ranks rows of many equal distances and every metric alike",
           "[vss][kmeans]")
 {

@@ -523,6 +523,13 @@ std::vector<std::int32_t> nearness_chain(cudf::column_view const& centroids,
       current  = c;
     }
   }
+  // Candidates ranked by distance, a distance that is not a number last, then by id; with none
+  // yet, any candidate is taken, so the chain goes on whatever the distances are.
+  constexpr auto kNone = std::numeric_limits<float>::infinity();
+  auto const better    = [](float d, std::int64_t c, float best, std::int64_t next) {
+    auto const key = std::isnan(d) ? kNone : d;
+    return next < 0 || key < best || (key == best && c < next);
+  };
   std::vector<std::uint8_t> taken(static_cast<std::size_t>(n), 0);
   std::vector<std::int32_t> left(static_cast<std::size_t>(n));
   for (std::int64_t c = 0; c < n; ++c) {
@@ -542,10 +549,10 @@ std::vector<std::int32_t> nearness_chain(cudf::column_view const& centroids,
     float best        = std::numeric_limits<float>::infinity();
     for (std::int64_t i = 0; i < few; ++i) {
       auto const c = near[static_cast<std::size_t>(current * few + i)];
-      if (taken[static_cast<std::size_t>(c)] != 0) { continue; }
+      if (c < 0 || c >= n || taken[static_cast<std::size_t>(c)] != 0) { continue; }
       auto const d = distance(current, c);
-      if (d < best || (d == best && c < next)) {
-        best = d;
+      if (better(d, c, best, next)) {
+        best = std::isnan(d) ? kNone : d;
         next = c;
       }
     }
@@ -565,8 +572,8 @@ std::vector<std::int32_t> nearness_chain(cudf::column_view const& centroids,
         for (auto i = from; i < to; ++i) {
           auto const c = left[i];
           auto const d = distance(current, c);
-          if (d < d_best || (d == d_best && c < c_best)) {
-            d_best = d;
+          if (better(d, c, d_best, c_best)) {
+            d_best = std::isnan(d) ? kNone : d;
             c_best = c;
           }
         }
@@ -584,7 +591,7 @@ std::vector<std::int32_t> nearness_chain(cudf::column_view const& centroids,
         t.join();
       }
       for (auto const& [d, c] : part_best) {
-        if (c >= 0 && (d < best || (d == best && c < next))) {
+        if (c >= 0 && better(d, c, best, next)) {
           best = d;
           next = c;
         }
@@ -600,7 +607,16 @@ std::unique_ptr<cudf::column> nearness_ordered_centroids(cudf::column_view const
                                                          ::cuda::stream_ref stream)
 {
   auto const order = nearness_chain(centroids, dim, stream);
-  auto map         = cudf::make_numeric_column(cudf::data_type{cudf::type_id::INT32},
+  // The gather below does not check its map: it must name every centroid once.
+  std::vector<std::uint8_t> named(static_cast<std::size_t>(centroids.size()), 0);
+  bool permutation = order.size() == named.size();
+  for (auto const c : order) {
+    permutation = permutation && c >= 0 && static_cast<std::size_t>(c) < named.size() &&
+                  named[static_cast<std::size_t>(c)] == 0;
+    if (permutation) { named[static_cast<std::size_t>(c)] = 1; }
+  }
+  if (!permutation) { throw std::logic_error("nearness_chain did not order every centroid once"); }
+  auto map = cudf::make_numeric_column(cudf::data_type{cudf::type_id::INT32},
                                        static_cast<cudf::size_type>(order.size()),
                                        cudf::mask_state::UNALLOCATED,
                                        stream);
