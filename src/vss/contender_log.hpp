@@ -79,8 +79,6 @@ class contender_log {
   /// settles' counts rely on it not doing.
   void check_pairs_once() const;
 
-  /// SIRIUS_VSS_HALF_LOG_PARALLEL=0 runs every pass over the log on one thread.
-  [[nodiscard]] static bool parallel();
   /// Threads for a pass over @p items log entries: one below a million, else up to 64.
   [[nodiscard]] static std::size_t lanes(std::size_t items);
   /// SIRIUS_VSS_CHECK_HALF_LOG=1, or a debug build: check_pairs_once() runs where the log is

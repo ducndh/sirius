@@ -33,7 +33,7 @@ std::size_t contender_log::bytes() const
 void contender_log::compact(std::vector<std::uint8_t> const& keep)
 {
   auto const total  = keep.size();
-  auto const ranges = parallel() ? lanes(total) : 1;
+  auto const ranges = lanes(total);
   if (ranges > 1) {
     // Each range compacts in place to its own start, then the ranges move down in order: a
     // range's destination ends at or before its start and after the ranges already moved.
@@ -109,12 +109,6 @@ void contender_log::check_pairs_once() const
         " twice in one block");
     }
   }
-}
-
-bool contender_log::parallel()
-{
-  auto const* v = std::getenv("SIRIUS_VSS_HALF_LOG_PARALLEL");
-  return v == nullptr || std::string_view{v} != "0";
 }
 
 std::size_t contender_log::lanes(std::size_t items)

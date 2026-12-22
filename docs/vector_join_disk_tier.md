@@ -363,7 +363,6 @@ CPUs the process may use (its affinity mask and cgroup CPU quota), not the machi
 | `SIRIUS_VSS_TABLE_READ_GAP_KB` / `_SPAN_KB` | `16` / `1024` | Table row reads: rows whose bytes lie this close are read as one request, up to this long a request (`0` / `4`: about one request a row). For measurement. |
 | `SIRIUS_VSS_TABLE_LAYOUT_CACHE_MB` | sized to the table | Cap of the cache of ALPRD segment layouts used by table row reads (min 256 MiB, max 16 GiB; plain heap, logged). A miss costs two more file reads. |
 | `SIRIUS_VSS_ROW_READ_THREADS` / `_GAP` / `_SPAN` | `64` / `4` / `64` | Settle reads from parked side batches: threads, rows this close read as one span, longest span. |
-| `SIRIUS_VSS_HALF_LOG_PARALLEL` | `1` | Contender-log passes over logs of 1 Mi pairs or more on as many threads as the process may use, at most 64; `0` turns it off. Same answer. Read per block. |
 | `SIRIUS_VSS_PROBE_LOAD_READS` | threshold: one per 8 usable CPUs, 2 to 8; top-k: `1` | Probe splits a block reads from its table at once (up to 8), each only while the device has room for it. `1` reads them one by one. |
 | `SIRIUS_VSS_HALF_SIDE` | `1` | With `TIER_HALF=2`: `0` keeps the FP32 rows inside the corpus batches instead of side batches. Unset `TIER_HALF` and `0` here: the FP32 tier. |
 | `SIRIUS_VSS_HALF_ROUTES` | unset | In the general mode and a shared self-join (`SIRIUS_VSS_SELF_JOIN_SHARE=1`): `1` carries each row's routing and reads half rows for the probe blocks; `0` or unset never carries it. |

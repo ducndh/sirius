@@ -6057,8 +6057,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
         return a.place != b.place ? a.place < b.place : a.row < b.row;
       };
       // In ranges on the log's lanes, then merged in pairs.
-      auto const lanes =
-        vss::contender_log::parallel() ? vss::contender_log::lanes(keys.size()) : 1;
+      auto const lanes = vss::contender_log::lanes(keys.size());
       std::vector<std::size_t> cut(lanes + 1);
       for (std::size_t t = 0; t <= lanes; ++t) {
         cut[t] = keys.size() * t / lanes;
@@ -6559,10 +6558,6 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   /// probe row near it.
   void settle_crowded_rows(std::vector<std::uint32_t>& held, std::size_t most)
   {
-    if (!vss::contender_log::parallel()) {
-      settle_crowded_rows_serial(held, most);
-      return;
-    }
     auto const k     = static_cast<std::size_t>(k_join);
     auto const total = w.log.rows.size();
     auto const lanes = vss::contender_log::lanes(total);
@@ -6641,48 +6636,6 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       });
     for (auto const s : settled_of) {
       w.log.rows_settled_early += static_cast<std::int64_t>(s);
-    }
-    w.log.compact(keep);
-  }
-
-  void settle_crowded_rows_serial(std::vector<std::uint32_t>& held, std::size_t most)
-  {
-    auto const k = static_cast<std::size_t>(k_join);
-    std::vector<std::uint32_t> crowded, unread;
-    for (std::size_t i = 0; i < w.log.rows.size(); ++i) {
-      if (held[static_cast<std::size_t>(w.log.rows[i])] <= most) { continue; }
-      crowded.push_back(static_cast<std::uint32_t>(i));
-      if (logged_interval(i).lower != logged_interval(i).upper) {
-        unread.push_back(static_cast<std::uint32_t>(i));
-      }
-    }
-    if (crowded.empty()) { return; }
-    note_crowded_bytes((crowded.capacity() + unread.capacity()) * sizeof(std::uint32_t) +
-                       w.log.rows.size());
-    std::vector<std::uint32_t> dropped;
-    read_crowded(crowded, unread, dropped);
-    std::sort(crowded.begin(), crowded.end(), [&](std::uint32_t a, std::uint32_t b) {
-      if (w.log.rows[a] != w.log.rows[b]) { return w.log.rows[a] < w.log.rows[b]; }
-      if (w.log.distances[a] != w.log.distances[b]) {
-        return w.log.distances[a] < w.log.distances[b];
-      }
-      return w.log.ids[a] < w.log.ids[b];
-    });
-    std::vector<std::uint8_t> keep(w.log.rows.size(), 1);
-    for (auto const i : dropped) {
-      keep[i] = 0;
-    }
-    for (std::size_t from = 0; from < crowded.size();) {
-      auto to = from;
-      for (; to < crowded.size() && w.log.rows[crowded[to]] == w.log.rows[crowded[from]]; ++to) {
-        // Each distance is now the FP32 one, whether its row was read or equals its half copy.
-        w.log.exact[crowded[to]] = 1;
-        if (to - from >= k) { keep[crowded[to]] = 0; }
-      }
-      held[static_cast<std::size_t>(w.log.rows[crowded[from]])] =
-        static_cast<std::uint32_t>(std::min(to - from, k));
-      ++w.log.rows_settled_early;
-      from = to;
     }
     w.log.compact(keep);
   }
@@ -7129,7 +7082,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     stream.sync();
     std::vector<std::uint32_t> per_row(n, 0);
     std::vector<std::uint8_t> keep(w.log.rows.size(), 0);
-    auto const lanes = vss::contender_log::parallel() ? vss::contender_log::lanes(keep.size()) : 1;
+    auto const lanes = vss::contender_log::lanes(keep.size());
     vss::contender_log::over_ranges(
       keep.size(), lanes, [&](std::size_t first, std::size_t last, std::size_t) {
         for (auto i = first; i < last; ++i) {

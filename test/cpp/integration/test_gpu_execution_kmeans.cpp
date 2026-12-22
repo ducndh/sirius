@@ -8466,13 +8466,12 @@ TEST_CASE(
   // 24,000 rows, 45% of them in near-duplicate groups (create_near_duplicate_corpus()), every
   // cluster probed, so each answer is the global k nearest. The default caps each row's log at
   // append; with that off (SIRIUS_VSS_HALF_ROW_CAP=0) and SIRIUS_VSS_HALF_LOG_PAIRS just past 2^20
-  // the log prunes and settles its crowded rows on several threads, and with
-  // SIRIUS_VSS_HALF_LOG_PARALLEL=0 on one. Each run is checked against FP64 distances from direct
-  // differences, and the runs against each other row by row up to ties; the default's reported
-  // distances lie within the rows' rounding errors. SIRIUS_VSS_CHECK_HALF_LOG=1 checks each
-  // block's log holds a pair once. SIRIUS_VSS_TEST_LANE_FAULT=1 throws std::bad_alloc in the last
-  // lane of a parallel log pass: the query fails with an out-of-memory error, and the next query
-  // answers.
+  // the log prunes and settles its crowded rows on several threads. Each run is checked against
+  // FP64 distances from direct differences, and against FP32 row by row up to ties; the default's
+  // reported distances lie within the rows' rounding errors. SIRIUS_VSS_CHECK_HALF_LOG=1 checks
+  // each block's log holds a pair once. SIRIUS_VSS_TEST_LANE_FAULT=1 throws std::bad_alloc in the
+  // last lane of a parallel log pass: the query fails with an out-of-memory error, and the next
+  // query answers.
   constexpr int n = 24000, dim = 32, k = 10;
   scoped_env vars;
   vars.set("SIRIUS_VECTOR_JOIN_PHASE_DEBUG", "1");
@@ -8504,31 +8503,28 @@ TEST_CASE(
   CHECK(untied_rows_differing(by_default.rows, fp32.rows, rows, kth) == 0);
   CHECK(distances_past_rounding(by_default.rows, rows, rows) == 0);
 
-  for (char const* lanes : {"1", "0"}) {
-    DYNAMIC_SECTION("SIRIUS_VSS_HALF_LOG_PARALLEL=" << lanes)
+  SECTION("a log past 2^20 pairs prunes and settles its crowded rows")
+  {
+    scoped_env log;
+    log.set("SIRIUS_VSS_HALF_ROW_CAP", "0");
+    log.set("SIRIUS_VSS_HALF_LOG_PAIRS", "1100000");
+    auto const run = run_with_log(con, sql);
+    CHECK(run.phase_total(" prunes)") > 0);
+    CHECK(rows_not_nearest(run.rows, rows, rows, kth, k) == 0);
+    CHECK(untied_rows_differing(run.rows, fp32.rows, rows, kth) == 0);
     {
-      scoped_env log;
-      log.set("SIRIUS_VSS_HALF_ROW_CAP", "0");
-      log.set("SIRIUS_VSS_HALF_LOG_PAIRS", "1100000");
-      log.set("SIRIUS_VSS_HALF_LOG_PARALLEL", lanes);
-      auto const run = run_with_log(con, sql);
-      CHECK(run.phase_total(" prunes)") > 0);
-      CHECK(rows_not_nearest(run.rows, rows, rows, kth, k) == 0);
-      CHECK(untied_rows_differing(run.rows, fp32.rows, rows, kth) == 0);
-      {
-        // FP32 distances, each within FP32 rounding of the FP64 one.
-        scoped_env exact;
-        exact.set("SIRIUS_VSS_HALF_EXACT_DISTANCES", "1");
-        auto const printed = run_with_log(con, sql);
-        CHECK(untied_rows_differing(printed.rows, run.rows, rows, kth) == 0);
-        std::size_t off = 0;
-        for (auto const& r : printed.rows) {
-          auto const want =
-            fp64_distance(rows.row(std::stoul(r.at(0))), rows.row(std::stoul(r.at(1))), dim);
-          off += std::abs(std::stod(r.at(2)) - want) > want * 1e-5 + 1e-6 ? 1 : 0;
-        }
-        CHECK(off == 0);
+      // FP32 distances, each within FP32 rounding of the FP64 one.
+      scoped_env exact;
+      exact.set("SIRIUS_VSS_HALF_EXACT_DISTANCES", "1");
+      auto const printed = run_with_log(con, sql);
+      CHECK(untied_rows_differing(printed.rows, run.rows, rows, kth) == 0);
+      std::size_t off = 0;
+      for (auto const& r : printed.rows) {
+        auto const want =
+          fp64_distance(rows.row(std::stoul(r.at(0))), rows.row(std::stoul(r.at(1))), dim);
+        off += std::abs(std::stod(r.at(2)) - want) > want * 1e-5 + 1e-6 ? 1 : 0;
       }
+      CHECK(off == 0);
     }
   }
   SECTION("an allocation failure in a log pass fails the query, and the next query answers")
