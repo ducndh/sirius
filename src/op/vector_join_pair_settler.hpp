@@ -96,8 +96,12 @@ class settle_row_cache {
 
   /// Corpus row @p id's FP32 row, or null when it is not kept.
   [[nodiscard]] float const* find(std::int64_t id) const;
-  /// Keeps a copy of @p row as corpus row @p id's, unless it is kept already or there is no room.
-  void keep(std::int64_t id, float const* row);
+  /// Keeps a copy of @p row as corpus row @p id's, unless it is kept already or there is no room;
+  /// the row kept for @p id, or null when there is none.
+  float const* keep(std::int64_t id, float const* row);
+  /// keep() of @p n rows one after another at @p rows, as corpus rows @p ids, in order, the rows
+  /// copied on up to 8 threads; each id's kept row, or null, to @p kept.
+  void keep_rows(std::int64_t const* ids, float const* rows, std::size_t n, float const** kept);
   /// Rows that can still be kept under the cap (the pool may give fewer).
   [[nodiscard]] std::size_t room_rows() const;
   [[nodiscard]] std::size_t rows_held() const { return _rows; }
@@ -107,6 +111,9 @@ class settle_row_cache {
 
  private:
   [[nodiscard]] float* slot(std::size_t s) const;
+  /// Where corpus row @p id's row is or is to be copied, with @p fresh set when the row is to be
+  /// copied there (it is in the index already); null when it is not kept and cannot be.
+  [[nodiscard]] float* claim(std::int64_t id, bool& fresh);
   void grow_index();
   [[nodiscard]] std::size_t row_bytes() const;
   /// A bound on the index's bytes for @p rows rows, while it grows too.
@@ -133,6 +140,16 @@ class settle_row_cache {
   std::vector<std::uint32_t> _slots;
   std::mutex _mutex;
 };
+
+/// Copies the row each of @p from points to (@p row_floats floats) to its place in @p to, rows one
+/// after another, on up to 8 threads; a null pointer's place is left as it is. The rows must not
+/// change while it runs.
+void copy_rows(std::vector<float const*> const& from, std::size_t row_floats, float* to);
+/// Copies the row at each of @p from to the place at the same index of @p to (@p row_floats
+/// floats each), on up to 8 threads.
+void copy_rows_to(std::vector<float const*> const& from,
+                  std::vector<float*> const& to,
+                  std::size_t row_floats);
 
 /// The device buffers of one settle piece (read_exact_on()): exact sizes per piece on the
 /// settling thread, or a task's buffers sized for its largest piece, allocated once on the pair

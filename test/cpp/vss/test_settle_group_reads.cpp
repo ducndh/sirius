@@ -24,6 +24,7 @@
 #include <cucascade/memory/memory_space.hpp>
 #include <cucascade/memory/numa_region_pinned_host_allocator.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -324,6 +325,80 @@ TEST_CASE("a settle row cache keeps rows up to its cap and finds each as it was 
     cache.keep(5, row_of(5).data());
     CHECK(cache.rows_held() == 0);
     CHECK(cache.find(5) == nullptr);
+  }
+
+  SECTION("rows kept together are kept as one at a time, the rows past the cap not")
+  {
+    settle_row_cache one(&pool, width, cap);
+    settle_row_cache many(&pool, width, cap);
+    auto const room = one.room_rows();
+    REQUIRE(room > 2);
+    // A repeat within the batch, a negative id, an id kept before, and more rows than fit.
+    std::vector<std::int64_t> ids{11, -4, 11};
+    for (std::int64_t i = 0; i < static_cast<std::int64_t>(room + 5); ++i) {
+      ids.push_back(1000 + 37 * i);
+    }
+    ids.push_back(1000);
+    std::vector<float> rows;
+    for (auto const id : ids) {
+      auto const row = row_of(id == 11 && !rows.empty() ? 12 : id);
+      rows.insert(rows.end(), row.begin(), row.end());
+    }
+    one.keep(1000, row_of(1000).data());
+    many.keep(1000, row_of(1000).data());
+    std::vector<float const*> kept(ids.size());
+    many.keep_rows(ids.data(), rows.data(), ids.size(), kept.data());
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+      auto const* single = one.keep(ids[i], rows.data() + i * width);
+      CHECK((kept[i] == nullptr) == (single == nullptr));
+      CHECK(kept[i] == many.find(ids[i]));
+      if (kept[i] != nullptr) {
+        CHECK(std::vector<float>(kept[i], kept[i] + width) ==
+              std::vector<float>(single, single + width));
+      }
+    }
+    CHECK(many.rows_held() == one.rows_held());
+    CHECK(many.rows_held() == room);
+    CHECK(kept[1] == nullptr);
+    CHECK(kept[2] == kept[0]);
+    CHECK(std::vector<float>(kept[0], kept[0] + width) == row_of(11));
+  }
+}
+
+TEST_CASE("copy_rows and copy_rows_to put each row in its place, on threads past a few MB",
+          "[vss][vector_join][pair_settler]")
+{
+  constexpr std::size_t width = 768;
+  // 4,000 rows of 3 KiB: past the 4 MiB a thread copies, so the copies run on several threads.
+  constexpr std::size_t n = 4000;
+  std::vector<float> source(n * width);
+  for (std::size_t i = 0; i < source.size(); ++i) {
+    source[i] = static_cast<float>(i % 9973) + 0.5f * static_cast<float>(i / 9973);
+  }
+  std::vector<float const*> from(n);
+  for (std::size_t r = 0; r < n; ++r) {
+    from[r] = r % 5 == 3 ? nullptr : source.data() + ((r * 7) % n) * width;
+  }
+  std::vector<float> out(n * width, -1.f);
+  sirius::op::copy_rows(from, width, out.data());
+  for (std::size_t r = 0; r < n; ++r) {
+    auto const* got = out.data() + r * width;
+    if (from[r] == nullptr) {
+      CHECK(std::all_of(got, got + width, [](float v) { return v == -1.f; }));
+    } else {
+      CHECK(std::equal(got, got + width, from[r]));
+    }
+  }
+  std::vector<float> back(n * width, 0.f);
+  std::vector<float const*> rows_from;
+  std::vector<float*> rows_to;
+  for (std::size_t r = 0; r < n; ++r) {
+    rows_from.push_back(source.data() + r * width);
+    rows_to.push_back(back.data() + ((r * 11) % n) * width);
+  }
+  sirius::op::copy_rows_to(rows_from, rows_to, width);
+  for (std::size_t r = 0; r < n; ++r) {
+    CHECK(std::equal(rows_to[r], rows_to[r] + width, rows_from[r]));
   }
 }
 

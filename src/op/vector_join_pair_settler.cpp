@@ -16,6 +16,8 @@
 
 #include "op/vector_join_pair_settler.hpp"
 
+#include "vss/host_lanes.hpp"
+
 #include <algorithm>
 #include <chrono>
 #include <cstring>
@@ -131,9 +133,42 @@ std::size_t settle_row_cache::bytes_held() const
   return _pool != nullptr ? _blocks.size() * _pool->get_block_size() : 0;
 }
 
-void settle_row_cache::keep(std::int64_t id, float const* row)
+float const* settle_row_cache::keep(std::int64_t id, float const* row)
 {
-  if (id < 0 || room_rows() == 0 || find(id) != nullptr) { return; }
+  bool fresh       = false;
+  auto* const kept = claim(id, fresh);
+  if (fresh) { std::memcpy(kept, row, _dim * sizeof(float)); }
+  return kept;
+}
+
+void settle_row_cache::keep_rows(std::int64_t const* ids,
+                                 float const* rows,
+                                 std::size_t n,
+                                 float const** kept)
+{
+  // Sized first: a claimed row is in the index, so it must be copied once claimed.
+  std::vector<float const*> from;
+  std::vector<float*> to;
+  from.reserve(n);
+  to.reserve(n);
+  for (std::size_t r = 0; r < n; ++r) {
+    bool fresh = false;
+    auto* const at = claim(ids[r], fresh);
+    kept[r]        = at;
+    if (fresh) {
+      from.push_back(rows + r * _dim);
+      to.push_back(at);
+    }
+  }
+  copy_rows_to(from, to, _dim);
+}
+
+float* settle_row_cache::claim(std::int64_t id, bool& fresh)
+{
+  fresh = false;
+  if (id < 0) { return nullptr; }
+  if (auto const* kept = find(id)) { return const_cast<float*>(kept); }
+  if (room_rows() == 0) { return nullptr; }
   if (_rows == _blocks.size() * _rows_per_block) {
     // Blocks a few at a time, so the reservation grows only as rows come.
     constexpr std::size_t kBlocksAtOnce = 64;
@@ -157,7 +192,7 @@ void settle_row_cache::keep(std::int64_t id, float const* row)
           }
           if (take == 0) {
             _full = true;
-            return;
+            return nullptr;
           }
           _max_rows = std::min(_max_rows, (_blocks.size() + take) * _rows_per_block);
         }
@@ -174,7 +209,7 @@ void settle_row_cache::keep(std::int64_t id, float const* row)
     } catch (std::exception const&) {
       // The pool is short: the rows already kept stay, no more are.
       _full = true;
-      return;
+      return nullptr;
     }
   }
   if ((_rows + 1) * 2 > _keys.size()) { grow_index(); }
@@ -185,8 +220,52 @@ void settle_row_cache::keep(std::int64_t id, float const* row)
   }
   _keys[i]  = id;
   _slots[i] = static_cast<std::uint32_t>(_rows);
-  std::memcpy(slot(_rows), row, _dim * sizeof(float));
+  auto* const kept = slot(_rows);
   ++_rows;
+  fresh = true;
+  return kept;
+}
+
+namespace {
+
+/// Runs @p copy(first, last) over [0, @p n) rows of @p row_bytes bytes each, on up to 8 threads.
+template <typename Copy>
+void copy_in_lanes(std::size_t n, std::size_t row_bytes, Copy const& copy)
+{
+  // As block_host_rows::gather(): one thread copies a few GB/s of scattered rows, and below a
+  // few MB each the threads cost more than they copy.
+  constexpr std::size_t kThreads        = 8;
+  constexpr std::size_t kBytesPerThread = std::size_t{4} << 20;
+  auto const lanes = std::min(kThreads, std::max<std::size_t>(1, n * row_bytes / kBytesPerThread));
+  if (lanes < 2) {
+    copy(std::size_t{0}, n);
+    return;
+  }
+  vss::run_lanes(lanes, [&](std::size_t t) { copy(n * t / lanes, n * (t + 1) / lanes); });
+}
+
+}  // namespace
+
+void copy_rows(std::vector<float const*> const& from, std::size_t row_floats, float* to)
+{
+  auto const row_bytes = row_floats * sizeof(float);
+  copy_in_lanes(from.size(), row_bytes, [&](std::size_t first, std::size_t last) {
+    for (auto r = first; r < last; ++r) {
+      if (from[r] != nullptr) { std::memcpy(to + r * row_floats, from[r], row_bytes); }
+    }
+  });
+}
+
+void copy_rows_to(std::vector<float const*> const& from,
+                  std::vector<float*> const& to,
+                  std::size_t row_floats)
+{
+  auto const row_bytes = row_floats * sizeof(float);
+  copy_in_lanes(from.size(), row_bytes, [&](std::size_t first, std::size_t last) {
+    for (auto r = first; r < last; ++r) {
+      std::memcpy(to[r], from[r], row_bytes);
+    }
+  });
 }
 
 settle_group_reads::settle_group_reads(vss::fp32_row_reader const& reader,
