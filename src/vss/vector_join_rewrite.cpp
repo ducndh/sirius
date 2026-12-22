@@ -3392,10 +3392,6 @@ class rewriter {
 
 namespace {
 
-}  // namespace
-
-namespace {
-
 /// Drops what the pin of each table @p op reads kept beside it -- its clusterings and their lists,
 /// on every vector column -- once the pin no longer holds the table's rows (pinned_rows_mismatch).
 /// They describe rows the table may no longer hold. The rewrite then reads such a table through a

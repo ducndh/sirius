@@ -372,7 +372,7 @@ preset for these joins.
 
 Machine: GH200 (96 GB HBM, 480 GB host, aarch64, sm_90a); GPU limit 0.563 (54 GB), host pool
 80 GB, DuckDB `memory_limit` 30 GB, the process in a 166 GB cgroup; source table on one drive,
-disk tier on a separate NVMe (XFS, `direct_io: true`). Config as above with
+disk tier on a separate NVMe (XFS). Config as above with
 `max_sort_partition_bytes: 4000000000` and `concat_batch_bytes: 250000000`.
 
 Data: the MS MARCO v2.1 passage embeddings, 113,520,750 x 1,024 FP32 (465 GB as rows), each row

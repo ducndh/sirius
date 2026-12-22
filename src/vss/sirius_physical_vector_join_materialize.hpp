@@ -40,8 +40,6 @@ class sirius_scan_manager;
 namespace duckdb {
 class SiriusContext;
 }  // namespace duckdb
-namespace sirius::scan_manager {
-}  // namespace sirius::scan_manager
 
 namespace sirius::op {
 

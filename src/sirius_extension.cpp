@@ -3433,14 +3433,8 @@ static unique_ptr<FunctionData> VectorJoinBindImpl(ClientContext& context,
   }
   if (req.n_clusters < 0) { throw BinderException("sirius_knn_join: n_clusters must be >= 0"); }
   if (req.n_probes < 1) { throw BinderException("sirius_knn_join: n_probes must be >= 1"); }
-  // Approximate search is unimplemented: nothing downstream reads search_mode beyond the
-  // exact/exact-direct distinction, nor n_clusters/n_probes at all, so accepting them ran an
-  // exhaustive search while the query said otherwise -- results indistinguishable from an
-  // approximate run that happened to be perfect. Refusing is the only honest answer until
-  // there is a real approximate path.
   // An approximate run is only honest when something actually prunes. The clustering is what
-  // does that, so approx without one would again be an exhaustive search calling itself
-  // approximate -- the exact state the refusal below existed to prevent.
+  // does that, so approx without one would be an exhaustive search calling itself approximate.
   if (req.search_mode == vector_join_search_mode::approx && req.clustering.empty() &&
       req.n_clusters == 0) {
     throw BinderException(
