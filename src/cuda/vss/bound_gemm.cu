@@ -1449,9 +1449,9 @@ bool bound_filter_int8_supports(int64_t dim, bool rescored)
   // (<= 255^2 dim) under the limit's 10^9 clamp up to dim = 15,360 (998,784,000). Distances leave
   // the filter rounded up to float, which only ever overstates them -- enough where an FP32
   // re-score answers (INT8 codes). Lossless byte rows answer from those floats themselves, exact
-  // only below 2^24, so they keep 256 (255^2 * 256 < 2^24).
+  // only below 2^24, so they stop at kMaxByteRowsDim.
   if (dim <= 0 || dim % 16 != 0) { return false; }
-  return dim <= (rescored ? int64_t{15'360} : int64_t{256});
+  return dim <= (rescored ? int64_t{15'360} : kMaxByteRowsDim);
 }
 
 void bound_filter_int8(int8_t const* x,

@@ -237,7 +237,8 @@ std::size_t gemm_nearest_ids_bytes(int64_t m, int64_t n, int64_t d, int64_t k);
  *
  * L2 does not change when both sides shift by 128, and the shifted values fit int8, so the dot
  * products come out of an int8 GEMM exact in int32. |x|^2 and |q|^2 of the shifted rows are
- * supplied (@p x_sq, @p q_sq; exact int32). The distances are exact up to the final sqrt.
+ * supplied (@p x_sq, @p q_sq; exact int32). The distances are exact up to the final sqrt for @p d
+ * up to kMaxByteRowsDim; past it the int32 scores round to FP32 before they are ranked.
  * @p x is [n x d] and @p q [m x d], row-major; @p d a multiple of 4. @p x must stay readable for
  * up to 3 rows past @p n (the GEMM runs over n rounded up to 4; those rows are ignored).
  */

@@ -48,9 +48,14 @@ struct bound_candidates {
   int64_t capacity() const { return static_cast<int64_t>(rows.size()); }
 };
 
+/// The widest vectors whose byte values (integers in [0, 255]) rank exactly in FP32 with no
+/// re-score, as byte rows (list_encoding::uint8) are: a squared distance and every score it is
+/// computed through is an integer of at most 255^2 * 256 < 2^24.
+inline constexpr int64_t kMaxByteRowsDim = 256;
+
 /// True when bound_filter_int8 can search vectors of this width: a multiple of 16, at most 15,360
-/// when an FP32 re-score answers (@p rescored, INT8 codes), at most 256 when the filter's own
-/// distances are the answer (lossless byte rows: they must be exact floats).
+/// when an FP32 re-score answers (@p rescored, INT8 codes), at most kMaxByteRowsDim when the
+/// filter's own distances are the answer (lossless byte rows: they must be exact floats).
 bool bound_filter_int8_supports(int64_t dim, bool rescored);
 
 /**

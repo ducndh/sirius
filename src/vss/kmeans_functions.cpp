@@ -794,6 +794,13 @@ void check_lists_storage(const std::string& fn,
       ": metric => 'cosine' stores unit rows, which need storage => 'int8', 'float16' or "
       "'float32'");
   }
+  // Byte rows are ranked by FP32 scores that nothing re-scores.
+  if (storage == list_storage::uint8 && req.dim > kMaxByteRowsDim) {
+    throw duckdb::InvalidInputException(fn +
+                                        ": storage => 'uint8' needs a vector width of at most " +
+                                        std::to_string(kMaxByteRowsDim) + ", not " +
+                                        std::to_string(req.dim) + "; use 'float16' or 'float32'");
+  }
   // INT8 and FLOAT16 lists only filter; exact answers come from the bounded search's FP32
   // re-check, which needs these widths. Without it every join would refuse the lists (INT8) or
   // answer from rounded rows (FLOAT16), so refuse here, before the old lists are dropped.
@@ -921,10 +928,11 @@ cluster_lists_result build_lists(duckdb::SiriusContext& ctx,
     labels = std::make_unique_for_overwrite<std::int32_t[]>(static_cast<std::size_t>(n_rows));
   }
   // Whether every component is a byte, counted while the chunks are resident anyway: that is
-  // what decides if the lists may be stored as UINT8 without changing a single value.
-  bool const check_uint8 =
-    !unit_rows && (storage == list_storage::automatic || storage == list_storage::uint8 ||
-                   storage == list_storage::exact);
+  // what decides if the lists may be stored as UINT8 without changing a single value. Rows too wide
+  // to rank as bytes are treated as any others.
+  bool const check_uint8 = !unit_rows && dim <= kMaxByteRowsDim &&
+                           (storage == list_storage::automatic || storage == list_storage::uint8 ||
+                            storage == list_storage::exact);
   // One list asked for as UINT8 over rows in host memory checks them in pass 2, as it codes them:
   // a pass of its own would copy every row across PCIe once more. A column that is not bytes is
   // then refused after the build rather than before it.

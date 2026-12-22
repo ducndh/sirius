@@ -76,7 +76,8 @@ enum class list_encoding : std::uint8_t {
   float32,
   /// One byte per component: every value was an integer in [0, 255] (SIFT, BigANN, and other
   /// byte-quantized descriptors stored as FLOAT), held as int8 x - 128. A quarter of the memory
-  /// and of the transfer, and exact input for an int8 GEMM.
+  /// and of the transfer, and exact input for an int8 GEMM. Only up to kMaxByteRowsDim
+  /// components: the scores of wider rows round, and nothing re-scores them.
   uint8,
   /// Two bytes per component, IEEE half. LOSSY (11-bit mantissa), so it is only ever used when
   /// asked for: half the memory and the transfer of FP32 for float embeddings.
@@ -225,8 +226,8 @@ struct cluster_lists_result {
 };
 
 /// `storage =>` of the build: FLOAT32 always, UINT8 or fail, or the tightest lossless one.
-/// `exact` is what a query builds for itself: UINT8 when every value is a byte, else FLOAT16 with
-/// its FP32 copy, so the lists answer exactly either way.
+/// `exact` is what a query builds for itself: UINT8 when every value is a byte and the width is at
+/// most kMaxByteRowsDim, else FLOAT16 with its FP32 copy, so the lists answer exactly either way.
 enum class list_storage : std::uint8_t { automatic, float32, uint8, float16, int8, exact };
 
 /// Whether lists a statement builds for itself (list_storage::exact) may be INT8 codes where they

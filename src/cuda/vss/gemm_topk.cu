@@ -422,8 +422,10 @@ std::unique_ptr<cudf::column> uvector_to_column(rmm::device_uvector<T>&& v, cudf
                                         0);
 }
 
-// int32 dot products -> float scores |x|^2 - 2 q.x, in place (same width). Exact: both terms are
-// integers under 2^24 for byte-valued data of dimension up to 512.
+// int32 dot products -> float scores |x|^2 - 2 q.x, in place (same width). The int32 score is
+// exact; as a float it is exact for byte rows, whose width is at most kMaxByteRowsDim: shifted by
+// 128 it is within 3 * 2^14 * 256 < 2^24. INT8 codes are wider, and their scores round: those
+// only pick the rows whose FP32 re-score bounds a probe row.
 // Rows are ldc wide (n rounded up to 4, which the int8 GEMM requires of its output); the padding
 // becomes +inf so the selection never picks it. blockIdx.y is the row.
 __global__ void int8_scores_kernel(int32_t* tile, int64_t n, int64_t ldc, int32_t const* x_sq)
