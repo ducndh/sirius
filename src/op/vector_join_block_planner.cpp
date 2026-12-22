@@ -308,14 +308,6 @@ std::size_t block_planner::estimate_for_rows(std::size_t n_left,
       auto const half_row = static_cast<std::size_t>(_request.dim) * sizeof(std::uint16_t);
       routed +=
         max_chunk_rows * (half_row + sizeof(float)) + n_left * (half_row + 4 * sizeof(float));
-      if (_shape.prefix_filter && half_intervals) {
-        // The two-stage filter, as in scanned_block_estimate().
-        auto const d = static_cast<std::size_t>(_request.dim);
-        auto const w = static_cast<std::size_t>(_shape.prefix_width);
-        routed += (n_left + max_chunk_rows) * (w * sizeof(std::uint16_t) + 3 * sizeof(float)) +
-                  (w + 1) * d * 8 + 8192 * (d + w) * 8 +
-                  static_cast<std::size_t>(vss::f16_prefix_filter::kScratch) * 16;
-      }
     }
   }
 
@@ -404,19 +396,9 @@ block_bytes block_planner::scanned_block_estimate(std::size_t n_left, std::size_
                                    half_intervals,
                                    false) +
                      (std::size_t{256} << 20);
-  auto chunk_half = max_chunk_rows * (dim * sizeof(std::uint16_t) + 4);
-  if (_shape.prefix_filter && half_intervals) {
-    // The two-stage filter: the probe's projections, their norms, errors and limits, the basis
-    // and the FP64 pieces projecting rows, and the scratch (counted as held); each chunk's
-    // projections and their norms.
-    auto const w = static_cast<std::size_t>(_shape.prefix_width);
-    b.rows += n_left * (w * sizeof(std::uint16_t) + 3 * sizeof(float)) + (w + 1) * dim * 8 +
-              8192 * (dim + w) * 8;
-    b.candidates += static_cast<std::size_t>(vss::f16_prefix_filter::kScratch) * 16 + 64;
-    chunk_half += max_chunk_rows * (w * sizeof(std::uint16_t) + sizeof(float));
-  }
-  b.chunk_half = chunk_half;
-  b.transient  = std::max(ranked, flush) + chunk_half;
+  auto const chunk_half = max_chunk_rows * (dim * sizeof(std::uint16_t) + 4);
+  b.chunk_half          = chunk_half;
+  b.transient           = std::max(ranked, flush) + chunk_half;
   // Shaping the answer, after the search state is gone: the answer and its copies.
   b.shaping = 6 * n_left * k * (sizeof(float) + sizeof(std::int64_t));
   b.load    = probe_load_bytes(static_cast<std::int64_t>(n_left), false);

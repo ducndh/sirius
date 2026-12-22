@@ -125,10 +125,8 @@ struct block_shape {
   /// Searching cluster lists, and re-scoring them from their pin's FP32 rows.
   bool lists{false};
   bool lists_exact_pin{false};
-  /// Half-rounded rows with their rounding errors, and the two-stage prefix filter over them.
+  /// Half-rounded rows with their rounding errors.
   bool half_intervals{false};
-  bool prefix_filter{false};
-  std::int64_t prefix_width{0};
   /// Probe rows whose clusters come with them from the corpus scan.
   bool carried_routes{false};
   bool probe_splits{false};

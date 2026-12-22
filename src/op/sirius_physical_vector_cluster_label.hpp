@@ -17,7 +17,6 @@
 #pragma once
 
 #include "op/sirius_physical_operator.hpp"
-#include "vss/pca_rotation.hpp"
 #include "vss/table_rows.hpp"
 #include "vss/vector_join_materialized_side.hpp"
 
@@ -124,14 +123,6 @@ class sirius_physical_vector_cluster_label : public sirius_physical_operator {
     _rowid_column = rowid_column;
   }
   [[nodiscard]] std::shared_ptr<vss::table_rows> const& table_rows() const { return _table_rows; }
-  /// With store_half_with_exact() or store_half_beside(): the first batch with rows fits
-  /// @p rotation (vss::pca_rotation) from its FP32 rows, for the join's prefix filter. What the
-  /// batches carry does not change.
-  void fit_rotation(std::shared_ptr<vss::pca_rotation> rotation)
-  {
-    _rotation = std::move(rotation);
-  }
-
   /// Each batch also carries, last, each row's @p probes nearest centroids from its FP32 row,
   /// nearest first, as a FLOAT list (ids below 2^24 are exact): the clusters a join routes the row
   /// to, as vss::nearest_centroid_ids() ranks them, so the join need not hold the FP32 rows to
@@ -157,7 +148,6 @@ class sirius_physical_vector_cluster_label : public sirius_physical_operator {
   cuvs::distance::DistanceType _metric;
   bool _store_half{false};
   std::shared_ptr<vss::exact_rows_side> _exact_side;
-  std::shared_ptr<vss::pca_rotation> _rotation;
   duckdb::SiriusContext* _exact_side_context{nullptr};
   const sirius_physical_operator* _exact_side_reader{nullptr};
   std::shared_ptr<vss::table_rows> _table_rows;

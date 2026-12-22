@@ -275,7 +275,6 @@ statement prints one `[vecjoin-preset]` line on stderr
 | `fp32-tier` | `TIER_HALF=0` | FP32 corpus on the tier. The reference for answers. |
 | `general` | `TIER_HALF=2 HALF_FROM_TABLE=1` | What no preset runs, with the general mode forced (`TIER_HALF=2`): the same for every join the default takes it for; a join the beside form does not take keeps its FP32 rows inside the half-precision corpus batches instead of staying FP32. The configuration of the measured runs below. |
 | `general+routes` | `general` + `SELF_JOIN_SHARE=1 HALF_ROUTES=1` | Self-join only: one shared scan; each row carries its routing (ranked from its FP32 row) and probe blocks hold half rows. |
-| `general+prefix` | `general` + `HALF_PREFIX=auto` | The FP16 filter screens pairs on 3/8 of the width in principal-component coordinates first (384 at 1,024-d, rounded down to a multiple of 16; none under 16). |
 
 All names are `SIRIUS_VSS_<name>`. In a two-table join (different tables, or
 `SIRIUS_VSS_SELF_JOIN_SHARE=0`) the routes preset runs as `general`.
@@ -323,8 +322,6 @@ Why the optional pieces are off in `general` (measured at quarter scale, 28.4M r
 each, same build, unless noted):
 
 - Carried routing and half-row probe blocks: 444.5 s against 431.4 s alone.
-- Prefix filter: 500 s against 472 s. The filter kernels ran 1.6-2.4x faster in isolation; the
-  rotation it needs runs FP64 GEMMs in cuBLAS (see Known issues).
 - Probe-load reader: self-join 516 s against 436 s; two-table 422 s against 426 s.
 - A larger contender log (`SIRIUS_VSS_HALF_LOG_PAIRS=457700000`, 4k pairs a row at full size):
   join span 1,290 s against 1,310 s, one run each, but the distance sum moved by 0.06 against the
@@ -342,7 +339,6 @@ CPUs the process may use (its affinity mask and cgroup CPU quota), not the machi
 | `SIRIUS_VSS_PRESET` | unset | A named group of the switches below (see Presets); switches set on their own win. |
 | `SIRIUS_VSS_HALF_EXACT_DISTANCES` | `0` | In the general mode, with or without carried routes: report the FP32 distance of every pair (in a threshold join, when the query reads the distance). |
 | `SIRIUS_VSS_HALF_FROM_TABLE` | `1` | In the general mode, the FP32 rows the settle needs are read from the stored table by row position instead of parked as FP32 side batches (no FP32 copy on the tier: 245 GB peak at full size). Needs a checkpointed table without deletes and the vector column stored `Uncompressed` or `ALPRD`; other rows keep their copies. `0`: park side batches for every row. |
-| `SIRIUS_VSS_HALF_PREFIX` | unset | In the general mode: `<d'>` (a multiple of 16 below d; `auto`: 3/8 of d rounded down to a multiple of 16, none under 16) screens pairs on their first d' coordinates rotated onto the corpus's principal directions before the full width. |
 | `SIRIUS_VSS_HALF_LOG_PAIRS` | max(4 Mi, 3 x k x block rows) | Pairs the host contender log holds before it prunes (17 bytes a pair, outside the host pool). Read per block. |
 | `SIRIUS_VSS_UNCLUSTERED_SECONDS` | `900` | Seconds, by the planner's brute-force rate for this GPU, past which a statement that asked for clusters (`vector_join_clusters`) and could not build its lists fails instead of searching every row (see [vector_join.md](vector_join.md#clusters-built-by-the-statement)). `SIRIUS_VSS_UNCLUSTERED_FALLBACK=1` searches anyway. An exact join whose single list of codes cannot be built runs by brute force at any size. |
 | `SIRIUS_VSS_HALF_ROW_CAP` | `16` | In the general mode: the merged pairs go to the contender log 4 Mi at a time, and a probe row then holding more than this many times k logged pairs is settled at once: the FP32 rows of the 2 k of its new pairs with the lowest interval lower ends are read, then those of every new pair whose lower end is under the k-th FP32 distance read (at most 4 k a row at append); the pairs that can only tie are dropped, and that distance caps the row, so the GPU keeps no later pair past it. The log's crowded-row settles read the same way instead of every pair. Bounds the log and the settle over rows with many exact duplicates (without it a group of g identical rows logs g^2 pairs). Unset, a row whose settle drops fewer pairs than it reads (rows whose rounding errors are large against their neighbours' distances) is settled again only when its log has doubled, and the log's crowded settles read its pairs whole, as with `0`; only rows whose settle paid are settled lowest first there. Set to a value, every row past it is settled whatever it drops, and every crowded settle runs lowest first. `0`: no settle at append. |
@@ -438,7 +434,6 @@ process limit 56 GB, DuckDB 8 GB, page cache dropped before each run, `max_sort_
 | `general` (5 runs) | 2,948-3,016 s | 702-755 s | 2,235-2,260 s | 1,265-1,291 s | 231-241 s | 70.5 GB |
 | `general`, two-table shape | 2,932 s | 698 s | 2,235 s | 1,266 s | 242 s | 70.0 GB |
 | `general+routes` (2 runs) | 3,096-3,133 s | 770-795 s | 2,326-2,338 s | 1,506-1,515 s | 326 s | 74 GB |
-| `general+prefix` (15 blocks) | 3,363 s | 753 s | 2,611 s | 1,576 s | 238 s | 67.8 GB |
 
 - Here the join waits on reads (the drive ~86-92% busy): the corpus chunk wait is 57% of the
   `general` join span (15 s of 1,446 s on the GH200). The settle reads ~37-39k
@@ -547,9 +542,6 @@ memory records and a watchdog), `summarize.py` (the results table), `check_neigh
   is read back from the table; otherwise the FP32 rows are parked as side batches (more tier
   bytes and writes). The settle's random row reads ran at ~110k rows/s before the layout cache
   was sized to the table and ~268k rows/s after it (one SAS SSD, 361k 8 KiB IOPS by fio).
-- **Prefix filter and FP64.** `SIRIUS_VSS_HALF_PREFIX` fits its rotation with FP64 GEMMs in
-  cuBLAS and its bound relies on IEEE FP64 results. GPUs with reduced FP64 (some Blackwell parts)
-  may run these slowly or through cuBLAS emulation; check before trusting it there.
 - **Build time varies.** The build's `MERGE_SORT` took 203-326 s between identical full-size runs
   on one machine; `OOM at operator MERGE_SORT` retries in the build are normal.
 - **A merge range larger than the GPU limit holds never finishes.** The engine retries a task that
@@ -571,7 +563,7 @@ Tested:
 - 1-5M-row samples, row by row against the FP32 tier, on the GH200 and on x86 (A100, RTX A5000).
   At this branch's tip on an RTX A5000 (2M synthetic 1,024-d FP32 rows, 1,024 clusters, 5 blocks,
   tier in memory so no timings): every preset gives 20,000,000 pairs; against `fp32-tier`, 6 rows
-  differ in `general`, `general+prefix` and `general` two-table, all ties; 7 in
+  differ in `general` and `general` two-table, all ties; 7 in
   `general+routes`, one of them the centroid tie above. A true
   two-table join (200k probe rows against the 2M) under `general`: 0 rows differ. A threshold
   join under `general` (it runs on the FP32 tier) gives `fp32-tier`'s pairs and sum.
@@ -591,6 +583,6 @@ Never run:
   FP32 tier and the usual schedule).
 - Two different tables at scale (unit tests and one table read as two sides only), or a probe on
   another drive than the corpus.
-- `general+routes` and `general+prefix` at the 113.5M-row size (quarter there; full
+- `general+routes` at the 113.5M-row size (quarter there; full
   size only on the A100 with 32.2M rows).
 - More than one GPU, more than one tier drive.

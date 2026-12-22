@@ -17,7 +17,6 @@
 #include "op/sirius_physical_vector_cluster_label.hpp"
 
 #include "data/data_batch_utils.hpp"
-#include "log/logging.hpp"
 #include "pipeline/sirius_pipeline.hpp"
 #include "sirius/exception.hpp"
 #include "sirius_context.hpp"
@@ -86,12 +85,9 @@ sirius_physical_vector_cluster_label::sirius_physical_vector_cluster_label(
 std::size_t sirius_physical_vector_cluster_label::no_history_peak_memory_estimate(
   const input_stats& stats) const
 {
-  // A rotation's fit: the covariance, its eigensolver's workspace and a piece of centred rows.
-  auto const d = static_cast<std::size_t>(_dim);
-  auto const fitting =
-    _rotation && !_rotation->fitted() ? std::size_t{8192} * d * 8 + 4 * d * d * 8 : 0;
+  auto const d    = static_cast<std::size_t>(_dim);
   auto const kept = memory::saturating_mul(stats.bytes, _store_half && !_exact_side ? 3 : 2);
-  if (_route_probes <= 0 || d == 0) { return kept + fitting; }
+  if (_route_probes <= 0 || d == 0) { return kept; }
   // Routing ranks the batch while it is held, at most one row per vector's FP32 values.
   auto const rows = static_cast<std::int64_t>(stats.bytes / (d * sizeof(float)));
   // The routes themselves, and what the labeler holds to rank them.
@@ -99,7 +95,7 @@ std::size_t sirius_physical_vector_cluster_label::no_history_peak_memory_estimat
     static_cast<std::size_t>(rows * _route_probes) * sizeof(std::int32_t) +
     vss::centroid_labeler_route_bytes(
       rows, static_cast<std::int64_t>(_centroids->size()), _dim, _route_probes, _metric);
-  return std::max(kept, stats.bytes + routing) + fitting;
+  return std::max(kept, stats.bytes + routing);
 }
 
 std::unique_ptr<operator_data> sirius_physical_vector_cluster_label::execute(
@@ -183,34 +179,6 @@ std::unique_ptr<operator_data> sirius_physical_vector_cluster_label::execute(
       }
       rmm::device_uvector<std::int16_t> half(n, task_stream, mr);
       rmm::device_uvector<float> norms(rows, task_stream, mr);
-      if (_rotation) {
-        // The basis only lets the join screen on fewer components; without it the join filters
-        // in one stage, so a fit that fails does not fail the query.
-        bool fitted_here = false;
-        try {
-          fitted_here = _rotation->fit_once(
-            values.data<float>(), static_cast<std::int64_t>(rows), res, task_stream, mr);
-        } catch (std::exception const& e) {
-          SIRIUS_LOG_WARN(
-            "[sirius_physical_vector_cluster_label] the prefix-filter basis could not be fitted "
-            "({}); the join filters in one stage",
-            e.what());
-        }
-        if (fitted_here) {
-          SIRIUS_LOG_INFO(
-            "[sirius_physical_vector_cluster_label] prefix-filter basis: {} from {} rows in "
-            "{:.3f} s, {:.4f} of the variance in the first {} of {} components, defect {:.3g}, "
-            "error allowance {:.3g} |x - mu|",
-            _rotation->principal() ? "principal" : "random (the eigensolver failed)",
-            _rotation->fit_rows(),
-            _rotation->fit_seconds(),
-            _rotation->prefix_variance(),
-            _rotation->prefix(),
-            _dim,
-            _rotation->defect(),
-            _rotation->allowance());
-        }
-      }
       auto* const bits = reinterpret_cast<std::uint16_t*>(half.data());
       vss::narrow_to_float16(values.data<float>(), static_cast<std::int64_t>(n), bits, task_stream);
       rmm::device_uvector<float> errors(rows, task_stream, mr);

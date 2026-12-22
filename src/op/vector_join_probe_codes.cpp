@@ -23,11 +23,8 @@
 #include <cuda_runtime_api.h>
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
-#include <cstdlib>
 #include <cstring>
-#include <limits>
 #include <stdexcept>
 #include <string>
 
@@ -228,99 +225,6 @@ vss::code_bound_terms probe_codes::terms(row_codes const& rows) const
     t.inner_product = rows.inner_product;
   }
   return t;
-}
-
-void probe_codes::prefix_limits(
-  float const* bound, float row_error, float row_norm, std::int64_t n, ::cuda::stream_ref stream)
-{
-  if (!prefix_filter || prefix_filter->corpus_prefix_rows() == nullptr) { return; }
-  vss::float16_bound_limit(bound,
-                           prefix_sq->data(),
-                           prefix_error->data(),
-                           row_error,
-                           row_norm,
-                           prefix_filter->width(),
-                           n,
-                           prefix_limit->data(),
-                           stream);
-}
-
-void probe_codes::start_prefix_filter(vss::pca_rotation const* rotation,
-                                      probe_rows const& rows,
-                                      raft::resources const& res,
-                                      double& seconds,
-                                      ::cuda::stream_ref stream,
-                                      rmm::device_async_resource_ref mr)
-{
-  auto const n   = rows.n;
-  auto const dim = rows.dim;
-  if (rotation == nullptr || rotation->prefix() >= dim) { return; }
-  if (!rotation->fitted()) {
-    SIRIUS_LOG_INFO(
-      "[sirius_physical_vector_join_stream] no prefix basis was fitted for this corpus; "
-      "filtering in one stage");
-    return;
-  }
-  auto const t0 = std::chrono::steady_clock::now();
-  auto const w_ = rotation->prefix();
-  prefix_basis.emplace(rotation->to_device(stream, mr));
-  prefix.emplace(static_cast<std::size_t>(n * w_), stream, mr);
-  prefix_sq.emplace(static_cast<std::size_t>(n), stream, mr);
-  prefix_error.emplace(static_cast<std::size_t>(n), stream, mr);
-  prefix_limit.emplace(static_cast<std::size_t>(n), stream, mr);
-  rmm::device_uvector<unsigned int> maxima(2, stream, mr);
-  CUDF_CUDA_TRY(cudaMemsetAsync(maxima.data(), 0, 2 * sizeof(unsigned int), stream.get()));
-  vss::prefix_rows_out out;
-  out.max_error_bits = maxima.data();
-  out.max_sq_bits    = maxima.data() + 1;
-  rows.for_each([&](float const* piece_rows, std::int64_t at, std::int64_t piece_n) {
-    auto piece  = out;
-    piece.error = prefix_error->data() + at;
-    piece.sq    = prefix_sq->data() + at;
-    vss::rotate_prefix_rows(*prefix_basis,
-                            piece_rows,
-                            piece_n,
-                            nullptr,
-                            prefix->data() + at * w_,
-                            piece,
-                            res,
-                            stream,
-                            mr);
-  });
-  unsigned int bits[2] = {0, 0};
-  CUDF_CUDA_TRY(
-    cudaMemcpyAsync(bits, maxima.data(), sizeof(bits), cudaMemcpyDeviceToHost, stream.get()));
-  stream.sync();
-  float max_error = 0, max_sq = 0;
-  std::memcpy(&max_error, &bits[0], sizeof(float));
-  std::memcpy(&max_sq, &bits[1], sizeof(float));
-  seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-  if (!(max_error < std::numeric_limits<float>::infinity()) || !(std::sqrt(max_sq) < 65504.f)) {
-    SIRIUS_LOG_INFO(
-      "[sirius_physical_vector_join_stream] a probe row's prefix projection (norm {}, error {}) "
-      "is outside float16's range; filtering this block of {} rows in one stage",
-      std::sqrt(max_sq),
-      max_error,
-      n);
-    prefix.reset();
-    prefix_sq.reset();
-    prefix_error.reset();
-    prefix_limit.reset();
-    prefix_basis.reset();
-    return;
-  }
-  auto const min_pairs = [] {
-    auto const* v = std::getenv("SIRIUS_VSS_HALF_PREFIX_MIN_PAIRS");
-    return v != nullptr ? std::strtoll(v, nullptr, 10) : vss::f16_prefix_filter::kMinPairs;
-  }();
-  auto const scratch_pairs = [] {
-    auto const* v = std::getenv("SIRIUS_VSS_HALF_PREFIX_SCRATCH");
-    return v != nullptr ? std::max<std::int64_t>(1, std::strtoll(v, nullptr, 10))
-                        : vss::f16_prefix_filter::kScratch;
-  }();
-  prefix_filter =
-    std::make_unique<vss::f16_prefix_filter>(w_, stream, mr, min_pairs, scratch_pairs);
-  prefix_filter->set_probe(prefix->data(), prefix_sq->data(), prefix_limit->data());
 }
 
 }  // namespace sirius::op

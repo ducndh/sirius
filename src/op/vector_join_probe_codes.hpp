@@ -18,9 +18,6 @@
 
 #include "vss/bound_gemm.hpp"
 #include "vss/cluster_lists.hpp"
-#include "vss/pca_rotation.hpp"
-
-#include <raft/core/resources.hpp>
 
 #include <rmm/device_uvector.hpp>
 #include <rmm/resource_ref.hpp>
@@ -29,7 +26,6 @@
 
 #include <cstdint>
 #include <functional>
-#include <memory>
 #include <optional>
 #include <vector>
 
@@ -95,9 +91,9 @@ void code_limits(vss::code_bound_terms const& terms,
 
 /// A probe block's rows in the forms its coded filters read, and what their limits are made of:
 /// the INT8 codes with their norms and coding errors, the FP16 rounding with its norms and
-/// rounding errors, the two-stage filter's projections, and each row's bound with the limits
-/// derived from it. Its buffers are freed on the streams they were allocated on: in reverse order
-/// of declaration as it is destroyed, in declaration order by release_walk_only().
+/// rounding errors, and each row's bound with the limits derived from it. Its buffers are freed on
+/// the streams they were allocated on: in reverse order of declaration as it is destroyed, in
+/// declaration order by release_walk_only().
 struct probe_codes {
   // The probe coded to INT8 for byte and INT8 lists. The rotated probe lives as long as its
   // codes: freed while the quantize reading it is still queued, its memory went to a concurrent
@@ -125,15 +121,6 @@ struct probe_codes {
   /// The largest rounding error and norm of the block's rows in half precision.
   float half_error_max{0.f};
   float norm_max{0.f};
-
-  /// The two-stage filter (vss::f16_prefix_filter) over a half-stored corpus with a fitted
-  /// prefix basis: the probe rows' projections' half copies, their norms and errors, each row's
-  /// stage-1 limit, and the basis on the device for the chunks. The filter points at the
-  /// projections it is given (set_probe()).
-  std::unique_ptr<vss::f16_prefix_filter> prefix_filter;
-  std::optional<rmm::device_uvector<std::uint16_t>> prefix;
-  std::optional<rmm::device_uvector<float>> prefix_sq, prefix_error, prefix_limit;
-  std::optional<vss::pca_rotation::device_basis> prefix_basis;
 
   /// The buffers of the INT8 codes and their norms for @p n rows of @p dim values.
   void allocate_int8(std::int64_t n,
@@ -164,25 +151,8 @@ struct probe_codes {
   /// The terms of a bound between these codes and @p rows: the probe's coding errors (and, for
   /// FP16, its norms) with the corpus side's.
   [[nodiscard]] vss::code_bound_terms terms(row_codes const& rows) const;
-  /// The two-stage filter's stage-1 limits from each row's FP32 bound in @p bound, against the
-  /// staged chunk's projections with largest error @p row_error and norm @p row_norm. Nothing
-  /// without a filter or with no chunk's projections set.
-  void prefix_limits(
-    float const* bound, float row_error, float row_norm, std::int64_t n, ::cuda::stream_ref stream);
-  /// Starts the two-stage filter from @p rotation's prefix basis, when it is fitted and narrower
-  /// than the rows: the rows' projections and the filter over them. Without a basis, or with a
-  /// projection outside half's range, there is no filter. Adds the time spent to @p seconds.
-  void start_prefix_filter(vss::pca_rotation const* rotation,
-                           probe_rows const& rows,
-                           raft::resources const& res,
-                           double& seconds,
-                           ::cuda::stream_ref stream,
-                           rmm::device_async_resource_ref mr);
-
   /// Frees what only the walk over the corpus reads, in declaration order: the codes, their norms,
-  /// the bound and its limits, and the projections. Kept: the FP16 rounding errors, which the
-  /// settle reads, and the two-stage filter with its basis, whose counts the block's report reads.
-  /// The filter points at the freed projections and is not launched after the walk.
+  /// the bound and its limits. Kept: the FP16 rounding errors, which the settle reads.
   void release_walk_only()
   {
     i8.reset();
@@ -196,10 +166,6 @@ struct probe_codes {
     code_limit.reset();
     certain_limit.reset();
     bound.reset();
-    prefix.reset();
-    prefix_sq.reset();
-    prefix_error.reset();
-    prefix_limit.reset();
   }
 };
 

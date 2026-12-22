@@ -35,8 +35,8 @@ struct preset {
 constexpr std::string_view kFp32Name = "fp32-tier";
 
 // "general": the corpus on the tier in half precision with its rounding error, the FP32 rows read
-// back from the stored table for the pairs half precision leaves open. The others change one thing
-// against it. "fp32-tier": the corpus in FP32, the reference for answers.
+// back from the stored table for the pairs half precision leaves open. "general+routes" adds to
+// it. "fp32-tier": the corpus in FP32, the reference for answers.
 std::vector<preset> const& presets()
 {
   static std::vector<preset> const all = [] {
@@ -59,8 +59,7 @@ std::vector<preset> const& presets()
       {kFp32Name, {{"SIRIUS_VSS_TIER_HALF", "0"}}},
       {"general", general},
       {"general+routes",
-       with({{"SIRIUS_VSS_SELF_JOIN_SHARE", "1"}, {"SIRIUS_VSS_HALF_ROUTES", "1"}})},
-      {"general+prefix", with({{"SIRIUS_VSS_HALF_PREFIX", "auto"}})}};
+       with({{"SIRIUS_VSS_SELF_JOIN_SHARE", "1"}, {"SIRIUS_VSS_HALF_ROUTES", "1"}})}};
   }();
   return all;
 }

@@ -39,8 +39,7 @@ void clear_switches()
                            "SIRIUS_VSS_HALF_FROM_TABLE",
                            "SIRIUS_VSS_PROBE_LOAD_READS",
                            "SIRIUS_VSS_SELF_JOIN_SHARE",
-                           "SIRIUS_VSS_HALF_ROUTES",
-                           "SIRIUS_VSS_HALF_PREFIX"}) {
+                           "SIRIUS_VSS_HALF_ROUTES"}) {
     ::unsetenv(name);
   }
 }
