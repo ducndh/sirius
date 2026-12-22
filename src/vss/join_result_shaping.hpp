@@ -64,7 +64,7 @@ std::unique_ptr<cudf::column> make_left_row_index(std::int64_t n_left,
 /**
  * @brief Per-row top-k: keep every pair, tagged with its left row. A slot no corpus row filled
  *        (id -1) is left out, so a row with fewer than k usable neighbours has fewer pairs; the
- *        global and threshold forms leave such slots out too.
+ *        global form leaves such slots out too.
  */
 shaped_join_result shape_per_row_top_k(std::unique_ptr<cudf::column> neighbors,
                                        std::unique_ptr<cudf::column> distances,
@@ -89,25 +89,5 @@ shaped_join_result shape_global_top_k(cudf::column_view const& neighbors,
                                       std::int64_t k_global,
                                       ::cuda::stream_ref stream,
                                       rmm::device_async_resource_ref mr);
-
-/**
- * @brief Threshold (range) join: every pair at distance <= @p max_distance.
- *
- * Output is ragged -- a left row may contribute anywhere from zero to @p k pairs.
- *
- * The candidate block is only searched to depth `k`, so a left row with more than `k`
- * neighbours inside the threshold would be silently truncated. @p truncated reports that
- * instead: it is set when any left row's k-th neighbour is itself within the threshold,
- * which is exactly the condition under which the answer may be incomplete. Reading it
- * synchronizes @p stream.
- */
-shaped_join_result shape_threshold(cudf::column_view const& neighbors,
-                                   cudf::column_view const& distances,
-                                   std::int64_t n_left,
-                                   std::int64_t k,
-                                   float max_distance,
-                                   bool& truncated,
-                                   ::cuda::stream_ref stream,
-                                   rmm::device_async_resource_ref mr);
 
 }  // namespace sirius::vss

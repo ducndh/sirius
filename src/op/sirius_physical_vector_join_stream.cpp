@@ -3332,9 +3332,7 @@ class sirius_physical_vector_join_stream::block_task {
     // of it.
     // A probe block is admitted against its model and cut there instead (admit_block()).
     if (_request.mode != vss::vector_join_mode::threshold && block == nullptr) {
-      auto const need = block != nullptr
-                          ? _op.estimate_for_rows(static_cast<std::size_t>(block->rows), false)
-                          : _op.per_left_batch_estimate(left_idx, /*with_routing=*/false);
+      auto const need = _op.per_left_batch_estimate(left_idx, /*with_routing=*/false);
       if (static_cast<double>(need) > 0.9 * static_cast<double>(mem_space->get_max_memory())) {
         throw std::runtime_error(
           "[sirius_physical_vector_join_stream] k = " + std::to_string(k_join) + " over " +
@@ -3838,32 +3836,6 @@ class sirius_physical_vector_join_stream::block_task {
                                            mr);
           break;
         }
-        case vss::vector_join_mode::threshold: {
-          // The kernel works in distance space. For cosine with a similarity threshold the
-          // user's "score >= eps" is the same set as "distance <= 1 - eps"; for a distance
-          // threshold it is eps directly.
-          auto const max_distance = radius_eps;
-          bool truncated          = false;
-          shaped                  = vss::shape_threshold(st.acc_neighbors->view(),
-                                        st.acc_distances->view(),
-                                        n_left,
-                                        k_join,
-                                        max_distance,
-                                        truncated,
-                                        stream,
-                                        mr);
-          if (truncated) {
-            throw std::runtime_error(
-              "[sirius_physical_vector_join_stream] threshold join truncated: at least one left "
-              "row "
-              "has k=" +
-              std::to_string(k_join) +
-              " neighbours inside the threshold, so pairs beyond k were never searched for. Raise "
-              "k "
-              "or tighten eps.");
-          }
-          break;
-        }
         case vss::vector_join_mode::per_row_top_k:
         default: {
           shaped = vss::shape_per_row_top_k(
@@ -4201,7 +4173,7 @@ class sirius_physical_vector_join_stream::block_task {
 
   // The kernel works in distance space. For cosine with a similarity threshold the user's
   // "score >= eps" is the same set as "distance <= 1 - eps"; for a distance threshold it is eps
-  // directly. Identical to what the shape_threshold path computes. For an inner product,
+  // directly. For an inner product,
   // "q.x >= eps" is D = -2 q.x <= -2 eps, and a negative-inner-product bound "-q.x <= eps" is
   // D <= 2 eps; past FLOAT's range the radius is infinite (every pair) or -infinite (none).
   [[nodiscard]] float radius_for_kernel() const
