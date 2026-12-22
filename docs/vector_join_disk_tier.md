@@ -71,7 +71,6 @@ statement, the switches, sizing, and what has and has not been tested.
 git clone https://github.com/sirius-db/sirius.git sirius && cd sirius
 git checkout <the branch that holds the vector join>
 git submodule sync && git submodule update --init --depth 1 duckdb cucascade substrait sirius-duckdb/duckdb sirius-duckdb/extension-ci-tools
-./third_party_patches/apply.sh           # cuCascade patch, see below; safe to run again
 pixi install
 
 # The GPU decides the architecture: a -real build for one arch does not run on another.
@@ -93,16 +92,6 @@ grep -E "CMake Error|error:" build.log | head; grep CMAKE_CUDA_ARCHITECTURES: bu
 - Outputs: the CLI `sirius-duckdb/build/release/duckdb`, the extension
   `sirius-duckdb/build/release/extension/sirius/sirius.duckdb_extension`, the unit tests
   `build/release/test/cpp/sirius_unittest`.
-
-### cuCascade patch
-
-The branch needs one change to the `cucascade` submodule that is not in upstream cuCascade yet: a
-wake-up of reservation waiters when fixed-size host blocks return to the pool outside a
-reservation, as when a host batch is spilled to disk. It is carried as
-`third_party_patches/cucascade_host_release_wake.patch`; `third_party_patches/apply.sh` checks the
-submodule is at the recorded commit and applies the patch once. Afterwards `git status` shows
-`cucascade` as modified, which is expected. Run it again after any `git submodule update`, which
-resets the submodule.
 
 ### Unit gate
 
