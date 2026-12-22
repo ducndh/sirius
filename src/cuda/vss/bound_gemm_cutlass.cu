@@ -82,7 +82,6 @@ struct tile_filter {
     typename Mma::IteratorA::Params params_a;
     typename Mma::IteratorB::Params params_b;
     cutlass_filter_args args;
-    bool has_slack;
     bound_slice single;
     int swizzle_log_tile;
     cutlass::gemm::GemmCoord grid_tiled;
@@ -135,16 +134,9 @@ struct tile_filter {
       if (i < sl.m) {
         auto const row = sl.rows[i];
         auto const qsq = __ldg(p.args.probe_sq + row);
-        auto limit     = __ldg(p.args.bound + row);
-        if (p.has_slack) {
-          auto const qn = sqrtf(qsq);
-          auto const x  = p.args.slack.x_max;
-          limit += p.args.slack.a * qn * x + p.args.slack.b * (qn + x) * (qn + x) +
-                   p.args.slack.c * (qn + x);
-        }
-        smem.rows[t]  = static_cast<int32_t>(row);
-        smem.qsq[t]   = qsq;
-        smem.limit[t] = limit;
+        smem.rows[t]   = static_cast<int32_t>(row);
+        smem.qsq[t]    = qsq;
+        smem.limit[t]  = __ldg(p.args.bound + row);
       } else {
         // NaN fails every comparison whatever the padding row's stale accumulators hold, +inf
         // included: -inf as the limit would let that through.
@@ -277,10 +269,9 @@ template <class K>
 typename K::Params base_params(cutlass_filter_args const& a)
 {
   typename K::Params p{};
-  p.params_a  = typename K::Mma::IteratorA::Params(cutlass::layout::RowMajor(a.dim));
-  p.params_b  = typename K::Mma::IteratorB::Params(cutlass::layout::ColumnMajor(a.dim));
-  p.args      = a;
-  p.has_slack = a.slack.a != 0.f || a.slack.b != 0.f || a.slack.c != 0.f;
+  p.params_a = typename K::Mma::IteratorA::Params(cutlass::layout::RowMajor(a.dim));
+  p.params_b = typename K::Mma::IteratorB::Params(cutlass::layout::ColumnMajor(a.dim));
+  p.args     = a;
   return p;
 }
 

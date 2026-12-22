@@ -163,7 +163,8 @@ knn_result brute_force_knn(
   rmm::device_async_resource_ref mr   = cudf::get_current_device_resource_ref());
 
 /**
- * @brief Expanded-L2 top-k as one GEMM and one selection, with no distance pass in between.
+ * @brief Top-k as one GEMM and one selection, with no distance pass in between, for any metric
+ * @ref gemm_search_supports accepts. In expanded L2:
  *
  * cuVS writes the [queries x corpus] dot products, rewrites every one of them into a distance,
  * then selects -- three passes over a matrix of 1e10 entries at SIFT1M x 10k, where the GEMM was
@@ -171,15 +172,14 @@ knn_result brute_force_knn(
  * the same for all of them, and that is itself a single GEMM over [q, 1] and [-2x, |x|^2]. So
  * the selection reads the GEMM output directly and only the k survivors are turned into
  * distances. Same FP32 arithmetic as the expanded metric (no TF32), same output contract as
- * @ref brute_force_knn; @p take_sqrt selects L2SqrtExpanded over L2Expanded.
+ * @ref brute_force_knn.
  */
-knn_result gemm_l2_topk(
-  raft::device_resources const& res,
-  dataset_matrix_view dataset,
-  dataset_matrix_view queries,
-  int64_t k,
-  bool take_sqrt,
-  rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref());
+knn_result gemm_topk(raft::device_resources const& res,
+                     dataset_matrix_view dataset,
+                     dataset_matrix_view queries,
+                     int64_t k,
+                     cuvs::distance::DistanceType metric,
+                     rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref());
 
 /// Whether @ref gemm_topk (and gemm_threshold) handle @p metric: the expanded L2 variants and
 /// CosineExpanded. Cosine ranks by -q^.x^ over unit vectors, one GEMM with no extra column.
@@ -188,14 +188,6 @@ bool gemm_search_supports(cuvs::distance::DistanceType metric);
 /// Largest [queries x corpus] score tile a GEMM-ranked search holds at once (default 512 MiB,
 /// SIRIUS_VSS_GEMM_TILE_MB overrides). Part of what a task has to reserve for one.
 std::size_t gemm_search_tile_bytes();
-
-/// @ref gemm_l2_topk for any metric @ref gemm_search_supports accepts.
-knn_result gemm_topk(raft::device_resources const& res,
-                     dataset_matrix_view dataset,
-                     dataset_matrix_view queries,
-                     int64_t k,
-                     cuvs::distance::DistanceType metric,
-                     rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref());
 
 /**
  * @brief Each query's @p k nearest rows of @p dataset, row-major [queries x k]: the nearest,
@@ -270,27 +262,6 @@ knn_result gemm_f16_topk(
   int64_t n,
   std::uint16_t const* q,
   float const* q_sq,
-  int64_t m,
-  int64_t d,
-  int64_t k,
-  bool take_sqrt,
-  rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref());
-
-/**
- * @brief cuVS brute-force expanded-L2 top-k over FP16 rows, on the half-precision tensor cores
- *        with FP32 accumulation.
- *
- * @p x [n x d] and @p q [m x d] are row-major IEEE half bit patterns. @p x and its FP32 squared
- * norms @p x_sq are borrowed for the call; cuVS computes the queries' norms. The products are
- * exact and summed in FP32, so the ranking is that of the rounded vectors: an FP32 re-score is
- * the caller's when the rounding matters. Returns exactly @p k columns per row, nearest first.
- */
-knn_result brute_force_f16_topk(
-  raft::device_resources const& res,
-  std::uint16_t const* x,
-  float const* x_sq,
-  int64_t n,
-  std::uint16_t const* q,
   int64_t m,
   int64_t d,
   int64_t k,

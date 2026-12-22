@@ -1285,7 +1285,6 @@ void centroid_labeler::label(cudf::column_view const& vectors, std::int32_t* lab
                      m,
                      dim,
                      limit.data(),
-                     float16_slack{},
                      candidates,
                      stream);
     auto const grid = label_grid(static_cast<std::int64_t>(capacity));
@@ -1495,7 +1494,6 @@ void centroid_labeler::route(cudf::column_view const& vectors, std::int64_t k, s
                      m,
                      dim,
                      limit.data(),
-                     float16_slack{},
                      candidates,
                      stream);
     unsigned long long passed = 0;

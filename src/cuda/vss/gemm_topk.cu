@@ -1389,22 +1389,6 @@ std::size_t gemm_nearest_ids_bytes(int64_t m, int64_t n, int64_t d, int64_t k)
   return static_cast<std::size_t>(own) + gemm_nearest_ids_scratch_bytes(m, n, d, k);
 }
 
-knn_result gemm_l2_topk(raft::device_resources const& res,
-                        dataset_matrix_view dataset,
-                        dataset_matrix_view queries,
-                        int64_t k,
-                        bool take_sqrt,
-                        rmm::device_async_resource_ref mr)
-{
-  return gemm_topk(res,
-                   dataset,
-                   queries,
-                   k,
-                   take_sqrt ? cuvs::distance::DistanceType::L2SqrtExpanded
-                             : cuvs::distance::DistanceType::L2Expanded,
-                   mr);
-}
-
 threshold_join_result gemm_threshold(raft::device_resources const& res,
                                      dataset_matrix_view dataset,
                                      dataset_matrix_view queries,

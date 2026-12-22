@@ -256,7 +256,6 @@ void check_single(int64_t m, int64_t n, int64_t d, bool f16, bool with_map, uint
                                   m,
                                   d,
                                   d_bound.data(),
-                                  sirius::vss::float16_slack{},
                                   out,
                                   stream());
   } else {
@@ -458,7 +457,6 @@ TEST_CASE("a half tile search keeps no pair of a padding row or column", "[vss]"
                                   512,
                                   d,
                                   inf_bound.data(),
-                                  sirius::vss::float16_slack{},
                                   poison,
                                   stream());
     REQUIRE(cudaMemsetAsync(out.count.data(), 0, sizeof(unsigned long long), stream().get()) ==
@@ -474,7 +472,6 @@ TEST_CASE("a half tile search keeps no pair of a padding row or column", "[vss]"
                                     130,
                                     d,
                                     d_bound.data(),
-                                    sirius::vss::float16_slack{},
                                     out,
                                     stream());
     } else {
@@ -490,53 +487,6 @@ TEST_CASE("a half tile search keeps no pair of a padding row or column", "[vss]"
     auto const got = read_out(out);
     std::map<pair_key, float> seen;
     check_pairs(got, p, rows, x, 0, 300, d, bound, true, [](int64_t j) { return j; }, seen);
-    REQUIRE(seen.size() == got.size());
-  }
-}
-
-TEST_CASE("a half search adds the slack to each row's bound", "[vss]")
-{
-  for (int64_t const d : {128, 512}) {
-    INFO("d " << d);
-    std::mt19937 gen(61);
-    auto const p      = make_side(300, d, true, gen);
-    auto const x      = make_side(1000, d, true, gen);
-    auto const target = make_bounds(p, x, d, 0.02);
-    sirius::vss::float16_slack const slack{0.01f, 0.02f, 0.03f, 5.f};
-    // The bound handed in sits below the target by exactly the row's slack.
-    std::vector<float> bound(target.size());
-    for (std::size_t r = 0; r < target.size(); ++r) {
-      auto const qn = std::sqrt(p.sq_f16[r]);
-      bound[r]      = target[r] -
-                 (slack.a * qn * slack.x_max + slack.b * (qn + slack.x_max) * (qn + slack.x_max) +
-                  slack.c * (qn + slack.x_max));
-    }
-    std::vector<int64_t> rows(p.rows);
-    std::iota(rows.begin(), rows.end(), 0);
-    auto const mr = cudf::get_current_device_resource_ref();
-    auto const dx = to_device(x.f16), dp = to_device(p.f16);
-    auto const dxs = to_device(x.sq_f16), dps = to_device(p.sq_f16);
-    auto const d_rows  = to_device(rows);
-    auto const d_bound = to_device(bound);
-    bound_candidates out(p.rows * x.rows / 4 + 1024, stream(), mr);
-    REQUIRE(cudaMemsetAsync(out.count.data(), 0, sizeof(unsigned long long), stream().get()) ==
-            cudaSuccess);
-    sirius::vss::bound_filter_f16(dx.data(),
-                                  dxs.data(),
-                                  x.rows,
-                                  0,
-                                  dp.data(),
-                                  dps.data(),
-                                  d_rows.data(),
-                                  p.rows,
-                                  d,
-                                  d_bound.data(),
-                                  slack,
-                                  out,
-                                  stream());
-    auto const got = read_out(out);
-    std::map<pair_key, float> seen;
-    check_pairs(got, p, rows, x, 0, x.rows, d, target, true, [](int64_t j) { return j; }, seen);
     REQUIRE(seen.size() == got.size());
   }
 }
@@ -596,7 +546,6 @@ TEST_CASE("a half tile search reads rows past 2^31 values of either side", "[.][
                                     live,
                                     d,
                                     d_lim.data(),
-                                    sirius::vss::float16_slack{},
                                     out,
                                     stream());
     }
@@ -1131,7 +1080,6 @@ TEST_CASE("bounded search throughput", "[.][vss_bench]")
                                         m,
                                         d,
                                         d_bnd.data(),
-                                        sirius::vss::float16_slack{},
                                         out,
                                         stream());
         } else {

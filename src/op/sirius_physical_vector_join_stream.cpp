@@ -7132,7 +7132,6 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
                             sl.m,
                             dim,
                             code_limit_data(),
-                            vss::float16_slack{},
                             *w.buffer.candidates,
                             stream,
                             s.probe.prefix_filter.get());

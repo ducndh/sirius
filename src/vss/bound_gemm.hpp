@@ -110,8 +110,8 @@ struct bound_slice {
  * terms float16_bound_limit adds.
  *
  * Rows whose full-width limit is infinite take no part in stage 1 and are searched one-stage. A
- * launch of fewer than min_pairs() pairs, one the few-rows kernel takes, one with a nonzero slack
- * or with corpus rows outside the chunk set_corpus() names runs one-stage. Stage 1 appends to a
+ * launch of fewer than min_pairs() pairs, one the few-rows kernel takes, or one with corpus rows
+ * outside the chunk set_corpus() names runs one-stage. Stage 1 appends to a
  * scratch buffer of kScratch pairs, a launch at most kPiecePairs pairs at a time; a piece with
  * more survivors is searched again one-stage (gated on the device). Once the survivors are more
  * than 1/kOffRatio of the finite-limit pairs screened over at least two launches the filter
@@ -203,7 +203,7 @@ class f16_prefix_filter {
 };
 
 /**
- * @brief bound_filter_int8 (or, with @p f16, bound_filter_f16 with no slack) over many slices in
+ * @brief bound_filter_int8 (or, with @p f16, bound_filter_f16) over many slices in
  * a handful of launches -- one per kernel shape -- instead of one per slice: a batch of few probe
  * rows spread over many clusters makes thousands of slices, each too small to amortize a launch.
  * Every slice's buffers must stay valid until the launches complete.
@@ -242,19 +242,13 @@ struct f16_filter_launches {
 };
 f16_filter_launches f16_filter_launch_counts();
 
-/// The per-row slack a bounded FP16 search adds to its bound; see bound_filter_f16.
-struct float16_slack {
-  float a{0}, b{0}, c{0}, x_max{0};
-};
-
 /**
  * @brief bound_filter_int8 for IEEE half vectors, with FP32 norms @p x_sq / @p probe_sq of the
  * half-rounded rows.
  *
- * A pair passes when its distance, computed from the half rows, is <= bound[row] plus
- * slack.a |q| x_max + slack.b (|q| + x_max)^2 + slack.c (|q| + x_max). Callers pass a bound that
- * already covers the rounding (float16_bound_limit) and a zero slack; what passes are the
- * candidates exact_distances re-scores. Ids are id_base + j (layout rows). With @p prefix, a
+ * A pair passes when its distance, computed from the half rows, is <= bound[row]. Callers pass a
+ * bound that already covers the rounding (float16_bound_limit); what passes are the candidates
+ * exact_distances re-scores. Ids are id_base + j (layout rows). With @p prefix, a
  * large enough launch runs in two stages (f16_prefix_filter) and appends the same pairs up to the
  * summation order of pairs at the limit.
  */
@@ -268,7 +262,6 @@ void bound_filter_f16(std::uint16_t const* x,
                       int64_t m,
                       int64_t dim,
                       float const* bound,
-                      float16_slack const& slack,
                       bound_candidates& out,
                       ::cuda::stream_ref stream,
                       f16_prefix_filter* prefix = nullptr);

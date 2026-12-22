@@ -77,13 +77,6 @@ struct mma_traits<__half> {
   using norm        = float;
 };
 
-/// Per-row slack added to the bound: 0 for exact int8 dots; for FP16 an upper bound on how far the
-/// FP16 distance can sit below the FP32 one, a |q| X + b (|q| + X)^2 + c (|q| + X) with X the
-/// largest corpus row norm.
-struct slack_terms {
-  float a{0}, b{0}, c{0}, x_max{0};
-};
-
 // Many slices in one launch: block b belongs to the slice s with prefix[s] <= b < prefix[s + 1],
 // and is that slice's (b - prefix[s])-th block. A null table means a single-slice launch.
 struct group_view {
@@ -206,7 +199,6 @@ __global__ void __launch_bounds__(kWarps * 32, 2)
                       int64_t m,
                       int d,
                       float const* __restrict__ bound,
-                      slack_terms slack,
                       int32_t* out_rows,
                       int64_t* out_ids,
                       float* out_d,
@@ -338,7 +330,6 @@ __global__ void __launch_bounds__(kWarps * 32, 2)
     tile_rows[r]      = row;
     if (row >= 0) {
       auto const qsq = static_cast<float>(probe_sq[row]);
-      auto const qn  = sqrtf(qsq);
       // INT8 keeps |q|^2 as the int32's bits: as a float it is exact only below 2^24 (256-d), and
       // the epilogue's integer compare needs it exact at any width.
       if constexpr (sizeof(T) == 1) {
@@ -346,9 +337,7 @@ __global__ void __launch_bounds__(kWarps * 32, 2)
       } else {
         tile_qsq[r] = qsq;
       }
-      tile_limit[r] = bound[row] + slack.a * qn * slack.x_max +
-                      slack.b * (qn + slack.x_max) * (qn + slack.x_max) +
-                      slack.c * (qn + slack.x_max);
+      tile_limit[r] = bound[row];
     } else {
       tile_qsq[r]   = 0.f;
       tile_limit[r] = -INFINITY;
@@ -719,7 +708,6 @@ __global__ void __launch_bounds__(kSmallThreads)
                             int m,
                             int d,
                             float const* __restrict__ bound,
-                            slack_terms slack,
                             int32_t* out_rows,
                             int64_t* out_ids,
                             float* out_d,
@@ -770,10 +758,8 @@ __global__ void __launch_bounds__(kSmallThreads)
     s_rows[p] = p < m ? rows[p] : -1;
     if (p < m) {
       auto const qsq = static_cast<float>(probe_sq[rows[p]]);
-      auto const qn  = sqrtf(qsq);
       s_qsq[p]       = qsq;
-      s_limit[p]     = bound[rows[p]] + slack.a * qn * slack.x_max +
-                   slack.b * (qn + slack.x_max) * (qn + slack.x_max) + slack.c * (qn + slack.x_max);
+      s_limit[p]     = bound[rows[p]];
     }
   }
   __syncthreads();
@@ -931,7 +917,6 @@ bool launch_small(T const* x,
                   int64_t m,
                   int64_t dim,
                   float const* bound,
-                  slack_terms slack,
                   bound_candidates& out,
                   ::cuda::stream_ref stream)
 {
@@ -951,7 +936,6 @@ bool launch_small(T const* x,
       static_cast<int>(m),
       static_cast<int>(dim),
       bound,
-      slack,
       out.rows.data(),
       out.ids.data(),
       out.distances.data(),
@@ -1471,20 +1455,8 @@ void bound_filter_int8(int8_t const* x,
   if (n == 0 || m == 0) { return; }
   CUDF_EXPECTS(bound_filter_int8_supports(dim, /*rescored=*/true),
                "bound_filter_int8: unsupported vector width");
-  if (launch_small(x,
-                   x_sq,
-                   n,
-                   id_base,
-                   id_map,
-                   probe,
-                   probe_sq,
-                   rows,
-                   m,
-                   dim,
-                   bound,
-                   slack_terms{},
-                   out,
-                   stream)) {
+  if (launch_small(
+        x, x_sq, n, id_base, id_map, probe, probe_sq, rows, m, dim, bound, out, stream)) {
     return;
   }
   CUDF_EXPECTS((n + kTileN - 1) / kTileN <= 65535, "bound_filter_int8: too many corpus rows");
@@ -1504,7 +1476,6 @@ void bound_filter_int8(int8_t const* x,
     m,
     static_cast<int>(dim),
     bound,
-    slack_terms{},
     out.rows.data(),
     out.ids.data(),
     out.distances.data(),
@@ -1828,7 +1799,6 @@ void prefix_group(std::vector<bound_slice> const& v,
       0,
       static_cast<int>(width),
       prefix.probe_prefix_limit(),
-      slack_terms{},
       sc.rows.data(),
       sc.ids.data(),
       sc.distances.data(),
@@ -1852,7 +1822,6 @@ void prefix_group(std::vector<bound_slice> const& v,
           0,
           static_cast<int>(dim),
           bound,
-          slack_terms{},
           out.rows.data(),
           out.ids.data(),
           out.distances.data(),
@@ -1943,7 +1912,6 @@ void bound_filter_group(std::vector<bound_slice> const& slices,
           0,
           static_cast<int>(dim),
           bound,
-          slack_terms{},
           out.rows.data(),
           out.ids.data(),
           out.distances.data(),
@@ -1986,7 +1954,6 @@ void bound_filter_group(std::vector<bound_slice> const& slices,
           cutlass_filter_args{probe,
                               static_cast<float const*>(probe_sq),
                               bound,
-                              float16_slack{},
                               static_cast<int>(dim),
                               out.rows.data(),
                               out.ids.data(),
@@ -2013,7 +1980,6 @@ void bound_filter_group(std::vector<bound_slice> const& slices,
         0,
         static_cast<int>(dim),
         bound,
-        slack_terms{},
         out.rows.data(),
         out.ids.data(),
         out.distances.data(),
@@ -2073,7 +2039,6 @@ void bound_filter_f16(std::uint16_t const* x,
                       int64_t m,
                       int64_t dim,
                       float const* bound,
-                      float16_slack const& slack,
                       bound_candidates& out,
                       ::cuda::stream_ref stream,
                       f16_prefix_filter* prefix)
@@ -2091,14 +2056,12 @@ void bound_filter_f16(std::uint16_t const* x,
                    m,
                    dim,
                    bound,
-                   slack_terms{slack.a, slack.b, slack.c, slack.x_max},
                    out,
                    stream)) {
     return;
   }
-  bool const no_slack = slack.a == 0.f && slack.b == 0.f && slack.c == 0.f;
-  int64_t first       = 0;
-  if (prefix != nullptr && no_slack && prefix->locate(x, n, first) && prefix->wants(n * m, dim)) {
+  int64_t first = 0;
+  if (prefix != nullptr && prefix->locate(x, n, first) && prefix->wants(n * m, dim)) {
     // Two stages on the fused kernel, on compute capability 8 too.
     auto const kernel  = accumulator_layout_is_m16n8<float>()
                            ? bound_filter_kernel<__half, true, false, true>
@@ -2129,7 +2092,6 @@ void bound_filter_f16(std::uint16_t const* x,
         m,
         static_cast<int>(width),
         prefix->probe_prefix_limit(),
-        slack_terms{},
         sc.rows.data(),
         sc.ids.data(),
         sc.distances.data(),
@@ -2155,7 +2117,6 @@ void bound_filter_f16(std::uint16_t const* x,
             m,
             static_cast<int>(dim),
             bound,
-            slack_terms{},
             out.rows.data(),
             out.ids.data(),
             out.distances.data(),
@@ -2174,7 +2135,6 @@ void bound_filter_f16(std::uint16_t const* x,
                              cutlass_filter_args{probe,
                                                  probe_sq,
                                                  bound,
-                                                 slack,
                                                  static_cast<int>(dim),
                                                  out.rows.data(),
                                                  out.ids.data(),
@@ -2204,7 +2164,6 @@ void bound_filter_f16(std::uint16_t const* x,
     m,
     static_cast<int>(dim),
     bound,
-    slack_terms{slack.a, slack.b, slack.c, slack.x_max},
     out.rows.data(),
     out.ids.data(),
     out.distances.data(),

@@ -36,8 +36,7 @@ struct cutlass_filter_args {
   void const* probe;      ///< the whole probe side, IEEE half, read through each slice's rows
   float const* probe_sq;  ///< indexed like probe
   float const* bound;     ///< indexed like probe
-  float16_slack slack;
-  int dim;  ///< a multiple of 32
+  int dim;                ///< a multiple of 32
   int32_t* out_rows;
   int64_t* out_ids;
   float* out_d;

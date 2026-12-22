@@ -245,76 +245,10 @@ TEST_CASE("brute_force_knn rejects out-of-range k and mismatched dims", "[vss]")
   }
 }
 
-TEST_CASE("brute_force_f16_topk returns the exact L2 neighbors of half rows", "[vss][f16]")
+TEST_CASE("seed_bound_f16 gives the k-th distance of its sample", "[vss][f16]")
 {
-  // Small integers are exact in half, and so are their norms and distances in FP32. Covers k <= 64
-  // (cuVS's fusedL2Knn before NVIDIA/cuvs#3041), k > 64, and k == n.
-  auto const shape          = GENERATE(std::array<int64_t, 4>{1, 1, 4, 1},
-                              std::array<int64_t, 4>{300, 33, 96, 10},
-                              std::array<int64_t, 4>{300, 5, 96, 100},
-                              std::array<int64_t, 4>{70, 3, 8, 70});
-  auto const [n, m, d, k]   = shape;
-  auto const take_sqrt      = GENERATE(false, true);
-  ::cuda::stream_ref stream = cudf::get_default_stream();
-  raft::device_resources res{stream};
-
-  std::vector<float> x(n * d), q(m * d), x_sq(n, 0.f);
-  for (int64_t i = 0; i < n; ++i) {
-    for (int64_t j = 0; j < d; ++j) {
-      x[i * d + j] = static_cast<float>((i * 13 + j * 19) % 17 - 8);
-      x_sq[i] += x[i * d + j] * x[i * d + j];
-    }
-  }
-  for (int64_t i = 0; i < m; ++i) {
-    for (int64_t j = 0; j < d; ++j) {
-      q[i * d + j] = static_cast<float>((i + j * 7) % 17 - 8);
-    }
-  }
-  std::vector<std::uint16_t> x_bits(x.size()), q_bits(q.size());
-  std::transform(x.begin(), x.end(), x_bits.begin(), half_bits);
-  std::transform(q.begin(), q.end(), q_bits.begin(), half_bits);
-  auto const x_dev    = to_device(x_bits, stream);
-  auto const q_dev    = to_device(q_bits, stream);
-  auto const x_sq_dev = to_device(x_sq, stream);
-
-  auto result = sirius::vss::brute_force_f16_topk(
-    res, x_dev.data(), x_sq_dev.data(), n, q_dev.data(), m, d, k, take_sqrt);
-  stream.sync();
-  REQUIRE(result.n_queries == m);
-  REQUIRE(result.k == k);
-  auto const neighbors = to_host<int64_t>(result.neighbors->view());
-  auto const distances = to_host<float>(result.distances->view());
-  REQUIRE(neighbors.size() == m * k);
-  REQUIRE(distances.size() == m * k);
-  for (int64_t row = 0; row < m; ++row) {
-    std::vector<float> expected(n);
-    for (int64_t col = 0; col < n; ++col) {
-      double squared = 0;
-      for (int64_t j = 0; j < d; ++j) {
-        auto const delta = static_cast<double>(q[row * d + j]) - x[col * d + j];
-        squared += delta * delta;
-      }
-      expected[col] = static_cast<float>(take_sqrt ? std::sqrt(squared) : squared);
-    }
-    auto sorted = expected;
-    std::sort(sorted.begin(), sorted.end());
-    std::vector<bool> seen(n, false);
-    for (int64_t col = 0; col < k; ++col) {
-      auto const id = neighbors[row * k + col];
-      REQUIRE(id >= 0);
-      REQUIRE(id < n);
-      REQUIRE_FALSE(seen[id]);
-      seen[id] = true;
-      REQUIRE(distances[row * k + col] == Approx(expected[id]));
-      REQUIRE(distances[row * k + col] == Approx(sorted[col]));
-    }
-  }
-}
-
-TEST_CASE("brute_force_f16_topk seeds the same k-th distance as seed_bound_f16", "[vss][f16]")
-{
-  // The FP16 seed of a probe batch that shares one cluster sample, as the vector join takes it:
-  // cuVS's k-th distance over the sample against seed_bound_f16's, over random half rows.
+  // The FP16 seed of a probe batch that shares one cluster sample, as the vector join takes it,
+  // against the k-th distance in FP64 on the host, over random half rows.
   auto const d              = GENERATE(16, 96, 768);
   auto const k              = GENERATE(1, 10, 64);
   constexpr int64_t n       = sirius::vss::kSeedSample;
@@ -345,7 +279,6 @@ TEST_CASE("brute_force_f16_topk seeds the same k-th distance as seed_bound_f16",
   auto const first    = to_device(std::vector<int64_t>(m, 0), stream);
   auto const count    = to_device(std::vector<int32_t>(m, static_cast<int32_t>(n)), stream);
 
-  rmm::device_uvector<float> expected(m, stream);
   rmm::device_uvector<float> seeded(m, stream);
   sirius::vss::seed_bound_f16(x_dev.data(),
                               x_sq_dev.data(),
@@ -358,20 +291,31 @@ TEST_CASE("brute_force_f16_topk seeds the same k-th distance as seed_bound_f16",
                               d,
                               k,
                               n,
-                              expected.data(),
+                              seeded.data(),
                               cudf::get_default_stream(),
                               cudf::get_current_device_resource_ref());
-  auto const knn = sirius::vss::brute_force_f16_topk(
-    res, x_dev.data(), x_sq_dev.data(), n, q_dev.data(), m, d, k, /*take_sqrt=*/false);
-  sirius::vss::kth_distance_bound(
-    knn.distances->view().data<float>(), m, k, seeded.data(), cudf::get_default_stream());
   stream.sync();
 
-  std::vector<float> want(m), got(m);
-  cudaMemcpy(want.data(), expected.data(), sizeof(float) * m, cudaMemcpyDeviceToHost);
+  std::vector<float> got(m);
   cudaMemcpy(got.data(), seeded.data(), sizeof(float) * m, cudaMemcpyDeviceToHost);
+  auto const widened = [](std::vector<std::uint16_t> const& bits) {
+    std::vector<double> out(bits.size());
+    std::transform(bits.begin(), bits.end(), out.begin(), [](std::uint16_t b) {
+      return static_cast<double>(__half2float(__ushort_as_half(b)));
+    });
+    return out;
+  };
+  auto const x_wide = widened(x), q_wide = widened(q);
   for (int64_t r = 0; r < m; ++r) {
-    REQUIRE(got[r] == Approx(want[r]).epsilon(1e-5));
+    std::vector<double> squared(n, 0.0);
+    for (int64_t i = 0; i < n; ++i) {
+      for (int64_t j = 0; j < d; ++j) {
+        auto const delta = q_wide[r * d + j] - x_wide[i * d + j];
+        squared[i] += delta * delta;
+      }
+    }
+    std::nth_element(squared.begin(), squared.begin() + (k - 1), squared.end());
+    REQUIRE(got[r] == Approx(squared[k - 1]).epsilon(1e-5));
   }
 }
 

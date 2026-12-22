@@ -435,7 +435,6 @@ struct prefix_case {
                                   m,
                                   d,
                                   limit.data(),
-                                  sirius::vss::float16_slack{},
                                   out,
                                   stream(),
                                   prefix);
@@ -816,7 +815,6 @@ TEST_CASE("two-stage against one-stage filter time on a decaying spectrum", "[.]
                                       m,
                                       d,
                                       limit.data(),
-                                      sirius::vss::float16_slack{},
                                       out,
                                       stream(),
                                       prefix ? &*prefix : nullptr);
