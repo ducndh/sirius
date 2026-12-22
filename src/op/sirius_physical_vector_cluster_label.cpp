@@ -90,9 +90,7 @@ std::size_t sirius_physical_vector_cluster_label::no_history_peak_memory_estimat
   auto const d = static_cast<std::size_t>(_dim);
   auto const fitting =
     _rotation && !_rotation->fitted() ? std::size_t{8192} * d * 8 + 4 * d * d * 8 : 0;
-  auto const kept = _keep_exact && !_exact_side
-                      ? memory::saturating_mul(stats.bytes, _sort_by_label ? 3 : 2)
-                      : (_sort_by_label ? memory::saturating_mul(stats.bytes, 2) : stats.bytes);
+  auto const kept = memory::saturating_mul(stats.bytes, _store_half && !_exact_side ? 3 : 2);
   if (_route_probes <= 0 || d == 0) { return kept + fitting; }
   // Routing ranks the batch while it is held, at most one row per vector's FP32 values.
   auto const rows = static_cast<std::int64_t>(stats.bytes / (d * sizeof(float)));
@@ -163,7 +161,6 @@ std::unique_ptr<operator_data> sirius_physical_vector_cluster_label::execute(
       if (!labeler) { labeler.emplace(res, _centroids->view(), _dim, _metric, mr); }
       labeler->label(input_view.column(static_cast<cudf::size_type>(_vector_column)), ids.data());
     }
-    auto const label_bytes               = rows * sizeof(std::int32_t);
     std::shared_ptr<cudf::column> labels = std::make_shared<cudf::column>(
       std::move(ids), cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, task_stream, mr), 0);
 
@@ -186,7 +183,7 @@ std::unique_ptr<operator_data> sirius_physical_vector_cluster_label::execute(
       }
       rmm::device_uvector<std::int16_t> half(n, task_stream, mr);
       rmm::device_uvector<float> norms(rows, task_stream, mr);
-      if (_rotation && _keep_exact) {
+      if (_rotation) {
         // The basis only lets the join screen on fewer components; without it the join filters
         // in one stage, so a fit that fails does not fail the query.
         bool fitted_here = false;
@@ -216,26 +213,24 @@ std::unique_ptr<operator_data> sirius_physical_vector_cluster_label::execute(
       }
       auto* const bits = reinterpret_cast<std::uint16_t*>(half.data());
       vss::narrow_to_float16(values.data<float>(), static_cast<std::int64_t>(n), bits, task_stream);
-      rmm::device_uvector<float> errors(_keep_exact ? rows : 0, task_stream, mr);
+      rmm::device_uvector<float> errors(rows, task_stream, mr);
       vss::half_rows_norms(values.data<float>(),
                            bits,
                            static_cast<std::int64_t>(rows),
                            _dim,
                            norms.data(),
-                           _keep_exact ? errors.data() : nullptr,
+                           errors.data(),
                            nullptr,
                            nullptr,
                            task_stream);
-      if (_keep_exact) {
-        // A row the half search cannot take is on record as such: the join then searches its
-        // corpus in FP32 (sirius_physical_vector_join_stream's plan_search()).
-        vss::mark_rows_past_half_range(
-          norms.data(), errors.data(), static_cast<std::int64_t>(rows), task_stream);
-        half_errors = std::make_shared<cudf::column>(
-          std::move(errors),
-          cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, task_stream, mr),
-          0);
-      }
+      // A row the half search cannot take is on record as such: the join then searches its
+      // corpus in FP32 (sirius_physical_vector_join_stream's plan_search()).
+      vss::mark_rows_past_half_range(
+        norms.data(), errors.data(), static_cast<std::int64_t>(rows), task_stream);
+      half_errors = std::make_shared<cudf::column>(
+        std::move(errors),
+        cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, task_stream, mr),
+        0);
       half_values = std::make_shared<cudf::column>(
         std::move(half),
         cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, task_stream, mr),
@@ -286,7 +281,7 @@ std::unique_ptr<operator_data> sirius_physical_vector_cluster_label::execute(
       cols.push_back(labels->view());
     }
     // Last, so no other column moves: the rows as they came, and their rounding errors.
-    if (_keep_exact) {
+    if (_store_half) {
       if (!half_errors) {
         half_errors = std::make_shared<cudf::column>(
           rmm::device_uvector<float>(0, task_stream, mr),
@@ -294,11 +289,6 @@ std::unique_ptr<operator_data> sirius_physical_vector_cluster_label::execute(
           0);
       }
       if (_exact_side) {
-        if (!_sort_by_label) {
-          throw invalid_input_exception(
-            "[sirius_physical_vector_cluster_label] FP32 rows kept beside the batch need the batch "
-            "to leave sorted by label.");
-        }
         bool in_table = false;
         if (_table_rows && rows > 0) {
           auto const rowids = input_view.column(static_cast<cudf::size_type>(*_rowid_column));
@@ -354,11 +344,6 @@ std::unique_ptr<operator_data> sirius_physical_vector_cluster_label::execute(
     }
     std::unique_ptr<cudf::column> routes;
     if (_route_probes > 0) {
-      if (!_sort_by_label) {
-        throw invalid_input_exception(
-          "[sirius_physical_vector_cluster_label] carried routes need the batch to leave sorted by "
-          "label.");
-      }
       auto const probes = static_cast<cudf::size_type>(_route_probes);
       std::unique_ptr<cudf::column> values;
       if (rows > 0) {
@@ -396,68 +381,45 @@ std::unique_ptr<operator_data> sirius_physical_vector_cluster_label::execute(
     }
     cudf::table_view out_view(cols);
 
-    if (_sort_by_label) {
-      auto const order =
-        cudf::sorted_order(cudf::table_view({labels->view()}), {}, {}, task_stream, mr);
-      auto sorted = cudf::gather(
-        out_view, order->view(), cudf::out_of_bounds_policy::DONT_CHECK, task_stream, mr);
-      output_batches.push_back(
-        sirius::make_data_batch(std::move(sorted), mem, stream, batch_telemetry()));
-      if (side_number) {
-        // The input batch itself, seen as its vector column: no copy, and it goes to the tiers
-        // in the order it came. Last, so a task that fails before this leaves no batch behind.
-        struct side_owner {
-          cucascade::read_only_data_batch input_lock;
-        };
-        auto const vectors = input_view.column(static_cast<cudf::size_type>(_vector_column));
-        auto const side_bytes =
-          rows * static_cast<std::size_t>(_dim) * sizeof(float) + (rows + 1) * sizeof(std::int32_t);
-        auto side = sirius::make_data_batch_from_view(cudf::table_view({vectors}),
-                                                      side_owner{std::move(input_ro)},
-                                                      side_bytes,
-                                                      mem,
-                                                      stream,
-                                                      batch_telemetry());
-        _exact_side->put(*side_number, side, [&] {
-          auto const pipeline = get_pipeline();
-          auto manager =
-            _exact_side_context != nullptr && pipeline != nullptr
-              ? _exact_side_context->get_data_repository_manager(pipeline->get_query_id())
-              : nullptr;
-          if (!manager || _exact_side_reader == nullptr) {
-            throw invalid_input_exception(
-              "[sirius_physical_vector_cluster_label] no repository manager to hold the FP32 "
-              "rows kept beside a half-precision corpus.");
-          }
-          auto repo  = std::make_unique<cucascade::shared_data_repository>();
-          auto* held = repo.get();
-          manager->add_new_repository(
-            _exact_side_reader->get_operator_id(), "exact_rows", std::move(repo));
-          return held;
-        });
-      }
-      continue;
+    auto const order =
+      cudf::sorted_order(cudf::table_view({labels->view()}), {}, {}, task_stream, mr);
+    auto sorted = cudf::gather(
+      out_view, order->view(), cudf::out_of_bounds_policy::DONT_CHECK, task_stream, mr);
+    output_batches.push_back(
+      sirius::make_data_batch(std::move(sorted), mem, stream, batch_telemetry()));
+    if (side_number) {
+      // The input batch itself, seen as its vector column: no copy, and it goes to the tiers
+      // in the order it came. Last, so a task that fails before this leaves no batch behind.
+      struct side_owner {
+        cucascade::read_only_data_batch input_lock;
+      };
+      auto const vectors = input_view.column(static_cast<cudf::size_type>(_vector_column));
+      auto const side_bytes =
+        rows * static_cast<std::size_t>(_dim) * sizeof(float) + (rows + 1) * sizeof(std::int32_t);
+      auto side = sirius::make_data_batch_from_view(cudf::table_view({vectors}),
+                                                    side_owner{std::move(input_ro)},
+                                                    side_bytes,
+                                                    mem,
+                                                    stream,
+                                                    batch_telemetry());
+      _exact_side->put(*side_number, side, [&] {
+        auto const pipeline = get_pipeline();
+        auto manager =
+          _exact_side_context != nullptr && pipeline != nullptr
+            ? _exact_side_context->get_data_repository_manager(pipeline->get_query_id())
+            : nullptr;
+        if (!manager || _exact_side_reader == nullptr) {
+          throw invalid_input_exception(
+            "[sirius_physical_vector_cluster_label] no repository manager to hold the FP32 "
+            "rows kept beside a half-precision corpus.");
+        }
+        auto repo  = std::make_unique<cucascade::shared_data_repository>();
+        auto* held = repo.get();
+        manager->add_new_repository(
+          _exact_side_reader->get_operator_id(), "exact_rows", std::move(repo));
+        return held;
+      });
     }
-
-    // The labels are this operator's; the other columns stay the input batch's, held read-only
-    // for as long as the output batch lives.
-    struct label_owner {
-      std::shared_ptr<cudf::column> labels;
-      std::shared_ptr<cudf::column> half_values;
-      std::shared_ptr<cudf::column> half_offsets;
-      std::shared_ptr<cudf::column> half_errors;
-      cucascade::read_only_data_batch input_lock;
-    };
-    auto const bytes = input_ro.get_data()->get_size_in_bytes() + label_bytes +
-                       (half_values ? half_values->alloc_size() : 0) +
-                       (half_errors ? half_errors->alloc_size() : 0);
-    label_owner owner{std::move(labels),
-                      std::move(half_values),
-                      std::move(half_offsets),
-                      std::move(half_errors),
-                      std::move(input_ro)};
-    output_batches.push_back(sirius::make_data_batch_from_view(
-      out_view, std::move(owner), bytes, mem, stream, batch_telemetry()));
   }
   return std::make_unique<pipelineable_operator_data>(output_batches, input.get_position());
 }

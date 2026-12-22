@@ -2377,7 +2377,6 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
       // is labelled and sorted, in the scan's own pipeline. Ranges are sized under what one
       // list column can hold (2^31 child values), with room: they are even in cluster ids and
       // only roughly so in rows.
-      label_ptr->sort_by_label(true);
       auto const n_clusters  = static_cast<std::uint64_t>(centroids->size());
       auto const row_bytes   = static_cast<std::uint64_t>(req.dim) * sizeof(float) + 16;
       auto const corpus      = static_cast<std::uint64_t>(cardinality) * row_bytes;

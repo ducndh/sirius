@@ -46,8 +46,8 @@ namespace op {
  * written in cluster order beforehand, with the id as a column. This labels the rows as the scan
  * delivers them instead -- the nearest centroid of the join's clustering, as an INT32 column at
  * @c label_index -- so an ORDER BY on that column above it is all that stands between an
- * unordered table and the layout the join reads. The other columns pass through as views of the
- * input batch, unless the batch is to leave sorted by label (sort_by_label()).
+ * unordered table and the layout the join reads. Each batch leaves sorted by label, as a copy:
+ * what a partition on cluster-id ranges directly above this operator reads.
  */
 class sirius_physical_vector_cluster_label : public sirius_physical_operator {
  public:
@@ -68,10 +68,6 @@ class sirius_physical_vector_cluster_label : public sirius_physical_operator {
   {
     return sirius::OrderPreservationType::INSERTION_ORDER;
   }
-
-  /// Emit each batch sorted by label, as a copy, instead of as views of the input in its own
-  /// order: what a partition on cluster-id ranges directly above this operator reads.
-  void sort_by_label(bool on) { _sort_by_label = on; }
 
   /// The centroids it labels by, borrowed.
   [[nodiscard]] const cudf::column* centroids() const { return _centroids; }
@@ -100,24 +96,19 @@ class sirius_physical_vector_cluster_label : public sirius_physical_operator {
   /// |x - half(x)|. The join filters and scores against the half rows, turns the error into an
   /// interval around each distance, and reads single FP32 rows for the pairs the intervals leave
   /// open.
-  void store_half_with_exact(bool on)
-  {
-    _store_half = on;
-    _keep_exact = on;
-  }
+  void store_half_with_exact(bool on) { _store_half = on; }
 
   /// As store_half_with_exact(), with the FP32 rows kept out of the batch: they go to @p side as
   /// batches of their own, in arrival order, held in a repository registered for @p reader (the
   /// join that reads them) with @p context's repository manager, and the batch carries after its
   /// other columns each row's rounding error and its vss::exact_rows_side::position() (BIGINT).
-  /// What is sorted and merged downstream is then the half rows and eight bytes a row. Needs
-  /// sort_by_label(): the batch that leaves is a copy, and the input becomes the side batch.
+  /// What is sorted and merged downstream is then the half rows and eight bytes a row. The input
+  /// becomes the side batch.
   void store_half_beside(std::shared_ptr<vss::exact_rows_side> side,
                          duckdb::SiriusContext* context,
                          const sirius_physical_operator* reader)
   {
     _store_half         = true;
-    _keep_exact         = true;
     _exact_side         = std::move(side);
     _exact_side_context = context;
     _exact_side_reader  = reader;
@@ -144,11 +135,11 @@ class sirius_physical_vector_cluster_label : public sirius_physical_operator {
   /// Each batch also carries, last, each row's @p probes nearest centroids from its FP32 row,
   /// nearest first, as a FLOAT list (ids below 2^24 are exact): the clusters a join routes the row
   /// to, as vss::nearest_centroid_ids() ranks them, so the join need not hold the FP32 rows to
-  /// route them. Needs sort_by_label().
+  /// route them.
   void carry_routes(std::int64_t probes) { _route_probes = probes; }
 
   /// The labeler holds a half-precision copy of a batch's vectors and the candidates of its rows;
-  /// a sorted batch is a second copy of it while the input is still held. A batch that keeps its
+  /// the sorted batch is a second copy of it while the input is still held. A batch that keeps its
   /// FP32 rows beside their half copy is half as large again, and so is its sorted copy.
   [[nodiscard]] std::size_t no_history_peak_memory_estimate(
     const input_stats& stats) const override;
@@ -164,9 +155,7 @@ class sirius_physical_vector_cluster_label : public sirius_physical_operator {
   std::shared_ptr<const cudf::column> _held_centroids;
   std::int64_t _dim;
   cuvs::distance::DistanceType _metric;
-  bool _sort_by_label{false};
   bool _store_half{false};
-  bool _keep_exact{false};
   std::shared_ptr<vss::exact_rows_side> _exact_side;
   std::shared_ptr<vss::pca_rotation> _rotation;
   duckdb::SiriusContext* _exact_side_context{nullptr};
