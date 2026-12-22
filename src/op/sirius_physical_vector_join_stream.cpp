@@ -8354,58 +8354,44 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     }
   }
 
-  /// Sweep 0 over a scanned corpus with the block's rows on the host: the @p m rows routed to
-  /// @p slice (its cluster's nearest rows when @p nearest) ranked against it in FP32 a piece of
-  /// kFirstMetPieceRows at a time, each row's k made exact from the slice's rows and folded into
-  /// its answer. Rows are ranked independently, so the pieces give what one search would.
+  /// Sweep 0 over a scanned corpus with the block's rows on the host: the @p m rows whose nearest
+  /// cluster is @p slice's ranked against it in FP32 a piece of kFirstMetPieceRows at a time, each
+  /// row's k made exact from the slice's rows and folded into its answer. Rows are ranked
+  /// independently, so the pieces give what one search would.
   void rank_on_host_rows(chunk_cluster_run const& slice,
                          std::size_t j,
                          vss::dataset_matrix_view slice_view,
                          std::int64_t const* rows_c,
                          std::int64_t m,
-                         bool nearest,
                          std::int64_t k_eff,
                          std::int64_t id_base,
-                         vss::exact_rows const* source)
+                         vss::exact_rows const& source)
   {
     auto const& edge_begin    = s.routed->edge_begin;
     auto const& nearest_edges = s.routed->nearest_edges;
     auto const cluster        = static_cast<std::size_t>(slice.cluster);
-    std::vector<std::int64_t> slice_rows_c;
-    std::int64_t const* host_rows_c = nullptr;
-    if (nearest) {
-      // A cluster's nearest rows are read on the host for every slice, and a copy per slice
-      // would wait for the search of the slice before it, so they all come over once.
-      if (w.nearest_at.empty()) {
-        w.nearest_at.assign(nearest_edges.size() + 1, 0);
-        for (std::size_t c = 0; c < nearest_edges.size(); ++c) {
-          w.nearest_at[c + 1] = w.nearest_at[c] + static_cast<std::int64_t>(nearest_edges[c]);
-        }
-        w.nearest_rows.resize(static_cast<std::size_t>(w.nearest_at.back()));
-        for (std::size_t c = 0; c < nearest_edges.size(); ++c) {
-          if (nearest_edges[c] == 0) { continue; }
-          CUDF_CUDA_TRY(
-            cudaMemcpyAsync(w.nearest_rows.data() + w.nearest_at[c],
-                            s.routed_rows + edge_begin[c],
-                            static_cast<std::size_t>(nearest_edges[c]) * sizeof(std::int64_t),
-                            cudaMemcpyDeviceToHost,
-                            stream.get()));
-        }
-        stream.sync();
+    // A cluster's nearest rows are read on the host for every slice, and a copy per slice
+    // would wait for the search of the slice before it, so they all come over once.
+    if (w.nearest_at.empty()) {
+      w.nearest_at.assign(nearest_edges.size() + 1, 0);
+      for (std::size_t c = 0; c < nearest_edges.size(); ++c) {
+        w.nearest_at[c + 1] = w.nearest_at[c] + static_cast<std::int64_t>(nearest_edges[c]);
       }
-      host_rows_c = w.nearest_rows.data() + w.nearest_at[cluster];
-    } else {
-      slice_rows_c.resize(static_cast<std::size_t>(m));
-      CUDF_CUDA_TRY(cudaMemcpyAsync(slice_rows_c.data(),
-                                    rows_c,
-                                    slice_rows_c.size() * sizeof(std::int64_t),
-                                    cudaMemcpyDeviceToHost,
-                                    stream.get()));
+      w.nearest_rows.resize(static_cast<std::size_t>(w.nearest_at.back()));
+      for (std::size_t c = 0; c < nearest_edges.size(); ++c) {
+        if (nearest_edges[c] == 0) { continue; }
+        CUDF_CUDA_TRY(
+          cudaMemcpyAsync(w.nearest_rows.data() + w.nearest_at[c],
+                          s.routed_rows + edge_begin[c],
+                          static_cast<std::size_t>(nearest_edges[c]) * sizeof(std::int64_t),
+                          cudaMemcpyDeviceToHost,
+                          stream.get()));
+      }
       stream.sync();
-      host_rows_c = slice_rows_c.data();
     }
-    auto const piece_rows = static_cast<std::int64_t>(routed_queries->size()) / dim;
-    auto const ranked     = plan.search_metric;
+    auto const* host_rows_c = w.nearest_rows.data() + w.nearest_at[cluster];
+    auto const piece_rows   = static_cast<std::int64_t>(routed_queries->size()) / dim;
+    auto const ranked       = plan.search_metric;
     for (std::int64_t at = 0; at < m; at += piece_rows) {
       auto const n      = std::min(piece_rows, m - at);
       auto const floats = static_cast<std::size_t>(n * dim);
@@ -8426,21 +8412,19 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
           ? vss::gemm_topk(res, slice_view, queries_view, k_eff, ranked, mr)
           : vss::brute_force_knn_untrimmed(
               res, vss::brute_force_build(res, slice_view, ranked), queries_view, k_eff, mr);
-      if (source != nullptr) {
-        vss::exact_distances(routed_queries->data(),
-                             nullptr,
-                             knn.k,
-                             knn.neighbors->view().data<std::int64_t>(),
-                             knn.distances->mutable_view().data<float>(),
-                             n * knn.k,
-                             *source,
-                             dim,
-                             stream,
-                             mr,
-                             nullptr,
-                             0.f,
-                             ip);
-      }
+      vss::exact_distances(routed_queries->data(),
+                           nullptr,
+                           knn.k,
+                           knn.neighbors->view().data<std::int64_t>(),
+                           knn.distances->mutable_view().data<float>(),
+                           n * knn.k,
+                           source,
+                           dim,
+                           stream,
+                           mr,
+                           nullptr,
+                           0.f,
+                           ip);
       if (plan.half_intervals) {
         vss::half_interval_upper(knn.distances->mutable_view().data<float>(),
                                  nullptr,
@@ -8548,25 +8532,19 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       // the price of routing rows rather than runs.
       auto const m       = ee - eb;
       auto const* rows_c = s.routed_rows + eb;
-      if (st.probe_rows_on_host && sweep == 0 && !plan.seed && !radius_join && !plan.f16_sweep0 &&
-          !plan.int8_search && plan.rescore) {
+      if (st.probe_rows_on_host && sweep == 0) {
         w.scanned_pairs += slice_rows * m;
-        std::optional<vss::exact_rows> source;
-        if (plan.scan_f16) {
-          source = rows.scan_source(static_cast<std::size_t>(&slice - runs_of(rows.j).data()));
-        }
         rank_on_host_rows(slice,
                           rows.j,
                           slice_view,
                           rows_c,
                           m,
-                          eb == edge_begin[static_cast<std::size_t>(slice.cluster)] && ee == split,
                           k_eff,
                           rows.base + slice.begin,
-                          source ? &*source : nullptr);
+                          rows.scan_source(run));
         continue;
       }
-      gather_routed_probe(slice, eb, ee, split, m, rows_c);
+      gather_routed_probe(m, rows_c);
       // Sweep 1 over host probe rows gathers none: it reads no probe row here.
       auto const queries_view =
         raft::make_device_matrix_view<const float, std::int64_t, raft::row_major>(
@@ -8824,71 +8802,11 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     }
   }
 
-  /// The probe rows routed to @p slice's cluster gathered where the search reads them: from the
-  /// host rows in sweep 0 when they are on the host, from the device's otherwise.
-  void gather_routed_probe(chunk_cluster_run const& slice,
-                           std::int64_t eb,
-                           std::int64_t ee,
-                           std::int64_t split,
-                           std::int64_t m,
-                           std::int64_t const* rows_c)
+  /// The @p m probe rows @p rows_c routed to a slice's cluster gathered where the search reads
+  /// them. Rows on the host are read in sweep 0 only, by rank_on_host_rows().
+  void gather_routed_probe(std::int64_t m, std::int64_t const* rows_c)
   {
-    auto const& edge_begin    = s.routed->edge_begin;
-    auto const& nearest_edges = s.routed->nearest_edges;
-    if (st.probe_rows_on_host) {
-      if (sweep == 0) {
-        auto const cluster = static_cast<std::size_t>(slice.cluster);
-        std::vector<std::int64_t> slice_rows_c;
-        std::int64_t const* host_rows_c = nullptr;
-        if (eb == edge_begin[cluster] && ee == split) {
-          // The usual sweep 0, a cluster's nearest rows. They are read on the host for every
-          // slice, and a copy per slice would wait for the search of the slice before it, so
-          // they all come over once.
-          if (w.nearest_at.empty()) {
-            w.nearest_at.assign(nearest_edges.size() + 1, 0);
-            for (std::size_t c = 0; c < nearest_edges.size(); ++c) {
-              w.nearest_at[c + 1] = w.nearest_at[c] + static_cast<std::int64_t>(nearest_edges[c]);
-            }
-            w.nearest_rows.resize(static_cast<std::size_t>(w.nearest_at.back()));
-            for (std::size_t c = 0; c < nearest_edges.size(); ++c) {
-              if (nearest_edges[c] == 0) { continue; }
-              CUDF_CUDA_TRY(
-                cudaMemcpyAsync(w.nearest_rows.data() + w.nearest_at[c],
-                                s.routed_rows + edge_begin[c],
-                                static_cast<std::size_t>(nearest_edges[c]) * sizeof(std::int64_t),
-                                cudaMemcpyDeviceToHost,
-                                stream.get()));
-            }
-            stream.sync();
-          }
-          host_rows_c = w.nearest_rows.data() + w.nearest_at[cluster];
-        } else {
-          slice_rows_c.resize(static_cast<std::size_t>(m));
-          CUDF_CUDA_TRY(cudaMemcpyAsync(slice_rows_c.data(),
-                                        rows_c,
-                                        slice_rows_c.size() * sizeof(std::int64_t),
-                                        cudaMemcpyDeviceToHost,
-                                        stream.get()));
-          stream.sync();
-          host_rows_c = slice_rows_c.data();
-        }
-        auto const floats = static_cast<std::size_t>(m * dim);
-        if (floats > routed_queries->size()) {
-          throw std::logic_error(
-            "[sirius_physical_vector_join_stream] a sweep over host probe rows gathers a slice "
-            "past its piece");
-        }
-        auto* const gathered =
-          w.query_stage.next(std::max(floats, static_cast<std::size_t>(routed_queries->size())));
-        st.host_rows->gather(host_rows_c, static_cast<std::size_t>(m), gathered);
-        CUDF_CUDA_TRY(cudaMemcpyAsync(routed_queries->data(),
-                                      gathered,
-                                      floats * sizeof(float),
-                                      cudaMemcpyHostToDevice,
-                                      stream.get()));
-        w.query_stage.sent(stream);
-      }
-    } else if (!direct && pair_step == nullptr) {
+    if (!st.probe_rows_on_host && !direct && pair_step == nullptr) {
       vss::gather_rows(
         s.search_queries.data_handle(), dim, rows_c, m, routed_queries->data(), stream);
     }
