@@ -6101,9 +6101,22 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     // A block that holds its rows' half copies (carried_routes()) reads both its probe rows and
     // its corpus rows from the table by corpus row id; each read row is kept in the block's cache,
     // which every settle of the block uses for both, until it is full.
+    auto const settle_start = std::chrono::steady_clock::now();
+    struct total_time {
+      settle_reads& reads;
+      std::chrono::steady_clock::time_point from;
+      ~total_time()
+      {
+        if (half_times()) { reads.total_seconds += since(from); }
+      }
+    } const timed_total{w.reads, settle_start};
     settle_row_cache* const cache = probe_at.carried() ? &row_cache() : nullptr;
     std::unique_lock<std::mutex> cache_lock;
-    if (cache != nullptr) { cache_lock = std::unique_lock<std::mutex>{cache->mutex()}; }
+    if (cache != nullptr) {
+      auto const l0 = std::chrono::steady_clock::now();
+      cache_lock    = std::unique_lock<std::mutex>{cache->mutex()};
+      if (half_times()) { w.reads.lock_seconds += since(l0); }
+    }
     // By where the corpus row's FP32 copy is (its corpus row, or its place in the side batches):
     // a row several probe rows ask for is read once, and a batch's rows together.
     auto const reader     = _op.fp32_rows();
@@ -6208,6 +6221,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     std::vector<std::int32_t> local_slot;
     std::vector<float> local_rows;
     if (cache != nullptr) {
+      auto const m0          = std::chrono::steady_clock::now();
       auto const& corpus_ids = *probe_at.corpus_ids;
       std::vector<std::int32_t> missing;
       missing.reserve(pairs.size());
@@ -6226,14 +6240,26 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
       std::vector<float> read_rows(std::min(missing.size(), piece_rows) * row_floats);
       std::vector<std::int64_t> part;
       nvtx_scoped_range const range{"vj exact read"};
+      if (half_times()) { w.reads.first_list_seconds += since(m0); }
       for (std::size_t at = 0; at < missing.size(); at += piece_rows) {
         auto const n = std::min(piece_rows, missing.size() - at);
         part.resize(n);
         for (std::size_t p = 0; p < n; ++p) {
           part[p] = id_of(missing[at + p]);
         }
+        auto const q0 = std::chrono::steady_clock::now();
         w.reads.seconds += probe_at.read(part, read_rows.data());
         w.reads.probe_rows += static_cast<std::int64_t>(n);
+        auto const q1 = std::chrono::steady_clock::now();
+        if (half_times()) { w.reads.first_read_seconds += since(q0); }
+        struct keep_time {
+          settle_reads& reads;
+          std::chrono::steady_clock::time_point from;
+          ~keep_time()
+          {
+            if (half_times()) { reads.first_keep_seconds += since(from); }
+          }
+        } const timed_keep{w.reads, q1};
         for (std::size_t p = 0; p < n; ++p) {
           auto const* row = read_rows.data() + p * row_floats;
           cache->keep(part[p], row);
@@ -6268,6 +6294,14 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     using group_read = settle_group_reads::group;
     // Group @p i from pair @p at: its pairs, which rows it reads, and each pair's corpus slot.
     auto const prepare = [&](std::size_t i, std::size_t at) {
+      struct prepare_time {
+        settle_reads& reads;
+        std::chrono::steady_clock::time_point from;
+        ~prepare_time()
+        {
+          if (half_times()) { reads.prepare_seconds += since(from); }
+        }
+      } const timed{w.reads, std::chrono::steady_clock::now()};
       auto& gr = reads.remake(i);
       gr.at    = at;
       gr.g     = group_size(at);
@@ -6311,7 +6345,8 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     };
     // Group @p i's rows in its buffer: the table's from its read ahead, if one ran, the rest here.
     auto const finish = [&](std::size_t i) {
-      auto& gr = reads.at(i);
+      auto const e0 = std::chrono::steady_clock::now();
+      auto& gr      = reads.at(i);
       if (!gr.plan.table_rowids.empty()) {
         auto const seconds = reads.table_rows(i, w.reads.wait_seconds);
         w.reads.seconds += seconds;
@@ -6322,11 +6357,16 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
         auto* const to = gr.rows->data() + gr.plan.table_rowids.size() * row_floats;
         w.reads.seconds += reader.read_batches(gr.plan, to, on, mr);
       }
+      auto const e1 = std::chrono::steady_clock::now();
       if (cache != nullptr) {
         for (std::size_t r = 0; r < gr.read_ids.size(); ++r) {
           cache->keep(gr.read_ids[r], gr.rows->data() + r * row_floats);
         }
         w.reads.cached_rows += static_cast<std::int64_t>(gr.cached.size());
+      }
+      if (half_times()) {
+        w.reads.finish_seconds += std::chrono::duration<double>(e1 - e0).count();
+        w.reads.keep_seconds += since(e1);
       }
       w.reads.rows += static_cast<std::int64_t>(gr.plan.rows());
       w.reads.pairs += static_cast<std::int64_t>(gr.g);
@@ -6406,6 +6446,11 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
                                     on.get()));
       CUDF_CUDA_TRY(cudaMemcpyAsync(
         buffers.base.data(), &base, sizeof(base), cudaMemcpyHostToDevice, on.get()));
+      if (half_times()) {
+        auto const c0 = std::chrono::steady_clock::now();
+        on.sync();
+        w.reads.corpus_copy_seconds += since(c0);
+      }
       for (std::size_t from = at, end = at + g; from < end;) {
         if (from > at) { _op.stop_if_query_ended(); }
         auto const n  = piece_size(from, end);
@@ -6443,8 +6488,10 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
             w.reads.cached_rows +=
               static_cast<std::int64_t>(distinct_probe.size() - missing.size());
             if (!missing.empty()) {
+              auto const p0 = std::chrono::steady_clock::now();
               std::vector<float> read_rows(missing.size() * row_floats);
               w.reads.seconds += probe_at.read(missing, read_rows.data());
+              if (half_times()) { w.reads.probe_read_seconds += since(p0); }
               w.reads.probe_rows += static_cast<std::int64_t>(missing.size());
               for (std::size_t m = 0; m < missing.size(); ++m) {
                 auto const* row = read_rows.data() + m * row_floats;
@@ -6455,6 +6502,10 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
             }
           } else {
             probe_at.host->gather(distinct_probe.data(), distinct_probe.size(), probe_rows.data());
+          }
+          auto const h1 = std::chrono::steady_clock::now();
+          if (half_times()) {
+            w.reads.probe_host_seconds += std::chrono::duration<double>(h1 - r0).count();
           }
           if (pre == nullptr) {
             device_probe.resize(probe_rows.size(), on);
@@ -6469,6 +6520,10 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
                                         probe_rows.size() * sizeof(float),
                                         cudaMemcpyHostToDevice,
                                         on.get()));
+          if (half_times()) {
+            on.sync();
+            w.reads.probe_copy_seconds += since(h1);
+          }
           probe = device_probe.data();
         } else {
           for (std::size_t p = 0; p < n; ++p) {
@@ -9580,7 +9635,10 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   /// to the answer.
   void finish_settle_off_walk()
   {
-    if (!settle_off.wait()) { return; }
+    auto const w0     = std::chrono::steady_clock::now();
+    bool const waited = settle_off.wait();
+    if (half_times()) { w.reads.off_walk_wait_seconds += since(w0); }
+    if (!waited) { return; }
     auto& job = settle_off.the_job();
     if (job.read_inline) {
       auto const from = std::chrono::steady_clock::now();
@@ -9658,6 +9716,36 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
                  gib(_op._settle_cache_bytes));
   }
 
+  /// The settles' wall time by step (SIRIUS_VSS_HALF_TIMES=1).
+  void report_settle_steps() const
+  {
+    if (!half_times()) { return; }
+    auto const& r = w.reads;
+    std::fprintf(stderr,
+                 "[vecjoin-phase] settle steps: total %.3f s = lock %.3f + sort %.3f + first "
+                 "probe rows (list %.3f, read %.3f, keep %.3f) + prepare %.3f + finish %.3f (read "
+                 "wait %.3f) + keep %.3f + order %.3f + corpus copy %.3f + probe rows (host %.3f, "
+                 "of it read %.3f; copy %.3f) + score %.3f; pair thread waited %.3f s for "
+                 "settles off the walk\n",
+                 r.total_seconds,
+                 r.lock_seconds,
+                 r.sort_seconds,
+                 r.first_list_seconds,
+                 r.first_read_seconds,
+                 r.first_keep_seconds,
+                 r.prepare_seconds,
+                 r.finish_seconds,
+                 r.wait_seconds,
+                 r.keep_seconds,
+                 r.order_seconds,
+                 r.corpus_copy_seconds,
+                 r.probe_host_seconds,
+                 r.probe_read_seconds,
+                 r.probe_copy_seconds,
+                 r.kernel_seconds,
+                 r.off_walk_wait_seconds);
+  }
+
   /// What this task's radius join over half-rounded rows logged and settled (debug only).
   void report_half_radius() const
   {
@@ -9700,6 +9788,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
         static_cast<long long>(w.reads.pieces),
         static_cast<long long>(w.reads.groups));
     }
+    report_settle_steps();
   }
 
   /// A pair task starts from the open pairs its block's earlier tasks logged and left unsettled.
@@ -9909,6 +9998,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
                    static_cast<long long>(w.reads.pieces),
                    w.reads.kernel_seconds,
                    w.ht_final);
+      report_settle_steps();
     }
     CUDF_CUDA_TRY(cudaMemcpyAsync(st.acc_distances->mutable_view().data<float>(),
                                   acc_d.data(),

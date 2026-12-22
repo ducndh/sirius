@@ -193,6 +193,16 @@ struct settle_reads {
   std::int64_t cached_rows{0};
   double sort_seconds{0}, order_seconds{0}, probe_seconds{0}, kernel_seconds{0}, wait_seconds{0};
   std::int64_t pieces{0}, groups{0}, probe_rows_moved{0};
+  /// SIRIUS_VSS_HALF_TIMES=1: the settle's wall time by step. lock: waiting for the cache;
+  /// first_*: listing, reading and keeping the probe rows read once per settle; prepare: making
+  /// the groups (cached corpus rows copied); finish: a group's rows (read waits included) and
+  /// keeping them; corpus_copy: a group's rows to the device; probe_host / probe_read /
+  /// probe_copy: a piece's probe rows gathered, read where missing, and copied to the device.
+  double lock_seconds{0}, first_list_seconds{0}, first_read_seconds{0}, first_keep_seconds{0};
+  double prepare_seconds{0}, finish_seconds{0}, keep_seconds{0}, corpus_copy_seconds{0};
+  double probe_host_seconds{0}, probe_read_seconds{0}, probe_copy_seconds{0}, total_seconds{0};
+  /// The pair thread's waits for a settle off the walk.
+  double off_walk_wait_seconds{0};
 };
 
 /**
