@@ -66,24 +66,18 @@ TEST_CASE("search_plan compares squared radii and gap-checks only top-k re-score
   plan.rescore       = true;
   plan.search_metric = cuvs::distance::DistanceType::L2SqrtExpanded;
   plan.search_radius = 0.5f;
-  sirius::op::plan_bound_checks(plan, false, nullptr, nullptr, false);
+  sirius::op::plan_bound_checks(plan, false, nullptr);
   CHECK(plan.sqrt_at_end);
   CHECK(plan.radius_bound == sirius::vss::half_tier::squared_radius_limit(0.5f));
   CHECK(plan.gap_rescore);
-  CHECK_FALSE(plan.gap_stats_on);
 
-  sirius::op::plan_bound_checks(plan, false, nullptr, "1", false);
-  CHECK(plan.gap_stats_on);
-  sirius::op::plan_bound_checks(plan, false, nullptr, nullptr, /*debug=*/true);
-  CHECK(plan.gap_stats_on);
-  sirius::op::plan_bound_checks(plan, false, "0", "1", true);
+  sirius::op::plan_bound_checks(plan, false, "0");
   CHECK_FALSE(plan.gap_rescore);
-  CHECK_FALSE(plan.gap_stats_on);
-  sirius::op::plan_bound_checks(plan, /*radius_join=*/true, nullptr, nullptr, false);
+  sirius::op::plan_bound_checks(plan, /*radius_join=*/true, nullptr);
   CHECK_FALSE(plan.gap_rescore);
 
   plan.search_metric = cuvs::distance::DistanceType::L2Expanded;
-  sirius::op::plan_bound_checks(plan, true, nullptr, nullptr, false);
+  sirius::op::plan_bound_checks(plan, true, nullptr);
   CHECK_FALSE(plan.sqrt_at_end);
   CHECK(plan.radius_bound == 0.5f);
 }

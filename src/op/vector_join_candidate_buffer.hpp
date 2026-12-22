@@ -177,12 +177,8 @@ struct candidate_buffer {
                          vss::code_bound_terms const& terms,
                          ::cuda::stream_ref stream,
                          rmm::device_async_resource_ref mr);
-  /// Keeps the pending pairs whose code is within their row's @p limit, compacted to the front,
-  /// counting what it trims into @p stats when given.
+  /// Keeps the pending pairs whose code is within their row's @p limit, compacted to the front.
   void keep_within(float const* limit,
-                   std::int64_t n_rows,
-                   std::int64_t k,
-                   vss::gap_rescore_stats* stats,
                    ::cuda::stream_ref stream,
                    rmm::device_async_resource_ref mr);
 };

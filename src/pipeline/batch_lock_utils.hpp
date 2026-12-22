@@ -19,7 +19,6 @@
 #include "compression/simpatico_compressed_representation.hpp"
 #include "data/spill_io_stats.hpp"
 #include "log/logging.hpp"
-#include "telemetry/build_account.hpp"
 
 #include <cuda/stream>
 
@@ -178,10 +177,7 @@ inline std::optional<lock_and_prepare_batch_result> lock_and_prepare_batch(
       {
         std::ignore =
           cucascade::data_batch::to_idle(std::move(read_accessor));  // release the read lock
-        namespace acct                             = sirius::telemetry::build_account;
-        auto const lock_start                      = acct::now_if_enabled();
         cucascade::mutable_data_batch mut_accessor = batch->to_mutable();
-        auto const lock_end                        = acct::now_if_enabled();
 
         // this upgrade to mutable is not atomic (shared released, then exclusive acquire): a
         // concurrent consumer of a shared spilled batch may have converted it in the gap.
@@ -215,13 +211,6 @@ inline std::optional<lock_and_prepare_batch_result> lock_and_prepare_batch(
                                                mut_accessor.get_data()->get_size_in_bytes(),
                                                spill::micros_since(started),
                                                compressed);
-          if (acct::enabled()) {
-            auto& c = acct::get();
-            c.restore_lock.add(0, lock_start, lock_end);
-            (source_tier == cucascade::memory::Tier::DISK ? c.restore_from_disk
-                                                          : c.restore_from_host)
-              .add(source_bytes, lock_end, acct::clock::now());
-          }
         }
 
         // exclusive mutable access dropped.

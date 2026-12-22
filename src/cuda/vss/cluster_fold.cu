@@ -36,7 +36,6 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
-#include <mutex>
 #include <optional>
 #include <random>
 #include <vector>
@@ -1040,46 +1039,6 @@ __global__ void gap_take_kernel(int64_t const* picked,
     out_rows[i]    = rows[src];
     out_ids[i]     = ids[src];
     out_codes[i]   = codes[src];
-  }
-}
-
-__global__ void gap_row_counts_kernel(int32_t const* rows,
-                                      float const* codes,
-                                      int64_t n,
-                                      float const* limit,
-                                      int32_t* total,
-                                      int32_t* kept)
-{
-  for (int64_t i = blockIdx.x * static_cast<int64_t>(blockDim.x) + threadIdx.x; i < n;
-       i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
-    atomicAdd(total + rows[i], 1);
-    if (codes[i] <= limit[rows[i]]) { atomicAdd(kept + rows[i], 1); }
-  }
-}
-
-// Per row with candidates, what the literal m k rule (re-score the first m k when c_(m k) is past
-// the limit, m = 2 then 4, else all) does, given that the limit keeps j of the row's n: slots
-// [rows, n < 2k, m = 2, m = 4, fallback, re-scored by the literal rule].
-__global__ void gap_stats_kernel(
-  int32_t const* total, int32_t const* kept, int64_t n_rows, int64_t k, unsigned long long* out)
-{
-  for (int64_t r = blockIdx.x * static_cast<int64_t>(blockDim.x) + threadIdx.x; r < n_rows;
-       r += static_cast<int64_t>(gridDim.x) * blockDim.x) {
-    auto const n = static_cast<int64_t>(total[r]);
-    if (n == 0) { continue; }
-    auto const j = static_cast<int64_t>(kept[r]);
-    int slot     = 4;
-    auto literal = n;
-    if (n < 2 * k) {
-      slot = 1;
-    } else if (j < 2 * k) {
-      slot = 2, literal = 2 * k;
-    } else if (n >= 4 * k && j < 4 * k) {
-      slot = 3, literal = 4 * k;
-    }
-    atomicAdd(out, 1ull);
-    atomicAdd(out + slot, 1ull);
-    atomicAdd(out + 5, static_cast<unsigned long long>(literal));
   }
 }
 
@@ -2118,36 +2077,6 @@ void float16_seed_upper_bound(float* bound,
   CUDF_CUDA_TRY(cudaGetLastError());
 }
 
-namespace {
-std::mutex gap_totals_mutex;
-gap_rescore_stats gap_totals;
-}  // namespace
-
-gap_rescore_stats gap_rescore_totals()
-{
-  std::lock_guard<std::mutex> lock(gap_totals_mutex);
-  return gap_totals;
-}
-
-void add_gap_rescore_totals(gap_rescore_stats const& s)
-{
-  std::lock_guard<std::mutex> lock(gap_totals_mutex);
-  gap_totals.candidates += s.candidates;
-  gap_totals.kept += s.kept;
-  gap_totals.rows += s.rows;
-  gap_totals.short_rows += s.short_rows;
-  gap_totals.m2_rows += s.m2_rows;
-  gap_totals.m4_rows += s.m4_rows;
-  gap_totals.fallback_rows += s.fallback_rows;
-  gap_totals.literal_rescored += s.literal_rescored;
-}
-
-void reset_gap_rescore_totals()
-{
-  std::lock_guard<std::mutex> lock(gap_totals_mutex);
-  gap_totals = gap_rescore_stats{};
-}
-
 std::size_t gap_rescore_bound_scratch(int64_t n, int64_t n_rows, int64_t k)
 {
   if (n_rows == 0) { return 0; }
@@ -2292,36 +2221,11 @@ int64_t keep_within_row_limit(int32_t* rows,
                               float* codes,
                               int64_t n,
                               float const* limit,
-                              int64_t n_rows,
-                              int64_t k,
-                              gap_rescore_stats* stats,
                               ::cuda::stream_ref stream,
                               rmm::device_async_resource_ref mr,
                               int64_t piece_pairs)
 {
   if (n == 0) { return 0; }
-  if (stats != nullptr) {
-    rmm::device_uvector<int32_t> counts(static_cast<std::size_t>(2 * n_rows), stream, mr);
-    rmm::device_uvector<unsigned long long> slots(6, stream, mr);
-    CUDF_CUDA_TRY(cudaMemsetAsync(counts.data(), 0, counts.size() * sizeof(int32_t), stream.get()));
-    CUDF_CUDA_TRY(
-      cudaMemsetAsync(slots.data(), 0, slots.size() * sizeof(unsigned long long), stream.get()));
-    gap_row_counts_kernel<<<std::min(grid_for(n), 65535), kBlock, 0, stream.get()>>>(
-      rows, codes, n, limit, counts.data(), counts.data() + n_rows);
-    gap_stats_kernel<<<std::min(grid_for(n_rows), 65535), kBlock, 0, stream.get()>>>(
-      counts.data(), counts.data() + n_rows, n_rows, k, slots.data());
-    CUDF_CUDA_TRY(cudaGetLastError());
-    unsigned long long host[6] = {};
-    CUDF_CUDA_TRY(
-      cudaMemcpyAsync(host, slots.data(), sizeof(host), cudaMemcpyDeviceToHost, stream.get()));
-    stream.sync();
-    stats->rows += host[0];
-    stats->short_rows += host[1];
-    stats->m2_rows += host[2];
-    stats->m4_rows += host[3];
-    stats->fallback_rows += host[4];
-    stats->literal_rescored += host[5];
-  }
   // A piece of the triples at a time, so the scratch is bounded however full the buffer is. Each
   // piece's kept triples land right after the previous piece's, never past its own first triple,
   // so the result is the order a single pass gives.
@@ -2398,10 +2302,6 @@ int64_t keep_within_row_limit(int32_t* rows,
   // The copies read out_*, which go back to the resource on return, where another stream may get
   // them.
   stream.sync();
-  if (stats != nullptr) {
-    stats->candidates += static_cast<unsigned long long>(n);
-    stats->kept += static_cast<unsigned long long>(kept);
-  }
   return kept;
 }
 

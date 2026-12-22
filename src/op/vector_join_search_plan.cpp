@@ -277,11 +277,7 @@ void plan_rescore(
                       !plan.half_intervals;
 }
 
-void plan_bound_checks(search_plan& plan,
-                       bool radius_join,
-                       char const* gap_rescore_setting,
-                       char const* gap_stats_setting,
-                       bool debug)
+void plan_bound_checks(search_plan& plan, bool radius_join, char const* gap_rescore_setting)
 {
   plan.sqrt_at_end =
     plan.any_bounded && plan.search_metric == cuvs::distance::DistanceType::L2SqrtExpanded;
@@ -294,14 +290,10 @@ void plan_bound_checks(search_plan& plan,
   // re-scored, each row's k-th FP32 distance is bounded from its k best codes and its running
   // top-k, and the candidates past the filter limit of that bound -- which cannot be in the row's
   // top-k -- are dropped without reading their FP32 rows. SIRIUS_VSS_GAP_RESCORE=0 re-scores
-  // every candidate; SIRIUS_VSS_GAP_RESCORE_STATS=1 counts what it trims (also under the phase
-  // debug).
+  // every candidate.
   plan.gap_rescore =
     plan.rescore && !radius_join &&
     (gap_rescore_setting == nullptr || std::string_view{gap_rescore_setting} != "0");
-  plan.gap_stats_on =
-    plan.gap_rescore &&
-    (debug || (gap_stats_setting != nullptr && std::string_view{gap_stats_setting} == "1"));
 }
 
 void plan_grouping(search_plan& plan, grouping_inputs const& in)

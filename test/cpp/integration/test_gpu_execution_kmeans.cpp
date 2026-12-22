@@ -64,6 +64,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -1244,7 +1245,7 @@ TEST_CASE_METHOD(
     ~unset_on_exit()
     {
       ::unsetenv("SIRIUS_VSS_GAP_RESCORE");
-      ::unsetenv("SIRIUS_VSS_GAP_RESCORE_STATS");
+      ::unsetenv("SIRIUS_VECTOR_JOIN_PHASE_DEBUG");
       ::unsetenv("SIRIUS_VSS_SEED");
     }
   } unset_env;
@@ -1270,15 +1271,20 @@ TEST_CASE_METHOD(
       ::setenv("SIRIUS_VSS_GAP_RESCORE", "0", 1);
       auto const untrimmed = ok_rows(*con, join);
       ::unsetenv("SIRIUS_VSS_GAP_RESCORE");
-      ::setenv("SIRIUS_VSS_GAP_RESCORE_STATS", "1", 1);
-      sirius::vss::reset_gap_rescore_totals();
-      auto const trimmed = ok_rows(*con, join);
-      auto const totals  = sirius::vss::gap_rescore_totals();
-      ::unsetenv("SIRIUS_VSS_GAP_RESCORE_STATS");
-      INFO(prefix << mode << " seed '" << seed_mode << "': " << totals.kept << " of "
-                  << totals.candidates << " re-scored, " << totals.m2_rows
-                  << " rows trimmed at m = 2, " << totals.m4_rows << " at m = 4, "
-                  << totals.fallback_rows << " fell back");
+      ::setenv("SIRIUS_VECTOR_JOIN_PHASE_DEBUG", "1", 1);
+      std::string log;
+      auto const trimmed = [&] {
+        stderr_to_string capture{log};
+        return ok_rows(*con, join);
+      }();
+      ::unsetenv("SIRIUS_VECTOR_JOIN_PHASE_DEBUG");
+      auto const line = log.find("gap re-score: ");
+      REQUIRE(line != std::string::npos);
+      long long rescored = 0, candidates = 0;
+      REQUIRE(
+        std::sscanf(log.c_str() + line, "gap re-score: %lld of %lld", &rescored, &candidates) == 2);
+      INFO(prefix << mode << " seed '" << seed_mode << "': " << rescored << " of " << candidates
+                  << " re-scored");
       REQUIRE(untrimmed.size() == (std::string(mode).empty() ? 640u : 10u));
       CHECK(trimmed == untrimmed);
       // Each even probe's 50 rows at ~1.4 are dropped; each odd probe keeps its 60 near ties. Host
@@ -1286,11 +1292,9 @@ TEST_CASE_METHOD(
       // partition, a bound that already lets through only the rows' own 10 and 60: nothing is left
       // to trim there.
       if ((tier == "auto" && !(int8_unseeded && seed_mode.empty())) || clusters == 1) {
-        CHECK(totals.kept < totals.candidates);
-        CHECK(totals.m2_rows > 0);
-        CHECK(totals.fallback_rows > 0);
+        CHECK(rescored < candidates);
       } else {
-        CHECK(totals.kept == totals.candidates);
+        CHECK(rescored == candidates);
       }
     }
 }

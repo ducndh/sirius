@@ -736,38 +736,20 @@ void code_topk_merge(std::int32_t const* rows,
                      ::cuda::stream_ref stream,
                      rmm::device_async_resource_ref mr);
 
-/// Totals of keep_within_row_limit's trims (debug and tests). Per row with candidates, the
-/// literal m k rule -- re-score the first 2k when c_(2k) is past the limit, else the first 4k when
-/// c_(4k) is, else all -- has fewer than 2k (short_rows), trims at m = 2 or m = 4, or falls back;
-/// literal_rescored is what it would re-score, kept what the limit keeps.
-struct gap_rescore_stats {
-  unsigned long long candidates{0}, kept{0}, rows{0}, short_rows{0}, m2_rows{0}, m4_rows{0},
-    fallback_rows{0}, literal_rescored{0};
-};
-
 /// Keeps the first @p n triples (rows, ids, codes) whose code is at most limit[row], moved to the
 /// front in their order, and returns how many. Blocks for the count. Works through
 /// @p piece_pairs triples at a time (0: 2^24), which bounds its scratch.
-/// With @p stats, also adds the trim's totals (see gap_rescore_stats; @p k is the join's k).
 std::int64_t keep_within_row_limit(std::int32_t* rows,
                                    std::int64_t* ids,
                                    float* codes,
                                    std::int64_t n,
                                    float const* limit,
-                                   std::int64_t n_rows,
-                                   std::int64_t k,
-                                   gap_rescore_stats* stats,
                                    ::cuda::stream_ref stream,
                                    rmm::device_async_resource_ref mr,
                                    std::int64_t piece_pairs = 0);
 
-/// The device bytes keep_within_row_limit() allocates over @p n triples, @p stats aside.
+/// The device bytes keep_within_row_limit() allocates over @p n triples.
 std::size_t keep_within_row_limit_scratch(std::int64_t n, std::int64_t piece_pairs = 0);
-
-/// Process-wide gap_rescore_stats of the joins run with SIRIUS_VSS_GAP_RESCORE_STATS=1 (tests).
-gap_rescore_stats gap_rescore_totals();
-void add_gap_rescore_totals(gap_rescore_stats const& s);
-void reset_gap_rescore_totals();
 
 /// |x|^2 per row of shifted int8 rows, exact in int32.
 void int8_row_sq_norms(std::int8_t const* x,

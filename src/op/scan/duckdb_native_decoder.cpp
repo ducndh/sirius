@@ -24,7 +24,6 @@
 #include "op/scan/duckdb_block_layout.hpp"
 #include "op/scan/duckdb_native_gpu_ingestible.hpp"
 #include "sirius_context.hpp"
-#include "telemetry/build_account.hpp"
 #include "telemetry/nvtx.hpp"
 
 #include <cudf/column/column.hpp>
@@ -833,13 +832,8 @@ void submit_and_await(rmm::device_buffer& device_buf,
   // back to another host space; guard that it shares the block size the pieces were laid out
   // against, otherwise the per-block offsets would be wrong.
   std::size_t const host_bytes = (cur_block + 1) * bsz;
-  namespace acct               = sirius::telemetry::build_account;
-  auto const reserve_start     = acct::now_if_enabled();
   auto reservation             = reserve_host_staging(
     host_mem_mgr, room, cancelled, host_numa_node, host_bytes, row_groups, host_capacity);
-  if (acct::enabled()) {
-    acct::get().scan_host_reserve.add(host_bytes, reserve_start, acct::clock::now());
-  }
   if (!reservation) {
     throw std::runtime_error(std::string(kTag) + " failed to reserve " +
                              std::to_string(host_bytes) + " bytes of host staging memory");
@@ -869,10 +863,8 @@ void submit_and_await(rmm::device_buffer& device_buf,
   // Issue the coalesced reads as one batch and await completion.
   {
     nvtx_scoped_range nvtx_reads{"native_reads"};
-    auto const read_start = acct::now_if_enabled();
     auto fut              = datasource.host_read_ranges_async(ranges);
     std::size_t const got = std::move(fut).get();
-    if (acct::enabled()) { acct::get().scan_read.add(got, read_start, acct::clock::now()); }
     if (got != total_read) {
       throw std::runtime_error(std::string(kTag) + " short coalesced host read: got " +
                                std::to_string(got) + " expected " + std::to_string(total_read));
@@ -890,7 +882,6 @@ void submit_and_await(rmm::device_buffer& device_buf,
   // host_alloc / reservation drop so the copies finish reading pinned memory first.
   {
     nvtx_scoped_range nvtx_h2d{"native_h2d"};
-    auto const h2d_start = acct::now_if_enabled();
     std::vector<void*> h2d_dst;
     std::vector<void const*> h2d_src;
     std::vector<std::size_t> h2d_size;
@@ -905,7 +896,6 @@ void submit_and_await(rmm::device_buffer& device_buf,
     }
     batched_h2d(h2d_dst, h2d_src, h2d_size, stream);
     RMM_CUDA_TRY(cudaStreamSynchronize(stream.get()));
-    if (acct::enabled()) { acct::get().scan_h2d.add(total_read, h2d_start, acct::clock::now()); }
   }
 }
 

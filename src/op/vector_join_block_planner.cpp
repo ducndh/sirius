@@ -32,11 +32,10 @@ std::size_t flush_scratch(
   std::int64_t pending, std::int64_t n_left, std::int64_t k, bool half_intervals, bool pin_rescore)
 {
   if (pending <= 0) { return 0; }
-  auto const n    = static_cast<std::size_t>(pending);
-  auto const rows = static_cast<std::size_t>(n_left) + 1;
-  auto const gap =
-    std::max(vss::gap_rescore_bound_scratch(pending, n_left, k),
-             rows * 2 * sizeof(std::int32_t) + vss::keep_within_row_limit_scratch(pending));
+  auto const n          = static_cast<std::size_t>(pending);
+  auto const rows       = static_cast<std::size_t>(n_left) + 1;
+  auto const gap        = std::max(vss::gap_rescore_bound_scratch(pending, n_left, k),
+                            vss::keep_within_row_limit_scratch(pending));
   auto const rescore    = pin_rescore ? vss::exact_distances_pin_scratch(pending) : std::size_t{0};
   auto const merge      = vss::merge_bound_candidates_scratch(n_left, k, pending);
   auto const log        = half_intervals ? 41 * std::min(n, kHalfLogPart) : 0;

@@ -79,7 +79,6 @@ struct search_plan {
   bool f16_sweep0{false};
   bool sweep0_bound_from_codes{false};
   bool gap_rescore{false};
-  bool gap_stats_on{false};
   bool group_launch{false};
   std::size_t bounded_group{0};
   std::int64_t group_m_max{0};
@@ -217,13 +216,8 @@ void plan_sweep0(search_plan& plan, lists_shape const& lists, sweep0_inputs cons
 void plan_rescore(
   search_plan& plan, bool radius_join, bool score_read, bool best_only, bool inner_product);
 
-/// sqrt_at_end, radius_bound, gap_rescore and gap_stats_on, from any_bounded, rescore and the
-/// metric and radius. @p debug also turns the gap statistics on.
-void plan_bound_checks(search_plan& plan,
-                       bool radius_join,
-                       char const* gap_rescore_setting,
-                       char const* gap_stats_setting,
-                       bool debug);
+/// sqrt_at_end, radius_bound and gap_rescore, from any_bounded, rescore and the metric and radius.
+void plan_bound_checks(search_plan& plan, bool radius_join, char const* gap_rescore_setting);
 
 /// What the grouped launches need to know of the lists and the kernel.
 struct grouping_inputs {

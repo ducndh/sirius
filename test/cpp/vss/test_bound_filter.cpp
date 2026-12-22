@@ -961,17 +961,8 @@ TEST_CASE("the trim to each row's limit keeps the same triples in the same order
           auto d_ids      = to_device(ids);
           auto d_codes    = to_device(codes);
           auto d_lim      = to_device(lim);
-          auto const kept = sirius::vss::keep_within_row_limit(d_rows.data(),
-                                                               d_ids.data(),
-                                                               d_codes.data(),
-                                                               n,
-                                                               d_lim.data(),
-                                                               n_rows,
-                                                               10,
-                                                               nullptr,
-                                                               stream(),
-                                                               mr,
-                                                               piece);
+          auto const kept = sirius::vss::keep_within_row_limit(
+            d_rows.data(), d_ids.data(), d_codes.data(), n, d_lim.data(), stream(), mr, piece);
           INFO("rows " << n_rows << ", triples " << n << ", piece " << piece);
           REQUIRE(kept == static_cast<int64_t>(want.size()));
           auto const h_rows  = to_host(d_rows, d_rows.size());

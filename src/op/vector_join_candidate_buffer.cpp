@@ -160,9 +160,6 @@ void candidate_buffer::merge_moved_codes(std::int64_t n_rows,
 }
 
 void candidate_buffer::keep_within(float const* limit,
-                                   std::int64_t n_rows,
-                                   std::int64_t k,
-                                   vss::gap_rescore_stats* stats,
                                    ::cuda::stream_ref stream,
                                    rmm::device_async_resource_ref mr)
 {
@@ -171,9 +168,6 @@ void candidate_buffer::keep_within(float const* limit,
                                        candidates->distances.data(),
                                        pending,
                                        limit,
-                                       n_rows,
-                                       k,
-                                       stats,
                                        stream,
                                        mr);
 }

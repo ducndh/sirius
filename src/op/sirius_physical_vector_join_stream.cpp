@@ -2417,49 +2417,6 @@ void sirius_physical_vector_join_stream::ensure_cluster_index(
                  _half_row_error.size(),
                  static_cast<double>(largest));
   }
-
-  if (std::getenv("SIRIUS_VECTOR_JOIN_PRUNE_DEBUG") != nullptr) {
-    std::size_t empty = 0;
-    std::size_t runs  = 0;
-    for (auto const rows : _cluster_rows) {
-      if (rows == 0) { ++empty; }
-    }
-    for (auto const& per_chunk : _chunk_cluster_runs) {
-      runs += per_chunk.size();
-    }
-    // The clustering is session state and cuvs::cluster::kmeans::fit is not bit-stable across
-    // processes -- roughly one session in six converges to a different centroid set. The probe
-    // side is assigned from those centroids at join time, so two approximate runs are only
-    // comparable when this hash agrees; without it a re-fit reads as a result regression.
-    std::uint64_t centroid_hash = 1469598103934665603ull;
-    {
-      auto const nvals =
-        static_cast<std::size_t>(_n_clusters) * static_cast<std::size_t>(_request.dim);
-      std::vector<float> host_centroids(nvals);
-      auto const values = _centroids->view().child(cudf::lists_column_view::child_column_index);
-      CUDF_CUDA_TRY(cudaMemcpyAsync(host_centroids.data(),
-                                    values.data<float>(),
-                                    nvals * sizeof(float),
-                                    cudaMemcpyDeviceToHost,
-                                    stream.get()));
-      stream.sync();
-      for (auto const value : host_centroids) {
-        std::uint32_t bits;
-        std::memcpy(&bits, &value, sizeof(bits));
-        centroid_hash = (centroid_hash ^ bits) * 1099511628211ull;
-      }
-    }
-    std::fprintf(
-      stderr, "[vecjoin] centroids=%016llx\n", static_cast<unsigned long long>(centroid_hash));
-    std::fprintf(stderr,
-                 "[vecjoin] cluster index: %ld clusters over %ld rows in %zu chunks, %zu runs, "
-                 "%zu empty\n",
-                 static_cast<long>(_n_clusters),
-                 static_cast<long>(row_base),
-                 n_chunks,
-                 runs,
-                 empty);
-  }
 }
 
 void sirius_physical_vector_join_stream::ensure_earlier_keys(
@@ -2695,7 +2652,6 @@ struct sirius_physical_vector_join_stream::block_state {
     double rescore_seconds{0};
     double take_seconds{0};
     double trim_seconds{0};
-    vss::gap_rescore_stats gap_stats{};
     std::int64_t gap_rescored{0};
     std::int64_t pair_moves{0};
     std::int64_t slice_cuts{0};
@@ -5234,11 +5190,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
         }
       }
     }
-    plan_bound_checks(s.plan,
-                      radius_join,
-                      std::getenv("SIRIUS_VSS_GAP_RESCORE"),
-                      std::getenv("SIRIUS_VSS_GAP_RESCORE_STATS"),
-                      dbg);
+    plan_bound_checks(s.plan, radius_join, std::getenv("SIRIUS_VSS_GAP_RESCORE"));
     grouping_inputs grouping;
     grouping.lists           = _lists != nullptr;
     grouping.lists_on_device = _lists != nullptr && _lists->tier == cucascade::memory::Tier::GPU;
@@ -5537,12 +5489,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
                               mr);
     // In place: each row's limit is computed from its own bound alone.
     code_limits(w.buffer.gap_limit->data(), w.buffer.gap_limit->data(), false);
-    w.buffer.keep_within(w.buffer.gap_limit->data(),
-                         n_left,
-                         k_join,
-                         plan.gap_stats_on ? &w.gap_stats : nullptr,
-                         stream,
-                         mr);
+    w.buffer.keep_within(w.buffer.gap_limit->data(), stream, mr);
     if (dbg) { w.trim_seconds += std::chrono::duration<double>(debug_mark() - t0).count(); }
   }
 
@@ -7319,7 +7266,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
                                   cudaMemcpyDeviceToDevice,
                                   stream.get()));
     refresh_code_limit(s.probe.bound->data());
-    w.buffer.keep_within(code_limit_data(), n_left, k_join, nullptr, stream, mr);
+    w.buffer.keep_within(code_limit_data(), stream, mr);
     w.buffer.pairs_back = w.buffer.pending;
     w.buffer.rollback(stream);
     if (dbg) {
@@ -7365,7 +7312,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     }
     w.buffer.merge_moved_codes(n_left, k_join, s.probe.bound->data(), code_terms(), stream, mr);
     refresh_code_limit(s.probe.bound->data());
-    w.buffer.keep_within(code_limit_data(), n_left, k_join, nullptr, stream, mr);
+    w.buffer.keep_within(code_limit_data(), stream, mr);
     if (!w.buffer.host_pairs.reserve(w.buffer.pending, plan.pair_budget)) {
       w.buffer.pairs_back = w.buffer.pending;
       auto const need     = flush_bytes(w.buffer.pending);
@@ -10094,21 +10041,12 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
         if (plan.gap_rescore) {
           std::fprintf(
             stderr,
-            "[vecjoin-phase] gap re-score: %lld of %lld candidates re-scored (trim %.3f s); "
-            "row-stretches %llu: %llu under 2k, %llu trimmed at m=2, %llu at m=4, %llu "
-            "fall back; the m-rule would re-score %llu\n",
+            "[vecjoin-phase] gap re-score: %lld of %lld candidates re-scored (trim %.3f s)\n",
             static_cast<long long>(w.gap_rescored),
             static_cast<long long>(w.bounded_emitted),
-            w.trim_seconds,
-            w.gap_stats.rows,
-            w.gap_stats.short_rows,
-            w.gap_stats.m2_rows,
-            w.gap_stats.m4_rows,
-            w.gap_stats.fallback_rows,
-            w.gap_stats.literal_rescored);
+            w.trim_seconds);
         }
       }
-      if (plan.gap_stats_on) { vss::add_gap_rescore_totals(w.gap_stats); }
       if (plan.sqrt_at_end && !radius_join) {
         vss::sqrt_in_place(st.acc_distances->mutable_view().data<float>(), n_left * k_join, stream);
       }
@@ -10143,21 +10081,6 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
                                                 static_cast<std::uint64_t>(exhaustive_pairs),
                                                 s.needed_chunks.size(),
                                                 _op._chunk_cluster_runs.size());
-    }
-
-    if (std::getenv("SIRIUS_VECTOR_JOIN_PRUNE_DEBUG") != nullptr) {
-      std::fprintf(stderr,
-                   "[vecjoin] batch: %lld probe rows x %ld probes, %zu of %zu corpus chunks "
-                   "staged, %lld of %lld probe-row x corpus-row pairs scored (%.2f%%)\n",
-                   static_cast<long long>(n_left),
-                   static_cast<long>(plan.n_probes),
-                   s.needed_chunks.size(),
-                   _op._chunk_cluster_runs.size(),
-                   static_cast<long long>(w.scanned_pairs),
-                   static_cast<long long>(exhaustive_pairs),
-                   exhaustive_pairs == 0 ? 0.0
-                                         : 100.0 * static_cast<double>(w.scanned_pairs) /
-                                             static_cast<double>(exhaustive_pairs));
     }
   }
 

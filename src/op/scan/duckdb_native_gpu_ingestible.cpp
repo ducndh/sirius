@@ -21,7 +21,6 @@
 // sirius
 #include "io/path_utils.hpp"
 #include "op/scan/owning_table_view.hpp"
-#include "telemetry/build_account.hpp"
 
 #include <cucascade/cudf/datasource.hpp>
 #include <cucascade/io/io_context.hpp>
@@ -548,13 +547,8 @@ filtered_table duckdb_native_gpu_ingestible::materialize_metadata_to_table(
   if (_info->profiles->counters)
     for (auto const& certificate : info.certificates())
       _info->profiles->counters->decoder_call(certificate.input_identity);
-  auto const decode_start = sirius::telemetry::build_account::now_if_enabled();
-  auto table              = decode_duckdb_native_split(
+  auto table = decode_duckdb_native_split(
     split.row_groups, *_info, split.datasource.get(), mem_space_mut, stream);
-  if (sirius::telemetry::build_account::enabled()) {
-    sirius::telemetry::build_account::get().scan_decode.add(
-      table->alloc_size(), decode_start, sirius::telemetry::build_account::clock::now());
-  }
   SIRIUS_LOG_DEBUG(
     "[duckdb_native_gpu_ingestible::materialize_table] decoded split: row_groups={} rows={} "
     "cols={}",

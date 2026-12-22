@@ -54,7 +54,6 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
-#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
@@ -1087,13 +1086,7 @@ struct centroid_labeler::impl {
   std::int64_t n_seeds{0};
   float half_error{0}, half_norm{0};
   bool settled{false};
-  std::uint64_t filtered_batches{0}, ranked_batches{0};
-  // SIRIUS_VSS_CHECK_ROUTES=1: every filtered batch's routes compared with the FP32 ranking's.
-  bool check_routes{[] {
-    auto const* v = std::getenv("SIRIUS_VSS_CHECK_ROUTES");
-    return v != nullptr && std::string_view{v} == "1";
-  }()};
-  std::uint64_t checked_rows{0}, differing_rows{0};
+  std::uint64_t filtered_batches{0};
 
   void predict(float const* x, std::int64_t m, float const* to, std::int64_t n_to, int* labels)
   {
@@ -1207,19 +1200,7 @@ centroid_labeler::centroid_labeler(raft::device_resources const& res,
 
 std::uint64_t centroid_labeler::filtered_route_batches() const { return _impl->filtered_batches; }
 
-centroid_labeler::~centroid_labeler()
-{
-  auto const& s = *_impl;
-  if (s.check_routes && s.filtered_batches + s.ranked_batches > 0) {
-    std::fprintf(stderr,
-                 "[vecjoin-routes] %llu batches filtered, %llu ranked in FP32; %llu rows checked, "
-                 "%llu differ\n",
-                 static_cast<unsigned long long>(s.filtered_batches),
-                 static_cast<unsigned long long>(s.ranked_batches),
-                 static_cast<unsigned long long>(s.checked_rows),
-                 static_cast<unsigned long long>(s.differing_rows));
-  }
-}
+centroid_labeler::~centroid_labeler() = default;
 
 void centroid_labeler::label(cudf::column_view const& vectors, std::int32_t* labels)
 {
@@ -1525,7 +1506,6 @@ void centroid_labeler::route(cudf::column_view const& vectors, std::int64_t k, s
     // could not settle: this batch is ranked in FP32 over every centroid.
     if (passed > capacity) {
       ranked(x, m, out);
-      ++s.ranked_batches;
       continue;
     }
     auto const n    = static_cast<std::int64_t>(passed);
@@ -1574,28 +1554,9 @@ void centroid_labeler::route(cudf::column_view const& vectors, std::int64_t k, s
     stream.sync();
     if (bad != 0) {
       ranked(x, m, out);
-      ++s.ranked_batches;
       continue;
     }
     ++s.filtered_batches;
-    if (s.check_routes) {
-      rmm::device_uvector<std::int32_t> want(static_cast<std::size_t>(m * k), stream, mr);
-      ranked(x, m, want.data());
-      std::vector<std::int32_t> a(want.size()), b(want.size());
-      CUDF_CUDA_TRY(cudaMemcpyAsync(
-        a.data(), out, a.size() * sizeof(std::int32_t), cudaMemcpyDeviceToHost, stream.get()));
-      CUDF_CUDA_TRY(cudaMemcpyAsync(b.data(),
-                                    want.data(),
-                                    b.size() * sizeof(std::int32_t),
-                                    cudaMemcpyDeviceToHost,
-                                    stream.get()));
-      stream.sync();
-      for (std::int64_t r = 0; r < m; ++r) {
-        s.checked_rows += 1;
-        s.differing_rows +=
-          !std::equal(a.begin() + r * k, a.begin() + (r + 1) * k, b.begin() + r * k);
-      }
-    }
   }
 }
 
