@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include "vss/bound_gemm.hpp"
 #include "vss/device_rates.hpp"
 #include "vss/fit_defaults.hpp"
 
@@ -182,6 +183,14 @@ struct access_path_cost {
            std::max(bytes / (s.lists_on_device ? hbm : pcie), gemm) + neighbors;
   }
 };
+
+/// The bytes a value of the lists a statement builds for itself, as planned before any value is
+/// read: 1 where they may be UINT8 (@p may_be_bytes, up to kMaxByteRowsDim components), which they
+/// are if every value is a byte, 2 where they can only be FLOAT16.
+[[nodiscard]] inline double planned_list_bytes_per_value(bool may_be_bytes, std::int64_t dim)
+{
+  return may_be_bytes && dim <= kMaxByteRowsDim ? 1 : 2;
+}
 
 /// The codes an exact join writes for itself over float rows.
 enum class exact_codes_choice : std::uint8_t { float16, int8 };
