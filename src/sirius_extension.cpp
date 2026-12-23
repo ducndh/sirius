@@ -3920,18 +3920,15 @@ static void SiriusPostOptimizeVectorJoin(OptimizerExtensionInput& input,
                         !conn_state->is_internal_query_active() &&
                         !conn_state->is_cpu_fallback_active();
   if (gpu_plan && sirius::vss::plan_has_vector_distance(*plan)) {
-    // A rewritten plan has no CPU form, so it stands only if Sirius will plan the rest of the
-    // query as well. Whatever stops the rewrite, DuckDB's own plan is put back and runs as it
-    // always did.
-    unique_ptr<LogicalOperator> original;
-    bool restore = false;
+    // A rewritten plan has no CPU form, so it replaces DuckDB's only if Sirius will plan the rest
+    // of the query as well.
     try {
-      original = sirius::transparent::copy_logical_plan(*plan, input.context);
-      if (sirius::vss::rewrite_plain_sql_vector_joins(
-            input.context, input.optimizer.binder, plan, restore) > 0) {
+      if (auto rewritten = sirius::vss::rewrite_plain_sql_vector_joins(
+            input.context, input.optimizer.binder, *plan)) {
         sirius::planner::sirius_physical_plan_generator planner(input.context);
-        (void)planner.create_plan(sirius::transparent::copy_logical_plan(*plan, input.context));
-        restore = false;
+        (void)planner.create_plan(
+          sirius::transparent::copy_logical_plan(*rewritten, input.context));
+        plan = std::move(rewritten);
       }
     } catch (InterruptException&) {
       throw;
@@ -3943,9 +3940,7 @@ static void SiriusPostOptimizeVectorJoin(OptimizerExtensionInput& input,
       } else {
         SIRIUS_LOG_INFO("[vector_join_rewrite] kept DuckDB's plan: {}", e.what());
       }
-      restore = original != nullptr;
     }
-    if (restore) { plan = std::move(original); }
   }
   // After the rewrite, so that a plain-SQL count(*) over a threshold predicate is matched too.
   if (gpu_plan) { sirius::vss::push_count_into_vector_joins(input.optimizer.binder, plan); }

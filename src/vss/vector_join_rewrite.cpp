@@ -66,6 +66,7 @@
 #include "duckdb/storage/statistics/numeric_stats.hpp"
 #include "log/logging.hpp"
 #include "sirius_context.hpp"
+#include "transparent/sirius_optimizer_extension.hpp"
 #include "vss/access_path_cost.hpp"
 #include "vss/bound_gemm.hpp"
 #include "vss/cluster_lists.hpp"
@@ -1204,9 +1205,6 @@ class rewriter {
   {
   }
 
-  /// Whether the plan was changed to expose a join, before any was rewritten.
-  [[nodiscard]] bool changed() const { return _changed; }
-
   std::size_t run()
   {
     std::size_t rewrites = 0;
@@ -1225,8 +1223,7 @@ class rewriter {
 
  private:
   /// DuckDB keeps a predicate over both sides of an inner join among the join's own conditions. One
-  /// that computes a distance goes back to a filter above the join, where the matchers read it. As
-  /// with an inlined CTE, the caller keeps DuckDB's plan when nothing is rewritten after all.
+  /// that computes a distance goes back to a filter above the join, where the matchers read it.
   void lift_distance_residuals(unique_ptr<LogicalOperator>& op)
   {
     for (auto& child : op->children) {
@@ -1267,8 +1264,7 @@ class rewriter {
     filter->children.push_back(std::move(op));
     filter->children[0]->ResolveOperatorTypes();
     filter->ResolveOperatorTypes();
-    op       = std::move(filter);
-    _changed = true;
+    op = std::move(filter);
   }
 
   /// DuckDB turns a subplan that appears twice into a materialized CTE (COMMON_SUBPLAN), so a
@@ -1329,11 +1325,9 @@ class rewriter {
     fill(body);
     if (!copied_all) {
       cte.children[1] = std::move(body);  // the scans left are still served by the CTE
-      _changed        = true;
       return;
     }
-    op       = std::move(body);
-    _changed = true;
+    op = std::move(body);
   }
 
   /// What a column of the replaced operator becomes: the score, a corpus column, or -- for a
@@ -2338,8 +2332,7 @@ class rewriter {
     return true;
   }
 
-  /// For a rewrite that finds out it cannot be built after it took the plan apart. The caller drops
-  /// that plan and keeps DuckDB's.
+  /// For a rewrite that finds out it cannot be built after it took its copy of the plan apart.
   [[noreturn]] static void unbuildable(char const* why)
   {
     throw duckdb::InternalException("sirius vector-join rewrite: %s", why);
@@ -3458,7 +3451,6 @@ class rewriter {
   }
 
   duckdb::ClientContext& _context;
-  bool _changed{false};
   duckdb::Binder& _binder;
   unique_ptr<LogicalOperator>& _root;
   /// The columns and types of the operator try_one last handed to a pattern.
@@ -3516,6 +3508,27 @@ void drop_kept_for_stale_pins(duckdb::ClientContext& context,
   }
 }
 
+/// Gives the join conditions of @p to, a copy of @p from, the column statistics DuckDB left on the
+/// originals. Serialization leaves them out, and band_selectivity reads them.
+void copy_join_statistics(LogicalOperator const& from, LogicalOperator& to)
+{
+  if (from.type != to.type || from.children.size() != to.children.size()) { return; }
+  if (from.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
+    auto const& source = from.Cast<duckdb::LogicalComparisonJoin>().conditions;
+    auto& target       = to.Cast<duckdb::LogicalComparisonJoin>().conditions;
+    for (std::size_t i = 0; i < std::min(source.size(), target.size()); ++i) {
+      if (!source[i].IsComparison() || !target[i].IsComparison()) { continue; }
+      if (auto const& left = source[i].GetLeftStats()) { target[i].SetLeftStats(left->ToUnique()); }
+      if (auto const& right = source[i].GetRightStats()) {
+        target[i].SetRightStats(right->ToUnique());
+      }
+    }
+  }
+  for (std::size_t i = 0; i < from.children.size(); ++i) {
+    copy_join_statistics(*from.children[i], *to.children[i]);
+  }
+}
+
 }  // namespace
 
 bool choose_corpus_lists(duckdb::ClientContext& context,
@@ -3564,22 +3577,20 @@ bool has_bound_perrow_topk(LogicalOperator& bound_plan)
   });
 }
 
-std::size_t rewrite_plain_sql_vector_joins(duckdb::ClientContext& context,
-                                           duckdb::Binder& binder,
-                                           duckdb::unique_ptr<duckdb::LogicalOperator>& plan,
-                                           bool& changed)
+duckdb::unique_ptr<duckdb::LogicalOperator> rewrite_plain_sql_vector_joins(
+  duckdb::ClientContext& context, duckdb::Binder& binder, duckdb::LogicalOperator const& plan)
 {
-  if (!plan || !rewrite_enabled(context)) { return 0; }
+  if (!rewrite_enabled(context)) { return nullptr; }
+  auto copy = sirius::transparent::copy_logical_plan(plan, context);
+  copy_join_statistics(plan, *copy);
   // A pin a DELETE, INSERT or UPDATE since (or a CHECKPOINT) left behind its table is not read:
   // every pinned side is resolved through resolve_vector_join_side, which declines it, so the
   // join scans the table instead. What the pin kept beside it goes now.
   if (auto sirius_ctx = context.registered_state->Get<duckdb::SiriusContext>("sirius_state")) {
-    drop_kept_for_stale_pins(context, *sirius_ctx, *plan);
+    drop_kept_for_stale_pins(context, *sirius_ctx, *copy);
   }
-  rewriter r(context, binder, plan);
-  auto const rewrites = r.run();
-  changed             = rewrites > 0 || r.changed();
-  return rewrites;
+  auto const rewrites = rewriter(context, binder, copy).run();
+  return rewrites > 0 ? std::move(copy) : nullptr;
 }
 
 namespace {

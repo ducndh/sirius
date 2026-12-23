@@ -64,16 +64,13 @@ bool choose_corpus_lists(duckdb::ClientContext& context,
  * the operator's outputs and the distance expression to its score. Plans the rewrite cannot prove
  * equivalent are declined.
  *
- * @param plan DuckDB's plan itself, whose join statistics a copy does not carry. It is taken apart
- *        as it is rewritten, so the caller keeps a copy, and puts it back after an exception
- * @param changed set when @p plan is no longer DuckDB's. With nothing rewritten that is not a plan
- *        to run either: a CTE carrying vectors, say, was put back in place to expose a join
- * @return how many joins were rewritten
+ * @param plan DuckDB's plan, which stays as it is: a rewrite takes a copy apart, so whatever stops
+ *        it, DuckDB can still run its own plan. A copy is not a plan for DuckDB to run in its
+ * place, since it can lose what a scan was bound with, such as the files a filter had left
+ * @return the rewritten plan, or null when no join was rewritten
  */
-std::size_t rewrite_plain_sql_vector_joins(duckdb::ClientContext& context,
-                                           duckdb::Binder& binder,
-                                           duckdb::unique_ptr<duckdb::LogicalOperator>& plan,
-                                           bool& changed);
+duckdb::unique_ptr<duckdb::LogicalOperator> rewrite_plain_sql_vector_joins(
+  duckdb::ClientContext& context, duckdb::Binder& binder, duckdb::LogicalOperator const& plan);
 
 /// Whether @p plan computes a vector distance anywhere: the only plans the rewrite can change.
 bool plan_has_vector_distance(duckdb::LogicalOperator& plan);

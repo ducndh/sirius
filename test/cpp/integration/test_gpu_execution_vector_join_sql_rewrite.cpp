@@ -29,6 +29,7 @@
 #include <duckdb.hpp>
 #include <utils/gpu_execution_fixture.hpp>
 #include <utils/log_test_utils.hpp>
+#include <utils/parquet_fixture_utils.hpp>
 #include <utils/scoped_sirius_setting.hpp>
 #include <utils/transparent_execution_test_utils.hpp>
 
@@ -2092,4 +2093,25 @@ TEST_CASE_METHOD(SqlRewriteFixture,
                             "OFFSET 20"}) {
     require_answer_matches_duckdb(*con, within + limit + ";");
   }
+}
+
+TEST_CASE_METHOD(SqlRewriteFixture,
+                 "a rewrite Sirius declines leaves DuckDB the files its scan was bound with",
+                 "[integration][gpu_execution][array][vss][vector_join][sql_rewrite]")
+{
+  // The partition filter chose the files when DuckDB planned the scan and is then gone from the
+  // plan, so a copy of that plan reads every partition.
+  SqlRewriteTables tables(*this);
+  sirius::test::scratch_dir const scratch{"rewrite_partitions"};
+  auto const format = GENERATE(as<std::string>{}, "json", "csv", "parquet");
+  INFO(format);
+  auto const files = (scratch.path() / format).string();
+  run_ok("COPY (SELECT i AS id, i % 4 AS part FROM range(20000) t(i)) TO '" + files + "' (FORMAT " +
+         format + ", PARTITION_BY (part));");
+  auto const sql =
+    "SELECT o.id, c.id, m.part FROM sr_probe o JOIN sr_corpus c ON array_distance(o.vec, c.vec) <= "
+    "0.9 JOIN read_" +
+    format + "('" + files + "/*/*." + format +
+    "', hive_partitioning = true) m ON m.id = c.id WHERE m.part = 1;";
+  require_answer_matches_duckdb(*con, sql);
 }
