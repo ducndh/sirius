@@ -62,16 +62,18 @@ bool choose_corpus_lists(duckdb::ClientContext& context,
  * as whatever relational subtree DuckDB already built around it, so any join or filter on the
  * corpus runs before the vector join rather than after it. Columns above the join are remapped to
  * the operator's outputs and the distance expression to its score. Plans the rewrite cannot prove
- * equivalent are left unchanged.
+ * equivalent are declined.
  *
- * @param inlined_ctes set when a materialized CTE carrying vectors was put back in place to expose
- *        the join; with nothing rewritten the caller should keep its own copy of the plan
+ * @param plan DuckDB's plan itself, whose join statistics a copy does not carry. It is taken apart
+ *        as it is rewritten, so the caller keeps a copy, and puts it back after an exception
+ * @param changed set when @p plan is no longer DuckDB's. With nothing rewritten that is not a plan
+ *        to run either: a CTE carrying vectors, say, was put back in place to expose a join
  * @return how many joins were rewritten
  */
 std::size_t rewrite_plain_sql_vector_joins(duckdb::ClientContext& context,
                                            duckdb::Binder& binder,
                                            duckdb::unique_ptr<duckdb::LogicalOperator>& plan,
-                                           bool* inlined_ctes = nullptr);
+                                           bool& changed);
 
 /// Whether @p plan computes a vector distance anywhere: the only plans the rewrite can change.
 bool plan_has_vector_distance(duckdb::LogicalOperator& plan);

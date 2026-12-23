@@ -3920,35 +3920,25 @@ static void SiriusPostOptimizeVectorJoin(OptimizerExtensionInput& input,
                         !conn_state->is_cpu_fallback_active();
   if (gpu_plan && sirius::vss::plan_has_vector_distance(*plan)) {
     // A rewritten plan has no CPU form, so it stands only if Sirius will plan the rest of the
-    // query as well; otherwise DuckDB's own plan is put back and runs as it always did.
+    // query as well. Whatever stops the rewrite, DuckDB's own plan is put back and runs as it
+    // always did.
     unique_ptr<LogicalOperator> original;
+    bool restore = false;
     try {
       original = sirius::transparent::copy_logical_plan(*plan, input.context);
-    } catch (std::exception&) {
-      original = nullptr;
-    }
-    bool inlined        = false;
-    auto const rewrites = original ? sirius::vss::rewrite_plain_sql_vector_joins(
-                                       input.context, input.optimizer.binder, plan, &inlined)
-                                   : 0;
-    // The rewriter may put a materialized CTE back in place before matching; with nothing rewritten
-    // after all, that is not the plan to run.
-    if (original && rewrites == 0 && inlined) {
-      plan = std::move(original);
-    } else if (rewrites > 0) {
-      try {
+      if (sirius::vss::rewrite_plain_sql_vector_joins(
+            input.context, input.optimizer.binder, plan, restore) > 0) {
         sirius::planner::sirius_physical_plan_generator planner(input.context);
         (void)planner.create_plan(sirius::transparent::copy_logical_plan(*plan, input.context));
-      } catch (InterruptException&) {
-        throw;
-      } catch (std::exception& e) {
-        SIRIUS_LOG_INFO(
-          "[vector_join_rewrite] kept DuckDB's plan: Sirius would not run the rest "
-          "of it ({})",
-          e.what());
-        plan = std::move(original);
+        restore = false;
       }
+    } catch (InterruptException&) {
+      throw;
+    } catch (std::exception& e) {
+      SIRIUS_LOG_INFO("[vector_join_rewrite] kept DuckDB's plan: {}", e.what());
+      restore = original != nullptr;
     }
+    if (restore) { plan = std::move(original); }
   }
   // After the rewrite, so that a plain-SQL count(*) over a threshold predicate is matched too.
   if (gpu_plan) { sirius::vss::push_count_into_vector_joins(input.optimizer.binder, plan); }
