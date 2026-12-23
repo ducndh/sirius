@@ -129,8 +129,8 @@ TEST_CASE_METHOD(
 {
   // Byte lists rank by |x|^2 - 2 q.x in FP32, exact while the terms stay under 2^24: to 256
   // components. Wider byte columns, and widths past it that are no multiple of 16, must rank as
-  // exactly by another path.
-  int const dim = GENERATE(256, 260, 272, 1536, 3072);
+  // exactly by another path. At 1,000, no multiple of 16, a row's |x|^2 is itself past 2^24.
+  int const dim = GENERATE(256, 260, 272, 1000, 1536, 3072);
   INFO("width " << dim);
   constexpr int k = 10;
   sirius::test::scratch_dir scratch{"byte_lists"};
