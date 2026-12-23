@@ -696,12 +696,12 @@ class corpus_lists_chooser {
       if (req.dim % 16 != 0) { return false; }
       auto n_clusters = std::min(fixed_clusters, n_rows);
       if (n_clusters == 0) {
-        // UINT8 lists if every value is a byte, FLOAT16 otherwise; on the device either way.
+        // On the device whatever their encoding.
         access_path_shape shape;
         shape.probe_rows           = std::max(probe_rows, 1.0);
         shape.corpus_rows          = static_cast<double>(rows);
         shape.dim                  = static_cast<double>(req.dim);
-        shape.list_bytes_per_value = cosine || ip ? 2 : 1;
+        shape.list_bytes_per_value = planned_list_bytes_per_value(!cosine && !ip, req.dim);
         n_clusters =
           choose_cluster_count(access_path_cost{current_device_scale()}, shape, c).n_clusters;
       }
@@ -839,12 +839,12 @@ class corpus_lists_chooser {
       if (force == "cost" && build_env != nullptr && std::strcmp(build_env, "0") == 0) {
         return false;
       }
-      // The exact join's compact layout, when it beats brute force: one list of codes, UINT8 if
-      // every value is a byte, FLOAT16 otherwise (FP32 lists hold the same bytes as the pin and
-      // never pay). It is searched whole, its bound lowered as it goes, so there is no clustering
-      // to fit: partitions would only cut the corpus into smaller GEMMs.
+      // The exact join's compact layout, when it beats brute force: one list of codes, UINT8 or
+      // FLOAT16 (FP32 lists hold the same bytes as the pin and never pay). It is searched whole,
+      // its bound lowered as it goes, so there is no clustering to fit: partitions would only cut
+      // the corpus into smaller GEMMs.
       if (req.dim % 16 != 0) { return false; }
-      shape.list_bytes_per_value = cosine || ip ? 2 : 1;
+      shape.list_bytes_per_value = planned_list_bytes_per_value(!cosine && !ip, req.dim);
       shape.lists_on_device      = true;
       shape.n_clusters           = 1;
       shape.unit_rows            = cosine;

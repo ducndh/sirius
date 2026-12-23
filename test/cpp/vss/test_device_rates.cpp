@@ -159,6 +159,17 @@ TEST_CASE("the exact join codes float rows as INT8 where that repays the rotatio
   CHECK(choose_exact_codes(cost, s) == exact_codes_choice::int8);
 }
 
+TEST_CASE(
+  "lists a statement builds for itself are planned at a byte a value only where they may be",
+  "[vss]")
+{
+  using sirius::vss::kMaxByteRowsDim;
+  using sirius::vss::planned_list_bytes_per_value;
+  CHECK(planned_list_bytes_per_value(true, kMaxByteRowsDim) == 1);
+  CHECK(planned_list_bytes_per_value(true, kMaxByteRowsDim + 16) == 2);
+  CHECK(planned_list_bytes_per_value(false, 64) == 2);
+}
+
 TEST_CASE("lists a statement builds for itself get more clusters for a larger probe side", "[vss]")
 {
   using sirius::vss::choose_cluster_count;
