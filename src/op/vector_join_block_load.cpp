@@ -21,6 +21,7 @@
 #include "cuda/vss/cudf_raft_interop.hpp"
 #include "downgrade/memory_room.hpp"
 #include "log/logging.hpp"
+#include "memory/host_reservation.hpp"
 #include "memory/sirius_memory_reservation_manager.hpp"
 #include "op/vector_join_account.hpp"
 #include "op/vector_join_block_task.hpp"
@@ -354,10 +355,16 @@ bool sirius_physical_vector_join_stream::block_task::load_pieces_concurrently(
           auto const until = std::chrono::steady_clock::now() + std::chrono::seconds(60);
           cucascade::memory::any_memory_space_in_tier_with_preference const request(
             cucascade::memory::Tier::HOST, static_cast<std::size_t>(host->get_device_id()));
-          static_cast<void>(ctx->get_memory_room().reserve(
-            memory, request, host->get_max_memory() - (std::size_t{2} << 20) + 1, [until] {
-              return std::chrono::steady_clock::now() > until;
-            }));
+          static_cast<void>(sirius::memory::reserve_host_memory(
+            memory,
+            request,
+            host->get_max_memory() - (std::size_t{2} << 20) + 1,
+            [until] {
+              if (std::chrono::steady_clock::now() > until) {
+                throw std::runtime_error("the injected wait for host memory was not stopped");
+              }
+            },
+            ctx->get_memory_room()));
         }
         auto chunk = _op._probe->stage_for_task(pieces[i].chunk, *mem_space, stream);
         stream.sync();

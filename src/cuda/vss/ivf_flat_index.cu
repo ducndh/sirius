@@ -48,7 +48,7 @@ std::unique_ptr<any_cuvs_index> build_ivf_flat_index_from_batches(
   std::int64_t dim,
   std::uint32_t n_lists,
   cuvs::distance::DistanceType metric,
-  rmm::device_async_resource_ref index_mr,
+  ::cuda::mr::device_resource_ref index_mr,
   ::cuda::stream_ref stream)
 {
   if (batches.empty()) {
@@ -139,7 +139,7 @@ ann_result search_ivf_flat_index(any_cuvs_index const& index,
                                  std::int64_t k,
                                  std::uint32_t n_probes,
                                  ::cuda::stream_ref stream,
-                                 rmm::device_async_resource_ref mr)
+                                 ::cuda::mr::device_resource_ref mr)
 {
   auto const* holder = dynamic_cast<cuvs_index_holder<ivf_flat_index_t> const*>(&index);
   if (holder == nullptr) {

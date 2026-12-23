@@ -18,6 +18,7 @@
 
 #include "downgrade/downgrade_executor.hpp"
 #include "log/logging.hpp"
+#include "sirius/exception.hpp"
 
 #include <cucascade/memory/memory_reservation_manager.hpp>
 #include <cucascade/memory/memory_space.hpp>
@@ -25,9 +26,7 @@
 #include <atomic>
 #include <future>
 #include <mutex>
-#include <stdexcept>
 #include <string>
-#include <thread>
 #include <utility>
 
 namespace sirius::parallel {
@@ -36,9 +35,6 @@ namespace {
 
 thread_local std::function<bool()> const* thread_stop = nullptr;
 
-/// How often a wait looks for a release, a cancel and a stop. A release by the executor it asked
-/// ends the wait at once; one by anybody else is seen within this.
-constexpr std::chrono::milliseconds kPoll{10};
 /// How long a request for room that moved nothing waits before the next.
 constexpr std::chrono::seconds kAskAgain{1};
 
@@ -157,98 +153,74 @@ std::unique_ptr<cucascade::memory::reservation> memory_room::try_reserve(
   return got;
 }
 
-std::unique_ptr<cucascade::memory::reservation> memory_room::reserve(
-  cucascade::memory::memory_reservation_manager& manager,
-  cucascade::memory::reservation_request_strategy const& request,
-  std::size_t bytes,
-  std::function<bool()> const& cancelled) const
+struct memory_room::wait_request::shared_state {
+  std::mutex mutex;
+  bool left = false;
+  std::unique_ptr<cucascade::memory::reservation> got;
+};
+
+memory_room::wait_request::wait_request(memory_room const& room,
+                                        cucascade::memory::memory_reservation_manager& manager,
+                                        cucascade::memory::memory_space& space,
+                                        std::size_t bytes)
+  : _room(room),
+    _manager(manager),
+    _space(space),
+    _bytes(bytes),
+    _executor(room.executor_for(space.get_id())),
+    _nothing_to_move(_executor == nullptr),
+    _start(std::chrono::steady_clock::now()),
+    _next_ask(_start),
+    _next_warning(_start + room._warn_every)
 {
-  using clock            = std::chrono::steady_clock;
-  auto const candidates  = request.get_candidates(manager);
-  auto const reserve_any = [&]() -> std::unique_ptr<cucascade::memory::reservation> {
-    for (auto* space : candidates) {
-      if (space == nullptr) { continue; }
-      if (auto res = space->make_reservation_or_null(bytes)) { return res; }
-    }
-    return nullptr;
-  };
-  if (auto res = reserve_any()) { return res; }
-  cucascade::memory::memory_space* target = nullptr;
-  for (auto* space : candidates) {
-    if (space == nullptr) { continue; }
-    if (target == nullptr) { target = space; }
-    if (space->get_max_memory() >= bytes) {
-      target = space;
-      break;
-    }
+}
+
+memory_room::wait_request::~wait_request()
+{
+  if (!_asked) { return; }
+  std::lock_guard<std::mutex> const lock(_asked->mutex);
+  _asked->left = true;
+  _asked->got.reset();
+}
+
+std::unique_ptr<cucascade::memory::reservation> memory_room::wait_request::step()
+{
+  if (thread_stop != nullptr && (*thread_stop)()) {
+    throw sirius::wait_stopped("a wait for " + mib(_bytes) + " MiB of " +
+                               tier_name(_space.get_tier()) + " memory was cancelled");
   }
-  if (target == nullptr) { return manager.request_reservation(request, bytes); }
-  auto& space            = *target;
-  auto* const executor   = executor_for(space.get_id());
-  auto const* const stop = thread_stop;
-
-  // The request may be served after this call returned, so what it shares lives on its own, and
-  // once the call has left the request reserves nothing and ends at its next check.
-  struct asked {
-    std::mutex mutex;
-    bool left = false;
-    std::unique_ptr<cucascade::memory::reservation> got;
-  };
-  std::shared_ptr<asked> ask;
-  struct leave_on_exit {
-    std::shared_ptr<asked> const& ask;
-    ~leave_on_exit()
-    {
-      if (!ask) { return; }
-      std::lock_guard<std::mutex> const lock(ask->mutex);
-      ask->left = true;
-      ask->got.reset();
+  auto const now = std::chrono::steady_clock::now();
+  if (now >= _next_warning) {
+    auto const text = long_wait(_manager, _space, _executor, _bytes, now - _start);
+    if (_room._warn) {
+      _room._warn(text);
+    } else {
+      SIRIUS_LOG_WARN("{}", text);
     }
-  } const leave{ask};
-  std::future<std::size_t> answer;
-
-  auto const start  = clock::now();
-  auto next_ask     = start;
-  auto next_warning = start + _warn_every;
-  for (;;) {
-    if (auto res = reserve_any()) { return res; }
-    if ((cancelled && cancelled()) || (stop != nullptr && (*stop)())) {
-      throw std::runtime_error("a wait for " + mib(bytes) + " MiB of " +
-                               tier_name(space.get_tier()) + " memory was cancelled");
-    }
-    auto const now = clock::now();
-    if (now >= next_warning) {
-      auto const text = long_wait(manager, space, executor, bytes, now - start);
-      if (_warn) {
-        _warn(text);
-      } else {
-        SIRIUS_LOG_WARN("{}", text);
+    _next_warning = now + _room._warn_every;
+  }
+  if (_executor == nullptr) { return nullptr; }
+  if (!_answer.valid()) {
+    if (now < _next_ask) { return nullptr; }
+    _asked  = std::make_shared<shared_state>();
+    _answer = _executor->request_downgrade([asked = _asked, space = &_space, bytes = _bytes]() {
+      std::lock_guard<std::mutex> const lock(asked->mutex);
+      if (!asked->left && !asked->got) {
+        auto r = space->make_reservation_or_null(bytes);
+        if (r && r->size() >= bytes) { asked->got = std::move(r); }
       }
-      next_warning = now + _warn_every;
-    }
-    if (executor != nullptr && !answer.valid() && now >= next_ask) {
-      ask    = std::make_shared<asked>();
-      answer = executor->request_downgrade([ask, target = &space, bytes]() {
-        std::lock_guard<std::mutex> const lock(ask->mutex);
-        if (!ask->left && !ask->got) {
-          auto r = target->make_reservation_or_null(bytes);
-          if (r && r->size() >= bytes) { ask->got = std::move(r); }
-        }
-        return ask->left || ask->got != nullptr;
-      });
-    }
-    if (!answer.valid()) {
-      std::this_thread::sleep_for(kPoll);
-      continue;
-    }
-    if (answer.wait_for(kPoll) != std::future_status::ready) { continue; }
-    auto const moved = answer.get();
-    {
-      std::lock_guard<std::mutex> const lock(ask->mutex);
-      if (ask->got) { return std::move(ask->got); }
-    }
-    next_ask = moved > 0 ? clock::now() : clock::now() + kAskAgain;
+      return asked->left || asked->got != nullptr;
+    });
   }
+  if (_answer.wait_for(std::chrono::seconds{0}) != std::future_status::ready) { return nullptr; }
+  auto const moved = _answer.get();
+  {
+    std::lock_guard<std::mutex> const lock(_asked->mutex);
+    if (_asked->got) { return std::move(_asked->got); }
+  }
+  _nothing_to_move = moved == 0;
+  _next_ask        = _nothing_to_move ? std::chrono::steady_clock::now() + kAskAgain : now;
+  return nullptr;
 }
 
 }  // namespace sirius::parallel

@@ -148,19 +148,6 @@ class gpu_pipeline_executor : public sirius::parallel::itask_executor {
   gpu_pipeline_task* cast_to_gpu_pipeline_task(sirius::parallel::itask* task);
 
   /**
-   * @brief A reservation of @p bytes in this executor's memory space, waited for while any of its
-   * tasks is running.
-   *
-   * cucascade's make_reservation() sleeps until a reservation is released: memory freed any other
-   * way, a batch the downgrade executor spills, wakes nothing. And it settles for a partial
-   * reservation only once no reservation at all is left in the space, while pins, cached indexes
-   * and operator state hold reservations for a query's whole life. So this polls instead, and
-   * with none of this executor's tasks running -- no release is coming -- returns what the space
-   * has, which the caller's downgrade path takes from there. Null only when the executor stops.
-   */
-  std::unique_ptr<cucascade::memory::reservation> wait_for_reservation(std::size_t bytes);
-
-  /**
    * @brief Prepare and dispatch one popped task: reservation, downgrade-on-shortfall, local-state
    *        wiring, then hand-off to the bounded pool.
    *

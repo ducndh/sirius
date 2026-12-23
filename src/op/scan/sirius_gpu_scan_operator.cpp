@@ -28,6 +28,7 @@
 #include <op/scan/detail/read_retirement.hpp>
 #include <op/scan/duckdb_native_gpu_ingestible.hpp>
 #include <op/scan/gpu_ingestible.hpp>
+#include <op/scan/parquet_scan_types.hpp>
 #include <op/scan/scan_output_operator_data.hpp>
 #include <op/scan/sirius_gpu_scan_operator.hpp>
 #include <op/scan/sirius_gpu_scan_operator_data.hpp>
@@ -49,6 +50,8 @@
 #include <cudf/table/table.hpp>
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
+
+#include <cuda/memory_resource>
 
 // cucascade
 #include <cucascade/data/data_batch.hpp>
@@ -104,7 +107,7 @@ composed_survivors compose_survivors(cudf::column const* decoded,
                                      cudf::column const* residual,
                                      bool decode_compacted,
                                      ::cuda::stream_ref stream,
-                                     rmm::device_async_resource_ref mr)
+                                     ::cuda::mr::device_resource_ref mr)
 {
   if (decode_compacted && decoded == nullptr) {
     throw std::runtime_error(
@@ -142,7 +145,7 @@ void substitute_deferred_columns(scan_assembly_state& state,
                                  cudf::column_view const* survivors,
                                  std::size_t arity,
                                  ::cuda::stream_ref stream,
-                                 rmm::device_async_resource_ref mr)
+                                 ::cuda::mr::device_resource_ref mr)
 {
   auto& output    = state.output;
   auto const rows = output->num_rows();
@@ -259,7 +262,7 @@ std::vector<carrier_conversion_plan> preflight_physical_schema(
   bool has_explicit_physical_schema,
   late_mat::deferred_scan_output const* deferred,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  ::cuda::mr::device_resource_ref mr)
 {
   auto const actual_width = static_cast<std::size_t>(table.num_columns());
   if (actual_width != targets.size()) {
@@ -329,7 +332,7 @@ scan_operator_input::converted_column_replacements build_carrier_replacements(
   cudf::table_view source,
   const std::vector<carrier_conversion_plan>& plan,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  ::cuda::mr::device_resource_ref mr)
 {
   scan_operator_input::converted_column_replacements replacements(plan.size());
   for (std::size_t column_idx = 0; column_idx < plan.size(); ++column_idx) {
@@ -385,7 +388,7 @@ void normalize_physical_schema(scan_assembly_state& state,
                                late_mat::deferred_scan_output const* deferred,
                                duckdb::SiriusContext* observer,
                                ::cuda::stream_ref stream,
-                               rmm::device_async_resource_ref mr)
+                               ::cuda::mr::device_resource_ref mr)
 {
   auto& table = state.output;
   if (targets.empty()) { return; }
@@ -1101,6 +1104,10 @@ std::unique_ptr<op::operator_data> sirius_gpu_scan_operator::execute(
     output = std::make_unique<pipelineable_operator_data>(std::move(batches));
   }
   detail::check_read_checkpoint(detail::read_checkpoint::PAYLOAD);
+  // A cached chunk can cut a row group; a Parquet split reads only whole ones.
+  static_cast<pipelineable_operator_data&>(*output).set_whole_row_groups(
+    scan_input->has_scan_metadata() &&
+    dynamic_cast<parquet_split_info const*>(&scan_input->get_scan_info()) != nullptr);
   {
     std::lock_guard<std::mutex> guard(_emitted_mutex);
     _emitted_rows += emitted_rows;

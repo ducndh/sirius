@@ -22,6 +22,7 @@
 #include <chrono>
 #include <cstddef>
 #include <functional>
+#include <future>
 #include <memory>
 #include <string>
 #include <vector>
@@ -29,7 +30,6 @@
 namespace cucascade::memory {
 class memory_reservation_manager;
 class memory_space;
-struct reservation_request_strategy;
 }  // namespace cucascade::memory
 
 namespace sirius::parallel {
@@ -51,7 +51,7 @@ class memory_room {
   using warning_sink = std::function<void(std::string const&)>;
 
   /**
-   * @brief Binds this thread, while alive, to @p stopped: a wait in reserve() on it ends once
+   * @brief Binds this thread, while alive, to @p stopped: a wait_request on it ends once
    *        @p stopped holds. A task executor binds the thread that runs a task to whether the
    *        task's query still runs, so that a failed statement's other tasks stop waiting too.
    */
@@ -97,22 +97,51 @@ class memory_room {
     cucascade::memory::memory_space& space, std::size_t bytes) const;
 
   /**
-   * @brief Reserve @p bytes in a space @p request names. When none has them free, ask the
-   *        executor of the first candidate large enough for room, then wait for a release.
+   * @brief The part of a reservation's wait that makes room: it asks the space's executor to move
+   *        data out until the reservation fits, asks again when a request ended without that, and
+   *        reports a wait that goes on.
    *
-   * Reservations carry no owner, so a wait cannot tell memory that will be released from memory
-   * that never will, and it never gives up by itself. It ends when the bytes are granted, when
-   * @p cancelled or this thread's stop_scope holds, or with the executor's error. Each
-   * @p warn_every it reports what it waits for and the settings that would give it room.
-   *
-   * @return Null only when @p request names no space.
-   * @throws std::runtime_error when the wait is cancelled or stopped.
+   * sirius::memory::reserve_host_memory() owns the wait and calls step() between its attempts. The
+   * executor may serve a request after the wait has ended, so what the two share lives on its own;
+   * once this object is gone such a request reserves nothing and ends at its next check.
    */
-  [[nodiscard]] std::unique_ptr<cucascade::memory::reservation> reserve(
-    cucascade::memory::memory_reservation_manager& manager,
-    cucascade::memory::reservation_request_strategy const& request,
-    std::size_t bytes,
-    std::function<bool()> const& cancelled = {}) const;
+  class wait_request {
+   public:
+    /// @p space, @p manager and what @p room refers to must outlive this object.
+    wait_request(memory_room const& room,
+                 cucascade::memory::memory_reservation_manager& manager,
+                 cucascade::memory::memory_space& space,
+                 std::size_t bytes);
+    ~wait_request();
+    wait_request(wait_request const&)            = delete;
+    wait_request& operator=(wait_request const&) = delete;
+
+    /**
+     * @brief Ask for room unless a request is under way, and take its answer if there is one.
+     * @return The reservation when the executor made it; null to go on waiting.
+     * @throws sirius::wait_stopped when this thread's stop_scope holds.
+     */
+    [[nodiscard]] std::unique_ptr<cucascade::memory::reservation> step();
+
+    /// Whether the last answer said that nothing was moved, or there is nobody to ask. Until then
+    /// a wait with no reservation outstanding may still get its bytes.
+    [[nodiscard]] bool nothing_to_move() const noexcept { return _nothing_to_move; }
+
+   private:
+    struct shared_state;
+
+    memory_room const& _room;
+    cucascade::memory::memory_reservation_manager& _manager;
+    cucascade::memory::memory_space& _space;
+    std::size_t _bytes;
+    downgrade_executor* _executor;
+    bool _nothing_to_move;
+    std::shared_ptr<shared_state> _asked;
+    std::future<std::size_t> _answer;
+    std::chrono::steady_clock::time_point _start;
+    std::chrono::steady_clock::time_point _next_ask;
+    std::chrono::steady_clock::time_point _next_warning;
+  };
 
  private:
   executors const* _executors{nullptr};

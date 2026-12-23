@@ -21,6 +21,7 @@
 #include "cudf/cudf_utils.hpp"
 #include "helper/numeric_narrowing.hpp"
 #include "helper/type_conversions.hpp"
+#include "memory/host_reservation.hpp"
 #include "op/scan/duckdb_block_layout.hpp"
 #include "op/scan/duckdb_native_gpu_ingestible.hpp"
 #include "sirius_context.hpp"
@@ -36,6 +37,7 @@
 #include <rmm/detail/error.hpp>
 #include <rmm/device_buffer.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda/stream>
 
 #include <cucascade/cudf/datasource.hpp>
@@ -710,54 +712,47 @@ void batched_h2d(std::vector<void*> const& dst,
 #endif
 }
 
-/// A reservation of @p bytes of host staging, preferring the HOST space on @p numa_node. When it
-/// does not fit, @p room moves data out of the space, then the call waits while other work holds
-/// the memory, until @p cancelled. Reservations carry no owner, so a wait cannot tell memory
-/// another statement will release from memory this statement holds while it waits here; only a
-/// request larger than every HOST space's whole limit is known never to be granted, and that one
-/// fails at once instead of waiting. @p host_capacity is the largest configured HOST capacity: a
-/// limit below it was set by the reservation limit, which the message then names.
+/// A reservation of @p bytes of host staging on @p request's preferred HOST space, waited for by
+/// reserve_host_memory(). A request over that space's whole limit is never granted: it fails at
+/// once and names the setting to raise. @p host_capacity is the largest configured HOST capacity:
+/// a limit below it was set by the reservation limit, which the message then names.
 std::unique_ptr<cucascade::memory::reservation> reserve_host_staging(
   cucascade::memory::memory_reservation_manager& host_mem_mgr,
+  cucascade::memory::any_memory_space_in_tier_with_preference const& request,
+  std::function<void()> const& check_running,
   sirius::parallel::memory_room const& room,
-  std::function<bool()> const& cancelled,
-  int numa_node,
   std::size_t bytes,
   std::size_t row_groups,
   std::size_t host_capacity)
 {
-  namespace ccm = cucascade::memory;
-  std::size_t largest{0};
-  for (auto const* space : host_mem_mgr.get_memory_spaces_for_tier(ccm::Tier::HOST)) {
-    largest = std::max(largest, space->get_max_memory());
-  }
-  if (bytes > largest) {
+  auto const candidates = request.get_candidates(host_mem_mgr);
+  if (candidates.empty()) { return nullptr; }
+  auto const limit = candidates.front()->get_max_memory();
+  if (bytes > limit) {
     auto const mib = [](std::size_t b) {
       char text[32];
       std::snprintf(text, sizeof(text), "%.1f", static_cast<double>(b) / (1 << 20));
       return std::string{text};
     };
-    bool const by_limit = largest < host_capacity;
+    bool const by_limit = limit < host_capacity;
     throw std::runtime_error(
       std::string(kTag) + " a split of " + std::to_string(row_groups) + " row groups stages " +
       mib(bytes) + " MiB of stored column data in the host pool at once, more than the " +
-      mib(largest) + " MiB " +
+      mib(limit) + " MiB " +
       (by_limit ? "its reservation limit lets reservations take. Raise "
                   "memory.host.reservation_limit_bytes (or reservation_limit_fraction)"
                 : "of its capacity. Raise memory.host.capacity_bytes") +
       " above " + mib(bytes) + " MiB plus what the pool holds for other work");
   }
-  ccm::any_memory_space_in_tier_with_preference host_req(ccm::Tier::HOST,
-                                                         static_cast<std::size_t>(numa_node));
-  return room.reserve(host_mem_mgr, host_req, bytes, cancelled);
+  return sirius::memory::reserve_host_memory(host_mem_mgr, request, bytes, check_running, room);
 }
 
 void submit_and_await(rmm::device_buffer& device_buf,
                       staging_state const& s,
                       cucascade::io::datasource& datasource,
                       cucascade::memory::memory_reservation_manager& host_mem_mgr,
+                      std::function<void()> const& check_running,
                       sirius::parallel::memory_room const& room,
-                      std::function<bool()> const& cancelled,
                       int host_numa_node,
                       std::size_t coalesce_max_gap,
                       std::size_t row_groups,
@@ -832,8 +827,10 @@ void submit_and_await(rmm::device_buffer& device_buf,
   // back to another host space; guard that it shares the block size the pieces were laid out
   // against, otherwise the per-block offsets would be wrong.
   std::size_t const host_bytes = (cur_block + 1) * bsz;
-  auto reservation             = reserve_host_staging(
-    host_mem_mgr, room, cancelled, host_numa_node, host_bytes, row_groups, host_capacity);
+  ccm::any_memory_space_in_tier_with_preference host_req(ccm::Tier::HOST,
+                                                         static_cast<std::size_t>(host_numa_node));
+  auto reservation = reserve_host_staging(
+    host_mem_mgr, host_req, check_running, room, host_bytes, row_groups, host_capacity);
   if (!reservation) {
     throw std::runtime_error(std::string(kTag) + " failed to reserve " +
                              std::to_string(host_bytes) + " bytes of host staging memory");
@@ -970,7 +967,7 @@ std::unique_ptr<cudf::column> build_rowid_column(
   std::vector<duckdb_row_group_metadata> const& row_groups,
   cudf::size_type total_rows,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  ::cuda::mr::device_resource_ref mr)
 {
   std::vector<std::unique_ptr<cudf::column>> per_rg;
   per_rg.reserve(row_groups.size());
@@ -1133,8 +1130,14 @@ std::unique_ptr<cudf::table> decode_duckdb_native_split(
       staging,
       *datasource,
       sirius_st->get_memory_manager(),
+      [&, id = sirius_st->active_query_for(context)] {
+        if (sirius_st->get_runtime_health() == duckdb::SiriusContext::runtime_health::UNAVAILABLE)
+          sirius_st->throw_runtime_unavailable();
+        if (context.IsInterrupted() ||
+            (id && !sirius_st->get_query_lifecycle_registry().accepts_work(*id)))
+          throw duckdb::InterruptException();
+      },
       sirius_st->get_memory_room(),
-      [&context] { return context.IsInterrupted(); },
       host_numa,
       coalesce_max_gap,
       row_groups.size(),

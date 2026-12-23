@@ -159,13 +159,13 @@ enum class SiriusPhysicalOperatorType : uint8_t {
   REPLICATE,
   EXCHANGE_SINK,
   EXCHANGE_SOURCE,
+  ARROW_RESULT_COLLECTOR,
   VECTOR_THRESHOLD_JOIN,
   VECTOR_TOPK_JOIN,
   VECTOR_TOPK_MERGE,
   VECTOR_JOIN_STREAM,
   VECTOR_JOIN_MATERIALIZE,
   VECTOR_CLUSTER_LABEL,
-  C_API_DISCARD_SINK,
 };
 
 std::string SiriusPhysicalOperatorToString(SiriusPhysicalOperatorType type);

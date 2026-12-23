@@ -20,6 +20,7 @@
 #include "downgrade/downgrade_executor.hpp"
 #include "downgrade/memory_room.hpp"
 #include "exec/query_lifecycle_registry.hpp"
+#include "memory/host_reservation.hpp"
 #include "memory/sirius_memory_reservation_manager.hpp"
 
 #include <cudf/utilities/default_stream.hpp>
@@ -171,8 +172,9 @@ TEST_CASE("a host reservation the monitor leaves waiting gets room from the exec
 
   sirius::parallel::memory_room const room{&f.executors};
   ccm::any_memory_space_in_tier_with_preference const request(ccm::Tier::HOST, 0);
-  auto pending =
-    std::async(std::launch::async, [&] { return room.reserve(*f.manager, request, 24 * kMiB); });
+  auto pending       = std::async(std::launch::async, [&] {
+    return sirius::memory::reserve_host_memory(*f.manager, request, 24 * kMiB, {}, room);
+  });
   bool const in_time = pending.wait_for(20s) == std::future_status::ready;
   if (!in_time) { f.hold.reset(); }
   auto reservation = pending.get();
@@ -192,7 +194,14 @@ std::string outcome_of(sirius::parallel::memory_room const& room,
                        std::function<bool()> const& cancelled = {})
 {
   try {
-    auto reservation = room.reserve(*f.manager, host_request, bytes, cancelled);
+    auto reservation = sirius::memory::reserve_host_memory(
+      *f.manager,
+      host_request,
+      bytes,
+      [&] {
+        if (cancelled && cancelled()) { throw std::runtime_error("the wait was cancelled"); }
+      },
+      room);
     return reservation != nullptr ? "reserved" : "null";
   } catch (std::runtime_error const& e) {
     return e.what();
