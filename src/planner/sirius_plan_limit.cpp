@@ -48,6 +48,16 @@ sirius_physical_plan_generator::create_plan(duckdb::LogicalLimit& op)
 {
   D_ASSERT(op.children.size() == 1);
 
+  // The limit operators run on constants only. Refused here rather than there, the query stays
+  // DuckDB's: a plan rewritten for the GPU has no DuckDB form to fall back to once it runs.
+  auto const computed = [](duckdb::BoundLimitNode const& node) {
+    return node.Type() == duckdb::LimitNodeType::EXPRESSION_VALUE;
+  };
+  if (op.limit_val.Type() == duckdb::LimitNodeType::UNSET || computed(op.limit_val) ||
+      computed(op.offset_val)) {
+    throw duckdb::NotImplementedException("Only a constant limit is supported in GPU");
+  }
+
   auto plan = create_plan(*op.children[0]);
 
   duckdb::unique_ptr<sirius::op::sirius_physical_operator> limit;
