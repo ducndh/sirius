@@ -202,8 +202,8 @@ class SiriusConnectionState : public ClientContextState {
 
   [[nodiscard]] uint64_t planning_generation() const noexcept { return planning_generation_; }
 
-  /// \brief The pre-optimize hook edited DuckDB's plan in this planning attempt, so the CPU plan
-  /// DuckDB builds from it is not the one DuckDB would have made alone.
+  /// \brief A hook edited DuckDB's plan in this planning attempt, so the CPU plan DuckDB builds
+  /// from it is not the one DuckDB would have made alone, or cannot run at all (a vector join).
   void mark_plan_rewritten() noexcept { gpu_rewrite_ = gpu_rewrite::applied; }
   [[nodiscard]] bool plan_rewritten() const noexcept
   {
@@ -410,7 +410,7 @@ class SiriusConnectionState : public ClientContextState {
   sirius::transparent::connection_provenance provenance_ =
     sirius::transparent::connection_provenance::unclassified;
   sirius::transparent::decline_reason decline_reason_ = sirius::transparent::decline_reason::none;
-  /// What the pre-optimize hook's GPU rewrites did to DuckDB's plan in this planning attempt.
+  /// What the hooks' GPU rewrites did to DuckDB's plan in this planning attempt.
   enum class gpu_rewrite : uint8_t {
     none,                ///< the plan is as DuckDB bound it
     applied,             ///< rewritten for the GPU, and DuckDB's CPU plan with it

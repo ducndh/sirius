@@ -24,6 +24,9 @@
 #include "duckdb/main/client_config.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/settings.hpp"
+#include "duckdb/optimizer/optimizer_extension.hpp"
+#include "sirius_context.hpp"
+#include "transparent/connection_provenance.hpp"
 
 #include <catch.hpp>
 #include <duckdb.hpp>
@@ -35,6 +38,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -2114,4 +2118,68 @@ TEST_CASE_METHOD(SqlRewriteFixture,
     format + "('" + files + "/*/*." + format +
     "', hive_partitioning = true) m ON m.id = c.id WHERE m.part = 1;";
   require_answer_matches_duckdb(*con, sql);
+}
+
+namespace {
+
+/// While one lives, every statement is left to DuckDB once DuckDB has optimized it: after the
+/// vector-join rewrite and before Sirius takes the plan over, where an unavailable runtime or a
+/// failed distribution would also do it.
+class decline_after_optimizing {
+ public:
+  explicit decline_after_optimizing(duckdb::Connection& con)
+  {
+    duckdb::OptimizerExtension extension;
+    extension.optimize_function = [](duckdb::OptimizerExtensionInput& input,
+                                     duckdb::unique_ptr<duckdb::LogicalOperator>&) {
+      auto const state = duckdb::get_sirius_connection_state(input.context);
+      if (active && state) {
+        state->decline_attempt(sirius::transparent::decline_reason::classification_failed);
+      }
+    };
+    duckdb::OptimizerExtension::Register(duckdb::DBConfig::GetConfig(*con.context),
+                                         std::move(extension));
+    active = true;
+  }
+  ~decline_after_optimizing() { active = false; }
+
+ private:
+  static inline std::atomic<bool> active{false};
+};
+
+}  // namespace
+
+TEST_CASE_METHOD(SqlRewriteFixture,
+                 "a statement Sirius turns down after the vector-join rewrite runs on DuckDB",
+                 "[integration][gpu_execution][array][vss][vector_join][sql_rewrite]")
+{
+  SqlRewriteTables tables(*this);
+  std::string const within =
+    "SELECT o.id, c.id AS cid FROM sr_probe o JOIN sr_corpus c ON array_distance(o.vec, c.vec) <= "
+    "0.9";
+  con->Query("SET gpu_execution = false;");
+  auto const expected = sorted_rows(*con, within);
+  con->Query("SET gpu_execution = true;");
+
+  decline_after_optimizing const declined{*con};
+  std::vector<std::vector<std::string>> got;
+  auto const lines = rewrite_log([&] { got = sorted_rows(*con, within); });
+  CHECK(any_line_has(lines, "rewritten "));
+  CHECK(rows_match(got, expected));
+
+  run_ok("BEGIN;");
+  CHECK(rows_match(sorted_rows(*con, within), expected));
+  run_ok("COMMIT;");
+
+  auto relation = con->RelationFromQuery(within)->Execute();
+  REQUIRE_FALSE(relation->HasError());
+  CHECK(rows_match(collect_rows(*relation, true), expected));
+
+  run_ok("PREPARE sr_declined AS " + within + ";");
+  CHECK(rows_match(sorted_rows(*con, "EXECUTE sr_declined;"), expected));
+  run_ok("DEALLOCATE sr_declined;");
+
+  run_ok("CREATE TEMP TABLE sr_declined AS " + within + ";");
+  CHECK(rows_match(sorted_rows(*con, "SELECT * FROM sr_declined;"), expected));
+  run_ok("DROP TABLE sr_declined;");
 }

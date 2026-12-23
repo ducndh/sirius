@@ -64,6 +64,7 @@
 #include "planner/sirius_plan_partial_aggregate_pushdown.hpp"
 #include "planner/unsupported_optimizers.hpp"
 #include "telemetry/nvtx.hpp"
+#include "transparent/connection_provenance.hpp"
 #include "transparent/parquet_footer_statistics.hpp"
 #include "transparent/plan_source_policy.hpp"
 #include "transparent/sirius_optimizer_extension.hpp"
@@ -3912,13 +3913,17 @@ static void SiriusPostOptimizeVectorJoin(OptimizerExtensionInput& input,
                                          unique_ptr<LogicalOperator>& plan)
 {
   if (!plan) { return; }
-  // Plain-SQL vector joins become the operator only for a plan Sirius is about to run: never on a
-  // CPU replan (fallback or an internal query), which has to stay a plan DuckDB can execute.
+  // Plain-SQL vector joins become the operator only for a plan Sirius is about to run: never for a
+  // statement already left to DuckDB, nor for its second planning, a fallback or an internal
+  // query, which all have to stay plans DuckDB can execute.
   auto sirius_ctx     = input.context.registered_state->Get<SiriusContext>("sirius_state");
   auto conn_state     = get_sirius_connection_state(input.context);
   bool const gpu_plan = sirius_ctx && sirius_ctx->is_initialized() && conn_state &&
                         !conn_state->is_internal_query_active() &&
-                        !conn_state->is_cpu_fallback_active();
+                        !conn_state->is_cpu_fallback_active() &&
+                        !conn_state->replanning_for_cpu() &&
+                        sirius::transparent::should_use_duckdb(input.context, nullptr, nullptr) ==
+                          sirius::transparent::decline_reason::none;
   if (gpu_plan && sirius::vss::plan_has_vector_distance(*plan)) {
     // A rewritten plan has no CPU form, so it replaces DuckDB's only if Sirius will plan the rest
     // of the query as well.
@@ -3929,6 +3934,8 @@ static void SiriusPostOptimizeVectorJoin(OptimizerExtensionInput& input,
         (void)planner.create_plan(
           sirius::transparent::copy_logical_plan(*rewritten, input.context));
         plan = std::move(rewritten);
+        // Should Sirius still leave the statement to DuckDB, it is planned again without this.
+        conn_state->mark_plan_rewritten();
       }
     } catch (InterruptException&) {
       throw;

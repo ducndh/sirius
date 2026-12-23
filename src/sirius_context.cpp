@@ -2944,7 +2944,7 @@ RebindQueryInfo SiriusContext::OnFinalizePrepare(ClientContext& context,
       return RebindQueryInfo::DO_NOT_REBIND;
     }
   }
-  if (!is_initialized_) { return RebindQueryInfo::DO_NOT_REBIND; }
+  if (!is_initialized_) { return leave_to_duckdb(); }
 
   // In v2, SQL and C++ prepared executions both have an EXECUTE wrapper.
   auto statement_type = prepared.statement_type;
