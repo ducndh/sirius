@@ -609,7 +609,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
                      ::cuda::stream_ref on,
                      settle_buffers* pre);
 
-  // sirius_physical_vector_join_stream.cpp
+  // vector_join_log_bounds.cpp
   void read_crowded(std::vector<std::uint32_t>& crowded,
                     std::vector<std::uint32_t>& unread,
                     std::vector<std::uint32_t>& dropped);
@@ -624,7 +624,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   static bool half_times();
   static double since(std::chrono::steady_clock::time_point t);
 
-  // sirius_physical_vector_join_stream.cpp
+  // vector_join_log_bounds.cpp
   void keep_half_contenders(rmm::device_uvector<float> const& to_half);
   [[nodiscard]] std::size_t row_cap_multiple() const;
   [[nodiscard]] bool row_cap_on() const { return row_cap_multiple() > 0; }
