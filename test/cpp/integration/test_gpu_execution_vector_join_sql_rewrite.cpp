@@ -2078,3 +2078,18 @@ TEST_CASE_METHOD(SqlRewriteFixture,
     require_answer_matches_duckdb(*con, sql);
   }
 }
+
+TEST_CASE_METHOD(SqlRewriteFixture,
+                 "a vector join under a limit that is not a constant answers as DuckDB does",
+                 "[integration][gpu_execution][array][vss][vector_join][sql_rewrite]")
+{
+  SqlRewriteTables tables(*this);
+  std::string const within =
+    "SELECT c.id FROM sr_probe o JOIN sr_corpus c ON array_distance(o.vec, c.vec) <= 0.9 "
+    "ORDER BY c.id ";
+  for (auto const* limit : {"LIMIT (SELECT count(*) FROM sr_cats)",
+                            "LIMIT 5 OFFSET (SELECT count(*) FROM sr_cats)",
+                            "OFFSET 20"}) {
+    require_answer_matches_duckdb(*con, within + limit + ";");
+  }
+}
