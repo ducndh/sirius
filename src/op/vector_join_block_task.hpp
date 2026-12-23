@@ -541,6 +541,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   static constexpr std::size_t kFlushMargin     = std::size_t{1} << 28;
   static constexpr std::int64_t kBackPiecePairs = std::int64_t{1} << 23;
 
+  // vector_join_clustered_sweeps.cpp
   [[nodiscard]] int in_sweep(int stage) const;
 
   // vector_join_account.cpp
@@ -660,6 +661,8 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   static constexpr std::int64_t kCheckedLaunchPairs = std::int64_t{1} << 27;
 
   bool check_launch(bounded_slice const& sl);
+
+  // vector_join_clustered_sweeps.cpp
   void release_staged(staged_vector_chunk& chunk);
   [[nodiscard]] std::size_t staged_rows_bytes(std::int64_t rows);
   [[nodiscard]] staged_vector_chunk stage_compact(std::size_t j);
@@ -772,9 +775,13 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
 
   // sirius_physical_vector_join_stream.cpp
   void test_block_out_of_memory() const;
+
+  // vector_join_clustered_sweeps.cpp
   void run_stretches();
   [[nodiscard]] float half_radius_filter_bound() const;
   [[nodiscard]] float half_lists_filter_bound() const;
+
+  // sirius_physical_vector_join_stream.cpp
   void append_radius_pairs(vss::radius_pairs& kept);
 
   /// Open pairs a radius join logs before it settles them (settle_half_radius()): 16 bytes each
