@@ -24,6 +24,7 @@
 #include <catch.hpp>
 #include <duckdb.hpp>
 #include <utils/gpu_execution_fixture.hpp>
+#include <utils/vector_join_test_utils.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -740,6 +741,10 @@ TEST_CASE_METHOD(VectorJoinFixture,
                  "sirius_knn_join - build phase matches the pinned corpus",
                  "[integration][gpu_execution][array][vss][vector_join]")
 {
+  // Distances are compared as printed, so both corpora are searched the same way: the planner may
+  // give one of them lists, whose distances round differently.
+  sirius::test::vector_join::scoped_env access_path;
+  access_path.set("SIRIUS_VSS_ACCESS_PATH", "brute");
   // Wide vectors and enough of them to exceed concat_batch_bytes (100 MB in integration.yaml):
   // the build side is coalesced by BYTES, so a narrow-vector corpus of any row count arrives as
   // a single batch and cannot exercise the ordering contract at all. 600k x FLOAT[64] is ~154 MB
