@@ -20,7 +20,6 @@
 #include "cuda/vss/brute_force_search.hpp"
 #include "cuda/vss/brute_force_threshold.hpp"
 #include "cuda/vss/cudf_raft_interop.hpp"
-#include "cuda/vss/knn_merge.hpp"
 #include "data/data_batch_utils.hpp"
 #include "data/sirius_converter_registry.hpp"
 #include "downgrade/memory_room.hpp"
@@ -28,18 +27,16 @@
 #include "memory/defragmenter_oom_policy.hpp"
 #include "memory/device_transfer.hpp"
 #include "memory/sirius_memory_reservation_manager.hpp"
-#include "op/scan/duckdb_native_gpu_ingestible.hpp"
 #include "op/scan/sirius_gpu_scan_operator.hpp"
-#include "op/sirius_physical_concat.hpp"
 #include "op/sirius_physical_partition_consumer_operator.hpp"
 #include "op/sirius_physical_passthrough_sink.hpp"
+#include "op/vector_join_block_task.hpp"
 #include "op/vector_join_candidate_buffer.hpp"
 #include "op/vector_join_chunk_sources.hpp"
 #include "op/vector_join_chunk_walk.hpp"
 #include "op/vector_join_pair_settler.hpp"
 #include "op/vector_join_probe_codes.hpp"
 #include "op/vector_join_search_plan.hpp"
-#include "pipeline/batch_lock_utils.hpp"
 #include "pipeline/sirius_meta_pipeline.hpp"
 #include "pipeline/sirius_pipeline.hpp"
 #include "scan_manager/sirius_scan_manager.hpp"
@@ -63,7 +60,6 @@
 #include "vss/run_preset.hpp"
 #include "vss/size_limits.hpp"
 #include "vss/spilled_read.hpp"
-#include "vss/staging_shortfall.hpp"
 #include "vss/vector_clustering.hpp"
 
 #include <cudf/binaryop.hpp>
@@ -72,12 +68,10 @@
 #include <cudf/concatenate.hpp>
 #include <cudf/copying.hpp>
 #include <cudf/filling.hpp>
-#include <cudf/lists/lists_column_view.hpp>
 #include <cudf/null_mask.hpp>
 #include <cudf/partitioning.hpp>
 #include <cudf/scalar/scalar.hpp>
 #include <cudf/search.hpp>
-#include <cudf/sorting.hpp>
 #include <cudf/stream_compaction.hpp>
 #include <cudf/table/table.hpp>
 #include <cudf/table/table_view.hpp>
@@ -86,23 +80,18 @@
 
 #include <raft/core/device_resources.hpp>
 
-#include <rmm/aligned.hpp>
 #include <rmm/cuda_stream.hpp>
 #include <rmm/device_buffer.hpp>
 #include <rmm/device_uvector.hpp>
 
 #include <nvtx3/nvtx3.hpp>
 
-#include <cucascade/cudf/gpu_data_representation.hpp>
 #include <cucascade/cudf/host_data_representation.hpp>
 #include <cucascade/data/data_batch.hpp>
 #include <cucascade/data/disk_data_representation.hpp>
 #include <cucascade/memory/memory_reservation.hpp>
 #include <cucascade/memory/memory_space.hpp>
 #include <cucascade/memory/reservation_aware_resource_adaptor.hpp>
-#include <fcntl.h>
-#include <sys/syscall.h>
-#include <unistd.h>
 
 #include <algorithm>
 #include <array>
@@ -113,9 +102,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <deque>
 #include <format>
-#include <functional>
 #include <future>
 #include <limits>
 #include <map>
@@ -126,7 +113,6 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <system_error>
 #include <thread>
 #include <typeinfo>
 #include <utility>
@@ -604,18 +590,6 @@ bool scan_bounded_enabled()
 /// 10-30 ms slower through it, and on SIFT1M it wins from ~1k probes.
 constexpr std::int64_t kGemmMinProbeRows = 512;
 
-/// Whether an exact search still takes the GEMM screen. Chunks differ, so one it could not decide
-/// says little (a dense cluster's slice beside sparse ones), but rows far from the origin defeat it
-/// everywhere, and a few in a row stop it costing a GEMM a chunk.
-class screen_gate {
- public:
-  [[nodiscard]] bool open() const { return _misses_in_a_row < 4; }
-  void note(bool worthwhile) { _misses_in_a_row = worthwhile ? 0 : _misses_in_a_row + 1; }
-
- private:
-  int _misses_in_a_row{0};
-};
-
 vss::threshold_join_result threshold_search(raft::device_resources const& res,
                                             vss::dataset_matrix_view dataset,
                                             vss::dataset_matrix_view queries,
@@ -662,6 +636,8 @@ void ensure_device_headroom(duckdb::SiriusContext* ctx,
     .request_downgrade([&space, bytes]() { return space.get_available_memory() >= bytes; })
     .get();
 }
+
+}  // namespace
 
 /// A block task's vector_join_account as it runs: the stage the task thread is in, and the
 /// filter kernels' events until their stream has been synchronized past them.
@@ -769,6 +745,8 @@ class block_account {
   std::uint64_t _copy_ns0{0};
   std::uint64_t _bytes0{0};
 };
+
+namespace {
 
 /// The range a stage shows as in Quent's timeline (and nsys): "vj <stage>" in the Sirius domain.
 char const* stage_range_name(int s)
@@ -2506,3196 +2484,2732 @@ void sirius_physical_vector_join_stream::ensure_earlier_keys(
   _earlier_keys_built = true;
 }
 
-//===----------------------------------------------------------------------===//
-// A threshold join's pairs
-//===----------------------------------------------------------------------===//
-/// What one task has found of a threshold join's answer: pairs on the device, and pieces moved to
-/// host memory. Nothing here outlives the task that found them unless the task's output carries it.
-struct sirius_physical_vector_join_stream::found_pairs {
-  std::vector<std::unique_ptr<cudf::column>> left, neighbors, distances;
-  std::vector<std::shared_ptr<::cucascade::data_batch>> offloaded;
-  /// Under pair tasks, each offloaded piece's probe chunk.
-  std::vector<std::size_t> offloaded_chunks;
-  std::int64_t held{0};
-  std::int64_t total{0};
-};
+sirius_physical_vector_join_stream::block_task::block_task(sirius_physical_vector_join_stream& op,
+                                                           block_state& state,
+                                                           found_pairs& pairs,
+                                                           vector_join_stream_input const& input,
+                                                           ::cucascade::memory::memory_space& space,
+                                                           ::cuda::stream_ref task_stream)
+  : _op(op),
+    _request(op._request),
+    _lists(op._lists),
+    st(state),
+    found(pairs),
+    join_in(&input),
+    mem_space(&space),
+    stream(task_stream),
+    mr(space.get_default_allocator()),
+    res{task_stream},
+    left_idx(input.left_idx()),
+    block(input.block() ? &op._blocks[*input.block()] : nullptr),
+    dim(op._request.dim),
+    k_join(std::min<std::int64_t>(op._request.k, op._right_total_rows)),
+    metric(vss::join_selection_distance_type_from_metric(
+      op._request.metric, op._request.search_mode == vss::vector_join_search_mode::exact_direct)),
+    ip(metric == cuvs::distance::DistanceType::InnerProduct),
+    radius_join(op._request.mode == vss::vector_join_mode::threshold),
+    count_only(radius_join && op._request.count_only),
+    keyed(radius_join && !op._request.earlier_by.empty()),
+    best_only(radius_join && op._request.best_only && !count_only),
+    radius_eps(radius_for_kernel()),
+    next_search_room(space.get_max_memory() / 8),
+    pair_step(input.pair_step() ? &*input.pair_step() : nullptr)
+{
+  vss::use_thread_handles(res, mr, "a join task");
+  // A pair task finds its block's rows loaded.
+  n_left = state.n_left;
+  if (pair_step != nullptr) { pair_at = *pair_step; }
+}
 
-//===----------------------------------------------------------------------===//
-// A probe block's state
-//===----------------------------------------------------------------------===//
-/// What a task keeps of its probe rows from their load to the answer: the rows themselves, what
-/// the answer accumulates, and, while the corpus is searched, @ref search_state. Holds data only:
-/// nothing here names a stream, so what operates on it says which stream it runs on.
-struct sirius_physical_vector_join_stream::block_state {
-  /// Whether the candidate buffer grew past its first size, into room the block's model does not
-  /// hold (replay_slice()).
-  bool candidates_grown{false};
-  /// What a walk over corpus chunks changes as it goes: the pairs it holds and what it did.
-  struct search_run {
-    explicit search_run(host_pair_block_pool& pool) : buffer(pool) {}
-
-    /// The candidate buffer, and the pairs waiting beyond it.
-    candidate_buffer buffer;
-    std::vector<std::int32_t> host_row_slot;
-    /// Pinned, where the re-score gathers host probe rows: their copy to the device then starts
-    /// from here instead of going through the driver's own staging a piece at a time.
-    struct pinned_rows {
-      float* data{nullptr};
-      pinned_rows()                              = default;
-      pinned_rows(pinned_rows const&)            = delete;
-      pinned_rows& operator=(pinned_rows const&) = delete;
-      ~pinned_rows()
-      {
-        if (data != nullptr) { cudaFreeHost(data); }
-      }
-    };
-    pinned_rows rescore_rows;
-    /// Two pinned buffers a slice's queries are gathered into in turn, so the gather of one slice
-    /// runs while the copy of the last one is still queued behind the search before it.
-    struct pinned_stage {
-      std::array<float*, 2> data{nullptr, nullptr};
-      std::array<cudaEvent_t, 2> landed{nullptr, nullptr};
-      std::array<bool, 2> in_flight{false, false};
-      std::size_t floats{0};
-      std::size_t at{0};
-      pinned_stage()                               = default;
-      pinned_stage(pinned_stage const&)            = delete;
-      pinned_stage& operator=(pinned_stage const&) = delete;
-      ~pinned_stage() { release(); }
-      /// The buffer to gather the next @p n floats into; its last copy has landed.
-      float* next(std::size_t n)
-      {
-        at ^= 1;
-        if (n > floats) {
-          release();
-          floats = n;
-        }
-        if (in_flight[at]) {
-          CUDF_CUDA_TRY(cudaEventSynchronize(landed[at]));
-          in_flight[at] = false;
-        }
-        if (data[at] == nullptr) {
-          void* pinned = nullptr;
-          CUDF_CUDA_TRY(cudaMallocHost(&pinned, floats * sizeof(float)));
-          data[at] = static_cast<float*>(pinned);
-          CUDF_CUDA_TRY(cudaEventCreateWithFlags(&landed[at], cudaEventDisableTiming));
-        }
-        return data[at];
-      }
-      /// The copy out of the buffer next() gave was queued on @p stream.
-      void sent(::cuda::stream_ref stream)
-      {
-        CUDF_CUDA_TRY(cudaEventRecord(landed[at], stream.get()));
-        in_flight[at] = true;
-      }
-      void release() noexcept
-      {
-        for (std::size_t i = 0; i < 2; ++i) {
-          if (in_flight[i]) { cudaEventSynchronize(landed[i]); }
-          if (data[i] != nullptr) { cudaFreeHost(data[i]); }
-          if (landed[i] != nullptr) { cudaEventDestroy(landed[i]); }
-          data[i]      = nullptr;
-          landed[i]    = nullptr;
-          in_flight[i] = false;
-        }
-        floats = 0;
-      }
-    };
-    pinned_stage query_stage;
-    /// Each cluster's nearest rows on the host, cluster after cluster, and where each begins.
-    std::vector<std::int64_t> nearest_rows;
-    std::vector<std::int64_t> nearest_at;
-
-    // The running bound's schedule.
-    std::int64_t running_piece{0};
-    std::int64_t since_merge{0};
-
-    /// The contender log, over a corpus whose staged rows are half-rounded
-    /// (search_plan::half_intervals).
-    vss::contender_log log;
-    std::int64_t half_radius_off_walk{0};
-    /// With search_plan::half_probe, each probe row's rounding error |q - half(q)|.
-    std::vector<float> half_probe_error;
-    /// A radius join's candidates over half-rounded rows, those in by their interval alone, and
-    /// of the open ones (half_logged) those the settle kept.
-    std::int64_t half_radius_candidates{0};
-    std::int64_t half_radius_in{0};
-    std::int64_t half_radius_kept{0};
-    std::int64_t half_radius_settles{0};
-    double half_radius_seconds{0};
-    std::optional<rmm::device_uvector<float>> half_cap_dev;
-    /// What the settles read (read_exact_on()); its seconds also count the walk's reads of FP32
-    /// rows by id (search_fp32_rows()).
-    settle_reads reads;
-    // SIRIUS_VSS_HALF_TIMES=1 (measurement only): where the contender log and the settle spend.
-    double ht_merge{0}, ht_log_select{0}, ht_log_copy{0}, ht_log_prune{0}, ht_log_crowded{0};
-    double ht_classify{0}, ht_final{0};
-    std::int64_t ht_flushes{0}, ht_log_kept{0};
-
-    // What the search did.
-    std::int64_t scanned_pairs{0};
-    std::int64_t bounded_emitted{0};
-    std::int64_t bounded_merges{0};
-    std::int64_t bounded_launches{0};
-    /// Slices ranked by the plain FP32 search (search_plan::ranked_metric), apart from a
-    /// threshold join's slices searched a part at a time (search_slice_of_pair()).
-    std::int64_t plain_slices{0};
-    std::int64_t first_met_slices{0};
-    std::int64_t bounded_padded{0};
-    std::int64_t replay_launches{0};
-    std::int64_t replay_padded{0};
-    /// Debug only (they synchronize): time spent re-scoring candidates and taking/merging them.
-    double rescore_seconds{0};
-    double take_seconds{0};
-    double trim_seconds{0};
-    std::int64_t gap_rescored{0};
-    std::int64_t pair_moves{0};
-    std::int64_t slice_cuts{0};
-    std::int64_t pairs_moved{0};
-    std::int64_t budget_flushes{0};
-    double host_seconds{0};
-    /// Debug only: pairs each stretch passed.
-    std::vector<std::int64_t> stretch_pairs;
-    /// Whether this search's slices still take the GEMM screen.
-    screen_gate slices_screen;
-  };
-
-  /// What a clustered search reads and writes from one corpus chunk to the next, gone before the
-  /// answer is shaped. The search's form is decided once for its rows and held here with them.
-  struct search_state {
-    explicit search_state(host_pair_block_pool& pool) : run(pool) {}
-
-    /// The search's form, decided as the block is prepared and read as it was left from then on
-    /// (clustered_search::plan).
-    search_plan plan;
-
-    // Routing: each probe row's clusters, and the corpus chunks they need.
-    std::vector<std::int32_t> nearest_cluster;
-    std::optional<vss::sorted_edges> routed;
-    std::int64_t const* routed_rows{nullptr};
-    std::int64_t max_routed{0};
-    std::int64_t max_nearest{0};
-    std::vector<std::size_t> needed_chunks;
-    std::vector<std::size_t> nearest_chunks;
-
-    // The rows the search reads, as the metric wants them.
-    std::optional<rmm::device_uvector<float>> unit_probe;
-    vss::dataset_matrix_view search_queries;
-
-    /// The probe in the filters' codes, each row's bound and the limits made from them.
-    probe_codes probe;
-    /// The row norms the searches read: the lists' own, or probe.ip_row_zero_sq.
-    void const* list_norms{nullptr};
-
-    /// With search_plan::first_met, per cluster, the (chunk, run) whose rows set the bound for the
-    /// rows the cluster leads, as first_met_key() packs them; -1 for a cluster with no run large
-    /// enough.
-    std::vector<std::int64_t> first_met_at;
-    /// FLOAT16 lists the bounded search does not answer: their chunks staged from the FP32 rows.
-    std::optional<cluster_lists_chunk_source> exact_lists_corpus;
-
-    search_run run;
-  };
-
-  std::int64_t n_left{0};
-
-  // The probe rows.
-  staged_vector_chunk staged_probe;
-  std::optional<rmm::device_uvector<float>> block_probe;
-  /// An exhaustive cosine block's rows as its pair tasks search them.
-  std::optional<rmm::device_uvector<float>> unit_rows;
-  bool probe_rows_on_host{false};
-  std::unique_ptr<vss::block_host_rows> host_rows;
-  vss::dataset_matrix_view queries;
-
-  // Running [n_left x k_join] accumulator. Seeded by the first right batch, then
-  // every later batch is folded in and released, so peak device memory does not
-  // grow with the number of right batches.
-  std::unique_ptr<cudf::column> acc_neighbors;
-  std::unique_ptr<cudf::column> acc_distances;
-
-  float radius_scale{1.0f};  ///< unit-row cosine search reports twice the cosine distance
-
-  // A keyed or best-match threshold join's keys, and each probe row's best match so far.
-  std::optional<rmm::device_uvector<std::uint32_t>> best_order, best_scratch;
-  std::optional<rmm::device_uvector<std::int64_t>> best_ids, probe_keys;
-  std::unique_ptr<cudf::column> probe_positions;
-  vss::earlier_keys pin_keys{}, layout_keys{};
-  /// Whether the fold's ids are layout rows of the lists, and its distances squared, at the end.
-  bool best_ids_are_layout{false}, best_take_sqrt{false};
-  std::int64_t best_rescored{0};
-  /// Set when the lists' keys ascend within each list: no row at or past probe_key_max can be
-  /// earlier than any probe row of this task, so each list is searched only up to there.
-  std::int64_t const* earlier_cut{nullptr};
-  std::int64_t probe_key_max{0};
-
-  /// Rows the exhaustive fold searched; a corpus with none has nothing to join against.
-  std::int64_t exhaustive_rows_seen{0};
-
-  /// A radius join's open pairs over half-rounded rows (search_run::log) that a
-  /// pair task of the block left unsettled when it stopped early, for the next one. Written only
-  /// once the task's output is made, so a retried task finds them as its first attempt did.
-  struct open_pairs {
-    std::vector<std::int32_t> rows;
-    std::vector<std::int64_t> ids;
-    std::vector<float> distances;
-    std::vector<std::uint8_t> exact;
-  } carried_open;
-
-  /// A k-NN block at its settle: the device peak of its walk, read before its reservation was
-  /// shrunk for the settle, and what the swap found.
-  settle_swap swap;
-  /// Settling beside: the most the stream held past what it held at the swap.
-  std::size_t settle_growth{0};
-
-  std::optional<search_state> search;
-};
-
-//===----------------------------------------------------------------------===//
-// One task's work on a block
-//===----------------------------------------------------------------------===//
-/// What a task does with @ref block_state. Everything here runs on this task's stream and
-/// allocator, and whatever must outlive it is in the state.
-class sirius_physical_vector_join_stream::block_task {
- public:
-  block_task(sirius_physical_vector_join_stream& op,
-             block_state& state,
-             found_pairs& pairs,
-             vector_join_stream_input const& input,
-             ::cucascade::memory::memory_space& space,
-             ::cuda::stream_ref task_stream)
-    : _op(op),
-      _request(op._request),
-      _lists(op._lists),
-      st(state),
-      found(pairs),
-      join_in(&input),
-      mem_space(&space),
-      stream(task_stream),
-      mr(space.get_default_allocator()),
-      res{task_stream},
-      left_idx(input.left_idx()),
-      block(input.block() ? &op._blocks[*input.block()] : nullptr),
-      dim(op._request.dim),
-      k_join(std::min<std::int64_t>(op._request.k, op._right_total_rows)),
-      metric(vss::join_selection_distance_type_from_metric(
-        op._request.metric, op._request.search_mode == vss::vector_join_search_mode::exact_direct)),
-      ip(metric == cuvs::distance::DistanceType::InnerProduct),
-      radius_join(op._request.mode == vss::vector_join_mode::threshold),
-      count_only(radius_join && op._request.count_only),
-      keyed(radius_join && !op._request.earlier_by.empty()),
-      best_only(radius_join && op._request.best_only && !count_only),
-      radius_eps(radius_for_kernel()),
-      next_search_room(space.get_max_memory() / 8),
-      pair_step(input.pair_step() ? &*input.pair_step() : nullptr)
-  {
-    vss::use_thread_handles(res, mr, "a join task");
-    // A pair task finds its block's rows loaded.
-    n_left = state.n_left;
-    if (pair_step != nullptr) { pair_at = *pair_step; }
-  }
-
-  void account_with(block_account* account) { acct = account; }
-  void bound_pairs_from_start(bool on) { bound_pairs = on; }
-
-  // Held for the whole task: every corpus chunk is searched against this probe chunk. A copy
-  // staged back from the host is freed on the compute stream (the chunk sources rebind it), so
-  // dropping it as the task returns, before the task's stream sync, is ordered behind the searches.
-  // A block's pieces are copied into one probe matrix, each chunk dropped once copied. A flat
-  // buffer because rows x dim can pass what a list column's child holds (a third of a 186 GB device
-  // plans ~4M rows, past 2^31 values at 1,024-d).
-  void load_rows()
-  {
-    account_scope const in_stage{acct, vector_join_account::probe_load, true};
-    // Every pass of a block over a scanned corpus reads the corpus again, so the rows a block holds
-    // set the cost, and a block's FP32 rows are its largest part on the device (4 KB of ~10 KB a
-    // row at 1,024-d). The filter reads their FP16 copy; only routing, rounding and the re-score
-    // read FP32, a piece or a few rows at a time. So they stay on the host, as engine batches in
-    // the pool that are idle between those reads and go with this object however the task ends.
-    auto const load_start = std::chrono::steady_clock::now();
-    if (block != nullptr && _op.block_rows_on_host() && _op._host_rows_repo != nullptr) {
-      auto const hosts = _op._sirius_ctx->get_memory_manager().get_memory_spaces_for_tier(
-        cucascade::memory::Tier::HOST);
-      st.host_rows = std::make_unique<vss::block_host_rows>(
-        *_op._host_rows_repo,
-        const_cast<cucascade::memory::memory_space&>(*hosts.front()),
-        *_op._sirius_ctx,
-        block->rows,
-        dim,
-        stream);
-      // SIRIUS_VSS_TEST_NO_HOST_ROOM=1 (tests only): the pool has no room for the block's rows.
-      auto const* no_room     = std::getenv("SIRIUS_VSS_TEST_NO_HOST_ROOM");
-      bool const test_no_room = no_room != nullptr && std::string_view{no_room} == "1";
-      st.probe_rows_on_host   = !test_no_room && st.host_rows->make_room_for_rows();
-      auto const room_end     = std::chrono::steady_clock::now();
-      std::size_t reading     = 0;
-      double read_s = 0.0, append_s = 0.0;
-      auto const reads = _op._probe_splits != nullptr
-                           ? probe_load_reads(_request.mode == vss::vector_join_mode::threshold)
-                           : std::size_t{1};
-      try {
-        if (reads > 1 && st.probe_rows_on_host && block->pieces.size() > 1) {
-          st.probe_rows_on_host = load_pieces_concurrently(
-            0, reads, reading, read_s, append_s, [&](float const* rows, std::int64_t n) {
-              return st.host_rows->append(rows, n);
-            });
-        } else {
-          for (auto piece = block->pieces.begin();
-               st.probe_rows_on_host && piece != block->pieces.end();
-               ++piece) {
-            reading               = piece->chunk;
-            auto const t0         = std::chrono::steady_clock::now();
-            auto const chunk      = _op._probe->stage_for_task(piece->chunk, *mem_space, stream);
-            auto const rows       = vss::list_column_as_dataset_view(chunk.view, dim);
-            auto const t1         = std::chrono::steady_clock::now();
-            st.probe_rows_on_host = st.host_rows->append(rows.data_handle() + piece->begin * dim,
-                                                         piece->end - piece->begin);
-            read_s += std::chrono::duration<double>(t1 - t0).count();
-            append_s +=
-              std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count();
-          }
-        }
-      } catch (rmm::out_of_memory const&) {
-        auto const* source         = dynamic_cast<source_chunk_source const*>(_op._probe.get());
-        tl_probe_split_read_failed = source != nullptr && source->deferred(reading);
-        throw;
-      }
-      // No room in the pool, even after spilling what the engine may: the search is the same with
-      // the rows on the device, where a real shortage is the engine's to retry.
-      if (!st.probe_rows_on_host) {
-        st.host_rows.reset();
-        _op._sirius_ctx->record_vector_join_block_on_device();
-        SIRIUS_LOG_WARN(
-          "[sirius_physical_vector_join_stream] no room in the host pool for a block of {} probe "
-          "rows; keeping them on the device",
-          block->rows);
-      }
-      if (std::getenv("SIRIUS_VECTOR_JOIN_PHASE_DEBUG") != nullptr) {
-        auto* source = dynamic_cast<source_chunk_source*>(_op._probe.get());
-        auto const read =
-          source != nullptr ? source->take_read_time() : std::pair<double, std::size_t>{0.0, 0};
-        std::fprintf(
-          stderr,
-          "[vecjoin-phase] block rows to host    %8.3f s (%zu reads from the source, %.3f s)\n",
-          std::chrono::duration<double>(std::chrono::steady_clock::now() - load_start).count(),
-          read.second,
-          read.first);
-        auto const now = std::chrono::steady_clock::now();
-        std::fprintf(stderr,
-                     "[vecjoin-phase] block load %lld: %lld rows, %.2f GB, room %.3f s, reads %.3f "
-                     "s, appends %.3f s, after room %.3f s (%zu reads at once, room made first)\n",
-                     join_in->block() ? static_cast<long long>(*join_in->block()) : -1LL,
-                     static_cast<long long>(block->rows),
-                     static_cast<double>(block->rows) * static_cast<double>(dim) * 4.0 / 1e9,
-                     std::chrono::duration<double>(room_end - load_start).count(),
-                     read_s,
-                     append_s,
-                     std::chrono::duration<double>(now - room_end).count(),
-                     reads);
-      }
-    }
-    if (block == nullptr) {
-      st.staged_probe = _op._probe->stage_for_task(left_idx, *mem_space, stream);
-    } else if (!st.probe_rows_on_host) {
-      if (_op._probe_splits != nullptr && _op.block_rows_on_host()) { room_for_rows_on_device(); }
-      st.block_probe.emplace(static_cast<std::size_t>(block->rows * dim), stream, mr);
-      std::size_t at = 0;
-      auto to_device = [&](float const* rows, std::int64_t n) {
-        auto const values = static_cast<std::size_t>(n * dim);
-        CUDF_CUDA_TRY(cudaMemcpyAsync(st.block_probe->data() + at,
-                                      rows,
-                                      values * sizeof(float),
-                                      cudaMemcpyDeviceToDevice,
-                                      stream.get()));
-        stream.sync();
-        at += values;
-        return true;
-      };
-      auto const reads    = _op._probe_splits != nullptr
-                              ? probe_load_reads(_request.mode == vss::vector_join_mode::threshold)
-                              : std::size_t{1};
-      std::size_t reading = 0;
-      double read_s = 0.0, append_s = 0.0;
-      if (reads > 1 && block->pieces.size() > 1) {
-        load_pieces_concurrently(0, reads, reading, read_s, append_s, to_device);
-      } else {
-        for (auto const& piece : block->pieces) {
-          auto const chunk = _op._probe->stage_for_task(piece.chunk, *mem_space, stream);
-          auto const rows  = vss::list_column_as_dataset_view(chunk.view, dim);
-          to_device(rows.data_handle() + piece.begin * dim, piece.end - piece.begin);
-        }
-      }
-    }
-    if (block != nullptr && _op._probe_splits != nullptr) { record_load_peak(); }
-    st.queries = block != nullptr
-                   ? raft::make_device_matrix_view<float const, std::int64_t>(
-                       st.probe_rows_on_host ? nullptr : st.block_probe->data(), block->rows, dim)
-                   : vss::list_column_as_dataset_view(st.staged_probe.view, dim);
-    n_left     = static_cast<std::int64_t>(st.queries.extent(0));
-    st.n_left  = n_left;
-  }
-
-  /// The block's pieces read by up to @p reads threads at once, and handed to @p append in order
-  /// on this thread as each comes in; false from it stops the load, and the call returns false. A
-  /// thread starts a read only while the device has room for it beside every reservation, and
-  /// takes a reservation of one read for it; where the engine tracks reservations per thread, the
-  /// read's allocations are charged to it. The engine charges a free to the freeing thread's
-  /// reservation, so a thread keeps its piece, and its reservation, until the piece is appended,
-  /// and frees it itself before this thread goes on. A piece no thread has taken when this thread
-  /// needs it is read here, under the block's reservation, as without the switch; so is one whose
-  /// read ran out of memory on a thread, and no thread starts another read for the block after
-  /// that. Any other error of a read is rethrown here, @p reading naming its chunk.
-  template <typename Append>
-  bool load_pieces_concurrently(std::size_t first_piece,
-                                std::size_t reads,
-                                std::size_t& reading,
-                                double& read_s,
-                                double& append_s,
-                                Append&& append)
-  {
-    bool appended      = true;
-    auto const& pieces = block->pieces;
-    int device         = 0;
-    CUDF_CUDA_TRY(cudaGetDevice(&device));
-    std::mutex m;
-    std::condition_variable cv;
-    std::size_t next_read = first_piece, next_append = first_piece, in_flight = 0;
-    bool stop = false;
-    // Set once this thread appends no more: a thread then frees the piece it keeps.
-    bool released        = false;
-    auto const n_threads = std::min(reads, pieces.size() - first_piece);
-    auto const one_read  = std::max<std::size_t>(_op._probe_read_bytes, 1);
-    std::map<std::size_t, staged_vector_chunk> done;
-    std::exception_ptr error;
-    std::size_t error_piece = 0;
-    double busy             = 0.0;
-    std::set<std::size_t> handed_back;
-    bool const report = std::getenv("SIRIUS_VECTOR_JOIN_PHASE_DEBUG") != nullptr;
-    // What the readers' own reservations still held allocated as each ended.
-    std::atomic<std::size_t> left_on_readers{0};
-    // Reads in flight whose allocations no reservation of their own holds.
-    std::size_t bare = 0;
-    using manager    = memory::sirius_memory_reservation_manager;
-    auto* const gpu =
-      mem_space->get_memory_resource_as<cucascade::memory::reservation_aware_resource_adaptor>();
-    auto const block_allocated_before =
-      report && gpu != nullptr ? gpu->get_allocated_bytes(::cuda::stream_ref{stream.get()})
-                               : std::size_t{0};
-    bool const per_thread = manager::gpu_allocation_tracking_scope(*mem_space) !=
-                            manager::allocation_tracking_scope::PER_STREAM;
-    auto* const ctx = _op._sirius_ctx;
-    // Called under m.
-    auto room = [&] {
-      auto const dev = vss::read_device_accounting(*mem_space, ::cuda::stream_ref{stream.get()});
-      return dev.max >= dev.reserved + dev.outside + (bare + 2) * one_read;
-    };
-    // A reader's wait for memory ends when the query stops, as one on the task's thread does, and
-    // when the load is left, so that the task never joins a reader that waits for memory.
-    auto const query_stopped = parallel::memory_room::stop_scope::bound();
-    std::atomic<bool> leaving{false};
-    auto work = [&] {
-      parallel::memory_room::stop_scope const stop_waits{
-        [&] { return leaving.load() || (query_stopped && query_stopped()); }};
-      cudaSetDevice(device);
-      for (;;) {
-        std::size_t i = 0;
-        bool charged  = false;
-        {
-          std::unique_lock<std::mutex> lock(m);
-          std::unique_ptr<cucascade::memory::reservation> own;
-          for (;;) {
-            if (stop || next_read >= pieces.size()) { return; }
-            if (next_read < next_append + reads && room() &&
-                (own = mem_space->make_reservation_or_null(one_read)) != nullptr) {
-              break;
-            }
-            cv.wait_for(lock, std::chrono::milliseconds(20));
-          }
-          i = next_read++;
-          ++in_flight;
-          // Per stream, the read's allocations are the stream's: the block's.
-          charged =
-            per_thread && gpu != nullptr &&
-            gpu->attach_reservation_to_tracker(::cuda::stream_ref{stream.get()}, std::move(own));
-          if (!charged) { ++bare; }
-        }
-        struct detach_on_exit {
-          cucascade::memory::reservation_aware_resource_adaptor* gpu;
-          ::cuda::stream_ref stream;
-          bool charged;
-          std::atomic<std::size_t>* left;
-          ~detach_on_exit()
-          {
-            if (!charged) { return; }
-            *left += gpu->get_allocated_bytes(stream);
-            gpu->reset_stream_reservation(stream);
-          }
-        } const detach{gpu, ::cuda::stream_ref{stream.get()}, charged, &left_on_readers};
-        auto const t0 = std::chrono::steady_clock::now();
-        try {
-          // SIRIUS_VSS_TEST_PROBE_READER_DELAY_MS (tests only): a thread waits this long before it
-          // reads an odd piece of the block, so the piece after it comes in first.
-          if (auto const* delay = std::getenv("SIRIUS_VSS_TEST_PROBE_READER_DELAY_MS");
-              delay != nullptr && (i - first_piece) % 2 == 1) {
-            std::this_thread::sleep_for(
-              std::chrono::milliseconds(std::strtoll(delay, nullptr, 10)));
-          }
-          // SIRIUS_VSS_TEST_PROBE_READER_OOM=1 (tests only): every read on a thread runs out of
-          // device memory.
-          if (auto const* oom = std::getenv("SIRIUS_VSS_TEST_PROBE_READER_OOM");
-              oom != nullptr && std::string_view{oom} == "1") {
-            throw rmm::out_of_memory("injected out of memory reading a probe split on a thread");
-          }
-          // SIRIUS_VSS_TEST_PROBE_READER_ERROR=1 (tests only): a thread's read of an odd piece
-          // fails with an error other than out of memory.
-          if (auto const* fail = std::getenv("SIRIUS_VSS_TEST_PROBE_READER_ERROR");
-              fail != nullptr && std::string_view{fail} == "1" && (i - first_piece) % 2 == 1) {
-            throw std::runtime_error("injected error reading a probe split on a thread");
-          }
-          // SIRIUS_VSS_TEST_PROBE_READER_HOST_WAIT=1 (tests only): a thread's read of an even piece
-          // first holds 2 MiB of a HOST space and waits for more than the rest, which only a stop
-          // ends, or 60 s.
-          if (auto const* wait = std::getenv("SIRIUS_VSS_TEST_PROBE_READER_HOST_WAIT");
-              wait != nullptr && std::string_view{wait} == "1" && (i - first_piece) % 2 == 0 &&
-              ctx != nullptr) {
-            auto& memory = ctx->get_memory_manager();
-            auto* host   = const_cast<cucascade::memory::memory_space*>(
-              memory.get_memory_spaces_for_tier(cucascade::memory::Tier::HOST).front());
-            auto const held  = host->make_reservation_or_null(std::size_t{2} << 20);
-            auto const until = std::chrono::steady_clock::now() + std::chrono::seconds(60);
-            cucascade::memory::any_memory_space_in_tier_with_preference const request(
-              cucascade::memory::Tier::HOST, static_cast<std::size_t>(host->get_device_id()));
-            static_cast<void>(ctx->get_memory_room().reserve(
-              memory, request, host->get_max_memory() - (std::size_t{2} << 20) + 1, [until] {
-                return std::chrono::steady_clock::now() > until;
-              }));
-          }
-          auto chunk = _op._probe->stage_for_task(pieces[i].chunk, *mem_space, stream);
-          stream.sync();
-          std::unique_lock<std::mutex> lock(m);
-          busy += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-          auto const kept = done.emplace(i, std::move(chunk)).first;
-          --in_flight;
-          if (!charged) { --bare; }
-          if (ctx != nullptr) {
-            ctx->record_vector_join_block_event(
-              duckdb::SiriusContext::vector_join_block_event::probe_read_beside);
-          }
-          cv.notify_all();
-          cv.wait(lock, [&] { return released || next_append > i; });
-          done.erase(kept);
-        } catch (rmm::out_of_memory const&) {
-          std::lock_guard<std::mutex> lock(m);
-          --in_flight;
-          if (!charged) { --bare; }
-          handed_back.insert(i);
-          stop = true;
-          if (ctx != nullptr) {
-            ctx->record_vector_join_block_event(
-              duckdb::SiriusContext::vector_join_block_event::probe_read_handed_back);
-          }
-        } catch (...) {
-          std::lock_guard<std::mutex> lock(m);
-          --in_flight;
-          if (!charged) { --bare; }
-          // Past finish(), a read that ends is one the load left: its stop is no error.
-          if (!error && !released) {
-            error       = std::current_exception();
-            error_piece = i;
-          }
-          stop = true;
-        }
-        cv.notify_all();
-      }
-    };
-    std::vector<std::thread> pool;
-    auto finish = [&] {
-      {
-        std::lock_guard<std::mutex> lock(m);
-        stop     = true;
-        released = true;
-      }
-      leaving = true;
-      cv.notify_all();
-      for (auto& t : pool) {
-        if (t.joinable()) { t.join(); }
-      }
-      done.clear();
-    };
+// Held for the whole task: every corpus chunk is searched against this probe chunk. A copy
+// staged back from the host is freed on the compute stream (the chunk sources rebind it), so
+// dropping it as the task returns, before the task's stream sync, is ordered behind the searches.
+// A block's pieces are copied into one probe matrix, each chunk dropped once copied. A flat
+// buffer because rows x dim can pass what a list column's child holds (a third of a 186 GB device
+// plans ~4M rows, past 2^31 values at 1,024-d).
+void sirius_physical_vector_join_stream::block_task::load_rows()
+{
+  account_scope const in_stage{acct, vector_join_account::probe_load, true};
+  // Every pass of a block over a scanned corpus reads the corpus again, so the rows a block holds
+  // set the cost, and a block's FP32 rows are its largest part on the device (4 KB of ~10 KB a
+  // row at 1,024-d). The filter reads their FP16 copy; only routing, rounding and the re-score
+  // read FP32, a piece or a few rows at a time. So they stay on the host, as engine batches in
+  // the pool that are idle between those reads and go with this object however the task ends.
+  auto const load_start = std::chrono::steady_clock::now();
+  if (block != nullptr && _op.block_rows_on_host() && _op._host_rows_repo != nullptr) {
+    auto const hosts = _op._sirius_ctx->get_memory_manager().get_memory_spaces_for_tier(
+      cucascade::memory::Tier::HOST);
+    st.host_rows = std::make_unique<vss::block_host_rows>(
+      *_op._host_rows_repo,
+      const_cast<cucascade::memory::memory_space&>(*hosts.front()),
+      *_op._sirius_ctx,
+      block->rows,
+      dim,
+      stream);
+    // SIRIUS_VSS_TEST_NO_HOST_ROOM=1 (tests only): the pool has no room for the block's rows.
+    auto const* no_room     = std::getenv("SIRIUS_VSS_TEST_NO_HOST_ROOM");
+    bool const test_no_room = no_room != nullptr && std::string_view{no_room} == "1";
+    st.probe_rows_on_host   = !test_no_room && st.host_rows->make_room_for_rows();
+    auto const room_end     = std::chrono::steady_clock::now();
+    std::size_t reading     = 0;
+    double read_s = 0.0, append_s = 0.0;
+    auto const reads = _op._probe_splits != nullptr
+                         ? probe_load_reads(_request.mode == vss::vector_join_mode::threshold)
+                         : std::size_t{1};
     try {
-      for (std::size_t t = 0; t < n_threads; ++t) {
-        pool.emplace_back(work);
-      }
-      for (std::size_t i = first_piece; i < pieces.size() && appended; ++i) {
-        staged_vector_chunk read_here;
-        staged_vector_chunk const* chunk = &read_here;
-        bool here                        = false;
-        {
-          std::unique_lock<std::mutex> lock(m);
-          cv.wait(lock, [&] {
-            return error != nullptr || done.count(i) > 0 || handed_back.count(i) > 0 ||
-                   next_read == i;
+      if (reads > 1 && st.probe_rows_on_host && block->pieces.size() > 1) {
+        st.probe_rows_on_host = load_pieces_concurrently(
+          0, reads, reading, read_s, append_s, [&](float const* rows, std::int64_t n) {
+            return st.host_rows->append(rows, n);
           });
-          if (error) {
-            reading = pieces[error_piece].chunk;
-            break;
-          }
-          if (auto const at = done.find(i); at != done.end()) {
-            chunk = &at->second;
-          } else {
-            if (handed_back.erase(i) == 0) { ++next_read; }
-            here = true;
-          }
+      } else {
+        for (auto piece = block->pieces.begin();
+             st.probe_rows_on_host && piece != block->pieces.end();
+             ++piece) {
+          reading               = piece->chunk;
+          auto const t0         = std::chrono::steady_clock::now();
+          auto const chunk      = _op._probe->stage_for_task(piece->chunk, *mem_space, stream);
+          auto const rows       = vss::list_column_as_dataset_view(chunk.view, dim);
+          auto const t1         = std::chrono::steady_clock::now();
+          st.probe_rows_on_host = st.host_rows->append(rows.data_handle() + piece->begin * dim,
+                                                       piece->end - piece->begin);
+          read_s += std::chrono::duration<double>(t1 - t0).count();
+          append_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count();
         }
-        reading = pieces[i].chunk;
-        if (here) {
-          auto const t0 = std::chrono::steady_clock::now();
-          read_here     = _op._probe->stage_for_task(pieces[i].chunk, *mem_space, stream);
-          read_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-        }
-        auto const t1   = std::chrono::steady_clock::now();
-        auto const rows = vss::list_column_as_dataset_view(chunk->view, dim);
-        appended =
-          append(rows.data_handle() + pieces[i].begin * dim, pieces[i].end - pieces[i].begin);
-        append_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count();
-        read_here = staged_vector_chunk{};
-        {
-          std::unique_lock<std::mutex> lock(m);
-          ++next_append;
-          cv.notify_all();
-          cv.wait(lock, [&] { return done.count(i) == 0; });
-        }
-        cv.notify_all();
       }
-    } catch (...) {
-      finish();
+    } catch (rmm::out_of_memory const&) {
+      auto const* source         = dynamic_cast<source_chunk_source const*>(_op._probe.get());
+      tl_probe_split_read_failed = source != nullptr && source->deferred(reading);
       throw;
     }
-    finish();
-    read_s += busy;
-    if (report && gpu != nullptr) {
-      // Each thread frees its piece under its own reservation: the load leaves the block's
-      // allocations as they were, and no reader's reservation ends holding an allocation, which
-      // the engine would then count outside every reservation.
+    // No room in the pool, even after spilling what the engine may: the search is the same with
+    // the rows on the device, where a real shortage is the engine's to retry.
+    if (!st.probe_rows_on_host) {
+      st.host_rows.reset();
+      _op._sirius_ctx->record_vector_join_block_on_device();
+      SIRIUS_LOG_WARN(
+        "[sirius_physical_vector_join_stream] no room in the host pool for a block of {} probe "
+        "rows; keeping them on the device",
+        block->rows);
+    }
+    if (std::getenv("SIRIUS_VECTOR_JOIN_PHASE_DEBUG") != nullptr) {
+      auto* source = dynamic_cast<source_chunk_source*>(_op._probe.get());
+      auto const read =
+        source != nullptr ? source->take_read_time() : std::pair<double, std::size_t>{0.0, 0};
       std::fprintf(
         stderr,
-        "[vecjoin-phase] block load %lld accounting: block's allocations %+lld bytes, "
-        "left on its readers' reservations %zu bytes\n",
-        join_in->block() ? static_cast<long long>(*join_in->block()) : -1LL,
-        static_cast<long long>(gpu->get_allocated_bytes(::cuda::stream_ref{stream.get()})) -
-          static_cast<long long>(block_allocated_before),
-        left_on_readers.load());
+        "[vecjoin-phase] block rows to host    %8.3f s (%zu reads from the source, %.3f s)\n",
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - load_start).count(),
+        read.second,
+        read.first);
+      auto const now = std::chrono::steady_clock::now();
+      std::fprintf(stderr,
+                   "[vecjoin-phase] block load %lld: %lld rows, %.2f GB, room %.3f s, reads %.3f "
+                   "s, appends %.3f s, after room %.3f s (%zu reads at once, room made first)\n",
+                   join_in->block() ? static_cast<long long>(*join_in->block()) : -1LL,
+                   static_cast<long long>(block->rows),
+                   static_cast<double>(block->rows) * static_cast<double>(dim) * 4.0 / 1e9,
+                   std::chrono::duration<double>(room_end - load_start).count(),
+                   read_s,
+                   append_s,
+                   std::chrono::duration<double>(now - room_end).count(),
+                   reads);
     }
-    if (error) { std::rethrow_exception(error); }
-    return appended;
   }
+  if (block == nullptr) {
+    st.staged_probe = _op._probe->stage_for_task(left_idx, *mem_space, stream);
+  } else if (!st.probe_rows_on_host) {
+    if (_op._probe_splits != nullptr && _op.block_rows_on_host()) { room_for_rows_on_device(); }
+    st.block_probe.emplace(static_cast<std::size_t>(block->rows * dim), stream, mr);
+    std::size_t at = 0;
+    auto to_device = [&](float const* rows, std::int64_t n) {
+      auto const values = static_cast<std::size_t>(n * dim);
+      CUDF_CUDA_TRY(cudaMemcpyAsync(st.block_probe->data() + at,
+                                    rows,
+                                    values * sizeof(float),
+                                    cudaMemcpyDeviceToDevice,
+                                    stream.get()));
+      stream.sync();
+      at += values;
+      return true;
+    };
+    auto const reads    = _op._probe_splits != nullptr
+                            ? probe_load_reads(_request.mode == vss::vector_join_mode::threshold)
+                            : std::size_t{1};
+    std::size_t reading = 0;
+    double read_s = 0.0, append_s = 0.0;
+    if (reads > 1 && block->pieces.size() > 1) {
+      load_pieces_concurrently(0, reads, reading, read_s, append_s, to_device);
+    } else {
+      for (auto const& piece : block->pieces) {
+        auto const chunk = _op._probe->stage_for_task(piece.chunk, *mem_space, stream);
+        auto const rows  = vss::list_column_as_dataset_view(chunk.view, dim);
+        to_device(rows.data_handle() + piece.begin * dim, piece.end - piece.begin);
+      }
+    }
+  }
+  if (block != nullptr && _op._probe_splits != nullptr) { record_load_peak(); }
+  st.queries = block != nullptr
+                 ? raft::make_device_matrix_view<float const, std::int64_t>(
+                     st.probe_rows_on_host ? nullptr : st.block_probe->data(), block->rows, dim)
+                 : vss::list_column_as_dataset_view(st.staged_probe.view, dim);
+  n_left     = static_cast<std::int64_t>(st.queries.extent(0));
+  st.n_left  = n_left;
+}
 
-  /// A block planned with its rows on the host that keeps them on the device after all holds them
-  /// beside everything its model counts, through its search. If its reservation and what is free
-  /// on the device cannot hold that, it fails as out of memory before it reads a row, for the
-  /// engine to give it more room or cut it: unlike a split's read, its rows shrink with a cut.
-  void room_for_rows_on_device()
-  {
-    // A block that cannot be cut runs as it is, as admission lets it: the model is a bound, and
-    // only the allocation itself can tell that the device cannot hold it.
+/// The block's pieces read by up to @p reads threads at once, and handed to @p append in order
+/// on this thread as each comes in; false from it stops the load, and the call returns false. A
+/// thread starts a read only while the device has room for it beside every reservation, and
+/// takes a reservation of one read for it; where the engine tracks reservations per thread, the
+/// read's allocations are charged to it. The engine charges a free to the freeing thread's
+/// reservation, so a thread keeps its piece, and its reservation, until the piece is appended,
+/// and frees it itself before this thread goes on. A piece no thread has taken when this thread
+/// needs it is read here, under the block's reservation, as without the switch; so is one whose
+/// read ran out of memory on a thread, and no thread starts another read for the block after
+/// that. Any other error of a read is rethrown here, @p reading naming its chunk.
+template <typename Append>
+bool sirius_physical_vector_join_stream::block_task::load_pieces_concurrently(
+  std::size_t first_piece,
+  std::size_t reads,
+  std::size_t& reading,
+  double& read_s,
+  double& append_s,
+  Append&& append)
+{
+  bool appended      = true;
+  auto const& pieces = block->pieces;
+  int device         = 0;
+  CUDF_CUDA_TRY(cudaGetDevice(&device));
+  std::mutex m;
+  std::condition_variable cv;
+  std::size_t next_read = first_piece, next_append = first_piece, in_flight = 0;
+  bool stop = false;
+  // Set once this thread appends no more: a thread then frees the piece it keeps.
+  bool released        = false;
+  auto const n_threads = std::min(reads, pieces.size() - first_piece);
+  auto const one_read  = std::max<std::size_t>(_op._probe_read_bytes, 1);
+  std::map<std::size_t, staged_vector_chunk> done;
+  std::exception_ptr error;
+  std::size_t error_piece = 0;
+  double busy             = 0.0;
+  std::set<std::size_t> handed_back;
+  bool const report = std::getenv("SIRIUS_VECTOR_JOIN_PHASE_DEBUG") != nullptr;
+  // What the readers' own reservations still held allocated as each ended.
+  std::atomic<std::size_t> left_on_readers{0};
+  // Reads in flight whose allocations no reservation of their own holds.
+  std::size_t bare = 0;
+  using manager    = memory::sirius_memory_reservation_manager;
+  auto* const gpu =
+    mem_space->get_memory_resource_as<cucascade::memory::reservation_aware_resource_adaptor>();
+  auto const block_allocated_before = report && gpu != nullptr
+                                        ? gpu->get_allocated_bytes(::cuda::stream_ref{stream.get()})
+                                        : std::size_t{0};
+  bool const per_thread             = manager::gpu_allocation_tracking_scope(*mem_space) !=
+                          manager::allocation_tracking_scope::PER_STREAM;
+  auto* const ctx = _op._sirius_ctx;
+  // Called under m.
+  auto room = [&] {
+    auto const dev = vss::read_device_accounting(*mem_space, ::cuda::stream_ref{stream.get()});
+    return dev.max >= dev.reserved + dev.outside + (bare + 2) * one_read;
+  };
+  // A reader's wait for memory ends when the query stops, as one on the task's thread does, and
+  // when the load is left, so that the task never joins a reader that waits for memory.
+  auto const query_stopped = parallel::memory_room::stop_scope::bound();
+  std::atomic<bool> leaving{false};
+  auto work = [&] {
+    parallel::memory_room::stop_scope const stop_waits{
+      [&] { return leaving.load() || (query_stopped && query_stopped()); }};
+    cudaSetDevice(device);
+    for (;;) {
+      std::size_t i = 0;
+      bool charged  = false;
+      {
+        std::unique_lock<std::mutex> lock(m);
+        std::unique_ptr<cucascade::memory::reservation> own;
+        for (;;) {
+          if (stop || next_read >= pieces.size()) { return; }
+          if (next_read < next_append + reads && room() &&
+              (own = mem_space->make_reservation_or_null(one_read)) != nullptr) {
+            break;
+          }
+          cv.wait_for(lock, std::chrono::milliseconds(20));
+        }
+        i = next_read++;
+        ++in_flight;
+        // Per stream, the read's allocations are the stream's: the block's.
+        charged =
+          per_thread && gpu != nullptr &&
+          gpu->attach_reservation_to_tracker(::cuda::stream_ref{stream.get()}, std::move(own));
+        if (!charged) { ++bare; }
+      }
+      struct detach_on_exit {
+        cucascade::memory::reservation_aware_resource_adaptor* gpu;
+        ::cuda::stream_ref stream;
+        bool charged;
+        std::atomic<std::size_t>* left;
+        ~detach_on_exit()
+        {
+          if (!charged) { return; }
+          *left += gpu->get_allocated_bytes(stream);
+          gpu->reset_stream_reservation(stream);
+        }
+      } const detach{gpu, ::cuda::stream_ref{stream.get()}, charged, &left_on_readers};
+      auto const t0 = std::chrono::steady_clock::now();
+      try {
+        // SIRIUS_VSS_TEST_PROBE_READER_DELAY_MS (tests only): a thread waits this long before it
+        // reads an odd piece of the block, so the piece after it comes in first.
+        if (auto const* delay = std::getenv("SIRIUS_VSS_TEST_PROBE_READER_DELAY_MS");
+            delay != nullptr && (i - first_piece) % 2 == 1) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(std::strtoll(delay, nullptr, 10)));
+        }
+        // SIRIUS_VSS_TEST_PROBE_READER_OOM=1 (tests only): every read on a thread runs out of
+        // device memory.
+        if (auto const* oom = std::getenv("SIRIUS_VSS_TEST_PROBE_READER_OOM");
+            oom != nullptr && std::string_view{oom} == "1") {
+          throw rmm::out_of_memory("injected out of memory reading a probe split on a thread");
+        }
+        // SIRIUS_VSS_TEST_PROBE_READER_ERROR=1 (tests only): a thread's read of an odd piece
+        // fails with an error other than out of memory.
+        if (auto const* fail = std::getenv("SIRIUS_VSS_TEST_PROBE_READER_ERROR");
+            fail != nullptr && std::string_view{fail} == "1" && (i - first_piece) % 2 == 1) {
+          throw std::runtime_error("injected error reading a probe split on a thread");
+        }
+        // SIRIUS_VSS_TEST_PROBE_READER_HOST_WAIT=1 (tests only): a thread's read of an even piece
+        // first holds 2 MiB of a HOST space and waits for more than the rest, which only a stop
+        // ends, or 60 s.
+        if (auto const* wait = std::getenv("SIRIUS_VSS_TEST_PROBE_READER_HOST_WAIT");
+            wait != nullptr && std::string_view{wait} == "1" && (i - first_piece) % 2 == 0 &&
+            ctx != nullptr) {
+          auto& memory = ctx->get_memory_manager();
+          auto* host   = const_cast<cucascade::memory::memory_space*>(
+            memory.get_memory_spaces_for_tier(cucascade::memory::Tier::HOST).front());
+          auto const held  = host->make_reservation_or_null(std::size_t{2} << 20);
+          auto const until = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+          cucascade::memory::any_memory_space_in_tier_with_preference const request(
+            cucascade::memory::Tier::HOST, static_cast<std::size_t>(host->get_device_id()));
+          static_cast<void>(ctx->get_memory_room().reserve(
+            memory, request, host->get_max_memory() - (std::size_t{2} << 20) + 1, [until] {
+              return std::chrono::steady_clock::now() > until;
+            }));
+        }
+        auto chunk = _op._probe->stage_for_task(pieces[i].chunk, *mem_space, stream);
+        stream.sync();
+        std::unique_lock<std::mutex> lock(m);
+        busy += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        auto const kept = done.emplace(i, std::move(chunk)).first;
+        --in_flight;
+        if (!charged) { --bare; }
+        if (ctx != nullptr) {
+          ctx->record_vector_join_block_event(
+            duckdb::SiriusContext::vector_join_block_event::probe_read_beside);
+        }
+        cv.notify_all();
+        cv.wait(lock, [&] { return released || next_append > i; });
+        done.erase(kept);
+      } catch (rmm::out_of_memory const&) {
+        std::lock_guard<std::mutex> lock(m);
+        --in_flight;
+        if (!charged) { --bare; }
+        handed_back.insert(i);
+        stop = true;
+        if (ctx != nullptr) {
+          ctx->record_vector_join_block_event(
+            duckdb::SiriusContext::vector_join_block_event::probe_read_handed_back);
+        }
+      } catch (...) {
+        std::lock_guard<std::mutex> lock(m);
+        --in_flight;
+        if (!charged) { --bare; }
+        // Past finish(), a read that ends is one the load left: its stop is no error.
+        if (!error && !released) {
+          error       = std::current_exception();
+          error_piece = i;
+        }
+        stop = true;
+      }
+      cv.notify_all();
+    }
+  };
+  std::vector<std::thread> pool;
+  auto finish = [&] {
     {
-      std::lock_guard<std::mutex> lg(_op._op_mutex);
-      if (_op.block_cut_refusal_locked(*join_in->block()) != nullptr) { return; }
+      std::lock_guard<std::mutex> lock(m);
+      stop     = true;
+      released = true;
     }
-    auto const rows = static_cast<std::size_t>(block->rows);
-    auto const need =
-      _op.estimate_for_rows(rows) + rows * static_cast<std::size_t>(dim) * sizeof(float);
-    auto const acct = vss::read_device_accounting(*mem_space, ::cuda::stream_ref{stream.get()});
-    auto const free = acct.max > acct.reserved + acct.outside
-                        ? acct.max - acct.reserved - acct.outside
-                        : std::size_t{0};
-    if (acct.stream_reservation + free >= need) { return; }
-    throw rmm::out_of_memory(std::format(
-      "probe block of {} rows keeps its rows on the device: it needs {} bytes, its reservation is "
-      "{} and {} are free",
-      rows,
-      need,
-      acct.stream_reservation,
-      free));
-  }
-
-  /// The device peak of a block's load from the probe's table against the load's model on the
-  /// path its rows took; one [vecjoin-mem] line with SIRIUS_VSS_MEM_AUDIT=1.
-  void record_load_peak()
-  {
-    stream.sync();
-    auto* gpu =
-      mem_space->get_memory_resource_as<cucascade::memory::reservation_aware_resource_adaptor>();
-    if (gpu == nullptr) { return; }
-    auto const modeled  = _op.probe_load_bytes(block->rows, !st.probe_rows_on_host);
-    auto const observed = gpu->get_peak_allocated_bytes(::cuda::stream_ref{stream.get()});
-    if (_op._sirius_ctx != nullptr) {
-      _op._sirius_ctx->record_vector_join_block_peak(modeled, observed);
+    leaving = true;
+    cv.notify_all();
+    for (auto& t : pool) {
+      if (t.joinable()) { t.join(); }
     }
-    if (!vss::device_accounting_audit_enabled()) { return; }
-    std::fprintf(stderr,
-                 "[vecjoin-mem] block %lld load from the source, rows on the %s: modeled %.1f MiB, "
-                 "observed peak %.1f MiB\n",
-                 static_cast<long long>(*join_in->block()),
-                 st.probe_rows_on_host ? "host" : "device",
-                 static_cast<double>(modeled) / 1048576.0,
-                 static_cast<double>(observed) / 1048576.0);
-  }
-
-  /// The answer of a probe batch with no rows.
-  [[nodiscard]] std::unique_ptr<operator_data> empty_answer()
-  {
-    std::vector<std::unique_ptr<cudf::column>> empty_cols;
-    empty_cols.push_back(cudf::make_empty_column(cudf::data_type{cudf::type_id::INT32}));
-    empty_cols.push_back(cudf::make_empty_column(cudf::data_type{cudf::type_id::INT64}));
-    empty_cols.push_back(cudf::make_empty_column(cudf::data_type{cudf::type_id::FLOAT32}));
-    std::vector<std::shared_ptr<cucascade::data_batch>> batches;
-    batches.push_back(sirius::make_data_batch(std::make_unique<cudf::table>(std::move(empty_cols)),
-                                              *mem_space,
-                                              stream,
-                                              _op.batch_telemetry()));
-    return output(std::move(batches));
-  }
-
-  /// search_mode => 'index': this task's probe rows through the index, shaped.
-  [[nodiscard]] std::unique_ptr<operator_data> index_answer()
-  {
-    auto shaped = _op.index_join_task(st.queries, left_idx, k_join, *mem_space, stream, mr);
-    std::vector<std::unique_ptr<cudf::column>> cols;
-    cols.push_back(std::move(shaped.left_rows));
-    cols.push_back(std::move(shaped.neighbors));
-    cols.push_back(std::move(shaped.distances));
-    std::vector<std::shared_ptr<cucascade::data_batch>> batches;
-    batches.push_back(sirius::make_data_batch(
-      std::make_unique<cudf::table>(std::move(cols)), *mem_space, stream, _op.batch_telemetry()));
-    return output(std::move(batches));
-  }
-
-  /// Refuses, once, what no out-of-memory retry could help.
-  void refuse_what_cannot_run()
-  {
-    // Pair tasks hold no [n x k] answer.
-    if (pair_step == nullptr) { vss::column_size(n_left * k_join, "vector join output"); }
-    // A top-k task whose estimate exceeds the whole device cannot fit however much memory is
-    // released, so it is refused here, once, instead of through every out-of-memory retry of the
-    // executor, which would spend seconds before failing. The routing
-    // term of a clustered search only paces admission; it is not exact enough to refuse on. The
-    // rest is within ~10% of the peak, and pinned tables hold part of the device, so the bar is 90%
-    // of it.
-    // A probe block is admitted against its model and cut there instead (admit_block()).
-    if (_request.mode != vss::vector_join_mode::threshold && block == nullptr) {
-      auto const need = _op.per_left_batch_estimate(left_idx, /*with_routing=*/false);
-      if (static_cast<double>(need) > 0.9 * static_cast<double>(mem_space->get_max_memory())) {
-        throw std::runtime_error(
-          "[sirius_physical_vector_join_stream] k = " + std::to_string(k_join) + " over " +
-          std::to_string(n_left) + " probe rows needs ~" +
-          std::format("{:.1f}", need / 1073741824.0) +
-          " GiB on the device, more than 90% of its (" +
-          std::format("{:.1f}", mem_space->get_max_memory() / 1073741824.0) +
-          " GiB); ask for a smaller k or join fewer probe rows at a time");
+    done.clear();
+  };
+  try {
+    for (std::size_t t = 0; t < n_threads; ++t) {
+      pool.emplace_back(work);
+    }
+    for (std::size_t i = first_piece; i < pieces.size() && appended; ++i) {
+      staged_vector_chunk read_here;
+      staged_vector_chunk const* chunk = &read_here;
+      bool here                        = false;
+      {
+        std::unique_lock<std::mutex> lock(m);
+        cv.wait(lock, [&] {
+          return error != nullptr || done.count(i) > 0 || handed_back.count(i) > 0 ||
+                 next_read == i;
+        });
+        if (error) {
+          reading = pieces[error_piece].chunk;
+          break;
+        }
+        if (auto const at = done.find(i); at != done.end()) {
+          chunk = &at->second;
+        } else {
+          if (handed_back.erase(i) == 0) { ++next_read; }
+          here = true;
+        }
       }
+      reading = pieces[i].chunk;
+      if (here) {
+        auto const t0 = std::chrono::steady_clock::now();
+        read_here     = _op._probe->stage_for_task(pieces[i].chunk, *mem_space, stream);
+        read_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+      }
+      auto const t1   = std::chrono::steady_clock::now();
+      auto const rows = vss::list_column_as_dataset_view(chunk->view, dim);
+      appended =
+        append(rows.data_handle() + pieces[i].begin * dim, pieces[i].end - pieces[i].begin);
+      append_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count();
+      read_here = staged_vector_chunk{};
+      {
+        std::unique_lock<std::mutex> lock(m);
+        ++next_append;
+        cv.notify_all();
+        cv.wait(lock, [&] { return done.count(i) == 0; });
+      }
+      cv.notify_all();
     }
+  } catch (...) {
+    finish();
+    throw;
+  }
+  finish();
+  read_s += busy;
+  if (report && gpu != nullptr) {
+    // Each thread frees its piece under its own reservation: the load leaves the block's
+    // allocations as they were, and no reader's reservation ends holding an allocation, which
+    // the engine would then count outside every reservation.
+    std::fprintf(
+      stderr,
+      "[vecjoin-phase] block load %lld accounting: block's allocations %+lld bytes, "
+      "left on its readers' reservations %zu bytes\n",
+      join_in->block() ? static_cast<long long>(*join_in->block()) : -1LL,
+      static_cast<long long>(gpu->get_allocated_bytes(::cuda::stream_ref{stream.get()})) -
+        static_cast<long long>(block_allocated_before),
+      left_on_readers.load());
+  }
+  if (error) { std::rethrow_exception(error); }
+  return appended;
+}
 
-    if (ip && !gemm_search_enabled()) {
+/// A block planned with its rows on the host that keeps them on the device after all holds them
+/// beside everything its model counts, through its search. If its reservation and what is free
+/// on the device cannot hold that, it fails as out of memory before it reads a row, for the
+/// engine to give it more room or cut it: unlike a split's read, its rows shrink with a cut.
+void sirius_physical_vector_join_stream::block_task::room_for_rows_on_device()
+{
+  // A block that cannot be cut runs as it is, as admission lets it: the model is a bound, and
+  // only the allocation itself can tell that the device cannot hold it.
+  {
+    std::lock_guard<std::mutex> lg(_op._op_mutex);
+    if (_op.block_cut_refusal_locked(*join_in->block()) != nullptr) { return; }
+  }
+  auto const rows = static_cast<std::size_t>(block->rows);
+  auto const need =
+    _op.estimate_for_rows(rows) + rows * static_cast<std::size_t>(dim) * sizeof(float);
+  auto const acct = vss::read_device_accounting(*mem_space, ::cuda::stream_ref{stream.get()});
+  auto const free = acct.max > acct.reserved + acct.outside
+                      ? acct.max - acct.reserved - acct.outside
+                      : std::size_t{0};
+  if (acct.stream_reservation + free >= need) { return; }
+  throw rmm::out_of_memory(std::format(
+    "probe block of {} rows keeps its rows on the device: it needs {} bytes, its reservation is "
+    "{} and {} are free",
+    rows,
+    need,
+    acct.stream_reservation,
+    free));
+}
+
+/// The device peak of a block's load from the probe's table against the load's model on the
+/// path its rows took; one [vecjoin-mem] line with SIRIUS_VSS_MEM_AUDIT=1.
+void sirius_physical_vector_join_stream::block_task::record_load_peak()
+{
+  stream.sync();
+  auto* gpu =
+    mem_space->get_memory_resource_as<cucascade::memory::reservation_aware_resource_adaptor>();
+  if (gpu == nullptr) { return; }
+  auto const modeled  = _op.probe_load_bytes(block->rows, !st.probe_rows_on_host);
+  auto const observed = gpu->get_peak_allocated_bytes(::cuda::stream_ref{stream.get()});
+  if (_op._sirius_ctx != nullptr) {
+    _op._sirius_ctx->record_vector_join_block_peak(modeled, observed);
+  }
+  if (!vss::device_accounting_audit_enabled()) { return; }
+  std::fprintf(stderr,
+               "[vecjoin-mem] block %lld load from the source, rows on the %s: modeled %.1f MiB, "
+               "observed peak %.1f MiB\n",
+               static_cast<long long>(*join_in->block()),
+               st.probe_rows_on_host ? "host" : "device",
+               static_cast<double>(modeled) / 1048576.0,
+               static_cast<double>(observed) / 1048576.0);
+}
+
+/// The answer of a probe batch with no rows.
+std::unique_ptr<operator_data> sirius_physical_vector_join_stream::block_task::empty_answer()
+{
+  std::vector<std::unique_ptr<cudf::column>> empty_cols;
+  empty_cols.push_back(cudf::make_empty_column(cudf::data_type{cudf::type_id::INT32}));
+  empty_cols.push_back(cudf::make_empty_column(cudf::data_type{cudf::type_id::INT64}));
+  empty_cols.push_back(cudf::make_empty_column(cudf::data_type{cudf::type_id::FLOAT32}));
+  std::vector<std::shared_ptr<cucascade::data_batch>> batches;
+  batches.push_back(sirius::make_data_batch(std::make_unique<cudf::table>(std::move(empty_cols)),
+                                            *mem_space,
+                                            stream,
+                                            _op.batch_telemetry()));
+  return output(std::move(batches));
+}
+
+/// search_mode => 'index': this task's probe rows through the index, shaped.
+std::unique_ptr<operator_data> sirius_physical_vector_join_stream::block_task::index_answer()
+{
+  auto shaped = _op.index_join_task(st.queries, left_idx, k_join, *mem_space, stream, mr);
+  std::vector<std::unique_ptr<cudf::column>> cols;
+  cols.push_back(std::move(shaped.left_rows));
+  cols.push_back(std::move(shaped.neighbors));
+  cols.push_back(std::move(shaped.distances));
+  std::vector<std::shared_ptr<cucascade::data_batch>> batches;
+  batches.push_back(sirius::make_data_batch(
+    std::make_unique<cudf::table>(std::move(cols)), *mem_space, stream, _op.batch_telemetry()));
+  return output(std::move(batches));
+}
+
+/// Refuses, once, what no out-of-memory retry could help.
+void sirius_physical_vector_join_stream::block_task::refuse_what_cannot_run()
+{
+  // Pair tasks hold no [n x k] answer.
+  if (pair_step == nullptr) { vss::column_size(n_left * k_join, "vector join output"); }
+  // A top-k task whose estimate exceeds the whole device cannot fit however much memory is
+  // released, so it is refused here, once, instead of through every out-of-memory retry of the
+  // executor, which would spend seconds before failing. The routing
+  // term of a clustered search only paces admission; it is not exact enough to refuse on. The
+  // rest is within ~10% of the peak, and pinned tables hold part of the device, so the bar is 90%
+  // of it.
+  // A probe block is admitted against its model and cut there instead (admit_block()).
+  if (_request.mode != vss::vector_join_mode::threshold && block == nullptr) {
+    auto const need = _op.per_left_batch_estimate(left_idx, /*with_routing=*/false);
+    if (static_cast<double>(need) > 0.9 * static_cast<double>(mem_space->get_max_memory())) {
       throw std::runtime_error(
-        "[sirius_physical_vector_join_stream] an inner-product join runs only through the GEMM "
-        "search, which SIRIUS_VSS_GEMM_TOPK=0 turns off");
+        "[sirius_physical_vector_join_stream] k = " + std::to_string(k_join) + " over " +
+        std::to_string(n_left) + " probe rows needs ~" +
+        std::format("{:.1f}", need / 1073741824.0) + " GiB on the device, more than 90% of its (" +
+        std::format("{:.1f}", mem_space->get_max_memory() / 1073741824.0) +
+        " GiB); ask for a smaller k or join fewer probe rows at a time");
     }
   }
 
-  /// Sets up what a threshold join's pairs go through, and a keyed join's keys.
-  void prepare_answer()
-  {
-    if (_op._sirius_ctx != nullptr) {
-      for (auto const* h : _op._sirius_ctx->get_memory_manager().get_memory_spaces_for_tier(
-             cucascade::memory::Tier::HOST)) {
-        if (host_space == nullptr ||
-            h->get_available_memory() > host_space->get_available_memory()) {
-          host_space = h;
-        }
-      }
-    }
-    // Pairs stay on the device while closing them (a concatenate, as much again) and the next
-    // search still fit in what this task can allocate; past that they move to host. A fixed share
-    // of the device would move answers that fit, which costs a copy each way.
-    if (auto const* env = std::getenv("SIRIUS_VSS_RADIUS_FLUSH_PAIRS")) {
-      flush_pairs = std::max<std::int64_t>(1, std::atoll(env));
-    } else if (bound_pairs && host_space != nullptr) {
-      flush_is_bound = true;
-      // Unbounded, a pair task asks whether to stop only between groups of runs, which can close
-      // into more pairs than the device holds, each piece past that going to the host until the
-      // task returns. Bounded, it asks after every part of a run of at most this many candidates
-      // and settles at most this many open pairs at once, so between two checks it holds at most
-      // three times as many pairs of 16 bytes: over the block tasks at once, three sixteenths of
-      // the smaller of the two spaces, but never under 2^20 pairs a task.
-      flush_pairs =
-        std::max<std::int64_t>(std::int64_t{1} << 20,
-                               static_cast<std::int64_t>(std::min(host_space->get_max_memory(),
-                                                                  mem_space->get_max_memory()) /
-                                                         16 / 16 / scanned_block_tasks()));
-    }
-    max_pairs =
-      static_cast<std::int64_t>(((host_space != nullptr ? host_space->get_max_memory() : 0) +
-                                 mem_space->get_max_memory() / 2) /
-                                16);
-    if (best_only) {
-      st.best_order.emplace(static_cast<std::size_t>(n_left), stream, mr);
-      st.best_scratch.emplace(static_cast<std::size_t>(n_left), stream, mr);
-      st.best_ids.emplace(static_cast<std::size_t>(n_left), stream, mr);
-      vss::best_match_reset(st.best_order->data(), st.best_ids->data(), n_left, stream);
-    }
-    if (keyed) {
-      _op.ensure_earlier_keys(*mem_space, stream, mr);
-      // This task's probe rows are chunk left_idx of the pinned probe table.
-      std::int64_t const* probe_key = nullptr;
-      if (_request.key_is_rowid) {
-        if (left_idx + 1 >= _op._probe_row_base.size() ||
-            _op._probe_row_base[left_idx + 1] - _op._probe_row_base[left_idx] != n_left) {
-          throw std::runtime_error("[sirius_physical_vector_join_stream] probe chunk " +
-                                   std::to_string(left_idx) + " holds " + std::to_string(n_left) +
-                                   " rows, not what the pin records for it");
-        }
-        auto const first_row = _op._probe_row_base[left_idx];
-        cudf::numeric_scalar<std::int64_t> const first(first_row, true, stream),
-          step(1, true, stream);
-        st.probe_positions =
-          cudf::sequence(static_cast<cudf::size_type>(n_left), first, step, stream, mr);
-        probe_key        = st.probe_positions->view().data<std::int64_t>();
-        st.probe_key_max = first_row + n_left - 1;
-      } else {
-        st.probe_keys.emplace(static_cast<std::size_t>(n_left), stream, mr);
-        auto const staged = vss::stage_pinned_column_chunk(
-          *_op._left_pin, _request.earlier_by, left_idx, *mem_space, stream, _op.batch_telemetry());
-        if (static_cast<std::int64_t>(staged.view.size()) != n_left) {
-          throw std::runtime_error(
-            "[sirius_physical_vector_join_stream] earlier_by column '" + _request.earlier_by +
-            "' and the probe vectors are chunked differently; both must come from the same pin");
-        }
-        copy_earlier_keys(staged.view, st.probe_keys->data(), _request.earlier_by, stream, mr);
-        probe_key = st.probe_keys->data();
-      }
-      st.pin_keys = {
-        probe_key,
-        _op._corpus_key ? static_cast<std::int64_t const*>(_op._corpus_key->data()) : nullptr,
-        _request.key_differs};
-      if (_lists != nullptr) {
-        st.layout_keys = {probe_key,
-                          static_cast<std::int64_t const*>(
-                            _op._layout_key ? _op._layout_key->data() : _lists->row_ids->data()),
-                          _request.key_differs};
-      }
-      if (!_request.key_differs && !_op._layout_key_host.empty()) {
-        if (!_request.key_is_rowid) {
-          std::vector<std::int64_t> host(static_cast<std::size_t>(n_left));
-          CUDF_CUDA_TRY(cudaMemcpyAsync(host.data(),
-                                        st.probe_keys->data(),
-                                        host.size() * sizeof(std::int64_t),
-                                        cudaMemcpyDeviceToHost,
-                                        stream.get()));
-          stream.sync();
-          st.probe_key_max = *std::max_element(host.begin(), host.end());
-        }
-        st.earlier_cut = _op._layout_key_host.data();
+  if (ip && !gemm_search_enabled()) {
+    throw std::runtime_error(
+      "[sirius_physical_vector_join_stream] an inner-product join runs only through the GEMM "
+      "search, which SIRIUS_VSS_GEMM_TOPK=0 turns off");
+  }
+}
+
+/// Sets up what a threshold join's pairs go through, and a keyed join's keys.
+void sirius_physical_vector_join_stream::block_task::prepare_answer()
+{
+  if (_op._sirius_ctx != nullptr) {
+    for (auto const* h : _op._sirius_ctx->get_memory_manager().get_memory_spaces_for_tier(
+           cucascade::memory::Tier::HOST)) {
+      if (host_space == nullptr || h->get_available_memory() > host_space->get_available_memory()) {
+        host_space = h;
       }
     }
   }
-
-  /// The whole-corpus fold, chunk by chunk.
-  void search_corpus()
-  {
-    auto const n_chunks = _op._corpus->num_chunks();
-    std::int64_t offset = 0;  // running base of the current chunk in right-table row space
-    // Every exhaustive join is an exact one, and an exact L2 join ranks by the FP32 sum of
-    // (q_j - x_j)^2. The GEMM's |q|^2 + |x|^2 - 2 q.x cancels for rows far from the origin and
-    // close together, so L2 is computed from the differences (cuVS's Unexpanded form) here.
-    // Cosine likewise, on rows normalized in FP32: |q^ - x^|^2 = 2 (1 - cos), so the squared
-    // distance is halved at the end and a radius doubled. The GEMM's 1 - q.x / (|q| |x|) loses
-    // near-duplicates (cosine distances below about 1e-7) to the rounding of the dot product.
-    bool const exhaustive_cosine = _request.metric == "cosine";
-    auto const exhaustive_metric =
-      exhaustive_cosine
-        ? cuvs::distance::DistanceType::L2Unexpanded
-        : vss::join_selection_distance_type_from_metric(_request.metric, /*exact_unexpanded=*/true);
-    auto const exhaustive_radius = exhaustive_cosine ? 2.f * radius_eps : radius_eps;
-    std::optional<rmm::device_uvector<float>> unit_queries;
-    if (exhaustive_cosine) {
-      unit_queries.emplace(static_cast<std::size_t>(n_left * dim), stream, mr);
-      vss::normalize_rows(st.queries.data_handle(), n_left, dim, unit_queries->data(), stream);
-      st.radius_scale = 0.5f;
+  // Pairs stay on the device while closing them (a concatenate, as much again) and the next
+  // search still fit in what this task can allocate; past that they move to host. A fixed share
+  // of the device would move answers that fit, which costs a copy each way.
+  if (auto const* env = std::getenv("SIRIUS_VSS_RADIUS_FLUSH_PAIRS")) {
+    flush_pairs = std::max<std::int64_t>(1, std::atoll(env));
+  } else if (bound_pairs && host_space != nullptr) {
+    flush_is_bound = true;
+    // Unbounded, a pair task asks whether to stop only between groups of runs, which can close
+    // into more pairs than the device holds, each piece past that going to the host until the
+    // task returns. Bounded, it asks after every part of a run of at most this many candidates
+    // and settles at most this many open pairs at once, so between two checks it holds at most
+    // three times as many pairs of 16 bytes: over the block tasks at once, three sixteenths of
+    // the smaller of the two spaces, but never under 2^20 pairs a task.
+    flush_pairs =
+      std::max<std::int64_t>(std::int64_t{1} << 20,
+                             static_cast<std::int64_t>(
+                               std::min(host_space->get_max_memory(), mem_space->get_max_memory()) /
+                               16 / 16 / scanned_block_tasks()));
+  }
+  max_pairs = static_cast<std::int64_t>(
+    ((host_space != nullptr ? host_space->get_max_memory() : 0) + mem_space->get_max_memory() / 2) /
+    16);
+  if (best_only) {
+    st.best_order.emplace(static_cast<std::size_t>(n_left), stream, mr);
+    st.best_scratch.emplace(static_cast<std::size_t>(n_left), stream, mr);
+    st.best_ids.emplace(static_cast<std::size_t>(n_left), stream, mr);
+    vss::best_match_reset(st.best_order->data(), st.best_ids->data(), n_left, stream);
+  }
+  if (keyed) {
+    _op.ensure_earlier_keys(*mem_space, stream, mr);
+    // This task's probe rows are chunk left_idx of the pinned probe table.
+    std::int64_t const* probe_key = nullptr;
+    if (_request.key_is_rowid) {
+      if (left_idx + 1 >= _op._probe_row_base.size() ||
+          _op._probe_row_base[left_idx + 1] - _op._probe_row_base[left_idx] != n_left) {
+        throw std::runtime_error("[sirius_physical_vector_join_stream] probe chunk " +
+                                 std::to_string(left_idx) + " holds " + std::to_string(n_left) +
+                                 " rows, not what the pin records for it");
+      }
+      auto const first_row = _op._probe_row_base[left_idx];
+      cudf::numeric_scalar<std::int64_t> const first(first_row, true, stream),
+        step(1, true, stream);
+      st.probe_positions =
+        cudf::sequence(static_cast<cudf::size_type>(n_left), first, step, stream, mr);
+      probe_key        = st.probe_positions->view().data<std::int64_t>();
+      st.probe_key_max = first_row + n_left - 1;
+    } else {
+      st.probe_keys.emplace(static_cast<std::size_t>(n_left), stream, mr);
+      auto const staged = vss::stage_pinned_column_chunk(
+        *_op._left_pin, _request.earlier_by, left_idx, *mem_space, stream, _op.batch_telemetry());
+      if (static_cast<std::int64_t>(staged.view.size()) != n_left) {
+        throw std::runtime_error(
+          "[sirius_physical_vector_join_stream] earlier_by column '" + _request.earlier_by +
+          "' and the probe vectors are chunked differently; both must come from the same pin");
+      }
+      copy_earlier_keys(staged.view, st.probe_keys->data(), _request.earlier_by, stream, mr);
+      probe_key = st.probe_keys->data();
     }
-    auto const fold_queries =
-      exhaustive_cosine
-        ? raft::make_device_matrix_view<const float, int64_t>(unit_queries->data(), n_left, dim)
-        : st.queries;
-    // A chunk's rows as the search reads them: normalized for cosine, into a buffer that lives
-    // until the next chunk's (its release is ordered behind the searches on the stream).
-    std::optional<rmm::device_uvector<float>> unit_chunk;
-    auto searched_rows = [&](vss::dataset_matrix_view rows) {
-      if (!exhaustive_cosine || rows.extent(0) == 0) { return rows; }
-      unit_chunk.emplace(static_cast<std::size_t>(rows.extent(0) * dim), stream, mr);
-      vss::normalize_rows(rows.data_handle(), rows.extent(0), dim, unit_chunk->data(), stream);
-      return raft::make_device_matrix_view<const float, std::int64_t, raft::row_major>(
-        unit_chunk->data(), rows.extent(0), dim);
-    };
-
-    // Staging runs on its own stream so chunk j+1's H2D overlaps chunk j's compute. The
-    // converter host-synchronizes at the end of its copy, so what is actually overlapped is
-    // "host blocked on the copy" against "GPU busy with the previous chunk" -- the compute
-    // below is issued asynchronously and does not block the host. Only worth a stream when
-    // the corpus actually streams; a GPU-tier pin stages nothing.
-    std::optional<rmm::cuda_stream> staging_stream;
-    if (_op._corpus->is_streaming()) { staging_stream.emplace(); }
-    auto const stage_on = staging_stream ? ::cuda::stream_ref{staging_stream->value()} : stream;
-
-    auto prefetched = n_chunks > 0 ? stage_for_fold(*_op._corpus, 0, *mem_space, stage_on, stream)
-                                   : staged_vector_chunk{};
-
-    auto advance = [&](std::size_t next) {
-      prefetched = next < n_chunks
-                     ? stage_for_fold(*_op._corpus, next, *mem_space, stage_on, stream)
-                     : staged_vector_chunk{};
-    };
-
-    // Borrowed build-side batches whose read locks have to outlive the searches reading them.
-    borrow_window borrowed{stream};
-
-    // The staged copy is read by kernels that are still pending on the compute stream, but it
-    // was allocated on the staging stream, so dropping it here would hand the buffer back to
-    // RMM's free list for that other stream while a kernel is still reading it. Rebinding
-    // moves the deallocation onto the compute stream, where it is ordered behind that kernel.
-    // Only ever applied to a copy this task made: `owner` is null for a borrow, and upgrading a
-    // borrowed batch to mutable while its own read lock is held would deadlock against itself.
-    auto release_staged = [&](staged_vector_chunk& chunk) {
-      if (chunk.owner) {
-        auto mut = chunk.owner->to_mutable();
-        mut.rebind_stream(stream);
-      }
-      if (chunk.buffer) { chunk.buffer->set_stream(stream); }
-      if (chunk.reader) { borrowed.hold(std::move(*chunk.reader)); }
-      chunk = staged_vector_chunk{};
-    };
-
-    // Running [n_left x k_join] accumulator, seeded with misses (id -1 at infinite distance) so the
-    // first chunk merges against nothing; a miss can only survive for a row with fewer than k
-    // corpus rows in total.
-    std::unique_ptr<cudf::column> all_rows;
-    if (!radius_join) {
-      cudf::numeric_scalar<std::int64_t> const miss_id(-1, true, stream);
-      cudf::numeric_scalar<float> const miss_distance(
-        std::numeric_limits<float>::infinity(), true, stream);
-      auto const total = vss::column_size(n_left * k_join, "vector join output");
-      st.acc_neighbors = cudf::make_column_from_scalar(miss_id, total, stream, mr);
-      st.acc_distances = cudf::make_column_from_scalar(miss_distance, total, stream, mr);
-      cudf::numeric_scalar<std::int64_t> const zero(0, true, stream);
-      cudf::numeric_scalar<std::int64_t> const one(1, true, stream);
-      all_rows = cudf::sequence(static_cast<cudf::size_type>(n_left), zero, one, stream, mr);
+    st.pin_keys = {
+      probe_key,
+      _op._corpus_key ? static_cast<std::int64_t const*>(_op._corpus_key->data()) : nullptr,
+      _request.key_differs};
+    if (_lists != nullptr) {
+      st.layout_keys = {probe_key,
+                        static_cast<std::int64_t const*>(_op._layout_key ? _op._layout_key->data()
+                                                                         : _lists->row_ids->data()),
+                        _request.key_differs};
     }
-    std::size_t last_edge_bytes = 0;
-    screen_gate screen;
-    for (std::size_t j = 0; j < n_chunks; ++j) {
-      // Held for this iteration only; released at the bottom once its compute is ordered,
-      // which is what keeps device memory bounded by the chunks in flight, not the corpus.
-      auto staged           = std::move(prefetched);
-      auto const dataset    = vss::list_column_as_dataset_view(staged.view, dim);
-      auto const batch_rows = static_cast<std::int64_t>(dataset.extent(0));
-      if (batch_rows == 0) {
-        advance(j + 1);
-        continue;
+    if (!_request.key_differs && !_op._layout_key_host.empty()) {
+      if (!_request.key_is_rowid) {
+        std::vector<std::int64_t> host(static_cast<std::size_t>(n_left));
+        CUDF_CUDA_TRY(cudaMemcpyAsync(host.data(),
+                                      st.probe_keys->data(),
+                                      host.size() * sizeof(std::int64_t),
+                                      cudaMemcpyDeviceToHost,
+                                      stream.get()));
+        stream.sync();
+        st.probe_key_max = *std::max_element(host.begin(), host.end());
       }
+      st.earlier_cut = _op._layout_key_host.data();
+    }
+  }
+}
 
-      if (radius_join) {
-        // Pushed-down corpus predicates: only the rows they keep are searched, and those rows
-        // carry their corpus ids, so the kernel's local ids map back through them instead of
-        // through the chunk offset.
-        std::optional<filtered_chunk> kept;
-        auto searched = dataset;
-        if (!_request.right_predicates.empty()) {
-          kept.emplace(filter_corpus_chunk(*_op._right_pin,
-                                           _request.right_predicates,
-                                           j,
-                                           dataset,
-                                           offset,
-                                           *mem_space,
-                                           stream,
-                                           mr,
-                                           _op.batch_telemetry()));
-          searched = raft::make_device_matrix_view<const float, std::int64_t, raft::row_major>(
-            kept->vectors.data(), kept->rows, dim);
-        }
-        // The search holds its score tile and the prepared chunk, and its edges grow the result;
-        // the last chunk's edge count is the estimate for this one's.
-        if (_op._corpus->is_streaming()) {
-          ensure_device_headroom(_op._sirius_ctx,
-                                 *mem_space,
-                                 vss::gemm_search_tile_bytes() +
-                                   static_cast<std::size_t>(batch_rows) *
-                                     static_cast<std::size_t>(dim + 4) * sizeof(float) +
-                                   2 * last_edge_bytes);
-        }
-        auto edges = searched.extent(0) == 0
-                       ? vss::threshold_join_result{nullptr, nullptr, nullptr, 0}
-                       : threshold_search(res,
-                                          searched_rows(searched),
-                                          fold_queries,
-                                          exhaustive_radius,
-                                          exhaustive_metric,
-                                          mr,
-                                          kGemmMinProbeRows,
-                                          count_only && !keyed,
-                                          &screen);
-        last_edge_bytes =
-          static_cast<std::size_t>(edges.n_edges) * (2 * sizeof(std::int64_t) + sizeof(float));
-        advance(j + 1);
-        release_staged(staged);
-        auto const chunk_base = offset;
-        offset += batch_rows;
-        if (count_only && !keyed) {
-          note_radius_part(edges.n_edges);
-        } else if (edges.n_edges > 0) {
-          if (kept) {
-            auto mapped     = cudf::gather(cudf::table_view{{kept->row_ids->view()}},
-                                       edges.neighbors->view(),
-                                       cudf::out_of_bounds_policy::DONT_CHECK,
-                                       stream,
-                                       mr);
-            edges.neighbors = std::move(mapped->release().front());
-          } else if (chunk_base != 0) {
-            // Local dataset-batch rows -> right-table row space, the same shift the top-k path
-            // applies to its neighbour ids.
-            cudf::numeric_scalar<std::int64_t> const off_scalar(chunk_base, true, stream);
-            edges.neighbors = cudf::binary_operation(edges.neighbors->view(),
-                                                     off_scalar,
-                                                     cudf::binary_operator::ADD,
-                                                     cudf::data_type{cudf::type_id::INT64},
-                                                     stream,
-                                                     mr);
-          }
-          // shaped_join_result carries left_rows as INT32; the kernel emits INT64.
-          auto const pairs = static_cast<std::int64_t>(edges.neighbors->size());
-          if (best_only) {
-            auto const left = cudf::cast(
-              edges.query_rows->view(), cudf::data_type{cudf::type_id::INT32}, stream, mr);
-            fold_best(left->view().data<std::int32_t>(),
-                      edges.neighbors->view().data<std::int64_t>(),
-                      edges.distances->view().data<float>(),
-                      pairs,
-                      std::numeric_limits<float>::infinity(),
-                      st.pin_keys,
-                      nullptr);
-            continue;
-          }
-          if (keyed) {
-            auto const left = cudf::cast(
-              edges.query_rows->view(), cudf::data_type{cudf::type_id::INT32}, stream, mr);
-            keep_keyed(left->view().data<std::int32_t>(),
-                       edges.neighbors->view().data<std::int64_t>(),
-                       edges.distances->view().data<float>(),
-                       pairs);
-            continue;
-          }
-          found.left.push_back(cudf::cast(
-            edges.query_rows->view(), cudf::data_type{cudf::type_id::INT32}, stream, mr));
-          found.neighbors.push_back(std::move(edges.neighbors));
-          found.distances.push_back(std::move(edges.distances));
-          note_radius_part(pairs);
-        }
-        continue;
+/// The whole-corpus fold, chunk by chunk.
+void sirius_physical_vector_join_stream::block_task::search_corpus()
+{
+  auto const n_chunks = _op._corpus->num_chunks();
+  std::int64_t offset = 0;  // running base of the current chunk in right-table row space
+  // Every exhaustive join is an exact one, and an exact L2 join ranks by the FP32 sum of
+  // (q_j - x_j)^2. The GEMM's |q|^2 + |x|^2 - 2 q.x cancels for rows far from the origin and
+  // close together, so L2 is computed from the differences (cuVS's Unexpanded form) here.
+  // Cosine likewise, on rows normalized in FP32: |q^ - x^|^2 = 2 (1 - cos), so the squared
+  // distance is halved at the end and a radius doubled. The GEMM's 1 - q.x / (|q| |x|) loses
+  // near-duplicates (cosine distances below about 1e-7) to the rounding of the dot product.
+  bool const exhaustive_cosine = _request.metric == "cosine";
+  auto const exhaustive_metric = exhaustive_cosine ? cuvs::distance::DistanceType::L2Unexpanded
+                                                   : vss::join_selection_distance_type_from_metric(
+                                                       _request.metric, /*exact_unexpanded=*/true);
+  auto const exhaustive_radius = exhaustive_cosine ? 2.f * radius_eps : radius_eps;
+  std::optional<rmm::device_uvector<float>> unit_queries;
+  if (exhaustive_cosine) {
+    unit_queries.emplace(static_cast<std::size_t>(n_left * dim), stream, mr);
+    vss::normalize_rows(st.queries.data_handle(), n_left, dim, unit_queries->data(), stream);
+    st.radius_scale = 0.5f;
+  }
+  auto const fold_queries = exhaustive_cosine ? raft::make_device_matrix_view<const float, int64_t>(
+                                                  unit_queries->data(), n_left, dim)
+                                              : st.queries;
+  // A chunk's rows as the search reads them: normalized for cosine, into a buffer that lives
+  // until the next chunk's (its release is ordered behind the searches on the stream).
+  std::optional<rmm::device_uvector<float>> unit_chunk;
+  auto searched_rows = [&](vss::dataset_matrix_view rows) {
+    if (!exhaustive_cosine || rows.extent(0) == 0) { return rows; }
+    unit_chunk.emplace(static_cast<std::size_t>(rows.extent(0) * dim), stream, mr);
+    vss::normalize_rows(rows.data_handle(), rows.extent(0), dim, unit_chunk->data(), stream);
+    return raft::make_device_matrix_view<const float, std::int64_t, raft::row_major>(
+      unit_chunk->data(), rows.extent(0), dim);
+  };
+
+  // Staging runs on its own stream so chunk j+1's H2D overlaps chunk j's compute. The
+  // converter host-synchronizes at the end of its copy, so what is actually overlapped is
+  // "host blocked on the copy" against "GPU busy with the previous chunk" -- the compute
+  // below is issued asynchronously and does not block the host. Only worth a stream when
+  // the corpus actually streams; a GPU-tier pin stages nothing.
+  std::optional<rmm::cuda_stream> staging_stream;
+  if (_op._corpus->is_streaming()) { staging_stream.emplace(); }
+  auto const stage_on = staging_stream ? ::cuda::stream_ref{staging_stream->value()} : stream;
+
+  auto prefetched = n_chunks > 0 ? stage_for_fold(*_op._corpus, 0, *mem_space, stage_on, stream)
+                                 : staged_vector_chunk{};
+
+  auto advance = [&](std::size_t next) {
+    prefetched = next < n_chunks ? stage_for_fold(*_op._corpus, next, *mem_space, stage_on, stream)
+                                 : staged_vector_chunk{};
+  };
+
+  // Borrowed build-side batches whose read locks have to outlive the searches reading them.
+  borrow_window borrowed{stream};
+
+  // The staged copy is read by kernels that are still pending on the compute stream, but it
+  // was allocated on the staging stream, so dropping it here would hand the buffer back to
+  // RMM's free list for that other stream while a kernel is still reading it. Rebinding
+  // moves the deallocation onto the compute stream, where it is ordered behind that kernel.
+  // Only ever applied to a copy this task made: `owner` is null for a borrow, and upgrading a
+  // borrowed batch to mutable while its own read lock is held would deadlock against itself.
+  auto release_staged = [&](staged_vector_chunk& chunk) {
+    if (chunk.owner) {
+      auto mut = chunk.owner->to_mutable();
+      mut.rebind_stream(stream);
+    }
+    if (chunk.buffer) { chunk.buffer->set_stream(stream); }
+    if (chunk.reader) { borrowed.hold(std::move(*chunk.reader)); }
+    chunk = staged_vector_chunk{};
+  };
+
+  // Running [n_left x k_join] accumulator, seeded with misses (id -1 at infinite distance) so the
+  // first chunk merges against nothing; a miss can only survive for a row with fewer than k
+  // corpus rows in total.
+  std::unique_ptr<cudf::column> all_rows;
+  if (!radius_join) {
+    cudf::numeric_scalar<std::int64_t> const miss_id(-1, true, stream);
+    cudf::numeric_scalar<float> const miss_distance(
+      std::numeric_limits<float>::infinity(), true, stream);
+    auto const total = vss::column_size(n_left * k_join, "vector join output");
+    st.acc_neighbors = cudf::make_column_from_scalar(miss_id, total, stream, mr);
+    st.acc_distances = cudf::make_column_from_scalar(miss_distance, total, stream, mr);
+    cudf::numeric_scalar<std::int64_t> const zero(0, true, stream);
+    cudf::numeric_scalar<std::int64_t> const one(1, true, stream);
+    all_rows = cudf::sequence(static_cast<cudf::size_type>(n_left), zero, one, stream, mr);
+  }
+  std::size_t last_edge_bytes = 0;
+  screen_gate screen;
+  for (std::size_t j = 0; j < n_chunks; ++j) {
+    // Held for this iteration only; released at the bottom once its compute is ordered,
+    // which is what keeps device memory bounded by the chunks in flight, not the corpus.
+    auto staged           = std::move(prefetched);
+    auto const dataset    = vss::list_column_as_dataset_view(staged.view, dim);
+    auto const batch_rows = static_cast<std::int64_t>(dataset.extent(0));
+    if (batch_rows == 0) {
+      advance(j + 1);
+      continue;
+    }
+
+    if (radius_join) {
+      // Pushed-down corpus predicates: only the rows they keep are searched, and those rows
+      // carry their corpus ids, so the kernel's local ids map back through them instead of
+      // through the chunk offset.
+      std::optional<filtered_chunk> kept;
+      auto searched = dataset;
+      if (!_request.right_predicates.empty()) {
+        kept.emplace(filter_corpus_chunk(*_op._right_pin,
+                                         _request.right_predicates,
+                                         j,
+                                         dataset,
+                                         offset,
+                                         *mem_space,
+                                         stream,
+                                         mr,
+                                         _op.batch_telemetry()));
+        searched = raft::make_device_matrix_view<const float, std::int64_t, raft::row_major>(
+          kept->vectors.data(), kept->rows, dim);
       }
-
-      auto const k_eff = std::min<std::int64_t>(k_join, batch_rows);
-
-      // Cosine goes through the GEMM-ranked search; L2 (unexpanded, above) through cuVS.
+      // The search holds its score tile and the prepared chunk, and its edges grow the result;
+      // the last chunk's edge count is the estimate for this one's.
       if (_op._corpus->is_streaming()) {
-        ensure_device_headroom(
-          _op._sirius_ctx,
-          *mem_space,
-          vss::gemm_search_tile_bytes() + static_cast<std::size_t>(batch_rows) *
-                                            static_cast<std::size_t>(dim + 4) * sizeof(float));
+        ensure_device_headroom(_op._sirius_ctx,
+                               *mem_space,
+                               vss::gemm_search_tile_bytes() +
+                                 static_cast<std::size_t>(batch_rows) *
+                                   static_cast<std::size_t>(dim + 4) * sizeof(float) +
+                                 2 * last_edge_bytes);
       }
-      auto const rows = searched_rows(dataset);
-      if (gemm_search_enabled() && screen.open() &&
-          vss::exact_screen_applies(exhaustive_metric, n_left, batch_rows)) {
-        bool worthwhile = true;
-        vss::screened_topk_fold(res,
-                                rows,
-                                fold_queries,
-                                k_eff,
-                                exhaustive_metric,
-                                {st.acc_distances->mutable_view().data<float>(),
-                                 st.acc_neighbors->mutable_view().data<std::int64_t>(),
-                                 n_left,
-                                 k_join,
-                                 nullptr,
-                                 offset,
-                                 nullptr},
-                                mr,
-                                &worthwhile);
-        screen.note(worthwhile);
-        advance(j + 1);
-        release_staged(staged);
-        offset += batch_rows;
-        st.exhaustive_rows_seen += batch_rows;
-        continue;
-      }
-      auto knn = gemm_search_enabled() && vss::gemm_search_supports(exhaustive_metric) &&
-                     n_left >= kGemmMinProbeRows
-                   ? vss::gemm_topk(res, rows, fold_queries, k_eff, exhaustive_metric, mr)
-                   : vss::brute_force_knn(res, rows, fold_queries, k_eff, exhaustive_metric, mr);
-
-      // The search above is issued, not finished. Staging the next chunk now runs its H2D
-      // while the GPU works on this one; the host blocks inside the converter, the device
-      // does not.
+      auto edges = searched.extent(0) == 0
+                     ? vss::threshold_join_result{nullptr, nullptr, nullptr, 0}
+                     : threshold_search(res,
+                                        searched_rows(searched),
+                                        fold_queries,
+                                        exhaustive_radius,
+                                        exhaustive_metric,
+                                        mr,
+                                        kGemmMinProbeRows,
+                                        count_only && !keyed,
+                                        &screen);
+      last_edge_bytes =
+        static_cast<std::size_t>(edges.n_edges) * (2 * sizeof(std::int64_t) + sizeof(float));
       advance(j + 1);
       release_staged(staged);
-
-      // Fold in place, the chunk's ids shifted to corpus rows by the fold itself. Every probe row
-      // is in every chunk's answer, so the rows are the identity. Unlike the knn_merge_parts
-      // fold this replaced, a chunk shorter than k simply contributes fewer candidates, and k has
-      // no 1024 ceiling.
       auto const chunk_base = offset;
       offset += batch_rows;
-      st.exhaustive_rows_seen += batch_rows;
-      vss::fold_topk_rows(st.acc_distances->mutable_view().data<float>(),
-                          st.acc_neighbors->mutable_view().data<std::int64_t>(),
-                          k_join,
-                          knn.distances->view().data<float>(),
-                          knn.neighbors->view().data<std::int64_t>(),
-                          knn.k,
-                          k_eff,
-                          all_rows->view().data<std::int64_t>(),
-                          n_left,
-                          chunk_base,
-                          stream);
-    }
-    emit_best();
-    if (exhaustive_cosine) {
-      if (radius_join) {
-        for (auto& part : found.distances) {
-          vss::scale_in_place(part->mutable_view().data<float>(), part->size(), 0.5f, stream);
+      if (count_only && !keyed) {
+        note_radius_part(edges.n_edges);
+      } else if (edges.n_edges > 0) {
+        if (kept) {
+          auto mapped     = cudf::gather(cudf::table_view{{kept->row_ids->view()}},
+                                     edges.neighbors->view(),
+                                     cudf::out_of_bounds_policy::DONT_CHECK,
+                                     stream,
+                                     mr);
+          edges.neighbors = std::move(mapped->release().front());
+        } else if (chunk_base != 0) {
+          // Local dataset-batch rows -> right-table row space, the same shift the top-k path
+          // applies to its neighbour ids.
+          cudf::numeric_scalar<std::int64_t> const off_scalar(chunk_base, true, stream);
+          edges.neighbors = cudf::binary_operation(edges.neighbors->view(),
+                                                   off_scalar,
+                                                   cudf::binary_operator::ADD,
+                                                   cudf::data_type{cudf::type_id::INT64},
+                                                   stream,
+                                                   mr);
         }
-      } else {
-        vss::scale_in_place(
-          st.acc_distances->mutable_view().data<float>(), n_left * k_join, 0.5f, stream);
+        // shaped_join_result carries left_rows as INT32; the kernel emits INT64.
+        auto const pairs = static_cast<std::int64_t>(edges.neighbors->size());
+        if (best_only) {
+          auto const left =
+            cudf::cast(edges.query_rows->view(), cudf::data_type{cudf::type_id::INT32}, stream, mr);
+          fold_best(left->view().data<std::int32_t>(),
+                    edges.neighbors->view().data<std::int64_t>(),
+                    edges.distances->view().data<float>(),
+                    pairs,
+                    std::numeric_limits<float>::infinity(),
+                    st.pin_keys,
+                    nullptr);
+          continue;
+        }
+        if (keyed) {
+          auto const left =
+            cudf::cast(edges.query_rows->view(), cudf::data_type{cudf::type_id::INT32}, stream, mr);
+          keep_keyed(left->view().data<std::int32_t>(),
+                     edges.neighbors->view().data<std::int64_t>(),
+                     edges.distances->view().data<float>(),
+                     pairs);
+          continue;
+        }
+        found.left.push_back(
+          cudf::cast(edges.query_rows->view(), cudf::data_type{cudf::type_id::INT32}, stream, mr));
+        found.neighbors.push_back(std::move(edges.neighbors));
+        found.distances.push_back(std::move(edges.distances));
+        note_radius_part(pairs);
       }
+      continue;
+    }
+
+    auto const k_eff = std::min<std::int64_t>(k_join, batch_rows);
+
+    // Cosine goes through the GEMM-ranked search; L2 (unexpanded, above) through cuVS.
+    if (_op._corpus->is_streaming()) {
+      ensure_device_headroom(_op._sirius_ctx,
+                             *mem_space,
+                             vss::gemm_search_tile_bytes() + static_cast<std::size_t>(batch_rows) *
+                                                               static_cast<std::size_t>(dim + 4) *
+                                                               sizeof(float));
+    }
+    auto const rows = searched_rows(dataset);
+    if (gemm_search_enabled() && screen.open() &&
+        vss::exact_screen_applies(exhaustive_metric, n_left, batch_rows)) {
+      bool worthwhile = true;
+      vss::screened_topk_fold(res,
+                              rows,
+                              fold_queries,
+                              k_eff,
+                              exhaustive_metric,
+                              {st.acc_distances->mutable_view().data<float>(),
+                               st.acc_neighbors->mutable_view().data<std::int64_t>(),
+                               n_left,
+                               k_join,
+                               nullptr,
+                               offset,
+                               nullptr},
+                              mr,
+                              &worthwhile);
+      screen.note(worthwhile);
+      advance(j + 1);
+      release_staged(staged);
+      offset += batch_rows;
+      st.exhaustive_rows_seen += batch_rows;
+      continue;
+    }
+    auto knn = gemm_search_enabled() && vss::gemm_search_supports(exhaustive_metric) &&
+                   n_left >= kGemmMinProbeRows
+                 ? vss::gemm_topk(res, rows, fold_queries, k_eff, exhaustive_metric, mr)
+                 : vss::brute_force_knn(res, rows, fold_queries, k_eff, exhaustive_metric, mr);
+
+    // The search above is issued, not finished. Staging the next chunk now runs its H2D
+    // while the GPU works on this one; the host blocks inside the converter, the device
+    // does not.
+    advance(j + 1);
+    release_staged(staged);
+
+    // Fold in place, the chunk's ids shifted to corpus rows by the fold itself. Every probe row
+    // is in every chunk's answer, so the rows are the identity. Unlike the knn_merge_parts
+    // fold this replaced, a chunk shorter than k simply contributes fewer candidates, and k has
+    // no 1024 ceiling.
+    auto const chunk_base = offset;
+    offset += batch_rows;
+    st.exhaustive_rows_seen += batch_rows;
+    vss::fold_topk_rows(st.acc_distances->mutable_view().data<float>(),
+                        st.acc_neighbors->mutable_view().data<std::int64_t>(),
+                        k_join,
+                        knn.distances->view().data<float>(),
+                        knn.neighbors->view().data<std::int64_t>(),
+                        knn.k,
+                        k_eff,
+                        all_rows->view().data<std::int64_t>(),
+                        n_left,
+                        chunk_base,
+                        stream);
+  }
+  emit_best();
+  if (exhaustive_cosine) {
+    if (radius_join) {
+      for (auto& part : found.distances) {
+        vss::scale_in_place(part->mutable_view().data<float>(), part->size(), 0.5f, stream);
+      }
+    } else {
+      vss::scale_in_place(
+        st.acc_distances->mutable_view().data<float>(), n_left * k_join, 0.5f, stream);
     }
   }
+}
 
-  /// The task's output, from what the search left in the state.
-  [[nodiscard]] std::unique_ptr<operator_data> shape_answer()
-  {
-    account_scope const in_stage{acct, vector_join_account::results, true};
-    // An empty right table joins to nothing: the answer is empty, as DuckDB's is.
-    bool const nothing_searched =
-      !radius_join &&
-      (!st.acc_neighbors || (_op._centroids == nullptr && st.exhaustive_rows_seen == 0));
-    if (nothing_searched && _op._right_total_rows > 0) {
-      throw std::runtime_error(
-        "[sirius_physical_vector_join_stream] right table produced no rows to join against");
-    }
+/// The task's output, from what the search left in the state.
+std::unique_ptr<operator_data> sirius_physical_vector_join_stream::block_task::shape_answer()
+{
+  account_scope const in_stage{acct, vector_join_account::results, true};
+  // An empty right table joins to nothing: the answer is empty, as DuckDB's is.
+  bool const nothing_searched =
+    !radius_join &&
+    (!st.acc_neighbors || (_op._centroids == nullptr && st.exhaustive_rows_seen == 0));
+  if (nothing_searched && _op._right_total_rows > 0) {
+    throw std::runtime_error(
+      "[sirius_physical_vector_join_stream] right table produced no rows to join against");
+  }
 
-    if (count_only) {
-      // One row, the pairs this probe batch found; the aggregate above sums the batches.
-      cudf::numeric_scalar<std::int64_t> const count(found.total, true, stream);
-      std::vector<std::unique_ptr<cudf::column>> cols;
-      cols.push_back(cudf::make_column_from_scalar(count, 1, stream, mr));
-      auto batch = sirius::make_data_batch(
-        std::make_unique<cudf::table>(std::move(cols)), *mem_space, stream, _op.batch_telemetry());
-      std::vector<std::shared_ptr<::cucascade::data_batch>> batches;
-      batches.push_back(std::move(batch));
-      return output(std::move(batches));
-    }
-
-    vss::shaped_join_result shaped;
-    if (nothing_searched) {
-      shaped.left_rows = cudf::make_empty_column(cudf::data_type{cudf::type_id::INT32});
-      shaped.neighbors = cudf::make_empty_column(cudf::data_type{cudf::type_id::INT64});
-      shaped.distances = cudf::make_empty_column(cudf::data_type{cudf::type_id::FLOAT32});
-    } else if (block != nullptr) {
-      // One output per left batch the block touched, shaped from its rows of the accumulator, with
-      // left rows counted from the start of that batch.
-      std::vector<std::shared_ptr<::cucascade::data_batch>> batches;
-      std::vector<std::size_t> partitions;
-      std::int64_t first = 0;
-      for (auto const& piece : block->pieces) {
-        auto const rows = piece.end - piece.begin;
-        std::vector<cudf::size_type> const span{
-          static_cast<cudf::size_type>(first * k_join),
-          static_cast<cudf::size_type>((first + rows) * k_join)};
-        auto neighbors = std::make_unique<cudf::column>(
-          cudf::slice(st.acc_neighbors->view(), span, stream).front(), stream, mr);
-        auto distances = std::make_unique<cudf::column>(
-          cudf::slice(st.acc_distances->view(), span, stream).front(), stream, mr);
-        auto part =
-          _request.mode == vss::vector_join_mode::global_top_k
-            ? vss::shape_global_top_k(
-                neighbors->view(), distances->view(), rows, k_join, _request.k, stream, mr)
-            : vss::shape_per_row_top_k(
-                std::move(neighbors), std::move(distances), rows, k_join, stream, mr);
-        if (piece.begin > 0) {
-          cudf::numeric_scalar<std::int32_t> const shift(
-            static_cast<std::int32_t>(piece.begin), true, stream);
-          part.left_rows = cudf::binary_operation(part.left_rows->view(),
-                                                  shift,
-                                                  cudf::binary_operator::ADD,
-                                                  cudf::data_type{cudf::type_id::INT32},
-                                                  stream,
-                                                  mr);
-        }
-        std::vector<std::unique_ptr<cudf::column>> cols;
-        cols.push_back(std::move(part.left_rows));
-        cols.push_back(std::move(part.neighbors));
-        cols.push_back(std::move(part.distances));
-        batches.push_back(sirius::make_data_batch(std::make_unique<cudf::table>(std::move(cols)),
-                                                  *mem_space,
-                                                  stream,
-                                                  _op.batch_telemetry()));
-        partitions.push_back(piece.chunk);
-        first += rows;
-      }
-      return std::make_unique<vector_join_stream_block_output>(
-        std::move(batches), std::move(partitions), join_in->ticket());
-    } else if (radius_join) {
-      // Concatenate the per-chunk edge lists. No merge and no truncation test: every edge the
-      // kernel emitted is inside eps and nothing later can displace it, so the answer is complete
-      // by construction rather than complete-if-k-was-big-enough.
-      auto const join_cols = [&](std::vector<std::unique_ptr<cudf::column>>& parts,
-                                 cudf::type_id id) -> std::unique_ptr<cudf::column> {
-        if (parts.empty()) { return cudf::make_empty_column(cudf::data_type{id}); }
-        if (parts.size() == 1) { return std::move(parts.front()); }
-        std::vector<cudf::column_view> views;
-        views.reserve(parts.size());
-        for (auto const& c : parts) {
-          views.push_back(c->view());
-        }
-        return cudf::concatenate(views, stream, mr);
-      };
-      shaped.left_rows = join_cols(found.left, cudf::type_id::INT32);
-      shaped.neighbors = join_cols(found.neighbors, cudf::type_id::INT64);
-      shaped.distances = join_cols(found.distances, cudf::type_id::FLOAT32);
-    } else {
-      // The fold is mode-independent; only which of its candidates survive is not.
-      switch (_request.mode) {
-        case vss::vector_join_mode::global_top_k: {
-          // Each left row is searched to depth k_join (k clamped to the corpus), but the batch
-          // keeps the requested k: with k beyond one row's candidates the answer spans several
-          // rows.
-          shaped = vss::shape_global_top_k(st.acc_neighbors->view(),
-                                           st.acc_distances->view(),
-                                           n_left,
-                                           k_join,
-                                           _request.k,
-                                           stream,
-                                           mr);
-          break;
-        }
-        case vss::vector_join_mode::per_row_top_k:
-        default: {
-          shaped = vss::shape_per_row_top_k(
-            std::move(st.acc_neighbors), std::move(st.acc_distances), n_left, k_join, stream, mr);
-          break;
-        }
-      }
-    }
-
-    std::vector<std::unique_ptr<cudf::column>> out_cols;
-    out_cols.reserve(3);
-    out_cols.push_back(std::move(shaped.left_rows));
-    out_cols.push_back(std::move(shaped.neighbors));
-    out_cols.push_back(std::move(shaped.distances));
-    auto out_table = std::make_unique<cudf::table>(std::move(out_cols));
-
-    auto batch =
-      sirius::make_data_batch(std::move(out_table), *mem_space, stream, _op.batch_telemetry());
-    auto batches = std::move(found.offloaded);
+  if (count_only) {
+    // One row, the pairs this probe batch found; the aggregate above sums the batches.
+    cudf::numeric_scalar<std::int64_t> const count(found.total, true, stream);
+    std::vector<std::unique_ptr<cudf::column>> cols;
+    cols.push_back(cudf::make_column_from_scalar(count, 1, stream, mr));
+    auto batch = sirius::make_data_batch(
+      std::make_unique<cudf::table>(std::move(cols)), *mem_space, stream, _op.batch_telemetry());
+    std::vector<std::shared_ptr<::cucascade::data_batch>> batches;
     batches.push_back(std::move(batch));
     return output(std::move(batches));
   }
 
-  /// A block's rows as an exhaustive search's pair tasks read them.
-  void prepare_rows_for_pairs()
-  {
-    if (_request.metric != "cosine") { return; }
-    st.unit_rows.emplace(static_cast<std::size_t>(n_left * dim), stream, mr);
-    vss::normalize_rows(st.queries.data_handle(), n_left, dim, st.unit_rows->data(), stream);
-    stream.sync();
-    st.block_probe.reset();
-    st.queries =
-      raft::make_device_matrix_view<const float, std::int64_t>(st.unit_rows->data(), n_left, dim);
-    st.radius_scale = 0.5f;
-  }
-
-  /// One corpus chunk against the block's rows, in searches of at most pair_call_rows() rows,
-  /// from the step's row on. Pairs are the task's own until it returns, so a retry has nothing to
-  /// undo. When a search runs out of memory with pairs held, those go out first; with none held it
-  /// is run on fewer rows, down to one, past which the shortage is the engine's to retry.
-  /// @return where the next task starts, if this one stopped early.
-  [[nodiscard]] std::optional<vss::pair_schedule::step> search_pair()
-  {
-    auto const j = pair_at.chunk;
-    auto staged  = _op._corpus->stage_for_task(j, *mem_space, stream);
-    sync_stream_on_exit const quiesce{stream};
-    auto const dataset    = vss::list_column_as_dataset_view(staged.view, dim);
-    auto const batch_rows = static_cast<std::int64_t>(dataset.extent(0));
-    if (static_cast<std::size_t>(batch_rows) != _op._corpus->chunk_rows(j)) {
-      throw std::runtime_error("[sirius_physical_vector_join_stream] corpus chunk " +
-                               std::to_string(j) + " holds " + std::to_string(batch_rows) +
-                               " rows, not the " + std::to_string(_op._corpus->chunk_rows(j)) +
-                               " its batch reports");
-    }
-    if (batch_rows == 0) { return std::nullopt; }
-    bool const cosine = _request.metric == "cosine";
-    auto const metric_searched =
-      cosine ? cuvs::distance::DistanceType::L2Unexpanded
-             : vss::join_selection_distance_type_from_metric(_request.metric,
-                                                             /*exact_unexpanded=*/true);
-    std::optional<rmm::device_uvector<float>> unit_chunk;
-    auto corpus = dataset;
-    if (cosine) {
-      unit_chunk.emplace(static_cast<std::size_t>(batch_rows * dim), stream, mr);
-      vss::normalize_rows(dataset.data_handle(), batch_rows, dim, unit_chunk->data(), stream);
-      corpus = raft::make_device_matrix_view<const float, std::int64_t, raft::row_major>(
-        unit_chunk->data(), batch_rows, dim);
-    }
-    auto const base = _op._corpus_chunk_base[j];
-    auto call_rows  = first_call_rows();
-    for (auto row = pair_at.row; row < n_left;) {
-      auto const rows = std::min(call_rows, n_left - row);
-      auto const queries =
-        raft::make_device_matrix_view<const float, std::int64_t, raft::row_major>(
-          st.queries.data_handle() + row * dim, rows, dim);
-      std::optional<vss::threshold_join_result> edges;
-      try {
-        edges.emplace(threshold_search(res,
-                                       corpus,
-                                       queries,
-                                       cosine ? 2.f * radius_eps : radius_eps,
-                                       metric_searched,
-                                       mr,
-                                       kGemmMinProbeRows,
-                                       count_only));
-      } catch (std::exception const& shortage) {
-        if (!search_can_shrink(shortage)) { throw; }
-        stream.sync();
-        if (found.held > 0) { return rest_of_chunk(0, row, call_rows); }
-        if (rows == 1) { throw; }
-        call_rows = rows / 2;
-        continue;
+  vss::shaped_join_result shaped;
+  if (nothing_searched) {
+    shaped.left_rows = cudf::make_empty_column(cudf::data_type{cudf::type_id::INT32});
+    shaped.neighbors = cudf::make_empty_column(cudf::data_type{cudf::type_id::INT64});
+    shaped.distances = cudf::make_empty_column(cudf::data_type{cudf::type_id::FLOAT32});
+  } else if (block != nullptr) {
+    // One output per left batch the block touched, shaped from its rows of the accumulator, with
+    // left rows counted from the start of that batch.
+    std::vector<std::shared_ptr<::cucascade::data_batch>> batches;
+    std::vector<std::size_t> partitions;
+    std::int64_t first = 0;
+    for (auto const& piece : block->pieces) {
+      auto const rows = piece.end - piece.begin;
+      std::vector<cudf::size_type> const span{
+        static_cast<cudf::size_type>(first * k_join),
+        static_cast<cudf::size_type>((first + rows) * k_join)};
+      auto neighbors = std::make_unique<cudf::column>(
+        cudf::slice(st.acc_neighbors->view(), span, stream).front(), stream, mr);
+      auto distances = std::make_unique<cudf::column>(
+        cudf::slice(st.acc_distances->view(), span, stream).front(), stream, mr);
+      auto part = _request.mode == vss::vector_join_mode::global_top_k
+                    ? vss::shape_global_top_k(
+                        neighbors->view(), distances->view(), rows, k_join, _request.k, stream, mr)
+                    : vss::shape_per_row_top_k(
+                        std::move(neighbors), std::move(distances), rows, k_join, stream, mr);
+      if (piece.begin > 0) {
+        cudf::numeric_scalar<std::int32_t> const shift(
+          static_cast<std::int32_t>(piece.begin), true, stream);
+        part.left_rows = cudf::binary_operation(part.left_rows->view(),
+                                                shift,
+                                                cudf::binary_operator::ADD,
+                                                cudf::data_type{cudf::type_id::INT32},
+                                                stream,
+                                                mr);
       }
-      call_rows = rows_for_next_call(call_rows, rows, edges->n_edges);
-      if (count_only) {
-        note_radius_part(edges->n_edges);
-      } else if (edges->n_edges > 0) {
-        if (base != 0) {
-          cudf::numeric_scalar<std::int64_t> const shift(base, true, stream);
-          edges->neighbors = cudf::binary_operation(edges->neighbors->view(),
-                                                    shift,
-                                                    cudf::binary_operator::ADD,
-                                                    cudf::data_type{cudf::type_id::INT64},
-                                                    stream,
-                                                    mr);
-        }
-        auto left =
-          cudf::cast(edges->query_rows->view(), cudf::data_type{cudf::type_id::INT32}, stream, mr);
-        if (row != 0) {
-          cudf::numeric_scalar<std::int32_t> const shift(
-            static_cast<std::int32_t>(row), true, stream);
-          left = cudf::binary_operation(left->view(),
-                                        shift,
-                                        cudf::binary_operator::ADD,
-                                        cudf::data_type{cudf::type_id::INT32},
-                                        stream,
-                                        mr);
-        }
-        auto const pairs = edges->n_edges;
-        found.left.push_back(std::move(left));
-        found.neighbors.push_back(std::move(edges->neighbors));
-        found.distances.push_back(std::move(edges->distances));
-        note_radius_part(pairs, /*may_stop=*/true);
-      }
-      row += rows;
-      if (row < n_left && holds_enough_to_stop()) { return rest_of_chunk(0, row, call_rows); }
-    }
-    return std::nullopt;
-  }
-
-  /// What a pair task found, as its output: one batch per probe chunk with pairs in it.
-  [[nodiscard]] std::unique_ptr<operator_data> pair_answer()
-  {
-    account_scope const in_stage{acct, vector_join_account::results, true};
-    if (count_only) {
-      cudf::numeric_scalar<std::int64_t> const count(found.total, true, stream);
       std::vector<std::unique_ptr<cudf::column>> cols;
-      cols.push_back(cudf::make_column_from_scalar(count, 1, stream, mr));
-      auto batch = sirius::make_data_batch(
-        std::make_unique<cudf::table>(std::move(cols)), *mem_space, stream, _op.batch_telemetry());
-      std::vector<std::shared_ptr<::cucascade::data_batch>> batches;
-      batches.push_back(std::move(batch));
-      return output(std::move(batches));
-    }
-    auto batches   = std::move(found.offloaded);
-    auto chunks    = std::move(found.offloaded_chunks);
-    bool on_device = false;
-    if (!found.left.empty()) {
-      for (auto& [chunk, table] : pairs_by_probe_chunk()) {
-        batches.push_back(
-          sirius::make_data_batch(std::move(table), *mem_space, stream, _op.batch_telemetry()));
-        chunks.push_back(chunk);
-        on_device = true;
-      }
-    }
-    if (batches.empty()) { return output({}); }
-    // Materialize takes its device from a piece on it.
-    if (!on_device) {
-      std::vector<std::unique_ptr<cudf::column>> empty_cols;
-      empty_cols.push_back(cudf::make_empty_column(cudf::data_type{cudf::type_id::INT32}));
-      empty_cols.push_back(cudf::make_empty_column(cudf::data_type{cudf::type_id::INT64}));
-      empty_cols.push_back(cudf::make_empty_column(cudf::data_type{cudf::type_id::FLOAT32}));
-      batches.push_back(
-        sirius::make_data_batch(std::make_unique<cudf::table>(std::move(empty_cols)),
-                                *mem_space,
-                                stream,
-                                _op.batch_telemetry()));
-      chunks.push_back(chunks.front());
+      cols.push_back(std::move(part.left_rows));
+      cols.push_back(std::move(part.neighbors));
+      cols.push_back(std::move(part.distances));
+      batches.push_back(sirius::make_data_batch(
+        std::make_unique<cudf::table>(std::move(cols)), *mem_space, stream, _op.batch_telemetry()));
+      partitions.push_back(piece.chunk);
+      first += rows;
     }
     return std::make_unique<vector_join_stream_block_output>(
-      std::move(batches), std::move(chunks), join_in->ticket());
-  }
-
-  /// A build task's output: nothing goes on to materialize.
-  [[nodiscard]] std::unique_ptr<operator_data> no_answer() { return output({}); }
-
- protected:
-  [[nodiscard]] vss::pair_schedule::step rest_of_chunk(std::size_t run,
-                                                       std::int64_t row,
-                                                       std::int64_t call_rows) const
-  {
-    auto rest      = pair_at;
-    rest.run       = run;
-    rest.row       = row;
-    rest.call_rows = call_rows;
-    return rest;
-  }
-
-  [[nodiscard]] std::int64_t first_call_rows() const
-  {
-    return pair_at.call_rows > 0 ? pair_at.call_rows : pair_call_rows(dim);
-  }
-
-  /// Probe rows for the search after one that found @p pairs over @p rows: a search should leave
-  /// about what a task may hold, or the pairs need cutting after the work is done. For this chunk
-  /// only: how many pairs a row finds differs from chunk to chunk.
-  [[nodiscard]] std::int64_t rows_for_next_call(std::int64_t call_rows,
-                                                std::int64_t rows,
-                                                std::int64_t pairs) const
-  {
-    auto const most = static_cast<std::int64_t>(mem_space->get_max_memory() / 8 / 16);
-    if (count_only || pairs <= most) { return call_rows; }
-    return std::clamp<std::int64_t>(
-      static_cast<std::int64_t>(static_cast<double>(rows) * static_cast<double>(most) /
-                                static_cast<double>(pairs)),
-      1,
-      call_rows);
-  }
-
-  /// Whether a pair task should end here and let its pairs out: the split by probe chunk and
-  /// materialize take as much again as the pairs while the next search needs its room, or a piece
-  /// has already gone to the host.
-  [[nodiscard]] bool holds_enough_to_stop()
-  {
-    if (count_only) { return false; }
-    if (!found.offloaded.empty()) { return true; }
-    // The bound taken once a pair task found the host short only adds to the device's rule.
-    if (flush_pairs && (!bound_pairs || found.held > *flush_pairs)) {
-      return found.held > *flush_pairs;
-    }
-    if (found.held < (std::int64_t{1} << 20)) { return false; }
-    auto const held_bytes = static_cast<std::size_t>(found.held) * 16;
-    return held_bytes > mem_space->get_max_memory() / 8 ||
-           2 * held_bytes + next_search_room > mem_space->get_available_memory(stream);
-  }
-
-  /// The pairs held on the device, closed: their parts joined, and scaled to what the join reports.
-  [[nodiscard]] std::vector<std::unique_ptr<cudf::column>> closed_pairs()
-  {
-    auto concat = [&](std::vector<std::unique_ptr<cudf::column>>& parts) {
-      std::unique_ptr<cudf::column> out;
-      if (parts.size() == 1) {
-        out = std::move(parts.front());
-      } else {
-        std::vector<cudf::column_view> views;
-        for (auto const& c : parts) {
-          views.push_back(c->view());
-        }
-        out = cudf::concatenate(views, stream, mr);
+      std::move(batches), std::move(partitions), join_in->ticket());
+  } else if (radius_join) {
+    // Concatenate the per-chunk edge lists. No merge and no truncation test: every edge the
+    // kernel emitted is inside eps and nothing later can displace it, so the answer is complete
+    // by construction rather than complete-if-k-was-big-enough.
+    auto const join_cols = [&](std::vector<std::unique_ptr<cudf::column>>& parts,
+                               cudf::type_id id) -> std::unique_ptr<cudf::column> {
+      if (parts.empty()) { return cudf::make_empty_column(cudf::data_type{id}); }
+      if (parts.size() == 1) { return std::move(parts.front()); }
+      std::vector<cudf::column_view> views;
+      views.reserve(parts.size());
+      for (auto const& c : parts) {
+        views.push_back(c->view());
       }
-      parts.clear();
-      return out;
+      return cudf::concatenate(views, stream, mr);
     };
-    std::vector<std::unique_ptr<cudf::column>> cols;
-    cols.push_back(concat(found.left));
-    cols.push_back(concat(found.neighbors));
-    cols.push_back(concat(found.distances));
-    if (st.radius_scale != 1.0f) {
-      vss::scale_in_place(
-        cols[2]->mutable_view().data<float>(), cols[2]->size(), st.radius_scale, stream);
-    }
-    return cols;
-  }
-
-  /// A pair task's left rows are rows of its block; materialize gathers a probe chunk at a time, so
-  /// its pairs split by chunk here, left rows counted from the start of each. Skips chunks with
-  /// none.
-  [[nodiscard]] std::vector<std::pair<std::size_t, std::unique_ptr<cudf::table>>>
-  pairs_by_probe_chunk()
-  {
-    auto table = std::make_unique<cudf::table>(closed_pairs());
-    std::vector<std::pair<std::size_t, std::unique_ptr<cudf::table>>> out;
-    auto const shifted = [&](std::unique_ptr<cudf::table> part, std::int64_t by) {
-      if (by == 0) { return part; }
-      cudf::numeric_scalar<std::int32_t> const shift(static_cast<std::int32_t>(by), true, stream);
-      auto cols = part->release();
-      cols[0]   = cudf::binary_operation(cols[0]->view(),
-                                       shift,
-                                       cudf::binary_operator::ADD,
-                                       cudf::data_type{cudf::type_id::INT32},
-                                       stream,
-                                       mr);
-      return std::make_unique<cudf::table>(std::move(cols));
-    };
-    auto const& pieces = block->pieces;
-    if (pieces.size() == 1) {
-      out.emplace_back(pieces.front().chunk, shifted(std::move(table), pieces.front().begin));
-      return out;
-    }
-    std::vector<std::int32_t> first_rows;
-    first_rows.reserve(pieces.size());
-    std::int64_t first = 0;
-    for (auto const& piece : pieces) {
-      first_rows.push_back(static_cast<std::int32_t>(first));
-      first += piece.end - piece.begin;
-    }
-    auto firsts = cudf::make_numeric_column(cudf::data_type{cudf::type_id::INT32},
-                                            static_cast<cudf::size_type>(first_rows.size()),
-                                            cudf::mask_state::UNALLOCATED,
-                                            stream,
-                                            mr);
-    CUDF_CUDA_TRY(cudaMemcpyAsync(firsts->mutable_view().data<std::int32_t>(),
-                                  first_rows.data(),
-                                  first_rows.size() * sizeof(std::int32_t),
-                                  cudaMemcpyHostToDevice,
-                                  stream.get()));
-    stream.sync();
-    auto const above = cudf::upper_bound(cudf::table_view{{firsts->view()}},
-                                         cudf::table_view{{table->view().column(0)}},
-                                         {cudf::order::ASCENDING},
-                                         {cudf::null_order::BEFORE},
+    shaped.left_rows = join_cols(found.left, cudf::type_id::INT32);
+    shaped.neighbors = join_cols(found.neighbors, cudf::type_id::INT64);
+    shaped.distances = join_cols(found.distances, cudf::type_id::FLOAT32);
+  } else {
+    // The fold is mode-independent; only which of its candidates survive is not.
+    switch (_request.mode) {
+      case vss::vector_join_mode::global_top_k: {
+        // Each left row is searched to depth k_join (k clamped to the corpus), but the batch
+        // keeps the requested k: with k beyond one row's candidates the answer spans several
+        // rows.
+        shaped = vss::shape_global_top_k(st.acc_neighbors->view(),
+                                         st.acc_distances->view(),
+                                         n_left,
+                                         k_join,
+                                         _request.k,
                                          stream,
                                          mr);
-    cudf::numeric_scalar<std::int32_t> const one(1, true, stream);
-    auto const chunk_of    = cudf::binary_operation(above->view(),
-                                                 one,
-                                                 cudf::binary_operator::SUB,
-                                                 cudf::data_type{cudf::type_id::INT32},
-                                                 stream,
-                                                 mr);
-    auto [parted, offsets] = cudf::partition(
-      table->view(), chunk_of->view(), static_cast<cudf::size_type>(pieces.size()), stream, mr);
-    table.reset();
-    for (std::size_t i = 0; i < pieces.size(); ++i) {
-      if (offsets[i + 1] == offsets[i]) { continue; }
-      auto const part = cudf::slice(parted->view(), {offsets[i], offsets[i + 1]}, stream).front();
-      out.emplace_back(
-        pieces[i].chunk,
-        shifted(std::make_unique<cudf::table>(part, stream, mr), pieces[i].begin - first_rows[i]));
+        break;
+      }
+      case vss::vector_join_mode::per_row_top_k:
+      default: {
+        shaped = vss::shape_per_row_top_k(
+          std::move(st.acc_neighbors), std::move(st.acc_distances), n_left, k_join, stream, mr);
+        break;
+      }
     }
+  }
+
+  std::vector<std::unique_ptr<cudf::column>> out_cols;
+  out_cols.reserve(3);
+  out_cols.push_back(std::move(shaped.left_rows));
+  out_cols.push_back(std::move(shaped.neighbors));
+  out_cols.push_back(std::move(shaped.distances));
+  auto out_table = std::make_unique<cudf::table>(std::move(out_cols));
+
+  auto batch =
+    sirius::make_data_batch(std::move(out_table), *mem_space, stream, _op.batch_telemetry());
+  auto batches = std::move(found.offloaded);
+  batches.push_back(std::move(batch));
+  return output(std::move(batches));
+}
+
+/// A block's rows as an exhaustive search's pair tasks read them.
+void sirius_physical_vector_join_stream::block_task::prepare_rows_for_pairs()
+{
+  if (_request.metric != "cosine") { return; }
+  st.unit_rows.emplace(static_cast<std::size_t>(n_left * dim), stream, mr);
+  vss::normalize_rows(st.queries.data_handle(), n_left, dim, st.unit_rows->data(), stream);
+  stream.sync();
+  st.block_probe.reset();
+  st.queries =
+    raft::make_device_matrix_view<const float, std::int64_t>(st.unit_rows->data(), n_left, dim);
+  st.radius_scale = 0.5f;
+}
+
+/// One corpus chunk against the block's rows, in searches of at most pair_call_rows() rows,
+/// from the step's row on. Pairs are the task's own until it returns, so a retry has nothing to
+/// undo. When a search runs out of memory with pairs held, those go out first; with none held it
+/// is run on fewer rows, down to one, past which the shortage is the engine's to retry.
+/// @return where the next task starts, if this one stopped early.
+std::optional<vss::pair_schedule::step>
+sirius_physical_vector_join_stream::block_task::search_pair()
+{
+  auto const j = pair_at.chunk;
+  auto staged  = _op._corpus->stage_for_task(j, *mem_space, stream);
+  sync_stream_on_exit const quiesce{stream};
+  auto const dataset    = vss::list_column_as_dataset_view(staged.view, dim);
+  auto const batch_rows = static_cast<std::int64_t>(dataset.extent(0));
+  if (static_cast<std::size_t>(batch_rows) != _op._corpus->chunk_rows(j)) {
+    throw std::runtime_error("[sirius_physical_vector_join_stream] corpus chunk " +
+                             std::to_string(j) + " holds " + std::to_string(batch_rows) +
+                             " rows, not the " + std::to_string(_op._corpus->chunk_rows(j)) +
+                             " its batch reports");
+  }
+  if (batch_rows == 0) { return std::nullopt; }
+  bool const cosine = _request.metric == "cosine";
+  auto const metric_searched =
+    cosine ? cuvs::distance::DistanceType::L2Unexpanded
+           : vss::join_selection_distance_type_from_metric(_request.metric,
+                                                           /*exact_unexpanded=*/true);
+  std::optional<rmm::device_uvector<float>> unit_chunk;
+  auto corpus = dataset;
+  if (cosine) {
+    unit_chunk.emplace(static_cast<std::size_t>(batch_rows * dim), stream, mr);
+    vss::normalize_rows(dataset.data_handle(), batch_rows, dim, unit_chunk->data(), stream);
+    corpus = raft::make_device_matrix_view<const float, std::int64_t, raft::row_major>(
+      unit_chunk->data(), batch_rows, dim);
+  }
+  auto const base = _op._corpus_chunk_base[j];
+  auto call_rows  = first_call_rows();
+  for (auto row = pair_at.row; row < n_left;) {
+    auto const rows    = std::min(call_rows, n_left - row);
+    auto const queries = raft::make_device_matrix_view<const float, std::int64_t, raft::row_major>(
+      st.queries.data_handle() + row * dim, rows, dim);
+    std::optional<vss::threshold_join_result> edges;
+    try {
+      edges.emplace(threshold_search(res,
+                                     corpus,
+                                     queries,
+                                     cosine ? 2.f * radius_eps : radius_eps,
+                                     metric_searched,
+                                     mr,
+                                     kGemmMinProbeRows,
+                                     count_only));
+    } catch (std::exception const& shortage) {
+      if (!search_can_shrink(shortage)) { throw; }
+      stream.sync();
+      if (found.held > 0) { return rest_of_chunk(0, row, call_rows); }
+      if (rows == 1) { throw; }
+      call_rows = rows / 2;
+      continue;
+    }
+    call_rows = rows_for_next_call(call_rows, rows, edges->n_edges);
+    if (count_only) {
+      note_radius_part(edges->n_edges);
+    } else if (edges->n_edges > 0) {
+      if (base != 0) {
+        cudf::numeric_scalar<std::int64_t> const shift(base, true, stream);
+        edges->neighbors = cudf::binary_operation(edges->neighbors->view(),
+                                                  shift,
+                                                  cudf::binary_operator::ADD,
+                                                  cudf::data_type{cudf::type_id::INT64},
+                                                  stream,
+                                                  mr);
+      }
+      auto left =
+        cudf::cast(edges->query_rows->view(), cudf::data_type{cudf::type_id::INT32}, stream, mr);
+      if (row != 0) {
+        cudf::numeric_scalar<std::int32_t> const shift(
+          static_cast<std::int32_t>(row), true, stream);
+        left = cudf::binary_operation(left->view(),
+                                      shift,
+                                      cudf::binary_operator::ADD,
+                                      cudf::data_type{cudf::type_id::INT32},
+                                      stream,
+                                      mr);
+      }
+      auto const pairs = edges->n_edges;
+      found.left.push_back(std::move(left));
+      found.neighbors.push_back(std::move(edges->neighbors));
+      found.distances.push_back(std::move(edges->distances));
+      note_radius_part(pairs, /*may_stop=*/true);
+    }
+    row += rows;
+    if (row < n_left && holds_enough_to_stop()) { return rest_of_chunk(0, row, call_rows); }
+  }
+  return std::nullopt;
+}
+
+/// What a pair task found, as its output: one batch per probe chunk with pairs in it.
+std::unique_ptr<operator_data> sirius_physical_vector_join_stream::block_task::pair_answer()
+{
+  account_scope const in_stage{acct, vector_join_account::results, true};
+  if (count_only) {
+    cudf::numeric_scalar<std::int64_t> const count(found.total, true, stream);
+    std::vector<std::unique_ptr<cudf::column>> cols;
+    cols.push_back(cudf::make_column_from_scalar(count, 1, stream, mr));
+    auto batch = sirius::make_data_batch(
+      std::make_unique<cudf::table>(std::move(cols)), *mem_space, stream, _op.batch_telemetry());
+    std::vector<std::shared_ptr<::cucascade::data_batch>> batches;
+    batches.push_back(std::move(batch));
+    return output(std::move(batches));
+  }
+  auto batches   = std::move(found.offloaded);
+  auto chunks    = std::move(found.offloaded_chunks);
+  bool on_device = false;
+  if (!found.left.empty()) {
+    for (auto& [chunk, table] : pairs_by_probe_chunk()) {
+      batches.push_back(
+        sirius::make_data_batch(std::move(table), *mem_space, stream, _op.batch_telemetry()));
+      chunks.push_back(chunk);
+      on_device = true;
+    }
+  }
+  if (batches.empty()) { return output({}); }
+  // Materialize takes its device from a piece on it.
+  if (!on_device) {
+    std::vector<std::unique_ptr<cudf::column>> empty_cols;
+    empty_cols.push_back(cudf::make_empty_column(cudf::data_type{cudf::type_id::INT32}));
+    empty_cols.push_back(cudf::make_empty_column(cudf::data_type{cudf::type_id::INT64}));
+    empty_cols.push_back(cudf::make_empty_column(cudf::data_type{cudf::type_id::FLOAT32}));
+    batches.push_back(sirius::make_data_batch(std::make_unique<cudf::table>(std::move(empty_cols)),
+                                              *mem_space,
+                                              stream,
+                                              _op.batch_telemetry()));
+    chunks.push_back(chunks.front());
+  }
+  return std::make_unique<vector_join_stream_block_output>(
+    std::move(batches), std::move(chunks), join_in->ticket());
+}
+
+vss::pair_schedule::step sirius_physical_vector_join_stream::block_task::rest_of_chunk(
+  std::size_t run, std::int64_t row, std::int64_t call_rows) const
+{
+  auto rest      = pair_at;
+  rest.run       = run;
+  rest.row       = row;
+  rest.call_rows = call_rows;
+  return rest;
+}
+
+std::int64_t sirius_physical_vector_join_stream::block_task::first_call_rows() const
+{
+  return pair_at.call_rows > 0 ? pair_at.call_rows : pair_call_rows(dim);
+}
+
+/// Probe rows for the search after one that found @p pairs over @p rows: a search should leave
+/// about what a task may hold, or the pairs need cutting after the work is done. For this chunk
+/// only: how many pairs a row finds differs from chunk to chunk.
+std::int64_t sirius_physical_vector_join_stream::block_task::rows_for_next_call(
+  std::int64_t call_rows, std::int64_t rows, std::int64_t pairs) const
+{
+  auto const most = static_cast<std::int64_t>(mem_space->get_max_memory() / 8 / 16);
+  if (count_only || pairs <= most) { return call_rows; }
+  return std::clamp<std::int64_t>(
+    static_cast<std::int64_t>(static_cast<double>(rows) * static_cast<double>(most) /
+                              static_cast<double>(pairs)),
+    1,
+    call_rows);
+}
+
+/// Whether a pair task should end here and let its pairs out: the split by probe chunk and
+/// materialize take as much again as the pairs while the next search needs its room, or a piece
+/// has already gone to the host.
+bool sirius_physical_vector_join_stream::block_task::holds_enough_to_stop()
+{
+  if (count_only) { return false; }
+  if (!found.offloaded.empty()) { return true; }
+  // The bound taken once a pair task found the host short only adds to the device's rule.
+  if (flush_pairs && (!bound_pairs || found.held > *flush_pairs)) {
+    return found.held > *flush_pairs;
+  }
+  if (found.held < (std::int64_t{1} << 20)) { return false; }
+  auto const held_bytes = static_cast<std::size_t>(found.held) * 16;
+  return held_bytes > mem_space->get_max_memory() / 8 ||
+         2 * held_bytes + next_search_room > mem_space->get_available_memory(stream);
+}
+
+/// The pairs held on the device, closed: their parts joined, and scaled to what the join reports.
+std::vector<std::unique_ptr<cudf::column>>
+sirius_physical_vector_join_stream::block_task::closed_pairs()
+{
+  auto concat = [&](std::vector<std::unique_ptr<cudf::column>>& parts) {
+    std::unique_ptr<cudf::column> out;
+    if (parts.size() == 1) {
+      out = std::move(parts.front());
+    } else {
+      std::vector<cudf::column_view> views;
+      for (auto const& c : parts) {
+        views.push_back(c->view());
+      }
+      out = cudf::concatenate(views, stream, mr);
+    }
+    parts.clear();
+    return out;
+  };
+  std::vector<std::unique_ptr<cudf::column>> cols;
+  cols.push_back(concat(found.left));
+  cols.push_back(concat(found.neighbors));
+  cols.push_back(concat(found.distances));
+  if (st.radius_scale != 1.0f) {
+    vss::scale_in_place(
+      cols[2]->mutable_view().data<float>(), cols[2]->size(), st.radius_scale, stream);
+  }
+  return cols;
+}
+
+/// A pair task's left rows are rows of its block; materialize gathers a probe chunk at a time, so
+/// its pairs split by chunk here, left rows counted from the start of each. Skips chunks with
+/// none.
+std::vector<std::pair<std::size_t, std::unique_ptr<cudf::table>>>
+sirius_physical_vector_join_stream::block_task::pairs_by_probe_chunk()
+{
+  auto table = std::make_unique<cudf::table>(closed_pairs());
+  std::vector<std::pair<std::size_t, std::unique_ptr<cudf::table>>> out;
+  auto const shifted = [&](std::unique_ptr<cudf::table> part, std::int64_t by) {
+    if (by == 0) { return part; }
+    cudf::numeric_scalar<std::int32_t> const shift(static_cast<std::int32_t>(by), true, stream);
+    auto cols = part->release();
+    cols[0]   = cudf::binary_operation(cols[0]->view(),
+                                     shift,
+                                     cudf::binary_operator::ADD,
+                                     cudf::data_type{cudf::type_id::INT32},
+                                     stream,
+                                     mr);
+    return std::make_unique<cudf::table>(std::move(cols));
+  };
+  auto const& pieces = block->pieces;
+  if (pieces.size() == 1) {
+    out.emplace_back(pieces.front().chunk, shifted(std::move(table), pieces.front().begin));
     return out;
   }
-
-  // A capped task keeps its admission ticket until the materialize stage is done with the output.
-  [[nodiscard]] std::unique_ptr<operator_data> output(
-    std::vector<std::shared_ptr<cucascade::data_batch>> batches)
-  {
-    if (join_in->ticket()) {
-      return std::make_unique<vector_join_stream_output>(
-        std::move(batches), left_idx, join_in->ticket());
-    }
-    return std::make_unique<partitioned_operator_data>(
-      std::move(batches), left_idx, partition_placement::unpinned(left_idx + 1));
+  std::vector<std::int32_t> first_rows;
+  first_rows.reserve(pieces.size());
+  std::int64_t first = 0;
+  for (auto const& piece : pieces) {
+    first_rows.push_back(static_cast<std::int32_t>(first));
+    first += piece.end - piece.begin;
   }
-
-  // The kernel works in distance space. For cosine with a similarity threshold the user's
-  // "score >= eps" is the same set as "distance <= 1 - eps"; for a distance threshold it is eps
-  // directly. For an inner product,
-  // "q.x >= eps" is D = -2 q.x <= -2 eps, and a negative-inner-product bound "-q.x <= eps" is
-  // D <= 2 eps; past FLOAT's range the radius is infinite (every pair) or -infinite (none).
-  [[nodiscard]] float radius_for_kernel() const
-  {
-    if (ip) {
-      double const r = _request.output_type == vss::vector_join_output_type::similarity
-                         ? -2.0 * _request.eps
-                         : 2.0 * _request.eps;
-      if (r > static_cast<double>(std::numeric_limits<float>::max())) {
-        return std::numeric_limits<float>::infinity();
-      }
-      if (r < -static_cast<double>(std::numeric_limits<float>::max())) {
-        return -std::numeric_limits<float>::infinity();
-      }
-      return static_cast<float>(r);
-    }
-    return _request.output_type == vss::vector_join_output_type::similarity
-             ? static_cast<float>(1.0 - _request.eps)
-             : static_cast<float>(_request.eps);
+  auto firsts = cudf::make_numeric_column(cudf::data_type{cudf::type_id::INT32},
+                                          static_cast<cudf::size_type>(first_rows.size()),
+                                          cudf::mask_state::UNALLOCATED,
+                                          stream,
+                                          mr);
+  CUDF_CUDA_TRY(cudaMemcpyAsync(firsts->mutable_view().data<std::int32_t>(),
+                                first_rows.data(),
+                                first_rows.size() * sizeof(std::int32_t),
+                                cudaMemcpyHostToDevice,
+                                stream.get()));
+  stream.sync();
+  auto const above = cudf::upper_bound(cudf::table_view{{firsts->view()}},
+                                       cudf::table_view{{table->view().column(0)}},
+                                       {cudf::order::ASCENDING},
+                                       {cudf::null_order::BEFORE},
+                                       stream,
+                                       mr);
+  cudf::numeric_scalar<std::int32_t> const one(1, true, stream);
+  auto const chunk_of    = cudf::binary_operation(above->view(),
+                                               one,
+                                               cudf::binary_operator::SUB,
+                                               cudf::data_type{cudf::type_id::INT32},
+                                               stream,
+                                               mr);
+  auto [parted, offsets] = cudf::partition(
+    table->view(), chunk_of->view(), static_cast<cudf::size_type>(pieces.size()), stream, mr);
+  table.reset();
+  for (std::size_t i = 0; i < pieces.size(); ++i) {
+    if (offsets[i + 1] == offsets[i]) { continue; }
+    auto const part = cudf::slice(parted->view(), {offsets[i], offsets[i + 1]}, stream).front();
+    out.emplace_back(
+      pieces[i].chunk,
+      shifted(std::make_unique<cudf::table>(part, stream, mr), pieces[i].begin - first_rows[i]));
   }
+  return out;
+}
 
-  /// The bound a pair task takes once one found the host pool short only ends it sooner
-  /// (holds_enough_to_stop()): it moves no pairs to the host that the device's rule would not.
-  [[nodiscard]] bool must_flush()
-  {
-    if (flush_pairs && !flush_is_bound) { return found.held > *flush_pairs; }
-    if (found.held < (std::int64_t{1} << 20)) { return false; }
-    auto const held_bytes = static_cast<std::size_t>(found.held) * 16;
-    // A pair task's flush first splits its pairs by probe chunk (pairs_by_probe_chunk()): a copy
-    // of them and each pair's chunk beside the pairs, so it needs twice what they hold.
-    auto const flush_room = pair_step != nullptr ? 2 * held_bytes : held_bytes;
-    return flush_room + next_search_room > mem_space->get_available_memory(stream);
+// A capped task keeps its admission ticket until the materialize stage is done with the output.
+std::unique_ptr<operator_data> sirius_physical_vector_join_stream::block_task::output(
+  std::vector<std::shared_ptr<cucascade::data_batch>> batches)
+{
+  if (join_in->ticket()) {
+    return std::make_unique<vector_join_stream_output>(
+      std::move(batches), left_idx, join_in->ticket());
   }
+  return std::make_unique<partitioned_operator_data>(
+    std::move(batches), left_idx, partition_placement::unpinned(left_idx + 1));
+}
 
-  void flush_radius()
-  {
-    if (found.left.empty()) { return; }
-    if (pair_step != nullptr) {
-      for (auto& [chunk, table] : pairs_by_probe_chunk()) {
-        auto piece =
-          sirius::make_data_batch(std::move(table), *mem_space, stream, _op.batch_telemetry());
-        try {
-          piece->to_mutable().convert_to<cucascade::host_data_representation>(
-            sirius::converter_registry::get(), host_space, stream);
-        } catch (std::bad_alloc const& e) {
-          if (!pair_host_bound_enabled()) { throw; }
-          throw pair_host_shortfall(e.what());
-        }
-        found.offloaded.push_back(std::move(piece));
-        found.offloaded_chunks.push_back(chunk);
-      }
-      found.held = 0;
-      return;
+// The kernel works in distance space. For cosine with a similarity threshold the user's
+// "score >= eps" is the same set as "distance <= 1 - eps"; for a distance threshold it is eps
+// directly. For an inner product,
+// "q.x >= eps" is D = -2 q.x <= -2 eps, and a negative-inner-product bound "-q.x <= eps" is
+// D <= 2 eps; past FLOAT's range the radius is infinite (every pair) or -infinite (none).
+float sirius_physical_vector_join_stream::block_task::radius_for_kernel() const
+{
+  if (ip) {
+    double const r = _request.output_type == vss::vector_join_output_type::similarity
+                       ? -2.0 * _request.eps
+                       : 2.0 * _request.eps;
+    if (r > static_cast<double>(std::numeric_limits<float>::max())) {
+      return std::numeric_limits<float>::infinity();
     }
-    auto piece = sirius::make_data_batch(
-      std::make_unique<cudf::table>(closed_pairs()), *mem_space, stream, _op.batch_telemetry());
-    piece->to_mutable().convert_to<cucascade::host_data_representation>(
-      sirius::converter_registry::get(), host_space, stream);
-    found.offloaded.push_back(std::move(piece));
-    SIRIUS_LOG_DEBUG(
-      "[sirius_physical_vector_join_stream] left batch {}: {} threshold pairs moved "
-      "to host memory (piece {})",
-      left_idx,
-      found.held,
-      found.offloaded.size());
+    if (r < -static_cast<double>(std::numeric_limits<float>::max())) {
+      return -std::numeric_limits<float>::infinity();
+    }
+    return static_cast<float>(r);
+  }
+  return _request.output_type == vss::vector_join_output_type::similarity
+           ? static_cast<float>(1.0 - _request.eps)
+           : static_cast<float>(_request.eps);
+}
+
+/// The bound a pair task takes once one found the host pool short only ends it sooner
+/// (holds_enough_to_stop()): it moves no pairs to the host that the device's rule would not.
+bool sirius_physical_vector_join_stream::block_task::must_flush()
+{
+  if (flush_pairs && !flush_is_bound) { return found.held > *flush_pairs; }
+  if (found.held < (std::int64_t{1} << 20)) { return false; }
+  auto const held_bytes = static_cast<std::size_t>(found.held) * 16;
+  // A pair task's flush first splits its pairs by probe chunk (pairs_by_probe_chunk()): a copy
+  // of them and each pair's chunk beside the pairs, so it needs twice what they hold.
+  auto const flush_room = pair_step != nullptr ? 2 * held_bytes : held_bytes;
+  return flush_room + next_search_room > mem_space->get_available_memory(stream);
+}
+
+void sirius_physical_vector_join_stream::block_task::flush_radius()
+{
+  if (found.left.empty()) { return; }
+  if (pair_step != nullptr) {
+    for (auto& [chunk, table] : pairs_by_probe_chunk()) {
+      auto piece =
+        sirius::make_data_batch(std::move(table), *mem_space, stream, _op.batch_telemetry());
+      try {
+        piece->to_mutable().convert_to<cucascade::host_data_representation>(
+          sirius::converter_registry::get(), host_space, stream);
+      } catch (std::bad_alloc const& e) {
+        if (!pair_host_bound_enabled()) { throw; }
+        throw pair_host_shortfall(e.what());
+      }
+      found.offloaded.push_back(std::move(piece));
+      found.offloaded_chunks.push_back(chunk);
+    }
     found.held = 0;
+    return;
   }
+  auto piece = sirius::make_data_batch(
+    std::make_unique<cudf::table>(closed_pairs()), *mem_space, stream, _op.batch_telemetry());
+  piece->to_mutable().convert_to<cucascade::host_data_representation>(
+    sirius::converter_registry::get(), host_space, stream);
+  found.offloaded.push_back(std::move(piece));
+  SIRIUS_LOG_DEBUG(
+    "[sirius_physical_vector_join_stream] left batch {}: {} threshold pairs moved "
+    "to host memory (piece {})",
+    left_idx,
+    found.held,
+    found.offloaded.size());
+  found.held = 0;
+}
 
-  /// @param may_stop The caller can end the task right after this: its pairs then leave as its
-  /// output instead of going to the host, where nothing can move them. A forced flush still goes.
-  void note_radius_part(std::int64_t pairs, bool may_stop = false)
-  {
-    found.held += pairs;
-    found.total += pairs;
-    if (!count_only && pair_step == nullptr && found.total > max_pairs) {
-      throw std::runtime_error(
-        "[sirius_physical_vector_join_stream] the pairs within the threshold reach " +
-        std::to_string(found.total) + " for one probe batch, more than host and device memory " +
-        "can hold as output (~" + std::to_string(max_pairs) + "); tighten the threshold or join " +
-        "fewer probe rows at a time");
+/// @param may_stop The caller can end the task right after this: its pairs then leave as its
+/// output instead of going to the host, where nothing can move them. A forced flush still goes.
+void sirius_physical_vector_join_stream::block_task::note_radius_part(std::int64_t pairs,
+                                                                      bool may_stop)
+{
+  found.held += pairs;
+  found.total += pairs;
+  if (!count_only && pair_step == nullptr && found.total > max_pairs) {
+    throw std::runtime_error(
+      "[sirius_physical_vector_join_stream] the pairs within the threshold reach " +
+      std::to_string(found.total) + " for one probe batch, more than host and device memory " +
+      "can hold as output (~" + std::to_string(max_pairs) + "); tighten the threshold or join " +
+      "fewer probe rows at a time");
+  }
+  if (host_space != nullptr && !count_only && (!may_stop || (flush_pairs && !flush_is_bound)) &&
+      must_flush()) {
+    flush_radius();
+  }
+}
+
+void sirius_physical_vector_join_stream::block_task::fold_best(std::int32_t const* rows,
+                                                               std::int64_t const* ids,
+                                                               float const* distances,
+                                                               std::int64_t n,
+                                                               float max_distance,
+                                                               vss::earlier_keys keys,
+                                                               float* bound_rows)
+{
+  vss::best_match_fold(rows,
+                       ids,
+                       distances,
+                       n,
+                       max_distance,
+                       keys,
+                       st.best_order->data(),
+                       st.best_ids->data(),
+                       st.best_scratch->data(),
+                       n_left,
+                       bound_rows,
+                       stream);
+}
+
+// A search that returns finished pairs (exact distances, pin-row ids): the ones the keys keep
+// join the answer, or only its count.
+void sirius_physical_vector_join_stream::block_task::keep_keyed(std::int32_t const* rows,
+                                                                std::int64_t const* ids,
+                                                                float const* distances,
+                                                                std::int64_t n)
+{
+  auto kept        = vss::take_pairs(rows,
+                              ids,
+                              distances,
+                              n,
+                              st.pin_keys,
+                              std::numeric_limits<float>::infinity(),
+                              nullptr,
+                              false,
+                              stream,
+                              mr);
+  auto const pairs = static_cast<std::int64_t>(kept.rows.size());
+  if (pairs == 0) { return; }
+  if (!count_only) {
+    found.left.push_back(std::make_unique<cudf::column>(
+      std::move(kept.rows), cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED), 0));
+    found.neighbors.push_back(std::make_unique<cudf::column>(
+      std::move(kept.ids), cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED), 0));
+    found.distances.push_back(std::make_unique<cudf::column>(
+      std::move(kept.distances), cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED), 0));
+  }
+  note_radius_part(pairs);
+}
+
+void sirius_physical_vector_join_stream::block_task::emit_best()
+{
+  if (!best_only) { return; }
+  auto best = vss::best_match_emit(
+    st.best_order->data(),
+    st.best_ids->data(),
+    n_left,
+    st.best_ids_are_layout ? static_cast<std::int64_t const*>(_lists->row_ids->data()) : nullptr,
+    st.best_take_sqrt,
+    stream,
+    mr);
+  auto const pairs = static_cast<std::int64_t>(best.rows.size());
+  if (pairs == 0) { return; }
+  found.left.push_back(std::make_unique<cudf::column>(
+    std::move(best.rows), cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED), 0));
+  found.neighbors.push_back(std::make_unique<cudf::column>(
+    std::move(best.ids), cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED), 0));
+  found.distances.push_back(std::make_unique<cudf::column>(
+    std::move(best.distances), cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED), 0));
+  note_radius_part(pairs);
+}
+
+sirius_physical_vector_join_stream::clustered_search::clustered_search(block_task const& task)
+  : block_task(task),
+    s(st.search.emplace(_op._host_pair_blocks)),
+    w(s.run),
+    plan(s.plan),
+    dbg(std::getenv("SIRIUS_VECTOR_JOIN_PHASE_DEBUG") != nullptr),
+    off_walk_switch(settle_off_walk_enabled()),
+    log_pairs(read_half_radius_log_pairs()),
+    phase_t0(std::chrono::steady_clock::now()),
+    walk(stream),
+    building_for_pairs(pair_step != nullptr)
+{
+  if (acct != nullptr) { walk.report_to(&acct->acc); }
+}
+
+/// An attempt that throws holding chunks read ahead past the next may be retried without them
+/// (note_block_out_of_memory()).
+sirius_physical_vector_join_stream::clustered_search::~clustered_search()
+{
+  if (block != nullptr && walk.queued() != 0 && std::uncaught_exceptions() > exceptions_at_start) {
+    block->read_ahead_held = true;
+  }
+}
+
+/// A pair task over a block already prepared, its walk its own.
+sirius_physical_vector_join_stream::clustered_search::clustered_search(block_task const& task,
+                                                                       block_state::search_run& own)
+  : block_task(task),
+    s(*st.search),
+    w(own),
+    plan(s.plan),
+    dbg(std::getenv("SIRIUS_VECTOR_JOIN_PHASE_DEBUG") != nullptr),
+    off_walk_switch(settle_off_walk_enabled()),
+    log_pairs(bound_pairs && flush_pairs
+                ? std::min(read_half_radius_log_pairs(), static_cast<std::size_t>(*flush_pairs))
+                : read_half_radius_log_pairs()),
+    phase_t0(std::chrono::steady_clock::now()),
+    walk(stream)
+{
+  if (acct != nullptr) { walk.report_to(&acct->acc); }
+}
+
+void sirius_physical_vector_join_stream::clustered_search::run()
+{
+  prepare();
+  for (int pass = (radius_join && plan.any_bounded) || plan.first_met ? 1 : 0;
+       pass < (plan.any_bounded ? 2 : 1);
+       ++pass) {
+    {
+      account_scope const in_stage{acct, vector_join_account::first_bound, true};
+      begin_sweep(pass);
     }
-    if (host_space != nullptr && !count_only && (!may_stop || (flush_pairs && !flush_is_bound)) &&
-        must_flush()) {
-      flush_radius();
+    account_scope const in_stage{acct, in_sweep(vector_join_account::filter)};
+    for (std::size_t ci = 0; ci < chunks->size(); ++ci) {
+      search_chunk(ci);
+    }
+    run_stretches();
+    phase(pass == 0 ? "sweep 0 read" : "sweep 1 read");
+  }
+  {
+    account_scope const in_stage{acct, vector_join_account::finish, true};
+    finish();
+  }
+  phase("finished");
+  test_block_out_of_memory();
+  phase("search+fold slices");
+  // What the answer does not read goes before it is shaped, which can take a good part of the
+  // device.
+  st.search.reset();
+}
+
+/// A build task's part: everything a pair task reads, written here and never after.
+void sirius_physical_vector_join_stream::clustered_search::prepare_for_pairs()
+{
+  prepare();
+  begin_sweep(plan.any_bounded ? 1 : 0);
+  phase("block set up");
+  if (_op._sirius_ctx != nullptr) {
+    _op._sirius_ctx->record_vector_join_prune(
+      0,
+      static_cast<std::uint64_t>(n_left) * static_cast<std::uint64_t>(_op._right_total_rows),
+      s.needed_chunks.size(),
+      _op._chunk_cluster_runs.size());
+  }
+}
+
+/// The rest of the block's sweep from the step's chunk, run and row on, walked as run() walks a
+/// pass: the next chunk is staged behind the one searched and the ones after it are read ahead
+/// (read_further()). Ends after the last chunk, or where holds_enough_to_stop() lets the pairs
+/// held out. Over half-rounded rows the open pairs are settled at the sweep's end or when their
+/// log fills; a task that stops early leaves them to the next (block_state::carried_open). As in
+/// the exhaustive search, what it holds is its own until it returns.
+/// @return where the next task starts, if this one stopped early.
+std::optional<vss::pair_schedule::step>
+sirius_physical_vector_join_stream::clustered_search::run_pair()
+{
+  set_sweep(plan.any_bounded ? 1 : 0);
+  keep_from_plan();
+  w.running_piece = plan.running_bound_rows;
+  if (plan.any_bounded) { w.buffer.candidates.emplace(std::int64_t{1} << 22, stream, mr); }
+  if (_op._corpus->is_streaming()) { walk.stage_on_own_stream(); }
+  auto const first = pair_step->chunk;
+  // Only a search that gathers its probe rows needs room for them: as many as one cluster of the
+  // chunks left routes, at most a call's.
+  std::int64_t gathered = 0;
+  if (!plan.any_bounded) {
+    auto const& edge_begin = s.routed->edge_begin;
+    for (auto ci = first; ci < chunks->size(); ++ci) {
+      for (auto const& slice : _op._chunk_cluster_runs[(*chunks)[ci]]) {
+        auto const c = static_cast<std::size_t>(slice.cluster);
+        gathered     = std::max(gathered, edge_begin[c + 1] - edge_begin[c]);
+      }
+    }
+    gathered = std::min(gathered, pair_call_rows(dim));
+  }
+  routed_queries.emplace(static_cast<std::size_t>(gathered * dim), stream, mr);
+  bool const settles = plan.half_intervals && radius_join;
+  if (settles) { take_open_pairs(); }
+  if (first < chunks->size()) {
+    account_scope const in_stage{acct, vector_join_account::chunk_stage};
+    walk.prefetch(stage_next((*chunks)[first]));
+  }
+  try {
+    account_scope const in_stage{acct, vector_join_account::filter};
+    for (auto ci = first; ci < chunks->size() && !stopped_at; ++ci) {
+      pair_at.chunk = ci;
+      search_chunk(ci);
+      pair_at.run       = 0;
+      pair_at.row       = 0;
+      pair_at.call_rows = 0;
+    }
+  } catch (...) {
+    // The kernels may still be reading the chunks this task staged, which go with it.
+    std::ignore = cudaStreamSynchronize(stream.get());
+    throw;
+  }
+  {
+    account_scope const in_stage{acct, vector_join_account::finish, true};
+    if (plan.any_bounded) {
+      check_group();
+      flush();
+    }
+    if (settles && !stopped_at) {
+      settle_half_radius(true);
+    } else if (settles) {
+      finish_settle_off_walk();
+      report_half_radius();
+    }
+    stream.sync();
+    // A task that stopped early may still be copying in the next chunk it will not search.
+    walk.synchronize_staging();
+  }
+  phase("pair task");
+  if (dbg) {
+    std::fprintf(stderr,
+                 "[vecjoin-phase] pair task block %lld: chunks %zu to %zu of %zu, %lld radius "
+                 "calls%s\n",
+                 static_cast<long long>(pair_step->block),
+                 first,
+                 stopped_at ? stopped_at->chunk : chunks->size(),
+                 chunks->size(),
+                 static_cast<long long>(radius_calls),
+                 stopped_at ? ", stopped early" : "");
+  }
+  if (_op._sirius_ctx != nullptr) {
+    _op._sirius_ctx->record_vector_join_prune(static_cast<std::uint64_t>(w.scanned_pairs), 0, 0, 0);
+  }
+  return stopped_at;
+}
+
+/// A stage of the forward search, or first_bound while the nearest-cluster sweep runs.
+int sirius_physical_vector_join_stream::clustered_search::in_sweep(int stage) const
+{
+  return sweep == 0 ? static_cast<int>(vector_join_account::first_bound) : stage;
+}
+
+void sirius_physical_vector_join_stream::clustered_search::phase(const char* name)
+{
+  if (vss::device_accounting_audit_enabled()) {
+    stream.sync();
+    vss::audit_task_peak(
+      name, block != nullptr ? block - _op._blocks.data() : -1, *mem_space, stream);
+  }
+  if (!dbg) { return; }
+  stream.sync();
+  auto const now = std::chrono::steady_clock::now();
+  std::fprintf(
+    stderr,
+    "[vecjoin-phase] %-22s %8.3f s, device in use %.2f GiB\n",
+    name,
+    std::chrono::duration<double>(now - phase_t0).count(),
+    static_cast<double>(mem_space->get_max_memory() - mem_space->get_available_memory(stream)) /
+      1073741824.0);
+  phase_t0 = now;
+}
+
+std::chrono::steady_clock::time_point
+sirius_physical_vector_join_stream::clustered_search::debug_mark()
+{
+  if (!dbg) { return std::chrono::steady_clock::time_point{}; }
+  stream.sync();
+  return std::chrono::steady_clock::now();
+}
+
+// One piece of a block's host rows at a time on the device.
+template <typename Use>
+void sirius_physical_vector_join_stream::clustered_search::for_each_host_piece(Use&& use)
+{
+  for (std::int64_t at = 0; at < n_left; at += kRoutedPieceRows) {
+    auto const rows = std::min(kRoutedPieceRows, n_left - at);
+    rmm::device_uvector<float> piece(static_cast<std::size_t>(rows * dim), stream, mr);
+    st.host_rows->copy_to_device(at, rows, piece.data());
+    use(piece.data(), at, rows);
+    stream.sync();
+  }
+}
+
+// A search that needs every FP32 row at hand (rare: see plan_search) gets them back.
+void sirius_physical_vector_join_stream::clustered_search::block_rows_to_device()
+{
+  if (!st.probe_rows_on_host) { return; }
+  st.block_probe.emplace(static_cast<std::size_t>(n_left * dim), stream, mr);
+  st.host_rows->copy_to_device(0, n_left, st.block_probe->data());
+  s.search_queries =
+    raft::make_device_matrix_view<float const, std::int64_t>(st.block_probe->data(), n_left, dim);
+  routed_queries->resize(static_cast<std::size_t>(s.max_routed * dim), stream);
+  st.host_rows.reset();
+  st.probe_rows_on_host = false;
+}
+
+void sirius_physical_vector_join_stream::clustered_search::prepare()
+{
+  {
+    account_scope const in_stage{acct, vector_join_account::routing, true};
+    route_block();
+  }
+  account_scope const in_stage{acct, vector_join_account::setup, true};
+  if (!building_for_pairs) { seed_accumulator(); }
+  // Staging runs on its own stream so the next needed chunk's H2D overlaps this one's
+  // compute, exactly as in the exhaustive fold.
+  if (_op._corpus->is_streaming() && !building_for_pairs) { walk.stage_on_own_stream(); }
+  plan_search();
+  phase("search planned");
+}
+
+/// The corpus row of each of this block's rows: its pieces' rows, in order (a self-join whose
+/// probe reads the corpus scan's batches).
+std::vector<std::int64_t> sirius_physical_vector_join_stream::clustered_search::block_corpus_rows()
+  const
+{
+  std::vector<std::int64_t> out;
+  out.reserve(static_cast<std::size_t>(n_left));
+  if (block == nullptr) {
+    throw std::logic_error(
+      "[sirius_physical_vector_join_stream] carried routing needs the probe in blocks");
+  }
+  for (auto const& piece : block->pieces) {
+    for (auto r = piece.begin; r < piece.end; ++r) {
+      out.push_back(_op._chunk_row_base[piece.chunk] + r);
+    }
+  }
+  if (static_cast<std::int64_t>(out.size()) != n_left) {
+    throw std::logic_error("[sirius_physical_vector_join_stream] a block's pieces hold " +
+                           std::to_string(out.size()) + " rows, the block " +
+                           std::to_string(n_left));
+  }
+  return out;
+}
+
+/// This block's rows' routing as the rows carry it (carried_routes()), [n_left x n_probes] on
+/// the device: ranked from their FP32 rows as they were labelled, which the block does not hold.
+rmm::device_uvector<std::int32_t>
+sirius_physical_vector_join_stream::clustered_search::carried_routing()
+{
+  if (_op._route_probes != plan.n_probes) {
+    throw std::logic_error("[sirius_physical_vector_join_stream] the rows carry routing for " +
+                           std::to_string(_op._route_probes) + " probes, the join probes " +
+                           std::to_string(plan.n_probes));
+  }
+  auto const rows = block_corpus_rows();
+  std::vector<std::int32_t> host(static_cast<std::size_t>(n_left * plan.n_probes));
+  for (std::size_t r = 0; r < rows.size(); ++r) {
+    auto const from = static_cast<std::size_t>(rows[r] * plan.n_probes);
+    for (std::int64_t p = 0; p < plan.n_probes; ++p) {
+      host[r * static_cast<std::size_t>(plan.n_probes) + static_cast<std::size_t>(p)] =
+        _op._carried_route16.empty()
+          ? _op._carried_route32[from + static_cast<std::size_t>(p)]
+          : static_cast<std::int32_t>(_op._carried_route16[from + static_cast<std::size_t>(p)]);
+    }
+  }
+  rmm::device_uvector<std::int32_t> out(host.size(), stream, mr);
+  // From a pageable vector, so the copy has completed when the call returns.
+  CUDF_CUDA_TRY(cudaMemcpyAsync(out.data(),
+                                host.data(),
+                                host.size() * sizeof(std::int32_t),
+                                cudaMemcpyHostToDevice,
+                                stream.get()));
+  return out;
+}
+
+/// Each probe row's clusters, sorted by cluster, and the corpus chunks they need.
+void sirius_physical_vector_join_stream::clustered_search::route_block()
+{
+  _op.ensure_cluster_index(*mem_space, stream, mr);
+  phase("cluster index");
+
+  // Lists of unit rows answer a cosine join as L2 over unit vectors, |q - x|^2 = 2 (1 - cos):
+  // the probe rows are normalized too, the radius doubled, and the distances halved at the end.
+  // Routing below keeps the join's metric; it only picks clusters.
+  s.plan.unit_cosine = _lists != nullptr && _lists->unit_rows;
+  if (plan.unit_cosine && _request.metric != "cosine") {
+    throw std::runtime_error(
+      "[sirius_physical_vector_join_stream] cluster lists built with metric => 'cosine' hold "
+      "unit rows and answer only cosine joins; rebuild them without it for an " +
+      _request.metric + " join");
+  }
+  s.plan.n_probes = std::clamp<std::int64_t>(_request.n_probes, 1, _op._n_clusters);
+  // Every cluster probed is the exact join through lists. A cosine join over rows as they are
+  // (not unit rows) then ranks as the exhaustive fold does: the probe and each chunk normalized
+  // in FP32, L2 from the differences between them, halved at the end, and a radius join keeps a
+  // pair by the exact search's rule, |q^ - x^|^2 by the copy path within 2 eps. Below every
+  // cluster such rows rank by the GEMM's 1 - q.x / (|q| |x|), which near eps can keep or drop a
+  // pair the rule decides the other way. No coded search takes such rows, so only FP32 slices
+  // are affected: FLOAT16 lists stage theirs from the kept FP32 rows (exact_lists_corpus).
+  s.plan.direct_cosine =
+    !plan.unit_cosine && _request.metric == "cosine" && plan.n_probes >= _op._n_clusters;
+  if (plan.unit_cosine || plan.direct_cosine) { st.radius_scale = 0.5f; }
+  s.plan.search_metric = plan.unit_cosine ? cuvs::distance::DistanceType::L2Expanded : metric;
+  s.plan.search_radius = plan.unit_cosine || plan.direct_cosine ? 2.f * radius_eps : radius_eps;
+  if (plan.unit_cosine || plan.direct_cosine) {
+    s.unit_probe.emplace(static_cast<std::size_t>(n_left * dim), stream, mr);
+    vss::normalize_rows(st.queries.data_handle(), n_left, dim, s.unit_probe->data(), stream);
+  }
+  s.search_queries =
+    plan.unit_cosine || plan.direct_cosine
+      ? raft::make_device_matrix_view<const float, int64_t>(s.unit_probe->data(), n_left, dim)
+      : st.queries;
+
+  // Rows that a plain FP32 search ranks (FP32 lists, or rows the coded searches below do not
+  // take) rank as the exhaustive fold's do, L2 from the differences, whatever the probe count:
+  // |q|^2 + |x|^2 - 2 q.x rounds by about 2^-24 (|q|^2 + |x|^2), which cancels a distance small
+  // against the norms. The coded searches keep their own FP32 re-score.
+  s.plan.ranked_metric = [&] {
+    if (plan.direct_cosine) { return cuvs::distance::DistanceType::L2Unexpanded; }
+    if (plan.search_metric == cuvs::distance::DistanceType::L2Expanded) {
+      return cuvs::distance::DistanceType::L2Unexpanded;
+    }
+    if (plan.search_metric == cuvs::distance::DistanceType::L2SqrtExpanded) {
+      return cuvs::distance::DistanceType::L2SqrtUnexpanded;
+    }
+    return plan.search_metric;
+  }();
+
+  // Each probe row picks its own n_probes nearest centroids, the way an IVF index routes a
+  // query. Routing a whole probe cluster through its centroid's nearest centroids kept a
+  // run contiguous, but a row at the edge of its cluster has its neighbours next door, and
+  // that cost about 3x the probes at equal recall. Contiguity comes back below by sorting
+  // the (row, cluster) edges by cluster instead.
+  auto const n_edges = n_left * plan.n_probes;  // row-major [n_left x n_probes]
+  // Routing prepares a copy of the rows it is given, so a block on the device is routed a piece
+  // at a time too: in one call a 7.1M-row block at 1,024-d asked for its own 27 GiB again.
+  auto edge_clusters = [&] {
+    if (_op._route_column) { return carried_routing(); }
+    if (!st.probe_rows_on_host && n_left <= kRoutedPieceRows) {
+      return vss::nearest_centroid_ids(
+        res, st.queries, _op._centroids->view(), dim, plan.n_probes, metric, stream, mr);
+    }
+    rmm::device_uvector<std::int32_t> all(
+      static_cast<std::size_t>(vss::column_size(n_edges, "vector join routing")), stream, mr);
+    auto const route = [&](float const* rows, std::int64_t at, std::int64_t n) {
+      auto const part = vss::nearest_centroid_ids(
+        res,
+        raft::make_device_matrix_view<float const, std::int64_t>(rows, n, dim),
+        _op._centroids->view(),
+        dim,
+        plan.n_probes,
+        metric,
+        stream,
+        mr);
+      CUDF_CUDA_TRY(cudaMemcpyAsync(all.data() + at * plan.n_probes,
+                                    part.data(),
+                                    part.size() * sizeof(std::int32_t),
+                                    cudaMemcpyDeviceToDevice,
+                                    stream.get()));
+      stream.sync();
+    };
+    if (st.probe_rows_on_host) {
+      for_each_host_piece(route);
+    } else {
+      for (std::int64_t at = 0; at < n_left; at += kRoutedPieceRows) {
+        route(st.queries.data_handle() + at * dim, at, std::min(kRoutedPieceRows, n_left - at));
+      }
+    }
+    return all;
+  }();
+  phase("assign probe->clusters");
+  s.plan.first_met = first_met_rule(edge_clusters);
+
+  // A row whose clusters cannot supply k is refused before a single search is issued, rather
+  // than after the merge has silently padded its answer out with misses. A threshold join
+  // answers with what lies within its radius, however few, so it needs only one row.
+  auto const fewest_rows = radius_join ? std::int64_t{1} : k_join;
+  auto edge_keys         = vss::key_routed_edges(
+    std::move(edge_clusters), n_left, plan.n_probes, _op._cluster_rows, fewest_rows, stream, mr);
+  if (edge_keys.refused_row >= 0) {
+    auto const r            = edge_keys.refused_row;
+    std::int64_t candidates = 0;
+    for (auto const c : edge_keys.refused_clusters) {
+      if (c < 0 || c >= _op._n_clusters) {
+        throw std::runtime_error("[sirius_physical_vector_join_stream] probe row " +
+                                 std::to_string(r) + " was routed to cluster id " +
+                                 std::to_string(c) + ", outside the clustering's " +
+                                 std::to_string(_op._n_clusters) + " clusters");
+      }
+      candidates += _op._cluster_rows[static_cast<std::size_t>(c)];
+    }
+    if (candidates == 0) {
+      throw std::runtime_error("[sirius_physical_vector_join_stream] probe row " +
+                               std::to_string(r) + " reached no non-empty corpus cluster");
+    }
+    throw std::runtime_error("[sirius_physical_vector_join_stream] probe row " + std::to_string(r) +
+                             " reaches only " + std::to_string(candidates) +
+                             " corpus rows, fewer than k=" + std::to_string(fewest_rows) +
+                             "; raise n_probes or cluster with fewer, larger clusters");
+  }
+  s.nearest_cluster = std::move(edge_keys.nearest_cluster);
+  phase("edges to host");
+
+  // Sorted by cluster, each cluster's rows are one contiguous range of the edge list. That
+  // range is what a slice's search gathers its queries from and what its answer folds back
+  // through. Within a cluster, the rows for which it is the nearest cluster come first: the
+  // bounded search below seeds every row from its nearest cluster before it searches any of the
+  // others. Rows then run in probe order, which keeps a tile's probe-row loads close together.
+  s.routed.emplace(vss::sort_routed_edges(std::move(edge_keys), stream, mr));
+  auto const& edge_begin    = s.routed->edge_begin;
+  auto const& nearest_edges = s.routed->nearest_edges;
+  std::vector<bool> wanted(static_cast<std::size_t>(_op._n_clusters));
+  for (std::size_t c = 0; c < wanted.size(); ++c) {
+    wanted[c] = edge_begin[c + 1] > edge_begin[c] && _op._cluster_rows[c] > 0;
+  }
+  phase("sort edges");
+
+  // The prune, made explicit: a chunk holding no cluster any row wants is never staged, so
+  // an out-of-core clustered corpus pays no transfer for the part it skips.
+  for (std::size_t j = 0; j < _op._chunk_cluster_runs.size(); ++j) {
+    for (auto const& slice : runs_of(j)) {
+      if (wanted[static_cast<std::size_t>(slice.cluster)]) {
+        s.needed_chunks.push_back(j);
+        break;
+      }
     }
   }
 
-  void fold_best(std::int32_t const* rows,
-                 std::int64_t const* ids,
-                 float const* distances,
-                 std::int64_t n,
-                 float max_distance,
-                 vss::earlier_keys keys,
-                 float* bound_rows)
-  {
-    vss::best_match_fold(rows,
-                         ids,
-                         distances,
-                         n,
-                         max_distance,
-                         keys,
-                         st.best_order->data(),
-                         st.best_ids->data(),
-                         st.best_scratch->data(),
-                         n_left,
-                         bound_rows,
-                         stream);
-  }
-
-  // A search that returns finished pairs (exact distances, pin-row ids): the ones the keys keep
-  // join the answer, or only its count.
-  void keep_keyed(std::int32_t const* rows,
-                  std::int64_t const* ids,
-                  float const* distances,
-                  std::int64_t n)
-  {
-    auto kept        = vss::take_pairs(rows,
-                                ids,
-                                distances,
-                                n,
-                                st.pin_keys,
-                                std::numeric_limits<float>::infinity(),
-                                nullptr,
-                                false,
-                                stream,
-                                mr);
-    auto const pairs = static_cast<std::int64_t>(kept.rows.size());
-    if (pairs == 0) { return; }
-    if (!count_only) {
-      found.left.push_back(std::make_unique<cudf::column>(
-        std::move(kept.rows), cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED), 0));
-      found.neighbors.push_back(std::make_unique<cudf::column>(
-        std::move(kept.ids), cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED), 0));
-      found.distances.push_back(std::make_unique<cudf::column>(
-        std::move(kept.distances), cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED), 0));
+  if (std::getenv("SIRIUS_VECTOR_JOIN_PHASE_DEBUG") != nullptr) {
+    std::int64_t all = 0, want = 0, span = 0, n_wanted = 0;
+    for (auto const& runs : _op._chunk_cluster_runs) {
+      std::int64_t lo = -1, hi = -1;
+      for (auto const& run : runs) {
+        all += run.end - run.begin;
+        if (wanted[static_cast<std::size_t>(run.cluster)]) {
+          want += run.end - run.begin;
+          ++n_wanted;
+          if (lo < 0) { lo = run.begin; }
+          hi = run.end;
+        }
+      }
+      if (lo >= 0) { span += hi - lo; }
     }
-    note_radius_part(pairs);
+    {
+      // Clusters by the number of this block's rows that probe them, busiest first.
+      struct load {
+        std::int64_t edges;
+        std::int64_t rows;
+      };
+      std::vector<load> loads;
+      std::int64_t edges_all = 0, rows_all = 0;
+      for (std::size_t c = 0; c < wanted.size(); ++c) {
+        auto const e = static_cast<std::int64_t>(edge_begin[c + 1] - edge_begin[c]);
+        auto const r = static_cast<std::int64_t>(_op._cluster_rows[c]);
+        if (e == 0 || r == 0) { continue; }
+        loads.push_back({e, r});
+        edges_all += e;
+        rows_all += r;
+      }
+      std::sort(loads.begin(), loads.end(), [](load const& a, load const& b) {
+        return a.edges * b.rows > b.edges * a.rows;  // probes per corpus row read
+      });
+      std::string line;
+      std::int64_t e = 0, r = 0;
+      std::size_t at = 0;
+      for (double const share : {0.05, 0.10, 0.20, 0.30, 0.40, 0.50, 0.75}) {
+        while (at < loads.size() &&
+               static_cast<double>(r) < share * static_cast<double>(rows_all)) {
+          e += loads[at].edges;
+          r += loads[at].rows;
+          ++at;
+        }
+        line += std::format(" {:.0f}% of rows read -> {:.1f}% of edges;",
+                            100.0 * share,
+                            100.0 * static_cast<double>(e) / static_cast<double>(edges_all));
+      }
+      std::int64_t few_clusters = 0, few_rows = 0, few_edges = 0;
+      for (auto const& l : loads) {
+        if (l.edges <= 1000) {
+          ++few_clusters;
+          few_rows += l.rows;
+          few_edges += l.edges;
+        }
+      }
+      std::fprintf(stderr,
+                   "[vecjoin-phase] concentration: %lld edges over %zu clusters;%s clusters "
+                   "probed by <= 1000 of the block's rows: %lld (%.1f%% of rows read, %.2f%% of "
+                   "edges)\n",
+                   static_cast<long long>(edges_all),
+                   loads.size(),
+                   line.c_str(),
+                   static_cast<long long>(few_clusters),
+                   100.0 * static_cast<double>(few_rows) / static_cast<double>(rows_all),
+                   100.0 * static_cast<double>(few_edges) / static_cast<double>(edges_all));
+    }
+    std::fprintf(stderr,
+                 "[vecjoin-phase] wanted: %lld cluster runs, %lld of %lld corpus rows (%.3f); one "
+                 "range per chunk would read %lld (%.3f)\n",
+                 static_cast<long long>(n_wanted),
+                 static_cast<long long>(want),
+                 static_cast<long long>(all),
+                 static_cast<double>(want) / static_cast<double>(all),
+                 static_cast<long long>(span),
+                 static_cast<double>(span) / static_cast<double>(all));
   }
 
-  void emit_best()
-  {
-    if (!best_only) { return; }
-    auto best = vss::best_match_emit(
-      st.best_order->data(),
-      st.best_ids->data(),
-      n_left,
-      st.best_ids_are_layout ? static_cast<std::int64_t const*>(_lists->row_ids->data()) : nullptr,
-      st.best_take_sqrt,
+  // The per-slice query matrix, sized for the busiest cluster and reused by every slice: the
+  // slices are issued in stream order, so each one's gather waits for the last one's search.
+  for (std::size_t c = 0; c < static_cast<std::size_t>(_op._n_clusters); ++c) {
+    s.max_routed = std::max(s.max_routed, edge_begin[c + 1] - edge_begin[c]);
+  }
+  // Over host rows only sweep 0 gathers FP32 rows, each row's nearest cluster: the filter reads
+  // the FP16 copy.
+  s.max_nearest = nearest_edges.empty()
+                    ? std::int64_t{0}
+                    : *std::max_element(nearest_edges.begin(), nearest_edges.end());
+  if (!building_for_pairs) {
+    routed_queries.emplace(
+      // Rows on the device are gathered here for every slice; rows on the host only for the
+      // sweep that bounds them, which ranks them a piece at a time (rank_on_host_rows(),
+      // bound_first_met()).
+      static_cast<std::size_t>(
+        (!st.probe_rows_on_host ? s.max_routed : std::min(s.max_nearest, kFirstMetPieceRows)) *
+        dim),
       stream,
       mr);
-    auto const pairs = static_cast<std::int64_t>(best.rows.size());
-    if (pairs == 0) { return; }
-    found.left.push_back(std::make_unique<cudf::column>(
-      std::move(best.rows), cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED), 0));
-    found.neighbors.push_back(std::make_unique<cudf::column>(
-      std::move(best.ids), cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED), 0));
-    found.distances.push_back(std::make_unique<cudf::column>(
-      std::move(best.distances), cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED), 0));
-    note_radius_part(pairs);
   }
+  s.routed_rows = reinterpret_cast<std::int64_t const*>(s.routed->rows.data());
+}
 
-  sirius_physical_vector_join_stream& _op;
-  // Read throughout, and fixed for a task's length.
-  sirius::vss::vector_join_request const& _request;
-  sirius::vss::cluster_lists const* _lists;
-  block_state& st;
-  found_pairs& found;
-  vector_join_stream_input const* join_in;
-  ::cucascade::memory::memory_space* mem_space;
-  ::cuda::stream_ref stream;
-  rmm::device_async_resource_ref mr;
-  raft::device_resources res;
-  std::size_t left_idx;
-  probe_block const* block;
-  std::int64_t dim;
-  std::int64_t n_left{0};
-  // Every mode is served by searching each left row to some depth and then deciding which
-  // of those candidates survive. The depth differs: global top-k needs k_global per left
-  // row (a single left row may own the entire global answer), and threshold needs a cap on
-  // how many in-range neighbours one left row may have, which is what k supplies there.
-  std::int64_t k_join;
-  cuvs::distance::DistanceType metric;
-  // An inner-product join ranks by D = -2 q.x (smaller is closer, like a distance; the factor is
-  // exact in FP32), so every fold, merge and bound works on it unchanged. Its scores are
-  // computed from the FP32 rows: by the FP32 GEMM, or by the FP32 re-score of an FP16 filter.
-  bool ip;
-  // A radius join needs no fold. Top-k folds because chunk j+1 can displace chunk j's winners,
-  // so a running [n_left, k] merge is unavoidable; "within eps" is independent per chunk, so a
-  // chunk's surviving edges are final when produced and the chunks only have to be concatenated.
-  // That is why this path accumulates ragged edge lists instead of a fixed-width block, and why
-  // it has no k -- and therefore none of the k <= 1024 ceiling that knn_merge_parts imposes.
-  bool radius_join;
-  // A count-only statement never sees the pairs: each part is counted and dropped, and the task
-  // ends with one BIGINT row, the count, in place of the edge lists and host pieces.
-  bool count_only;
-  // A threshold join asked for the pairs in one order only (earlier_by / other_by) keeps a pair
-  // by its two rows' keys; candidate ids are pin rows, or over inexact lists their layout rows.
-  bool keyed;
-  // A best-match join folds every pair it finds into one (distance, id) per probe row and emits
-  // those at the end, through the pieces a plain threshold join's pairs leave by.
-  bool best_only;
-  float radius_eps;
-  // A threshold's answer can outgrow the device. Once the pairs held on it (16 B each) pass a
-  // budget they are closed into an output batch and moved to host memory, the way the downgrade
-  // executor spills a batch waiting between operators; materialize takes the batches one at a time,
-  // so only the host pool bounds the answer. Past host and device together nothing can hold it,
-  // and an out-of-memory retry would only re-fold the corpus to the same point.
-  ::cucascade::memory::memory_space const* host_space{nullptr};
-  /// SIRIUS_VSS_RADIUS_FLUSH_PAIRS: the pairs held past which they leave, in place of the budget.
-  /// The filter's candidates are then also decided once that many wait.
-  std::optional<std::int64_t> flush_pairs;
-  /// Set for a pair task once a pair task of the join found the host pool short.
-  bool bound_pairs{false};
-  /// flush_pairs holds that bound, not SIRIUS_VSS_RADIUS_FLUSH_PAIRS.
-  bool flush_is_bound{false};
-  std::size_t next_search_room;
-  std::int64_t max_pairs{0};
-  // Under pair tasks, this task's place in the schedule.
-  vss::pair_schedule::step const* pair_step;
-  /// Where a pair task is: the chunk it searches and, in the chunk it started in, the step's run,
-  /// row and call rows. A walk on to a later chunk starts that one from its first run.
-  vss::pair_schedule::step pair_at{};
-  block_account* acct{nullptr};
-};
+void sirius_physical_vector_join_stream::clustered_search::seed_accumulator()
+{
+  // A miss -- id -1 at infinite distance -- is what the accumulator is seeded with, so a row's
+  // first answer merges against nothing. It can only survive the fold when a row had fewer
+  // than k real candidates, which was refused above.
+  cudf::numeric_scalar<std::int64_t> const miss_id(-1, true, stream);
+  cudf::numeric_scalar<float> const miss_distance(
+    std::numeric_limits<float>::infinity(), true, stream);
 
-//===----------------------------------------------------------------------===//
-// The clustered search
-//===----------------------------------------------------------------------===//
-/// The search that walks (probe run x neighbouring cluster) pairs. @ref prepare builds a block's
-/// routing and probe copies and settles the search's form, @ref begin_sweep and @ref search_chunk
-/// take each pass and each corpus chunk in turn, and @ref finish closes the accumulators. What
-/// these share across chunks is in @ref block_state::search_state; here are this task's gather
-/// buffers and the chunks it holds staged.
-class sirius_physical_vector_join_stream::clustered_search : public block_task {
- public:
-  explicit clustered_search(block_task const& task)
-    : block_task(task),
-      s(st.search.emplace(_op._host_pair_blocks)),
-      w(s.run),
-      plan(s.plan),
-      dbg(std::getenv("SIRIUS_VECTOR_JOIN_PHASE_DEBUG") != nullptr),
-      off_walk_switch(settle_off_walk_enabled()),
-      log_pairs(read_half_radius_log_pairs()),
-      phase_t0(std::chrono::steady_clock::now()),
-      walk(stream),
-      building_for_pairs(pair_step != nullptr)
+  // Running [n_left x k_join] accumulator in the caller's row order, seeded with misses so
+  // a row's first answer merges against nothing. Each slice folds its answer in through the
+  // rows it served, so device memory does not grow with n_probes: a row's answers from its
+  // n_probes clusters never coexist.
   {
-    if (acct != nullptr) { walk.report_to(&acct->acc); }
+    auto const total = vss::column_size(n_left * k_join, "vector join output");
+    st.acc_neighbors = cudf::make_column_from_scalar(miss_id, total, stream, mr);
+    st.acc_distances = cudf::make_column_from_scalar(miss_distance, total, stream, mr);
   }
+}
 
-  /// An attempt that throws holding chunks read ahead past the next may be retried without them
-  /// (note_block_out_of_memory()).
-  ~clustered_search()
-  {
-    if (block != nullptr && walk.queued() != 0 &&
-        std::uncaught_exceptions() > exceptions_at_start) {
-      block->read_ahead_held = true;
-    }
+/// What each task over a block keeps at hand from its plan.
+void sirius_physical_vector_join_stream::clustered_search::keep_from_plan()
+{
+  // The FLOAT16 rows' largest rounding error and norm, which the filter limit allows for: the
+  // lists' own, or for a scanned corpus the staged chunk's, set as each chunk is coded.
+  row_half_error = _lists != nullptr ? _lists->half_error : 0.f;
+  row_norm_max   = _lists != nullptr ? _lists->max_row_norm : 0.f;
+  // Where the FP32 re-score reads a layout row: the lists' kept rows, or for a scanned corpus the
+  // staged chunk, pointed at as each chunk is coded (its candidates are flushed before it goes).
+  exact_source = plan.rescore && _lists != nullptr ? _lists->exact_source() : vss::exact_rows{};
+}
+
+/// Settles the search's form, from the join, the lists and the probe's rows, coding the probe on
+/// the way.
+void sirius_physical_vector_join_stream::clustered_search::plan_search()
+{
+  auto const& nearest_edges     = s.routed->nearest_edges;
+  bool const bound_gemm_enabled = [] {
+    auto const* v = std::getenv("SIRIUS_VSS_BOUND_GEMM");
+    return v == nullptr || std::strcmp(v, "0") != 0;
+  }();
+  bool const l2 = plan.search_metric == cuvs::distance::DistanceType::L2Expanded ||
+                  plan.search_metric == cuvs::distance::DistanceType::L2SqrtExpanded;
+  lists_shape lists;
+  if (_lists != nullptr) {
+    lists.present    = true;
+    lists.encoding   = _lists->encoding;
+    lists.on_device  = _lists->tier == cucascade::memory::Tier::GPU;
+    lists.exact_rows = _lists->has_exact_rows();
+    lists.row_sq     = _lists->row_sq != nullptr;
+    lists.n_offsets  = _lists->offsets.size();
+    lists.n_rows     = _lists->offsets.empty() ? 0 : _lists->offsets.back();
   }
-
-  /// A pair task over a block already prepared, its walk its own.
-  clustered_search(block_task const& task, block_state::search_run& own)
-    : block_task(task),
-      s(*st.search),
-      w(own),
-      plan(s.plan),
-      dbg(std::getenv("SIRIUS_VECTOR_JOIN_PHASE_DEBUG") != nullptr),
-      off_walk_switch(settle_off_walk_enabled()),
-      log_pairs(bound_pairs && flush_pairs
-                  ? std::min(read_half_radius_log_pairs(), static_cast<std::size_t>(*flush_pairs))
-                  : read_half_radius_log_pairs()),
-      phase_t0(std::chrono::steady_clock::now()),
-      walk(stream)
-  {
-    if (acct != nullptr) { walk.report_to(&acct->acc); }
+  plan_coded_search(s.plan, lists, dim, l2, radius_join, gemm_search_enabled(), bound_gemm_enabled);
+  if (plan.int8_search && !plan.codes_int8) {
+    // A probe with a non-byte value leaves the search of byte lists to the FP32 rows.
+    s.plan.int8_search = rows_hold_bytes(s.search_queries.data_handle(), n_left * dim, stream, mr);
   }
+  code_probe_int8();
 
-  void run()
-  {
-    prepare();
-    for (int pass = (radius_join && plan.any_bounded) || plan.first_met ? 1 : 0;
-         pass < (plan.any_bounded ? 2 : 1);
-         ++pass) {
-      {
-        account_scope const in_stage{acct, vector_join_account::first_bound, true};
-        begin_sweep(pass);
-      }
-      account_scope const in_stage{acct, in_sweep(vector_join_account::filter)};
-      for (std::size_t ci = 0; ci < chunks->size(); ++ci) {
-        search_chunk(ci);
-      }
-      run_stretches();
-      phase(pass == 0 ? "sweep 0 read" : "sweep 1 read");
-    }
-    {
-      account_scope const in_stage{acct, vector_join_account::finish, true};
-      finish();
-    }
-    phase("finished");
-    test_block_out_of_memory();
-    phase("search+fold slices");
-    // What the answer does not read goes before it is shaped, which can take a good part of the
-    // device.
-    st.search.reset();
+  // Bounded search (plan_int8_bound()). SIRIUS_VSS_SEED=0 turns the seed of sweep 0 off,
+  // =force seeds INT8 lists on the device past the partition-size test.
+  std::string_view const seed_switch = [] {
+    auto const* v = std::getenv("SIRIUS_VSS_SEED");
+    return v == nullptr ? std::string_view{} : std::string_view{v};
+  }();
+  bool const seed_enabled = seed_switch != "0";
+  int8_bound_inputs int8_bound;
+  int8_bound.dim                    = dim;
+  int8_bound.probe_rows             = n_left;
+  int8_bound.k                      = k_join;
+  int8_bound.radius_join            = radius_join;
+  int8_bound.inner_product          = ip;
+  int8_bound.cut_by_earlier         = st.earlier_cut != nullptr;
+  int8_bound.bound_gemm             = bound_gemm_enabled;
+  int8_bound.seed_setting           = std::getenv("SIRIUS_VSS_SEED");
+  int8_bound.running_bound_setting  = std::getenv("SIRIUS_VSS_RUNNING_BOUND");
+  int8_bound.int8_no_seed_setting   = std::getenv("SIRIUS_VSS_INT8_NO_SEED");
+  int8_bound.f16_no_seed_setting    = std::getenv("SIRIUS_VSS_F16_NO_SEED");
+  int8_bound.available_device_bytes = [&] { return mem_space->get_available_memory(stream); };
+  bool const seedable               = plan_int8_bound(s.plan, lists, int8_bound);
+  f16_bound_inputs f16_bound;
+  f16_bound.dim           = dim;
+  f16_bound.l2            = l2;
+  f16_bound.inner_product = ip;
+  f16_bound.radius_join   = radius_join;
+  bool const half_radius =
+    radius_join && _op._half_error_column.has_value() && !keyed && !best_only;
+  f16_bound.half_radius      = half_radius;
+  f16_bound.cut_by_earlier   = st.earlier_cut != nullptr;
+  f16_bound.gemm_search      = gemm_search_enabled();
+  f16_bound.bound_gemm       = bound_gemm_enabled;
+  f16_bound.scan_bounded     = scan_bounded_enabled();
+  f16_bound.chunk_errors     = _op._half_chunk_error;
+  auto const f16_shapes      = plan_f16_shapes(plan, lists, f16_bound);
+  bool const scan_f16_shape  = f16_shapes.scan;
+  bool const f16_lists_shape = f16_shapes.lists;
+  // The probe is rounded like the rows, with its rounded norms and its own rounding error. A
+  // probe row past half's range (a component of 65520 or more becomes infinite) would make its
+  // pairs' filter values infinite or NaN, which no limit admits: its true pairs would be dropped
+  // with no error. So the probe rows are held to the rows' own check (kmeans_functions.cpp: a
+  // norm under 65504), and a batch with one outside it is searched in FP32 instead: a scanned
+  // corpus from its staged FP32 chunks, FLOAT16 lists from their kept FP32 rows.
+  bool probe_in_f16_range = true;
+  if (!scan_f16_shape) { block_rows_to_device(); }
+  if (scan_f16_shape || f16_lists_shape) { probe_in_f16_range = code_probe_f16(); }
+  if (probe_in_f16_range && s.probe.half_error && _op._route_column) {
+    use_recorded_probe_errors();
   }
-
-  /// A build task's part: everything a pair task reads, written here and never after.
-  void prepare_for_pairs()
-  {
-    prepare();
-    begin_sweep(plan.any_bounded ? 1 : 0);
-    phase("block set up");
-    if (_op._sirius_ctx != nullptr) {
-      _op._sirius_ctx->record_vector_join_prune(
-        0,
-        static_cast<std::uint64_t>(n_left) * static_cast<std::uint64_t>(_op._right_total_rows),
-        s.needed_chunks.size(),
-        _op._chunk_cluster_runs.size());
+  plan_f16_bound(s.plan, f16_shapes, probe_in_f16_range);
+  if (_op._half_error_column) {
+    // The corpus's vector column holds the rows' half copies. Only the bounded search over a
+    // scanned corpus allows for what they lost; any other would score the copies as the rows.
+    // A block that search does not take (a probe row outside half's range, one probe of a top-k
+    // join, the bounded search switched off, an earlier_by cut) reads the batches' FP32 column
+    // instead, as it would a corpus stored in full precision.
+    if ((pair_step != nullptr || building_for_pairs) && !half_radius) {
+      throw std::runtime_error(
+        "[sirius_physical_vector_join_stream] the corpus was stored in half precision beside its "
+        "FP32 rows (the general mode), which a join run as pair tasks does not read; set "
+        "SIRIUS_VSS_TIER_HALF=0 for this join");
     }
-  }
-
-  /// The rest of the block's sweep from the step's chunk, run and row on, walked as run() walks a
-  /// pass: the next chunk is staged behind the one searched and the ones after it are read ahead
-  /// (read_further()). Ends after the last chunk, or where holds_enough_to_stop() lets the pairs
-  /// held out. Over half-rounded rows the open pairs are settled at the sweep's end or when their
-  /// log fills; a task that stops early leaves them to the next (block_state::carried_open). As in
-  /// the exhaustive search, what it holds is its own until it returns.
-  /// @return where the next task starts, if this one stopped early.
-  [[nodiscard]] std::optional<vss::pair_schedule::step> run_pair()
-  {
-    set_sweep(plan.any_bounded ? 1 : 0);
-    keep_from_plan();
-    w.running_piece = plan.running_bound_rows;
-    if (plan.any_bounded) { w.buffer.candidates.emplace(std::int64_t{1} << 22, stream, mr); }
-    if (_op._corpus->is_streaming()) { walk.stage_on_own_stream(); }
-    auto const first = pair_step->chunk;
-    // Only a search that gathers its probe rows needs room for them: as many as one cluster of the
-    // chunks left routes, at most a call's.
-    std::int64_t gathered = 0;
-    if (!plan.any_bounded) {
-      auto const& edge_begin = s.routed->edge_begin;
-      for (auto ci = first; ci < chunks->size(); ++ci) {
-        for (auto const& slice : _op._chunk_cluster_runs[(*chunks)[ci]]) {
-          auto const c = static_cast<std::size_t>(slice.cluster);
-          gathered     = std::max(gathered, edge_begin[c + 1] - edge_begin[c]);
-        }
-      }
-      gathered = std::min(gathered, pair_call_rows(dim));
+    if (!plan.scan_f16 && !_op._corpus_exact) {
+      throw std::runtime_error(
+        "[sirius_physical_vector_join_stream] the corpus was stored in half precision with its "
+        "FP32 rows in arrival order beside it (the general mode), which the bounded "
+        "half-precision search reads, and this block cannot take that search: a probe or corpus "
+        "row lies outside half precision's range. SIRIUS_VSS_HALF_SIDE=0 keeps the FP32 rows in "
+        "the corpus batches, which any search can read");
     }
-    routed_queries.emplace(static_cast<std::size_t>(gathered * dim), stream, mr);
-    bool const settles = plan.half_intervals && radius_join;
-    if (settles) { take_open_pairs(); }
-    if (first < chunks->size()) {
-      account_scope const in_stage{acct, vector_join_account::chunk_stage};
-      walk.prefetch(stage_next((*chunks)[first]));
-    }
-    try {
-      account_scope const in_stage{acct, vector_join_account::filter};
-      for (auto ci = first; ci < chunks->size() && !stopped_at; ++ci) {
-        pair_at.chunk = ci;
-        search_chunk(ci);
-        pair_at.run       = 0;
-        pair_at.row       = 0;
-        pair_at.call_rows = 0;
-      }
-    } catch (...) {
-      // The kernels may still be reading the chunks this task staged, which go with it.
-      std::ignore = cudaStreamSynchronize(stream.get());
-      throw;
-    }
-    {
-      account_scope const in_stage{acct, vector_join_account::finish, true};
-      if (plan.any_bounded) {
-        check_group();
-        flush();
-      }
-      if (settles && !stopped_at) {
-        settle_half_radius(true);
-      } else if (settles) {
-        finish_settle_off_walk();
-        report_half_radius();
-      }
+    if (!plan.scan_f16 && _op._route_column) { search_fp32_rows(); }
+    // Every corpus row equal to its half copy (each chunk's largest rounding error zero): the
+    // half rows are the rows, and the block searches them as a corpus stored in half precision
+    // without the intervals, their log or a settle.
+    bool const corpus_exact = std::all_of(
+      _op._half_chunk_error.begin(), _op._half_chunk_error.end(), [](float e) { return e == 0.f; });
+    s.plan.half_intervals = plan.scan_f16 && !corpus_exact;
+    s.plan.fp32_corpus    = !plan.scan_f16;
+    // The candidates' re-score would bring FP32 probe rows over from the host, a gather and a
+    // copy per chunk. It reads the half copies the device already holds instead, as it does
+    // for rows that equal them (probe.exact_in_half), and the intervals allow for what those
+    // lost as they do for the corpus rows'.
+    // A k-NN block whose rows found no host room re-scores the same half copies: a pair the
+    // settle does not read then reports the distance it would on the host, zero for a row and
+    // itself. A radius join's pair tasks hold their rows on the device and keep the FP32 rows.
+    // Probe rows that are half copies (carried_routes()) are re-scored as such wherever they are.
+    if (plan.half_intervals && !s.probe.exact_in_half && s.probe.f16.has_value() &&
+        (st.probe_rows_on_host || !radius_join || _op._route_column)) {
+      s.plan.half_probe = true;
+      w.half_probe_error.resize(static_cast<std::size_t>(n_left));
+      CUDF_CUDA_TRY(cudaMemcpyAsync(w.half_probe_error.data(),
+                                    s.probe.half_error->data(),
+                                    w.half_probe_error.size() * sizeof(float),
+                                    cudaMemcpyDeviceToHost,
+                                    stream.get()));
       stream.sync();
-      // A task that stopped early may still be copying in the next chunk it will not search.
-      walk.synchronize_staging();
     }
-    phase("pair task");
+  }
+  // FLOAT16 lists the bounded search does not answer (a cosine join over rows as they are, a
+  // probe row past half's range, the bounded search switched off): their chunks are staged from
+  // the kept FP32 rows, in layout order, so the FP32 search scores what the rows hold. Over the
+  // half rows it would be exact for the rounded rows, and report their distances.
+  if (_lists != nullptr && _lists->encoding == vss::list_encoding::float16 && !plan.f16_bounded) {
+    if (!_lists->has_exact_rows()) {
+      throw std::runtime_error(
+        "[sirius_physical_vector_join_stream] these float16 cluster lists kept no FP32 rows, "
+        "which a " +
+        _request.metric +
+        " join outside the bounded search reads; rebuild the lists with storage => 'float32'");
+    }
+    s.exact_lists_corpus.emplace(*_lists, /*exact_rows=*/true);
+  }
+  if (plan.first_met && !plan.scan_f16) {
+    // The rows lead with their first-met cluster and the search that reads it that way is off (a
+    // probe row outside half's range): any cluster's k-th bounds a row, so the other searches
+    // stand, with the room their own first sweep needs. It also keeps the first-met bound to rows
+    // in half's range, whose expanded FP32 scores are finite, which that bound relies on.
+    s.plan.first_met = false;
+    if (routed_queries) {
+      routed_queries->resize(
+        static_cast<std::size_t>(
+          (st.probe_rows_on_host ? std::min(s.max_nearest, kFirstMetPieceRows) : s.max_routed) *
+          dim),
+        stream);
+    }
+  }
+  s.plan.any_bounded = plan.bounded || plan.f16_bounded;
+  plan_rescore(s.plan, radius_join, _request.score_read, best_only, ip);
+  keep_from_plan();
+  // Lists on the device run sweep 0 -- each row's nearest cluster, which only sets the bounded
+  // sweep's starting bound -- as a bounded search too, a few grouped launches instead of a GEMM
+  // and a selection per cluster. Its own bound comes from the first kSeedSample rows of that
+  // cluster: their k-th smallest distance, which for INT8 codes and FLOAT16 rows is first raised
+  // by both sides' coding or rounding error so it bounds the FP32 distance. What passes is merged
+  // (re-scored in FP32 where the rows are inexact), so sweep 1 starts from the nearest cluster's
+  // exact k-th and need not search that cluster again. SIRIUS_VSS_SEED=0 keeps the GEMM.
+  // The seed is CUDA-core work per probe row (a warp per row against a quarter of its nearest
+  // cluster, at most kSeedSample rows); ranking each row's nearest cluster on the tensor cores
+  // instead (gemm_f16_topk below, as host lists do) costs a GEMM and a selection per (task,
+  // cluster) slice plus a second search of that cluster in sweep 1. So the seed pays while the
+  // slices carry little seed work -- few probe rows a cluster, as in a small probe batch -- and
+  // the ranked pass once they carry much. A task over clustered FLOAT16 lists on the device ranks
+  // when its mean seed work per slice (nearest-cluster probe rows x sample rows x width) reaches
+  // SIRIUS_VSS_SWEEP0_SLICE_MACS. SIRIUS_VSS_SWEEP0=seed | ranked forces either;
+  // SIRIUS_VSS_SEED=0 still means the grouped CUDA-core ranking (nearest_cluster_topk).
+  s.plan.ranked_sweep0 = false;
+  if (plan.f16_bounded && _lists != nullptr && _lists->tier == cucascade::memory::Tier::GPU &&
+      _lists->offsets.size() > 2 && plan.running_bound_rows == 0 && !radius_join && !ip &&
+      seed_enabled && s.probe.f16) {
+    auto const* sw       = std::getenv("SIRIUS_VSS_SWEEP0");
+    auto const rule      = rank_sweep0(_lists->offsets,
+                                  nearest_edges,
+                                  k_join,
+                                  dim,
+                                  sw,
+                                  std::getenv("SIRIUS_VSS_SWEEP0_SLICE_MACS"),
+                                  kSweep0RankedSliceMacs);
+    s.plan.ranked_sweep0 = rule.ranked;
     if (dbg) {
       std::fprintf(stderr,
-                   "[vecjoin-phase] pair task block %lld: chunks %zu to %zu of %zu, %lld radius "
-                   "calls%s\n",
-                   static_cast<long long>(pair_step->block),
-                   first,
-                   stopped_at ? stopped_at->chunk : chunks->size(),
-                   chunks->size(),
-                   static_cast<long long>(radius_calls),
-                   stopped_at ? ", stopped early" : "");
-    }
-    if (_op._sirius_ctx != nullptr) {
-      _op._sirius_ctx->record_vector_join_prune(
-        static_cast<std::uint64_t>(w.scanned_pairs), 0, 0, 0);
-    }
-    return stopped_at;
-  }
-
- private:
-  using bounded_slice = vss::bound_slice;
-
-  static constexpr std::size_t kFlushMargin     = std::size_t{1} << 28;
-  static constexpr std::int64_t kBackPiecePairs = std::int64_t{1} << 23;
-
-  /// A stage of the forward search, or first_bound while the nearest-cluster sweep runs.
-  [[nodiscard]] int in_sweep(int stage) const
-  {
-    return sweep == 0 ? static_cast<int>(vector_join_account::first_bound) : stage;
-  }
-
-  void phase(const char* name)
-  {
-    if (vss::device_accounting_audit_enabled()) {
-      stream.sync();
-      vss::audit_task_peak(
-        name, block != nullptr ? block - _op._blocks.data() : -1, *mem_space, stream);
-    }
-    if (!dbg) { return; }
-    stream.sync();
-    auto const now = std::chrono::steady_clock::now();
-    std::fprintf(
-      stderr,
-      "[vecjoin-phase] %-22s %8.3f s, device in use %.2f GiB\n",
-      name,
-      std::chrono::duration<double>(now - phase_t0).count(),
-      static_cast<double>(mem_space->get_max_memory() - mem_space->get_available_memory(stream)) /
-        1073741824.0);
-    phase_t0 = now;
-  }
-
-  [[nodiscard]] std::chrono::steady_clock::time_point debug_mark()
-  {
-    if (!dbg) { return std::chrono::steady_clock::time_point{}; }
-    stream.sync();
-    return std::chrono::steady_clock::now();
-  }
-
-  // One piece of a block's host rows at a time on the device.
-  template <typename Use>
-  void for_each_host_piece(Use&& use)
-  {
-    for (std::int64_t at = 0; at < n_left; at += kRoutedPieceRows) {
-      auto const rows = std::min(kRoutedPieceRows, n_left - at);
-      rmm::device_uvector<float> piece(static_cast<std::size_t>(rows * dim), stream, mr);
-      st.host_rows->copy_to_device(at, rows, piece.data());
-      use(piece.data(), at, rows);
-      stream.sync();
+                   "[vecjoin-phase] sweep-0 rule: %lld probe rows over %lld nearest slices, "
+                   "seed work %.3g MACs a slice (ranked from %.3g, SIRIUS_VSS_SWEEP0=%s): %s\n",
+                   static_cast<long long>(n_left),
+                   static_cast<long long>(rule.slices),
+                   rule.slices > 0 ? rule.seed_macs / static_cast<double>(rule.slices) : 0.0,
+                   rule.threshold,
+                   sw == nullptr ? "auto" : sw,
+                   plan.ranked_sweep0 ? "ranked" : "seed");
     }
   }
-
-  // A search that needs every FP32 row at hand (rare: see plan_search) gets them back.
-  void block_rows_to_device()
-  {
-    if (!st.probe_rows_on_host) { return; }
-    st.block_probe.emplace(static_cast<std::size_t>(n_left * dim), stream, mr);
-    st.host_rows->copy_to_device(0, n_left, st.block_probe->data());
-    s.search_queries =
-      raft::make_device_matrix_view<float const, std::int64_t>(st.block_probe->data(), n_left, dim);
-    routed_queries->resize(static_cast<std::size_t>(s.max_routed * dim), stream);
-    st.host_rows.reset();
-    st.probe_rows_on_host = false;
+  sweep0_inputs sweep0;
+  sweep0.radius_join        = radius_join;
+  sweep0.inner_product      = ip;
+  sweep0.seed_enabled       = seed_enabled;
+  sweep0.int8_seedable      = seedable;
+  sweep0.f16_gemm_setting   = std::getenv("SIRIUS_VSS_F16_GEMM");
+  sweep0.code_bound_setting = std::getenv("SIRIUS_VSS_SWEEP0_CODE_BOUND");
+  plan_sweep0(s.plan, lists, sweep0);
+  if (plan.f16_sweep0 && !building_for_pairs) {
+    routed_f16.emplace(static_cast<std::size_t>(s.max_routed * dim), stream, mr);
+    routed_sqf.emplace(static_cast<std::size_t>(s.max_routed), stream, mr);
   }
-
-  void prepare()
-  {
-    {
-      account_scope const in_stage{acct, vector_join_account::routing, true};
-      route_block();
-    }
-    account_scope const in_stage{acct, vector_join_account::setup, true};
-    if (!building_for_pairs) { seed_accumulator(); }
-    // Staging runs on its own stream so the next needed chunk's H2D overlaps this one's
-    // compute, exactly as in the exhaustive fold.
-    if (_op._corpus->is_streaming() && !building_for_pairs) { walk.stage_on_own_stream(); }
-    plan_search();
-    phase("search planned");
-  }
-
-  /// The corpus row of each of this block's rows: its pieces' rows, in order (a self-join whose
-  /// probe reads the corpus scan's batches).
-  [[nodiscard]] std::vector<std::int64_t> block_corpus_rows() const
-  {
-    std::vector<std::int64_t> out;
-    out.reserve(static_cast<std::size_t>(n_left));
-    if (block == nullptr) {
-      throw std::logic_error(
-        "[sirius_physical_vector_join_stream] carried routing needs the probe in blocks");
-    }
-    for (auto const& piece : block->pieces) {
-      for (auto r = piece.begin; r < piece.end; ++r) {
-        out.push_back(_op._chunk_row_base[piece.chunk] + r);
-      }
-    }
-    if (static_cast<std::int64_t>(out.size()) != n_left) {
-      throw std::logic_error("[sirius_physical_vector_join_stream] a block's pieces hold " +
-                             std::to_string(out.size()) + " rows, the block " +
-                             std::to_string(n_left));
-    }
-    return out;
-  }
-
-  /// This block's rows' routing as the rows carry it (carried_routes()), [n_left x n_probes] on
-  /// the device: ranked from their FP32 rows as they were labelled, which the block does not hold.
-  [[nodiscard]] rmm::device_uvector<std::int32_t> carried_routing()
-  {
-    if (_op._route_probes != plan.n_probes) {
-      throw std::logic_error("[sirius_physical_vector_join_stream] the rows carry routing for " +
-                             std::to_string(_op._route_probes) + " probes, the join probes " +
-                             std::to_string(plan.n_probes));
-    }
-    auto const rows = block_corpus_rows();
-    std::vector<std::int32_t> host(static_cast<std::size_t>(n_left * plan.n_probes));
-    for (std::size_t r = 0; r < rows.size(); ++r) {
-      auto const from = static_cast<std::size_t>(rows[r] * plan.n_probes);
-      for (std::int64_t p = 0; p < plan.n_probes; ++p) {
-        host[r * static_cast<std::size_t>(plan.n_probes) + static_cast<std::size_t>(p)] =
-          _op._carried_route16.empty()
-            ? _op._carried_route32[from + static_cast<std::size_t>(p)]
-            : static_cast<std::int32_t>(_op._carried_route16[from + static_cast<std::size_t>(p)]);
-      }
-    }
-    rmm::device_uvector<std::int32_t> out(host.size(), stream, mr);
-    // From a pageable vector, so the copy has completed when the call returns.
-    CUDF_CUDA_TRY(cudaMemcpyAsync(out.data(),
-                                  host.data(),
-                                  host.size() * sizeof(std::int32_t),
-                                  cudaMemcpyHostToDevice,
-                                  stream.get()));
-    return out;
-  }
-
-  /// Each probe row's clusters, sorted by cluster, and the corpus chunks they need.
-  void route_block()
-  {
-    _op.ensure_cluster_index(*mem_space, stream, mr);
-    phase("cluster index");
-
-    // Lists of unit rows answer a cosine join as L2 over unit vectors, |q - x|^2 = 2 (1 - cos):
-    // the probe rows are normalized too, the radius doubled, and the distances halved at the end.
-    // Routing below keeps the join's metric; it only picks clusters.
-    s.plan.unit_cosine = _lists != nullptr && _lists->unit_rows;
-    if (plan.unit_cosine && _request.metric != "cosine") {
-      throw std::runtime_error(
-        "[sirius_physical_vector_join_stream] cluster lists built with metric => 'cosine' hold "
-        "unit rows and answer only cosine joins; rebuild them without it for an " +
-        _request.metric + " join");
-    }
-    s.plan.n_probes = std::clamp<std::int64_t>(_request.n_probes, 1, _op._n_clusters);
-    // Every cluster probed is the exact join through lists. A cosine join over rows as they are
-    // (not unit rows) then ranks as the exhaustive fold does: the probe and each chunk normalized
-    // in FP32, L2 from the differences between them, halved at the end, and a radius join keeps a
-    // pair by the exact search's rule, |q^ - x^|^2 by the copy path within 2 eps. Below every
-    // cluster such rows rank by the GEMM's 1 - q.x / (|q| |x|), which near eps can keep or drop a
-    // pair the rule decides the other way. No coded search takes such rows, so only FP32 slices
-    // are affected: FLOAT16 lists stage theirs from the kept FP32 rows (exact_lists_corpus).
-    s.plan.direct_cosine =
-      !plan.unit_cosine && _request.metric == "cosine" && plan.n_probes >= _op._n_clusters;
-    if (plan.unit_cosine || plan.direct_cosine) { st.radius_scale = 0.5f; }
-    s.plan.search_metric = plan.unit_cosine ? cuvs::distance::DistanceType::L2Expanded : metric;
-    s.plan.search_radius = plan.unit_cosine || plan.direct_cosine ? 2.f * radius_eps : radius_eps;
-    if (plan.unit_cosine || plan.direct_cosine) {
-      s.unit_probe.emplace(static_cast<std::size_t>(n_left * dim), stream, mr);
-      vss::normalize_rows(st.queries.data_handle(), n_left, dim, s.unit_probe->data(), stream);
-    }
-    s.search_queries =
-      plan.unit_cosine || plan.direct_cosine
-        ? raft::make_device_matrix_view<const float, int64_t>(s.unit_probe->data(), n_left, dim)
-        : st.queries;
-
-    // Rows that a plain FP32 search ranks (FP32 lists, or rows the coded searches below do not
-    // take) rank as the exhaustive fold's do, L2 from the differences, whatever the probe count:
-    // |q|^2 + |x|^2 - 2 q.x rounds by about 2^-24 (|q|^2 + |x|^2), which cancels a distance small
-    // against the norms. The coded searches keep their own FP32 re-score.
-    s.plan.ranked_metric = [&] {
-      if (plan.direct_cosine) { return cuvs::distance::DistanceType::L2Unexpanded; }
-      if (plan.search_metric == cuvs::distance::DistanceType::L2Expanded) {
-        return cuvs::distance::DistanceType::L2Unexpanded;
-      }
-      if (plan.search_metric == cuvs::distance::DistanceType::L2SqrtExpanded) {
-        return cuvs::distance::DistanceType::L2SqrtUnexpanded;
-      }
-      return plan.search_metric;
-    }();
-
-    // Each probe row picks its own n_probes nearest centroids, the way an IVF index routes a
-    // query. Routing a whole probe cluster through its centroid's nearest centroids kept a
-    // run contiguous, but a row at the edge of its cluster has its neighbours next door, and
-    // that cost about 3x the probes at equal recall. Contiguity comes back below by sorting
-    // the (row, cluster) edges by cluster instead.
-    auto const n_edges = n_left * plan.n_probes;  // row-major [n_left x n_probes]
-    // Routing prepares a copy of the rows it is given, so a block on the device is routed a piece
-    // at a time too: in one call a 7.1M-row block at 1,024-d asked for its own 27 GiB again.
-    auto edge_clusters = [&] {
-      if (_op._route_column) { return carried_routing(); }
-      if (!st.probe_rows_on_host && n_left <= kRoutedPieceRows) {
-        return vss::nearest_centroid_ids(
-          res, st.queries, _op._centroids->view(), dim, plan.n_probes, metric, stream, mr);
-      }
-      rmm::device_uvector<std::int32_t> all(
-        static_cast<std::size_t>(vss::column_size(n_edges, "vector join routing")), stream, mr);
-      auto const route = [&](float const* rows, std::int64_t at, std::int64_t n) {
-        auto const part = vss::nearest_centroid_ids(
-          res,
-          raft::make_device_matrix_view<float const, std::int64_t>(rows, n, dim),
-          _op._centroids->view(),
-          dim,
-          plan.n_probes,
-          metric,
-          stream,
-          mr);
-        CUDF_CUDA_TRY(cudaMemcpyAsync(all.data() + at * plan.n_probes,
-                                      part.data(),
-                                      part.size() * sizeof(std::int32_t),
-                                      cudaMemcpyDeviceToDevice,
+  if (plan.f16_bounded) {
+    // The probe was rounded above, and is within half's range.
+    if (ip) {
+      // The filter kernels compute |q|^2 + |x|^2 - 2 q.x from the norms they are handed: with
+      // zeros on both sides that is -2 q.x, the inner-product distance, exactly.
+      s.probe.ip_zero_sq.emplace(static_cast<std::size_t>(n_left), stream, mr);
+      CUDF_CUDA_TRY(cudaMemsetAsync(
+        s.probe.ip_zero_sq->data(), 0, s.probe.ip_zero_sq->size() * sizeof(float), stream.get()));
+      if (_lists != nullptr && !_lists->offsets.empty()) {
+        s.probe.ip_row_zero_sq.emplace(
+          static_cast<std::size_t>(std::max<std::int64_t>(_lists->offsets.back(), 1)), stream, mr);
+        CUDF_CUDA_TRY(cudaMemsetAsync(s.probe.ip_row_zero_sq->data(),
+                                      0,
+                                      s.probe.ip_row_zero_sq->size() * sizeof(float),
                                       stream.get()));
-        stream.sync();
-      };
-      if (st.probe_rows_on_host) {
-        for_each_host_piece(route);
-      } else {
-        for (std::int64_t at = 0; at < n_left; at += kRoutedPieceRows) {
-          route(st.queries.data_handle() + at * dim, at, std::min(kRoutedPieceRows, n_left - at));
-        }
       }
-      return all;
-    }();
-    phase("assign probe->clusters");
-    s.plan.first_met = first_met_rule(edge_clusters);
-
-    // A row whose clusters cannot supply k is refused before a single search is issued, rather
-    // than after the merge has silently padded its answer out with misses. A threshold join
-    // answers with what lies within its radius, however few, so it needs only one row.
-    auto const fewest_rows = radius_join ? std::int64_t{1} : k_join;
-    auto edge_keys         = vss::key_routed_edges(
-      std::move(edge_clusters), n_left, plan.n_probes, _op._cluster_rows, fewest_rows, stream, mr);
-    if (edge_keys.refused_row >= 0) {
-      auto const r            = edge_keys.refused_row;
-      std::int64_t candidates = 0;
-      for (auto const c : edge_keys.refused_clusters) {
-        if (c < 0 || c >= _op._n_clusters) {
-          throw std::runtime_error("[sirius_physical_vector_join_stream] probe row " +
-                                   std::to_string(r) + " was routed to cluster id " +
-                                   std::to_string(c) + ", outside the clustering's " +
-                                   std::to_string(_op._n_clusters) + " clusters");
-        }
-        candidates += _op._cluster_rows[static_cast<std::size_t>(c)];
-      }
-      if (candidates == 0) {
-        throw std::runtime_error("[sirius_physical_vector_join_stream] probe row " +
-                                 std::to_string(r) + " reached no non-empty corpus cluster");
-      }
-      throw std::runtime_error("[sirius_physical_vector_join_stream] probe row " +
-                               std::to_string(r) + " reaches only " + std::to_string(candidates) +
-                               " corpus rows, fewer than k=" + std::to_string(fewest_rows) +
-                               "; raise n_probes or cluster with fewer, larger clusters");
     }
-    s.nearest_cluster = std::move(edge_keys.nearest_cluster);
-    phase("edges to host");
+  }
+  plan_bound_checks(s.plan, radius_join, std::getenv("SIRIUS_VSS_GAP_RESCORE"));
+  grouping_inputs grouping;
+  grouping.lists           = _lists != nullptr;
+  grouping.lists_on_device = _lists != nullptr && _lists->tier == cucascade::memory::Tier::GPU;
+  grouping.cutlass_tiles   = plan.f16_bounded && vss::bound_filter_f16_uses_cutlass(dim);
+  grouping.group_slice_bytes =
+    grouping.cutlass_tiles ? vss::bound_filter_f16_group_slice_bytes() : 0;
+  grouping.dim              = dim;
+  grouping.m_max_setting    = std::getenv("SIRIUS_VSS_GROUP_M_MAX");
+  grouping.work_max_setting = std::getenv("SIRIUS_VSS_GROUP_WORK_MAX");
+  plan_grouping(s.plan, grouping);
+  plan_host_pairs(
+    s.plan, keyed, best_only, st.earlier_cut != nullptr, std::getenv("SIRIUS_VSS_PAIRS_TO_HOST"));
+  s.plan.pair_budget = plan.pairs_to_host ? _op.host_pair_budget() : 0;
+  if (dbg) {
+    std::fprintf(stderr,
+                 "[vecjoin-phase] paths: sweep-0 bound from codes %d, pairs to host %d, single "
+                 "list without a seed %d\n",
+                 static_cast<int>(plan.sweep0_bound_from_codes),
+                 static_cast<int>(plan.pairs_to_host),
+                 static_cast<int>(plan.hold_codes_pairs));
+  }
 
-    // Sorted by cluster, each cluster's rows are one contiguous range of the edge list. That
-    // range is what a slice's search gathers its queries from and what its answer folds back
-    // through. Within a cluster, the rows for which it is the nearest cluster come first: the
-    // bounded search below seeds every row from its nearest cluster before it searches any of the
-    // others. Rows then run in probe order, which keeps a tile's probe-row loads close together.
-    s.routed.emplace(vss::sort_routed_edges(std::move(edge_keys), stream, mr));
-    auto const& edge_begin    = s.routed->edge_begin;
-    auto const& nearest_edges = s.routed->nearest_edges;
-    std::vector<bool> wanted(static_cast<std::size_t>(_op._n_clusters));
-    for (std::size_t c = 0; c < wanted.size(); ++c) {
-      wanted[c] = edge_begin[c + 1] > edge_begin[c] && _op._cluster_rows[c] > 0;
-    }
-    phase("sort edges");
+  w.running_piece = plan.running_bound_rows;
 
-    // The prune, made explicit: a chunk holding no cluster any row wants is never staged, so
-    // an out-of-core clustered corpus pays no transfer for the part it skips.
-    for (std::size_t j = 0; j < _op._chunk_cluster_runs.size(); ++j) {
+  // Probe blocks are sized to share the device, so only a lone small one keeps chunks.
+  bool const small_lone_block =
+    block != nullptr && _op._planned_blocks == 1 &&
+    _op.estimate_for_rows(static_cast<std::size_t>(block->rows)) <= mem_space->get_max_memory() / 8;
+  plan_chunks(s.plan,
+              _lists != nullptr && _lists->tier == cucascade::memory::Tier::HOST,
+              radius_join,
+              block == nullptr || small_lone_block,
+              std::getenv("SIRIUS_VSS_SEED_TIGHTEN"));
+  // The per-row norms the searches read (INT32 for byte rows, FP32 for half rows) are copied in
+  // behind the rows, so lists on the host keep none of their size on the device.
+  // An inner product's filter reads zeros in their place (see probe_filter_sq).
+  s.list_norms = _lists == nullptr        ? nullptr
+                 : s.probe.ip_row_zero_sq ? static_cast<void const*>(s.probe.ip_row_zero_sq->data())
+                 : _lists->encoding == vss::list_encoding::float16
+                   ? (_lists->row_sq_f32 ? _lists->row_sq_f32->data() : nullptr)
+                   : (_lists->row_sq ? _lists->row_sq->data() : nullptr);
+
+  // Sweep 0 of a bounded search only reads each row's nearest cluster, so only the chunks
+  // holding one; with few probe rows that is a small part of what sweep 1 reads.
+  if (plan.any_bounded) {
+    for (auto const j : s.needed_chunks) {
       for (auto const& slice : runs_of(j)) {
-        if (wanted[static_cast<std::size_t>(slice.cluster)]) {
-          s.needed_chunks.push_back(j);
+        if (nearest_edges[static_cast<std::size_t>(slice.cluster)] > 0) {
+          s.nearest_chunks.push_back(j);
           break;
         }
       }
     }
-
-    if (std::getenv("SIRIUS_VECTOR_JOIN_PHASE_DEBUG") != nullptr) {
-      std::int64_t all = 0, want = 0, span = 0, n_wanted = 0;
-      for (auto const& runs : _op._chunk_cluster_runs) {
-        std::int64_t lo = -1, hi = -1;
-        for (auto const& run : runs) {
-          all += run.end - run.begin;
-          if (wanted[static_cast<std::size_t>(run.cluster)]) {
-            want += run.end - run.begin;
-            ++n_wanted;
-            if (lo < 0) { lo = run.begin; }
-            hi = run.end;
-          }
-        }
-        if (lo >= 0) { span += hi - lo; }
-      }
-      {
-        // Clusters by the number of this block's rows that probe them, busiest first.
-        struct load {
-          std::int64_t edges;
-          std::int64_t rows;
-        };
-        std::vector<load> loads;
-        std::int64_t edges_all = 0, rows_all = 0;
-        for (std::size_t c = 0; c < wanted.size(); ++c) {
-          auto const e = static_cast<std::int64_t>(edge_begin[c + 1] - edge_begin[c]);
-          auto const r = static_cast<std::int64_t>(_op._cluster_rows[c]);
-          if (e == 0 || r == 0) { continue; }
-          loads.push_back({e, r});
-          edges_all += e;
-          rows_all += r;
-        }
-        std::sort(loads.begin(), loads.end(), [](load const& a, load const& b) {
-          return a.edges * b.rows > b.edges * a.rows;  // probes per corpus row read
-        });
-        std::string line;
-        std::int64_t e = 0, r = 0;
-        std::size_t at = 0;
-        for (double const share : {0.05, 0.10, 0.20, 0.30, 0.40, 0.50, 0.75}) {
-          while (at < loads.size() &&
-                 static_cast<double>(r) < share * static_cast<double>(rows_all)) {
-            e += loads[at].edges;
-            r += loads[at].rows;
-            ++at;
-          }
-          line += std::format(" {:.0f}% of rows read -> {:.1f}% of edges;",
-                              100.0 * share,
-                              100.0 * static_cast<double>(e) / static_cast<double>(edges_all));
-        }
-        std::int64_t few_clusters = 0, few_rows = 0, few_edges = 0;
-        for (auto const& l : loads) {
-          if (l.edges <= 1000) {
-            ++few_clusters;
-            few_rows += l.rows;
-            few_edges += l.edges;
-          }
-        }
-        std::fprintf(stderr,
-                     "[vecjoin-phase] concentration: %lld edges over %zu clusters;%s clusters "
-                     "probed by <= 1000 of the block's rows: %lld (%.1f%% of rows read, %.2f%% of "
-                     "edges)\n",
-                     static_cast<long long>(edges_all),
-                     loads.size(),
-                     line.c_str(),
-                     static_cast<long long>(few_clusters),
-                     100.0 * static_cast<double>(few_rows) / static_cast<double>(rows_all),
-                     100.0 * static_cast<double>(few_edges) / static_cast<double>(edges_all));
-      }
-      std::fprintf(
-        stderr,
-        "[vecjoin-phase] wanted: %lld cluster runs, %lld of %lld corpus rows (%.3f); one "
-        "range per chunk would read %lld (%.3f)\n",
-        static_cast<long long>(n_wanted),
-        static_cast<long long>(want),
-        static_cast<long long>(all),
-        static_cast<double>(want) / static_cast<double>(all),
-        static_cast<long long>(span),
-        static_cast<double>(span) / static_cast<double>(all));
-    }
-
-    // The per-slice query matrix, sized for the busiest cluster and reused by every slice: the
-    // slices are issued in stream order, so each one's gather waits for the last one's search.
-    for (std::size_t c = 0; c < static_cast<std::size_t>(_op._n_clusters); ++c) {
-      s.max_routed = std::max(s.max_routed, edge_begin[c + 1] - edge_begin[c]);
-    }
-    // Over host rows only sweep 0 gathers FP32 rows, each row's nearest cluster: the filter reads
-    // the FP16 copy.
-    s.max_nearest = nearest_edges.empty()
-                      ? std::int64_t{0}
-                      : *std::max_element(nearest_edges.begin(), nearest_edges.end());
-    if (!building_for_pairs) {
-      routed_queries.emplace(
-        // Rows on the device are gathered here for every slice; rows on the host only for the
-        // sweep that bounds them, which ranks them a piece at a time (rank_on_host_rows(),
-        // bound_first_met()).
-        static_cast<std::size_t>(
-          (!st.probe_rows_on_host ? s.max_routed : std::min(s.max_nearest, kFirstMetPieceRows)) *
-          dim),
-        stream,
-        mr);
-    }
-    s.routed_rows = reinterpret_cast<std::int64_t const*>(s.routed->rows.data());
   }
+}
 
-  void seed_accumulator()
-  {
-    // A miss -- id -1 at infinite distance -- is what the accumulator is seeded with, so a row's
-    // first answer merges against nothing. It can only survive the fold when a row had fewer
-    // than k real candidates, which was refused above.
-    cudf::numeric_scalar<std::int64_t> const miss_id(-1, true, stream);
-    cudf::numeric_scalar<float> const miss_distance(
-      std::numeric_limits<float>::infinity(), true, stream);
+/// The probe in the lists' codes, with its norms.
+void sirius_physical_vector_join_stream::clustered_search::code_probe_int8()
+{
+  if (!plan.int8_search) { return; }
+  s.probe.allocate_int8(n_left, dim, stream, mr);
+  if (!building_for_pairs) {
+    routed_i8.emplace(static_cast<std::size_t>(s.max_routed * dim), stream, mr);
+    routed_sq.emplace(static_cast<std::size_t>(s.max_routed), stream, mr);
+  }
+  std::optional<int8_list_codes> lists;
+  if (plan.codes_int8) {
+    lists = int8_list_codes{
+      vss::code_rotation_ref{_lists->code_rotation ? _lists->code_rotation->data() : nullptr,
+                             _lists->code_rotation_structured},
+      static_cast<float const*>(_lists->code_offset->data()),
+      _lists->code_scale};
+  }
+  s.probe.code_int8(
+    s.search_queries.data_handle(), n_left, dim, lists ? &*lists : nullptr, stream, mr);
+}
 
-    // Running [n_left x k_join] accumulator in the caller's row order, seeded with misses so
-    // a row's first answer merges against nothing. Each slice folds its answer in through the
-    // rows it served, so device memory does not grow with n_probes: a row's answers from its
-    // n_probes clusters never coexist.
-    {
-      auto const total = vss::column_size(n_left * k_join, "vector join output");
-      st.acc_neighbors = cudf::make_column_from_scalar(miss_id, total, stream, mr);
-      st.acc_distances = cudf::make_column_from_scalar(miss_distance, total, stream, mr);
+/// A block of half copies (carried_routes()) that the FP32 search takes reads its FP32 rows in
+/// their place: the copies are not the rows, and are infinite or NaN where a row is past half's
+/// range.
+void sirius_physical_vector_join_stream::clustered_search::search_fp32_rows()
+{
+  if (!st.block_probe) {
+    throw std::logic_error(
+      "[sirius_physical_vector_join_stream] a probe chunk of half copies searched in FP32");
+  }
+  // A piece at a time, so the host holds a bounded buffer outside its pool, not the block.
+  auto const ids        = block_corpus_rows();
+  auto const row_floats = static_cast<std::size_t>(dim);
+  auto const piece =
+    std::max<std::size_t>(1, (std::size_t{64} << 20) / (row_floats * sizeof(float)));
+  std::vector<float> rows(std::min(piece, ids.size()) * row_floats);
+  std::vector<std::int64_t> part;
+  for (std::size_t at = 0; at < ids.size(); at += piece) {
+    auto const n = std::min(piece, ids.size() - at);
+    part.assign(ids.begin() + static_cast<std::ptrdiff_t>(at),
+                ids.begin() + static_cast<std::ptrdiff_t>(at + n));
+    w.reads.seconds += read_fp32_rows(part, rows.data());
+    // From a pageable buffer: the call returns once the piece is copied out of it.
+    CUDF_CUDA_TRY(cudaMemcpyAsync(st.block_probe->data() + at * row_floats,
+                                  rows.data(),
+                                  n * row_floats * sizeof(float),
+                                  cudaMemcpyHostToDevice,
+                                  stream.get()));
+  }
+  if (s.unit_probe) {
+    vss::normalize_rows(st.queries.data_handle(), n_left, dim, s.unit_probe->data(), stream);
+  }
+}
+
+/// The probe rounded to FP16, with its norms and rounding error. False, with its FP32 rows on the
+/// device, when a row is outside FP16's range.
+/// A probe block read from the corpus scan's half-precision batches (carried_routes()) holds its
+/// rows' half copies, which measure no rounding error: each row's own is on record. The bounds
+/// and limits that count the probe rows' errors read these.
+void sirius_physical_vector_join_stream::clustered_search::use_recorded_probe_errors()
+{
+  s.probe.use_recorded_errors(block_corpus_rows(), _op._half_row_error, stream);
+}
+
+/// What a bound from this block's rows to chunk @p j's half rows allows for: the chunk's largest
+/// rounding error, and the block's own when its rows are half copies too.
+float sirius_physical_vector_join_stream::clustered_search::bound_rounding(std::size_t j) const
+{
+  return _op._half_chunk_error[j] + (_op._route_column ? s.probe.half_error_max : 0.f);
+}
+
+bool sirius_physical_vector_join_stream::clustered_search::code_probe_f16()
+{
+  if (s.probe.code_f16(probe_rows_view(), stream, mr)) { return true; }
+  // The FP32 search holds the block's rows on the device and gathers a cluster's worth of them,
+  // which the model of a search over host rows does not hold: a block they do not fit beside
+  // its steps is cut here, before it reads a chunk.
+  if (block != nullptr && _op.scanned_model_applies()) {
+    auto const extra = static_cast<std::size_t>(n_left + s.max_routed) *
+                       static_cast<std::size_t>(dim) * sizeof(float);
+    if (device_room() < extra + fp32_step_room()) {
+      _op.cut_block_short_of_room(*join_in, "with its probe rows searched in FP32");
     }
   }
+  block_rows_to_device();
+  return false;
+}
 
-  /// What each task over a block keeps at hand from its plan.
-  void keep_from_plan()
-  {
-    // The FLOAT16 rows' largest rounding error and norm, which the filter limit allows for: the
-    // lists' own, or for a scanned corpus the staged chunk's, set as each chunk is coded.
-    row_half_error = _lists != nullptr ? _lists->half_error : 0.f;
-    row_norm_max   = _lists != nullptr ? _lists->max_row_norm : 0.f;
-    // Where the FP32 re-score reads a layout row: the lists' kept rows, or for a scanned corpus the
-    // staged chunk, pointed at as each chunk is coded (its candidates are flushed before it goes).
-    exact_source = plan.rescore && _lists != nullptr ? _lists->exact_source() : vss::exact_rows{};
+/// The block's FP32 probe rows, on the device or as host pieces (for_each_host_piece()).
+probe_rows sirius_physical_vector_join_stream::clustered_search::probe_rows_view()
+{
+  probe_rows rows;
+  rows.n   = n_left;
+  rows.dim = dim;
+  if (st.probe_rows_on_host) {
+    rows.host_pieces = [this](probe_rows::piece_use const& use) { for_each_host_piece(use); };
+  } else {
+    rows.device = s.search_queries.data_handle();
   }
+  return rows;
+}
 
-  /// Settles the search's form, from the join, the lists and the probe's rows, coding the probe on
-  /// the way.
-  void plan_search()
-  {
-    auto const& nearest_edges     = s.routed->nearest_edges;
-    bool const bound_gemm_enabled = [] {
-      auto const* v = std::getenv("SIRIUS_VSS_BOUND_GEMM");
-      return v == nullptr || std::strcmp(v, "0") != 0;
-    }();
-    bool const l2 = plan.search_metric == cuvs::distance::DistanceType::L2Expanded ||
-                    plan.search_metric == cuvs::distance::DistanceType::L2SqrtExpanded;
-    lists_shape lists;
-    if (_lists != nullptr) {
-      lists.present    = true;
-      lists.encoding   = _lists->encoding;
-      lists.on_device  = _lists->tier == cucascade::memory::Tier::GPU;
-      lists.exact_rows = _lists->has_exact_rows();
-      lists.row_sq     = _lists->row_sq != nullptr;
-      lists.n_offsets  = _lists->offsets.size();
-      lists.n_rows     = _lists->offsets.empty() ? 0 : _lists->offsets.back();
-    }
-    plan_coded_search(
-      s.plan, lists, dim, l2, radius_join, gemm_search_enabled(), bound_gemm_enabled);
-    if (plan.int8_search && !plan.codes_int8) {
-      // A probe with a non-byte value leaves the search of byte lists to the FP32 rows.
-      s.plan.int8_search =
-        rows_hold_bytes(s.search_queries.data_handle(), n_left * dim, stream, mr);
-    }
-    code_probe_int8();
-
-    // Bounded search (plan_int8_bound()). SIRIUS_VSS_SEED=0 turns the seed of sweep 0 off,
-    // =force seeds INT8 lists on the device past the partition-size test.
-    std::string_view const seed_switch = [] {
-      auto const* v = std::getenv("SIRIUS_VSS_SEED");
-      return v == nullptr ? std::string_view{} : std::string_view{v};
-    }();
-    bool const seed_enabled = seed_switch != "0";
-    int8_bound_inputs int8_bound;
-    int8_bound.dim                    = dim;
-    int8_bound.probe_rows             = n_left;
-    int8_bound.k                      = k_join;
-    int8_bound.radius_join            = radius_join;
-    int8_bound.inner_product          = ip;
-    int8_bound.cut_by_earlier         = st.earlier_cut != nullptr;
-    int8_bound.bound_gemm             = bound_gemm_enabled;
-    int8_bound.seed_setting           = std::getenv("SIRIUS_VSS_SEED");
-    int8_bound.running_bound_setting  = std::getenv("SIRIUS_VSS_RUNNING_BOUND");
-    int8_bound.int8_no_seed_setting   = std::getenv("SIRIUS_VSS_INT8_NO_SEED");
-    int8_bound.f16_no_seed_setting    = std::getenv("SIRIUS_VSS_F16_NO_SEED");
-    int8_bound.available_device_bytes = [&] { return mem_space->get_available_memory(stream); };
-    bool const seedable               = plan_int8_bound(s.plan, lists, int8_bound);
-    f16_bound_inputs f16_bound;
-    f16_bound.dim           = dim;
-    f16_bound.l2            = l2;
-    f16_bound.inner_product = ip;
-    f16_bound.radius_join   = radius_join;
-    bool const half_radius =
-      radius_join && _op._half_error_column.has_value() && !keyed && !best_only;
-    f16_bound.half_radius      = half_radius;
-    f16_bound.cut_by_earlier   = st.earlier_cut != nullptr;
-    f16_bound.gemm_search      = gemm_search_enabled();
-    f16_bound.bound_gemm       = bound_gemm_enabled;
-    f16_bound.scan_bounded     = scan_bounded_enabled();
-    f16_bound.chunk_errors     = _op._half_chunk_error;
-    auto const f16_shapes      = plan_f16_shapes(plan, lists, f16_bound);
-    bool const scan_f16_shape  = f16_shapes.scan;
-    bool const f16_lists_shape = f16_shapes.lists;
-    // The probe is rounded like the rows, with its rounded norms and its own rounding error. A
-    // probe row past half's range (a component of 65520 or more becomes infinite) would make its
-    // pairs' filter values infinite or NaN, which no limit admits: its true pairs would be dropped
-    // with no error. So the probe rows are held to the rows' own check (kmeans_functions.cpp: a
-    // norm under 65504), and a batch with one outside it is searched in FP32 instead: a scanned
-    // corpus from its staged FP32 chunks, FLOAT16 lists from their kept FP32 rows.
-    bool probe_in_f16_range = true;
-    if (!scan_f16_shape) { block_rows_to_device(); }
-    if (scan_f16_shape || f16_lists_shape) { probe_in_f16_range = code_probe_f16(); }
-    if (probe_in_f16_range && s.probe.half_error && _op._route_column) {
-      use_recorded_probe_errors();
-    }
-    plan_f16_bound(s.plan, f16_shapes, probe_in_f16_range);
-    if (_op._half_error_column) {
-      // The corpus's vector column holds the rows' half copies. Only the bounded search over a
-      // scanned corpus allows for what they lost; any other would score the copies as the rows.
-      // A block that search does not take (a probe row outside half's range, one probe of a top-k
-      // join, the bounded search switched off, an earlier_by cut) reads the batches' FP32 column
-      // instead, as it would a corpus stored in full precision.
-      if ((pair_step != nullptr || building_for_pairs) && !half_radius) {
-        throw std::runtime_error(
-          "[sirius_physical_vector_join_stream] the corpus was stored in half precision beside its "
-          "FP32 rows (the general mode), which a join run as pair tasks does not read; set "
-          "SIRIUS_VSS_TIER_HALF=0 for this join");
-      }
-      if (!plan.scan_f16 && !_op._corpus_exact) {
-        throw std::runtime_error(
-          "[sirius_physical_vector_join_stream] the corpus was stored in half precision with its "
-          "FP32 rows in arrival order beside it (the general mode), which the bounded "
-          "half-precision search reads, and this block cannot take that search: a probe or corpus "
-          "row lies outside half precision's range. SIRIUS_VSS_HALF_SIDE=0 keeps the FP32 rows in "
-          "the corpus batches, which any search can read");
-      }
-      if (!plan.scan_f16 && _op._route_column) { search_fp32_rows(); }
-      // Every corpus row equal to its half copy (each chunk's largest rounding error zero): the
-      // half rows are the rows, and the block searches them as a corpus stored in half precision
-      // without the intervals, their log or a settle.
-      bool const corpus_exact = std::all_of(_op._half_chunk_error.begin(),
-                                            _op._half_chunk_error.end(),
-                                            [](float e) { return e == 0.f; });
-      s.plan.half_intervals   = plan.scan_f16 && !corpus_exact;
-      s.plan.fp32_corpus      = !plan.scan_f16;
-      // The candidates' re-score would bring FP32 probe rows over from the host, a gather and a
-      // copy per chunk. It reads the half copies the device already holds instead, as it does
-      // for rows that equal them (probe.exact_in_half), and the intervals allow for what those
-      // lost as they do for the corpus rows'.
-      // A k-NN block whose rows found no host room re-scores the same half copies: a pair the
-      // settle does not read then reports the distance it would on the host, zero for a row and
-      // itself. A radius join's pair tasks hold their rows on the device and keep the FP32 rows.
-      // Probe rows that are half copies (carried_routes()) are re-scored as such wherever they are.
-      if (plan.half_intervals && !s.probe.exact_in_half && s.probe.f16.has_value() &&
-          (st.probe_rows_on_host || !radius_join || _op._route_column)) {
-        s.plan.half_probe = true;
-        w.half_probe_error.resize(static_cast<std::size_t>(n_left));
-        CUDF_CUDA_TRY(cudaMemcpyAsync(w.half_probe_error.data(),
-                                      s.probe.half_error->data(),
-                                      w.half_probe_error.size() * sizeof(float),
-                                      cudaMemcpyDeviceToHost,
-                                      stream.get()));
-        stream.sync();
-      }
-    }
-    // FLOAT16 lists the bounded search does not answer (a cosine join over rows as they are, a
-    // probe row past half's range, the bounded search switched off): their chunks are staged from
-    // the kept FP32 rows, in layout order, so the FP32 search scores what the rows hold. Over the
-    // half rows it would be exact for the rounded rows, and report their distances.
-    if (_lists != nullptr && _lists->encoding == vss::list_encoding::float16 && !plan.f16_bounded) {
-      if (!_lists->has_exact_rows()) {
-        throw std::runtime_error(
-          "[sirius_physical_vector_join_stream] these float16 cluster lists kept no FP32 rows, "
-          "which a " +
-          _request.metric +
-          " join outside the bounded search reads; rebuild the lists with storage => 'float32'");
-      }
-      s.exact_lists_corpus.emplace(*_lists, /*exact_rows=*/true);
-    }
-    if (plan.first_met && !plan.scan_f16) {
-      // The rows lead with their first-met cluster and the search that reads it that way is off (a
-      // probe row outside half's range): any cluster's k-th bounds a row, so the other searches
-      // stand, with the room their own first sweep needs. It also keeps the first-met bound to rows
-      // in half's range, whose expanded FP32 scores are finite, which that bound relies on.
-      s.plan.first_met = false;
-      if (routed_queries) {
-        routed_queries->resize(
-          static_cast<std::size_t>(
-            (st.probe_rows_on_host ? std::min(s.max_nearest, kFirstMetPieceRows) : s.max_routed) *
-            dim),
-          stream);
-      }
-    }
-    s.plan.any_bounded = plan.bounded || plan.f16_bounded;
-    plan_rescore(s.plan, radius_join, _request.score_read, best_only, ip);
-    keep_from_plan();
-    // Lists on the device run sweep 0 -- each row's nearest cluster, which only sets the bounded
-    // sweep's starting bound -- as a bounded search too, a few grouped launches instead of a GEMM
-    // and a selection per cluster. Its own bound comes from the first kSeedSample rows of that
-    // cluster: their k-th smallest distance, which for INT8 codes and FLOAT16 rows is first raised
-    // by both sides' coding or rounding error so it bounds the FP32 distance. What passes is merged
-    // (re-scored in FP32 where the rows are inexact), so sweep 1 starts from the nearest cluster's
-    // exact k-th and need not search that cluster again. SIRIUS_VSS_SEED=0 keeps the GEMM.
-    // The seed is CUDA-core work per probe row (a warp per row against a quarter of its nearest
-    // cluster, at most kSeedSample rows); ranking each row's nearest cluster on the tensor cores
-    // instead (gemm_f16_topk below, as host lists do) costs a GEMM and a selection per (task,
-    // cluster) slice plus a second search of that cluster in sweep 1. So the seed pays while the
-    // slices carry little seed work -- few probe rows a cluster, as in a small probe batch -- and
-    // the ranked pass once they carry much. A task over clustered FLOAT16 lists on the device ranks
-    // when its mean seed work per slice (nearest-cluster probe rows x sample rows x width) reaches
-    // SIRIUS_VSS_SWEEP0_SLICE_MACS. SIRIUS_VSS_SWEEP0=seed | ranked forces either;
-    // SIRIUS_VSS_SEED=0 still means the grouped CUDA-core ranking (nearest_cluster_topk).
-    s.plan.ranked_sweep0 = false;
-    if (plan.f16_bounded && _lists != nullptr && _lists->tier == cucascade::memory::Tier::GPU &&
-        _lists->offsets.size() > 2 && plan.running_bound_rows == 0 && !radius_join && !ip &&
-        seed_enabled && s.probe.f16) {
-      auto const* sw       = std::getenv("SIRIUS_VSS_SWEEP0");
-      auto const rule      = rank_sweep0(_lists->offsets,
-                                    nearest_edges,
-                                    k_join,
-                                    dim,
-                                    sw,
-                                    std::getenv("SIRIUS_VSS_SWEEP0_SLICE_MACS"),
-                                    kSweep0RankedSliceMacs);
-      s.plan.ranked_sweep0 = rule.ranked;
-      if (dbg) {
-        std::fprintf(stderr,
-                     "[vecjoin-phase] sweep-0 rule: %lld probe rows over %lld nearest slices, "
-                     "seed work %.3g MACs a slice (ranked from %.3g, SIRIUS_VSS_SWEEP0=%s): %s\n",
-                     static_cast<long long>(n_left),
-                     static_cast<long long>(rule.slices),
-                     rule.slices > 0 ? rule.seed_macs / static_cast<double>(rule.slices) : 0.0,
-                     rule.threshold,
-                     sw == nullptr ? "auto" : sw,
-                     plan.ranked_sweep0 ? "ranked" : "seed");
-      }
-    }
-    sweep0_inputs sweep0;
-    sweep0.radius_join        = radius_join;
-    sweep0.inner_product      = ip;
-    sweep0.seed_enabled       = seed_enabled;
-    sweep0.int8_seedable      = seedable;
-    sweep0.f16_gemm_setting   = std::getenv("SIRIUS_VSS_F16_GEMM");
-    sweep0.code_bound_setting = std::getenv("SIRIUS_VSS_SWEEP0_CODE_BOUND");
-    plan_sweep0(s.plan, lists, sweep0);
-    if (plan.f16_sweep0 && !building_for_pairs) {
-      routed_f16.emplace(static_cast<std::size_t>(s.max_routed * dim), stream, mr);
-      routed_sqf.emplace(static_cast<std::size_t>(s.max_routed), stream, mr);
-    }
-    if (plan.f16_bounded) {
-      // The probe was rounded above, and is within half's range.
-      if (ip) {
-        // The filter kernels compute |q|^2 + |x|^2 - 2 q.x from the norms they are handed: with
-        // zeros on both sides that is -2 q.x, the inner-product distance, exactly.
-        s.probe.ip_zero_sq.emplace(static_cast<std::size_t>(n_left), stream, mr);
-        CUDF_CUDA_TRY(cudaMemsetAsync(
-          s.probe.ip_zero_sq->data(), 0, s.probe.ip_zero_sq->size() * sizeof(float), stream.get()));
-        if (_lists != nullptr && !_lists->offsets.empty()) {
-          s.probe.ip_row_zero_sq.emplace(
-            static_cast<std::size_t>(std::max<std::int64_t>(_lists->offsets.back(), 1)),
-            stream,
-            mr);
-          CUDF_CUDA_TRY(cudaMemsetAsync(s.probe.ip_row_zero_sq->data(),
-                                        0,
-                                        s.probe.ip_row_zero_sq->size() * sizeof(float),
-                                        stream.get()));
-        }
-      }
-    }
-    plan_bound_checks(s.plan, radius_join, std::getenv("SIRIUS_VSS_GAP_RESCORE"));
-    grouping_inputs grouping;
-    grouping.lists           = _lists != nullptr;
-    grouping.lists_on_device = _lists != nullptr && _lists->tier == cucascade::memory::Tier::GPU;
-    grouping.cutlass_tiles   = plan.f16_bounded && vss::bound_filter_f16_uses_cutlass(dim);
-    grouping.group_slice_bytes =
-      grouping.cutlass_tiles ? vss::bound_filter_f16_group_slice_bytes() : 0;
-    grouping.dim              = dim;
-    grouping.m_max_setting    = std::getenv("SIRIUS_VSS_GROUP_M_MAX");
-    grouping.work_max_setting = std::getenv("SIRIUS_VSS_GROUP_WORK_MAX");
-    plan_grouping(s.plan, grouping);
-    plan_host_pairs(
-      s.plan, keyed, best_only, st.earlier_cut != nullptr, std::getenv("SIRIUS_VSS_PAIRS_TO_HOST"));
-    s.plan.pair_budget = plan.pairs_to_host ? _op.host_pair_budget() : 0;
-    if (dbg) {
-      std::fprintf(stderr,
-                   "[vecjoin-phase] paths: sweep-0 bound from codes %d, pairs to host %d, single "
-                   "list without a seed %d\n",
-                   static_cast<int>(plan.sweep0_bound_from_codes),
-                   static_cast<int>(plan.pairs_to_host),
-                   static_cast<int>(plan.hold_codes_pairs));
-    }
-
-    w.running_piece = plan.running_bound_rows;
-
-    // Probe blocks are sized to share the device, so only a lone small one keeps chunks.
-    bool const small_lone_block = block != nullptr && _op._planned_blocks == 1 &&
-                                  _op.estimate_for_rows(static_cast<std::size_t>(block->rows)) <=
-                                    mem_space->get_max_memory() / 8;
-    plan_chunks(s.plan,
-                _lists != nullptr && _lists->tier == cucascade::memory::Tier::HOST,
-                radius_join,
-                block == nullptr || small_lone_block,
-                std::getenv("SIRIUS_VSS_SEED_TIGHTEN"));
-    // The per-row norms the searches read (INT32 for byte rows, FP32 for half rows) are copied in
-    // behind the rows, so lists on the host keep none of their size on the device.
-    // An inner product's filter reads zeros in their place (see probe_filter_sq).
-    s.list_norms = _lists == nullptr ? nullptr
-                   : s.probe.ip_row_zero_sq
-                     ? static_cast<void const*>(s.probe.ip_row_zero_sq->data())
-                   : _lists->encoding == vss::list_encoding::float16
-                     ? (_lists->row_sq_f32 ? _lists->row_sq_f32->data() : nullptr)
-                     : (_lists->row_sq ? _lists->row_sq->data() : nullptr);
-
-    // Sweep 0 of a bounded search only reads each row's nearest cluster, so only the chunks
-    // holding one; with few probe rows that is a small part of what sweep 1 reads.
-    if (plan.any_bounded) {
-      for (auto const j : s.needed_chunks) {
-        for (auto const& slice : runs_of(j)) {
-          if (nearest_edges[static_cast<std::size_t>(slice.cluster)] > 0) {
-            s.nearest_chunks.push_back(j);
-            break;
-          }
-        }
-      }
-    }
+void sirius_physical_vector_join_stream::clustered_search::code_limits(float const* bound_rows,
+                                                                       float* limit,
+                                                                       bool lower)
+{
+  if (plan.codes_int8 || plan.f16_bounded) {
+    op::code_limits(code_terms(), bound_rows, n_left, limit, lower, stream);
   }
+}
 
-  /// The probe in the lists' codes, with its norms.
-  void code_probe_int8()
-  {
-    if (!plan.int8_search) { return; }
-    s.probe.allocate_int8(n_left, dim, stream, mr);
-    if (!building_for_pairs) {
-      routed_i8.emplace(static_cast<std::size_t>(s.max_routed * dim), stream, mr);
-      routed_sq.emplace(static_cast<std::size_t>(s.max_routed), stream, mr);
-    }
-    std::optional<int8_list_codes> lists;
-    if (plan.codes_int8) {
-      lists = int8_list_codes{
-        vss::code_rotation_ref{_lists->code_rotation ? _lists->code_rotation->data() : nullptr,
-                               _lists->code_rotation_structured},
-        static_cast<float const*>(_lists->code_offset->data()),
-        _lists->code_scale};
-    }
-    s.probe.code_int8(
-      s.search_queries.data_handle(), n_left, dim, lists ? &*lists : nullptr, stream, mr);
+void sirius_physical_vector_join_stream::clustered_search::refresh_code_limit(
+  float const* bound_rows)
+{
+  code_limits(bound_rows, code_limit_data(), false);
+}
+
+/// The filter limit this search reads. A scanned chunk's limit allows for that chunk's rounding,
+/// so a pair task keeps its own: the block's search state is the build's, read as it left it by
+/// every pair task of the block and by a retry.
+float* sirius_physical_vector_join_stream::clustered_search::code_limit_data()
+{
+  if (pair_step == nullptr || !plan.scan_f16) { return s.probe.code_limit->data(); }
+  if (!own_code_limit) { own_code_limit.emplace(static_cast<std::size_t>(n_left), stream, mr); }
+  return own_code_limit->data();
+}
+
+// The probe norms the filter kernels read: zeros for an inner product (see above).
+float const* sirius_physical_vector_join_stream::clustered_search::probe_filter_sq()
+{
+  return s.probe.ip_zero_sq ? s.probe.ip_zero_sq->data() : s.probe.sqf->data();
+}
+
+// The terms the filter limit widens by (code_limits), turned around: a code distance as an
+// FP32 bound, exactly as the seeds raise theirs.
+vss::code_bound_terms sirius_physical_vector_join_stream::clustered_search::code_terms()
+{
+  if (plan.codes_int8) {
+    return s.probe.terms(row_codes{true, _lists->code_error, _lists->code_scale});
   }
+  return s.probe.terms(row_codes{false, row_half_error, 1.f, row_norm_max, dim, ip});
+}
 
-  /// A block of half copies (carried_routes()) that the FP32 search takes reads its FP32 rows in
-  /// their place: the copies are not the rows, and are infinite or NaN where a row is past half's
-  /// range.
-  void search_fp32_rows()
-  {
-    if (!st.block_probe) {
-      throw std::logic_error(
-        "[sirius_physical_vector_join_stream] a probe chunk of half copies searched in FP32");
+// Exactness, in the notation of the lemma (sections/3-motiv.tex, "Error-bounded filtering").
+// For probe row r and build row s let c(r, s) be the filter value (the code distance) and
+// delta(r, s) the re-scored FP32 distance. b_r, the row's bound (the k-th re-scored distance it
+// holds, or the seed's), never falls below delta*_r, its true k-th FP32 distance. The lemma's
+// widened limit (code_limits: float16_bound_limit, int8_code_limit)
+//   L_r(b) = ((sqrt(b) + e_r + e)^2 + eta_r)(1 + 2^-20)
+// keeps every pair within b:  delta(r, s) <= b  =>  c(r, s) <= L_r(b).  Its converse, the bound
+// the seeds raise a k-th code distance to (float16_seed_upper_bound, int8_seed_upper_bound),
+//   U_r(c) = (sqrt(c + eta_r) + e_r + e)^2 (1 + 2^-20),
+// gives  c(r, s) <= c  =>  delta(r, s) <= U_r(c),  from the same e_r, e and eta_r (INT8: eta_r
+// = 0, codes exact in int32, and c in units of the codes' scale squared). Let a stretch hold
+// row r's candidates with codes c_(1) <= c_(2) <= ..., none of them a pair r's accumulator
+// holds, and acc_(i) its i-th re-scored distance (acc_(0) = -inf). Each of b_r and
+// max(acc_(k-j), U_r(c_(j))) for j = 0..k has k distinct pairs within it, so
+//   B_r = min(b_r, min_j max(acc_(k-j), U_r(c_(j))))  >=  delta*_r,
+// and a candidate with  c > L_r(B_r)  has delta > B_r >= delta*_r: strictly past the k-th, not
+// in r's top-k under any order of ties. It is dropped without reading its FP32 row.
+// The gap check: the first m k candidates are all that can be in r's top-k when
+// c_(mk) > L_r(B_r), which, as B_r <= U_r(c_(k)), holds whenever
+//   c_(mk) > L_r(U_r(c_(k))) ~ (sqrt(c_(k) + eta_r) + 2 (e_r + e))^2 + eta_r,
+// i.e. "c_(mk) - e_r > c_(k) + e_r" in distance units with e_r + e the error of a pair.
+// Comparing every candidate with L_r(B_r) applies that test at every m at once: it keeps fewer
+// than m k exactly where the check passes for m (2, then 4), and where both fail it still drops
+// what lies past L_r(B_r) instead of re-scoring all. Nothing within B_r is dropped, so the
+// merge keeps the same pairs as without the trim, up to which of several pairs tied at exactly
+// the k-th distance it keeps -- which the filter's appends, in no fixed order, already leave
+// open from one run to the next. (The kernels use 1 + 1e-6 for 1 + 2^-20, in the limits and
+// seeds alike.)
+void sirius_physical_vector_join_stream::clustered_search::gap_trim()
+{
+  if (!plan.gap_rescore || w.buffer.pending == 0) { return; }
+  account_scope const in_stage{acct, in_sweep(vector_join_account::rescore_trim), true};
+  auto const t0 = debug_mark();
+  w.buffer.bound_from_codes(st.acc_distances->view().data<float>(),
+                            n_left,
+                            k_join,
+                            s.probe.bound->data(),
+                            code_terms(),
+                            stream,
+                            mr);
+  // In place: each row's limit is computed from its own bound alone.
+  code_limits(w.buffer.gap_limit->data(), w.buffer.gap_limit->data(), false);
+  w.buffer.keep_within(w.buffer.gap_limit->data(), stream, mr);
+  if (dbg) { w.trim_seconds += std::chrono::duration<double>(debug_mark() - t0).count(); }
+}
+
+// The candidates' FP32 distances, over host probe rows: their rows are brought over a slice of
+// the candidates at a time, each distinct row once, up to kRows of them. The rows and their
+// slots are read on the host, where each slice's copy starts from. Rows re-scored from their
+// half copies are widened from those on the device, wherever the FP32 rows are.
+void sirius_physical_vector_join_stream::clustered_search::rescore_from_host_rows()
+{
+  constexpr std::size_t kRescoreBytes = std::size_t{256} << 20;
+  auto const row_bytes                = static_cast<std::size_t>(dim) * sizeof(float);
+  auto const kRows                    = std::max<std::size_t>(1, kRescoreBytes / row_bytes);
+  if (w.host_row_slot.empty()) { w.host_row_slot.assign(static_cast<std::size_t>(n_left), -1); }
+  std::vector<std::int32_t> rows(static_cast<std::size_t>(w.buffer.pending));
+  CUDF_CUDA_TRY(cudaMemcpyAsync(rows.data(),
+                                w.buffer.candidates->rows.data(),
+                                rows.size() * sizeof(std::int32_t),
+                                cudaMemcpyDeviceToHost,
+                                stream.get()));
+  stream.sync();
+  std::vector<std::int32_t> distinct;
+  bool const from_half = (s.probe.exact_in_half || plan.half_probe) && s.probe.f16.has_value();
+  if (!from_half && w.rescore_rows.data == nullptr) {
+    void* pinned = nullptr;
+    CUDF_CUDA_TRY(cudaMallocHost(&pinned, kRows * row_bytes));
+    w.rescore_rows.data = static_cast<float*>(pinned);
+  }
+  auto* const staged = w.rescore_rows.data;
+  for (std::size_t from = 0; from < rows.size();) {
+    distinct.clear();
+    auto to = from;
+    for (; to < rows.size(); ++to) {
+      auto& slot = w.host_row_slot[static_cast<std::size_t>(rows[to])];
+      if (slot < 0) {
+        if (distinct.size() == kRows) { break; }
+        slot = static_cast<std::int32_t>(distinct.size());
+        distinct.push_back(rows[to]);
+      }
+      rows[to] = slot;
     }
-    // A piece at a time, so the host holds a bounded buffer outside its pool, not the block.
-    auto const ids        = block_corpus_rows();
-    auto const row_floats = static_cast<std::size_t>(dim);
-    auto const piece =
-      std::max<std::size_t>(1, (std::size_t{64} << 20) / (row_floats * sizeof(float)));
-    std::vector<float> rows(std::min(piece, ids.size()) * row_floats);
-    std::vector<std::int64_t> part;
-    for (std::size_t at = 0; at < ids.size(); at += piece) {
-      auto const n = std::min(piece, ids.size() - at);
-      part.assign(ids.begin() + static_cast<std::ptrdiff_t>(at),
-                  ids.begin() + static_cast<std::ptrdiff_t>(at + n));
-      w.reads.seconds += read_fp32_rows(part, rows.data());
-      // From a pageable buffer: the call returns once the piece is copied out of it.
-      CUDF_CUDA_TRY(cudaMemcpyAsync(st.block_probe->data() + at * row_floats,
-                                    rows.data(),
-                                    n * row_floats * sizeof(float),
+    auto const staged_floats = distinct.size() * static_cast<std::size_t>(dim);
+    if (!from_half) { st.host_rows->gather(distinct.data(), distinct.size(), staged); }
+    for (auto const row : distinct) {
+      w.host_row_slot[static_cast<std::size_t>(row)] = -1;
+    }
+    rmm::device_uvector<float> device_rows(staged_floats, stream, mr);
+    rmm::device_uvector<std::int32_t> slots(to - from, stream, mr);
+    if (from_half) {
+      // The rows' halves, which the device holds, widened here without the gather or the copy:
+      // the FP32 rows the host would send when the rows equal their halves, and otherwise
+      // (half_probe) rows whose rounding the candidates' intervals allow for.
+      std::vector<std::int64_t> wide_rows(distinct.begin(), distinct.end());
+      rmm::device_uvector<std::int64_t> device_ids(wide_rows.size(), stream, mr);
+      rmm::device_uvector<std::uint16_t> halves(staged_floats, stream, mr);
+      // From a pageable vector, so the copy has completed when the call returns.
+      CUDF_CUDA_TRY(cudaMemcpyAsync(device_ids.data(),
+                                    wide_rows.data(),
+                                    wide_rows.size() * sizeof(std::int64_t),
+                                    cudaMemcpyHostToDevice,
+                                    stream.get()));
+      vss::gather_bytes(s.probe.f16->data(),
+                        dim * static_cast<std::int64_t>(sizeof(std::uint16_t)),
+                        device_ids.data(),
+                        static_cast<std::int64_t>(wide_rows.size()),
+                        halves.data(),
+                        stream);
+      vss::widen_float16(
+        halves.data(), static_cast<std::int64_t>(staged_floats), device_rows.data(), stream);
+      // The ids and halves go with this scope.
+      stream.sync();
+    } else {
+      // The rows' copy is still running when the call returns, and has landed by the sync
+      // below, before the next slice gathers over them.
+      CUDF_CUDA_TRY(cudaMemcpyAsync(device_rows.data(),
+                                    staged,
+                                    staged_floats * sizeof(float),
                                     cudaMemcpyHostToDevice,
                                     stream.get()));
     }
-    if (s.unit_probe) {
-      vss::normalize_rows(st.queries.data_handle(), n_left, dim, s.unit_probe->data(), stream);
-    }
-  }
-
-  /// The probe rounded to FP16, with its norms and rounding error. False, with its FP32 rows on the
-  /// device, when a row is outside FP16's range.
-  /// A probe block read from the corpus scan's half-precision batches (carried_routes()) holds its
-  /// rows' half copies, which measure no rounding error: each row's own is on record. The bounds
-  /// and limits that count the probe rows' errors read these.
-  void use_recorded_probe_errors()
-  {
-    s.probe.use_recorded_errors(block_corpus_rows(), _op._half_row_error, stream);
-  }
-
-  /// What a bound from this block's rows to chunk @p j's half rows allows for: the chunk's largest
-  /// rounding error, and the block's own when its rows are half copies too.
-  [[nodiscard]] float bound_rounding(std::size_t j) const
-  {
-    return _op._half_chunk_error[j] + (_op._route_column ? s.probe.half_error_max : 0.f);
-  }
-
-  [[nodiscard]] bool code_probe_f16()
-  {
-    if (s.probe.code_f16(probe_rows_view(), stream, mr)) { return true; }
-    // The FP32 search holds the block's rows on the device and gathers a cluster's worth of them,
-    // which the model of a search over host rows does not hold: a block they do not fit beside
-    // its steps is cut here, before it reads a chunk.
-    if (block != nullptr && _op.scanned_model_applies()) {
-      auto const extra = static_cast<std::size_t>(n_left + s.max_routed) *
-                         static_cast<std::size_t>(dim) * sizeof(float);
-      if (device_room() < extra + fp32_step_room()) {
-        _op.cut_block_short_of_room(*join_in, "with its probe rows searched in FP32");
-      }
-    }
-    block_rows_to_device();
-    return false;
-  }
-
-  /// The block's FP32 probe rows, on the device or as host pieces (for_each_host_piece()).
-  [[nodiscard]] probe_rows probe_rows_view()
-  {
-    probe_rows rows;
-    rows.n   = n_left;
-    rows.dim = dim;
-    if (st.probe_rows_on_host) {
-      rows.host_pieces = [this](probe_rows::piece_use const& use) { for_each_host_piece(use); };
-    } else {
-      rows.device = s.search_queries.data_handle();
-    }
-    return rows;
-  }
-
-  void code_limits(float const* bound_rows, float* limit, bool lower)
-  {
-    if (plan.codes_int8 || plan.f16_bounded) {
-      op::code_limits(code_terms(), bound_rows, n_left, limit, lower, stream);
-    }
-  }
-
-  void refresh_code_limit(float const* bound_rows)
-  {
-    code_limits(bound_rows, code_limit_data(), false);
-  }
-
-  /// The filter limit this search reads. A scanned chunk's limit allows for that chunk's rounding,
-  /// so a pair task keeps its own: the block's search state is the build's, read as it left it by
-  /// every pair task of the block and by a retry.
-  [[nodiscard]] float* code_limit_data()
-  {
-    if (pair_step == nullptr || !plan.scan_f16) { return s.probe.code_limit->data(); }
-    if (!own_code_limit) { own_code_limit.emplace(static_cast<std::size_t>(n_left), stream, mr); }
-    return own_code_limit->data();
-  }
-
-  // The probe norms the filter kernels read: zeros for an inner product (see above).
-  [[nodiscard]] float const* probe_filter_sq()
-  {
-    return s.probe.ip_zero_sq ? s.probe.ip_zero_sq->data() : s.probe.sqf->data();
-  }
-
-  // The terms the filter limit widens by (code_limits), turned around: a code distance as an
-  // FP32 bound, exactly as the seeds raise theirs.
-  [[nodiscard]] vss::code_bound_terms code_terms()
-  {
-    if (plan.codes_int8) {
-      return s.probe.terms(row_codes{true, _lists->code_error, _lists->code_scale});
-    }
-    return s.probe.terms(row_codes{false, row_half_error, 1.f, row_norm_max, dim, ip});
-  }
-
-  // Exactness, in the notation of the lemma (sections/3-motiv.tex, "Error-bounded filtering").
-  // For probe row r and build row s let c(r, s) be the filter value (the code distance) and
-  // delta(r, s) the re-scored FP32 distance. b_r, the row's bound (the k-th re-scored distance it
-  // holds, or the seed's), never falls below delta*_r, its true k-th FP32 distance. The lemma's
-  // widened limit (code_limits: float16_bound_limit, int8_code_limit)
-  //   L_r(b) = ((sqrt(b) + e_r + e)^2 + eta_r)(1 + 2^-20)
-  // keeps every pair within b:  delta(r, s) <= b  =>  c(r, s) <= L_r(b).  Its converse, the bound
-  // the seeds raise a k-th code distance to (float16_seed_upper_bound, int8_seed_upper_bound),
-  //   U_r(c) = (sqrt(c + eta_r) + e_r + e)^2 (1 + 2^-20),
-  // gives  c(r, s) <= c  =>  delta(r, s) <= U_r(c),  from the same e_r, e and eta_r (INT8: eta_r
-  // = 0, codes exact in int32, and c in units of the codes' scale squared). Let a stretch hold
-  // row r's candidates with codes c_(1) <= c_(2) <= ..., none of them a pair r's accumulator
-  // holds, and acc_(i) its i-th re-scored distance (acc_(0) = -inf). Each of b_r and
-  // max(acc_(k-j), U_r(c_(j))) for j = 0..k has k distinct pairs within it, so
-  //   B_r = min(b_r, min_j max(acc_(k-j), U_r(c_(j))))  >=  delta*_r,
-  // and a candidate with  c > L_r(B_r)  has delta > B_r >= delta*_r: strictly past the k-th, not
-  // in r's top-k under any order of ties. It is dropped without reading its FP32 row.
-  // The gap check: the first m k candidates are all that can be in r's top-k when
-  // c_(mk) > L_r(B_r), which, as B_r <= U_r(c_(k)), holds whenever
-  //   c_(mk) > L_r(U_r(c_(k))) ~ (sqrt(c_(k) + eta_r) + 2 (e_r + e))^2 + eta_r,
-  // i.e. "c_(mk) - e_r > c_(k) + e_r" in distance units with e_r + e the error of a pair.
-  // Comparing every candidate with L_r(B_r) applies that test at every m at once: it keeps fewer
-  // than m k exactly where the check passes for m (2, then 4), and where both fail it still drops
-  // what lies past L_r(B_r) instead of re-scoring all. Nothing within B_r is dropped, so the
-  // merge keeps the same pairs as without the trim, up to which of several pairs tied at exactly
-  // the k-th distance it keeps -- which the filter's appends, in no fixed order, already leave
-  // open from one run to the next. (The kernels use 1 + 1e-6 for 1 + 2^-20, in the limits and
-  // seeds alike.)
-  void gap_trim()
-  {
-    if (!plan.gap_rescore || w.buffer.pending == 0) { return; }
-    account_scope const in_stage{acct, in_sweep(vector_join_account::rescore_trim), true};
-    auto const t0 = debug_mark();
-    w.buffer.bound_from_codes(st.acc_distances->view().data<float>(),
-                              n_left,
-                              k_join,
-                              s.probe.bound->data(),
-                              code_terms(),
-                              stream,
-                              mr);
-    // In place: each row's limit is computed from its own bound alone.
-    code_limits(w.buffer.gap_limit->data(), w.buffer.gap_limit->data(), false);
-    w.buffer.keep_within(w.buffer.gap_limit->data(), stream, mr);
-    if (dbg) { w.trim_seconds += std::chrono::duration<double>(debug_mark() - t0).count(); }
-  }
-
-  // The candidates' FP32 distances, over host probe rows: their rows are brought over a slice of
-  // the candidates at a time, each distinct row once, up to kRows of them. The rows and their
-  // slots are read on the host, where each slice's copy starts from. Rows re-scored from their
-  // half copies are widened from those on the device, wherever the FP32 rows are.
-  void rescore_from_host_rows()
-  {
-    constexpr std::size_t kRescoreBytes = std::size_t{256} << 20;
-    auto const row_bytes                = static_cast<std::size_t>(dim) * sizeof(float);
-    auto const kRows                    = std::max<std::size_t>(1, kRescoreBytes / row_bytes);
-    if (w.host_row_slot.empty()) { w.host_row_slot.assign(static_cast<std::size_t>(n_left), -1); }
-    std::vector<std::int32_t> rows(static_cast<std::size_t>(w.buffer.pending));
-    CUDF_CUDA_TRY(cudaMemcpyAsync(rows.data(),
-                                  w.buffer.candidates->rows.data(),
-                                  rows.size() * sizeof(std::int32_t),
-                                  cudaMemcpyDeviceToHost,
-                                  stream.get()));
-    stream.sync();
-    std::vector<std::int32_t> distinct;
-    bool const from_half = (s.probe.exact_in_half || plan.half_probe) && s.probe.f16.has_value();
-    if (!from_half && w.rescore_rows.data == nullptr) {
-      void* pinned = nullptr;
-      CUDF_CUDA_TRY(cudaMallocHost(&pinned, kRows * row_bytes));
-      w.rescore_rows.data = static_cast<float*>(pinned);
-    }
-    auto* const staged = w.rescore_rows.data;
-    for (std::size_t from = 0; from < rows.size();) {
-      distinct.clear();
-      auto to = from;
-      for (; to < rows.size(); ++to) {
-        auto& slot = w.host_row_slot[static_cast<std::size_t>(rows[to])];
-        if (slot < 0) {
-          if (distinct.size() == kRows) { break; }
-          slot = static_cast<std::int32_t>(distinct.size());
-          distinct.push_back(rows[to]);
-        }
-        rows[to] = slot;
-      }
-      auto const staged_floats = distinct.size() * static_cast<std::size_t>(dim);
-      if (!from_half) { st.host_rows->gather(distinct.data(), distinct.size(), staged); }
-      for (auto const row : distinct) {
-        w.host_row_slot[static_cast<std::size_t>(row)] = -1;
-      }
-      rmm::device_uvector<float> device_rows(staged_floats, stream, mr);
-      rmm::device_uvector<std::int32_t> slots(to - from, stream, mr);
-      if (from_half) {
-        // The rows' halves, which the device holds, widened here without the gather or the copy:
-        // the FP32 rows the host would send when the rows equal their halves, and otherwise
-        // (half_probe) rows whose rounding the candidates' intervals allow for.
-        std::vector<std::int64_t> wide_rows(distinct.begin(), distinct.end());
-        rmm::device_uvector<std::int64_t> device_ids(wide_rows.size(), stream, mr);
-        rmm::device_uvector<std::uint16_t> halves(staged_floats, stream, mr);
-        // From a pageable vector, so the copy has completed when the call returns.
-        CUDF_CUDA_TRY(cudaMemcpyAsync(device_ids.data(),
-                                      wide_rows.data(),
-                                      wide_rows.size() * sizeof(std::int64_t),
-                                      cudaMemcpyHostToDevice,
-                                      stream.get()));
-        vss::gather_bytes(s.probe.f16->data(),
-                          dim * static_cast<std::int64_t>(sizeof(std::uint16_t)),
-                          device_ids.data(),
-                          static_cast<std::int64_t>(wide_rows.size()),
-                          halves.data(),
-                          stream);
-        vss::widen_float16(
-          halves.data(), static_cast<std::int64_t>(staged_floats), device_rows.data(), stream);
-        // The ids and halves go with this scope.
-        stream.sync();
-      } else {
-        // The rows' copy is still running when the call returns, and has landed by the sync
-        // below, before the next slice gathers over them.
-        CUDF_CUDA_TRY(cudaMemcpyAsync(device_rows.data(),
-                                      staged,
-                                      staged_floats * sizeof(float),
-                                      cudaMemcpyHostToDevice,
-                                      stream.get()));
-      }
-      try {
-        CUDF_CUDA_TRY(cudaMemcpyAsync(slots.data(),
-                                      rows.data() + from,
-                                      slots.size() * sizeof(std::int32_t),
-                                      cudaMemcpyHostToDevice,
-                                      stream.get()));
-        vss::exact_distances(device_rows.data(),
-                             slots.data(),
-                             0,
-                             w.buffer.candidates->ids.data() + from,
-                             w.buffer.candidates->distances.data() + from,
-                             static_cast<std::int64_t>(to - from),
-                             exact_source,
-                             dim,
-                             stream,
-                             mr,
-                             nullptr,
-                             0.f,
-                             ip);
-      } catch (...) {
-        // The rows' copy may still be reading the pinned buffer.
-        std::ignore = cudaStreamSynchronize(stream.get());
-        throw;
-      }
-      stream.sync();
-      from = to;
-    }
-  }
-
-  void flush()
-  {
-    if (w.buffer.pending == 0) { return; }
-    account_scope const in_stage{acct, in_sweep(vector_join_account::merge), true};
-    ++w.bounded_merges;
-    w.bounded_emitted += w.buffer.pending - w.buffer.pairs_back;
-    w.buffer.pairs_back = 0;
-    auto const t0       = debug_mark();
-    auto const* c_rows  = w.buffer.candidates->rows.data();
-    auto const* c_ids   = w.buffer.candidates->ids.data();
-    auto const* c_dist  = w.buffer.candidates->distances.data();
-    auto const done     = [&] {
-      w.buffer.clear(stream);
-      if (dbg) { w.rescore_seconds += std::chrono::duration<double>(debug_mark() - t0).count(); }
-    };
-    if (keyed && !best_only) {
-      // The pairs the keys drop are dropped before anything is re-scored; the rest are held to
-      // the radius as every pair of a threshold join is.
-      auto const no_limit = std::numeric_limits<float>::infinity();
-      auto const* row_map =
-        plan.rescore ? static_cast<std::int64_t const*>(_lists->row_ids->data()) : nullptr;
-      auto kept = plan.rescore ? vss::take_pairs(c_rows,
-                                                 c_ids,
-                                                 c_dist,
-                                                 w.buffer.pending,
-                                                 st.layout_keys,
-                                                 no_limit,
-                                                 nullptr,
-                                                 false,
-                                                 stream,
-                                                 mr)
-                               : vss::take_pairs(c_rows,
-                                                 c_ids,
-                                                 c_dist,
-                                                 w.buffer.pending,
-                                                 st.pin_keys,
-                                                 plan.radius_bound,
-                                                 nullptr,
-                                                 plan.sqrt_at_end,
-                                                 stream,
-                                                 mr);
-      if (plan.rescore && kept.rows.size() > 0) {
-        auto const n = static_cast<std::int64_t>(kept.rows.size());
-        vss::exact_distances(s.search_queries.data_handle(),
-                             kept.rows.data(),
-                             0,
-                             kept.ids.data(),
-                             kept.distances.data(),
-                             n,
-                             exact_source,
-                             dim,
-                             stream,
-                             mr,
-                             s.probe.certain_limit ? s.probe.certain_limit->data() : nullptr,
-                             plan.radius_bound,
-                             ip);
-        kept = vss::take_pairs(kept.rows.data(),
-                               kept.ids.data(),
-                               kept.distances.data(),
-                               n,
-                               {},
-                               plan.radius_bound,
-                               row_map,
-                               plan.sqrt_at_end,
-                               stream,
-                               mr);
-      }
-      if (kept.rows.size() > 0) {
-        auto const pairs = static_cast<std::int64_t>(kept.rows.size());
-        if (!count_only) {
-          found.left.push_back(std::make_unique<cudf::column>(
-            std::move(kept.rows), cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED), 0));
-          found.neighbors.push_back(std::make_unique<cudf::column>(
-            std::move(kept.ids), cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED), 0));
-          found.distances.push_back(
-            std::make_unique<cudf::column>(std::move(kept.distances),
-                                           cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED),
-                                           0));
-        }
-        note_radius_part(pairs);
-      }
-      done();
-      return;
-    }
-    if (best_only) {
-      if (plan.rescore) {
-        // The filter's distances are inexact, so a row's nearest by them is re-scored first: its
-        // exact distance bounds the row's best match, and the filter limit of that bound admits
-        // few of the row's other pairs. Those are re-scored too, and the rest never are.
-        rmm::device_uvector<std::int64_t> winner(static_cast<std::size_t>(n_left), stream, mr);
-        vss::best_match_winners(c_rows,
-                                c_ids,
-                                c_dist,
-                                w.buffer.pending,
-                                st.layout_keys,
-                                code_limit_data(),
-                                st.best_scratch->data(),
-                                winner.data(),
-                                n_left,
-                                stream);
-        for (bool const winners : {true, false}) {
-          auto taken   = vss::best_match_take(c_rows,
-                                            c_ids,
-                                            c_dist,
-                                            w.buffer.pending,
-                                            st.layout_keys,
-                                            code_limit_data(),
-                                            winner.data(),
-                                            winners,
-                                            stream,
-                                            mr);
-          auto const n = static_cast<std::int64_t>(taken.rows.size());
-          if (n == 0) { continue; }
-          vss::exact_distances(s.search_queries.data_handle(),
-                               taken.rows.data(),
-                               0,
-                               taken.ids.data(),
-                               taken.distances.data(),
-                               n,
-                               exact_source,
-                               dim,
-                               stream,
-                               mr,
-                               nullptr,
-                               0.f,
-                               ip);
-          fold_best(taken.rows.data(),
-                    taken.ids.data(),
-                    taken.distances.data(),
-                    n,
-                    plan.radius_bound,
-                    {},
-                    s.probe.bound->data());
-          refresh_code_limit(s.probe.bound->data());
-          st.best_rescored += n;
-        }
-      } else {
-        fold_best(c_rows,
-                  c_ids,
-                  c_dist,
-                  w.buffer.pending,
-                  plan.radius_bound,
-                  st.pin_keys,
-                  s.probe.bound->data());
-      }
-      done();
-      return;
-    }
-    if (!radius_join) { gap_trim(); }
-    w.gap_rescored += plan.rescore ? w.buffer.pending : 0;
-    std::optional<account_scope> rescore_stage;
-    rescore_stage.emplace(acct, in_sweep(vector_join_account::rescore_trim), true);
-    auto const t_rescore = debug_mark();
-    if (plan.rescore && (st.probe_rows_on_host || (plan.half_probe && !_op._route_column))) {
-      rescore_from_host_rows();
-    } else if (plan.rescore) {
-      vss::exact_distances(s.search_queries.data_handle(),
-                           w.buffer.candidates->rows.data(),
+    try {
+      CUDF_CUDA_TRY(cudaMemcpyAsync(slots.data(),
+                                    rows.data() + from,
+                                    slots.size() * sizeof(std::int32_t),
+                                    cudaMemcpyHostToDevice,
+                                    stream.get()));
+      vss::exact_distances(device_rows.data(),
+                           slots.data(),
                            0,
-                           w.buffer.candidates->ids.data(),
-                           w.buffer.candidates->distances.data(),
-                           w.buffer.pending,
+                           w.buffer.candidates->ids.data() + from,
+                           w.buffer.candidates->distances.data() + from,
+                           static_cast<std::int64_t>(to - from),
+                           exact_source,
+                           dim,
+                           stream,
+                           mr,
+                           nullptr,
+                           0.f,
+                           ip);
+    } catch (...) {
+      // The rows' copy may still be reading the pinned buffer.
+      std::ignore = cudaStreamSynchronize(stream.get());
+      throw;
+    }
+    stream.sync();
+    from = to;
+  }
+}
+
+void sirius_physical_vector_join_stream::clustered_search::flush()
+{
+  if (w.buffer.pending == 0) { return; }
+  account_scope const in_stage{acct, in_sweep(vector_join_account::merge), true};
+  ++w.bounded_merges;
+  w.bounded_emitted += w.buffer.pending - w.buffer.pairs_back;
+  w.buffer.pairs_back = 0;
+  auto const t0       = debug_mark();
+  auto const* c_rows  = w.buffer.candidates->rows.data();
+  auto const* c_ids   = w.buffer.candidates->ids.data();
+  auto const* c_dist  = w.buffer.candidates->distances.data();
+  auto const done     = [&] {
+    w.buffer.clear(stream);
+    if (dbg) { w.rescore_seconds += std::chrono::duration<double>(debug_mark() - t0).count(); }
+  };
+  if (keyed && !best_only) {
+    // The pairs the keys drop are dropped before anything is re-scored; the rest are held to
+    // the radius as every pair of a threshold join is.
+    auto const no_limit = std::numeric_limits<float>::infinity();
+    auto const* row_map =
+      plan.rescore ? static_cast<std::int64_t const*>(_lists->row_ids->data()) : nullptr;
+    auto kept = plan.rescore ? vss::take_pairs(c_rows,
+                                               c_ids,
+                                               c_dist,
+                                               w.buffer.pending,
+                                               st.layout_keys,
+                                               no_limit,
+                                               nullptr,
+                                               false,
+                                               stream,
+                                               mr)
+                             : vss::take_pairs(c_rows,
+                                               c_ids,
+                                               c_dist,
+                                               w.buffer.pending,
+                                               st.pin_keys,
+                                               plan.radius_bound,
+                                               nullptr,
+                                               plan.sqrt_at_end,
+                                               stream,
+                                               mr);
+    if (plan.rescore && kept.rows.size() > 0) {
+      auto const n = static_cast<std::int64_t>(kept.rows.size());
+      vss::exact_distances(s.search_queries.data_handle(),
+                           kept.rows.data(),
+                           0,
+                           kept.ids.data(),
+                           kept.distances.data(),
+                           n,
                            exact_source,
                            dim,
                            stream,
@@ -5703,2023 +5217,2289 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
                            s.probe.certain_limit ? s.probe.certain_limit->data() : nullptr,
                            plan.radius_bound,
                            ip);
+      kept = vss::take_pairs(kept.rows.data(),
+                             kept.ids.data(),
+                             kept.distances.data(),
+                             n,
+                             {},
+                             plan.radius_bound,
+                             row_map,
+                             plan.sqrt_at_end,
+                             stream,
+                             mr);
     }
-    rescore_stage.reset();
-    auto const t1 = debug_mark();
-    if (dbg) { w.rescore_seconds += std::chrono::duration<double>(t1 - t_rescore).count(); }
-    if (radius_join && plan.half_intervals) {
-      half_radius_flush();
-      w.buffer.clear(stream);
-      if (dbg) { w.take_seconds += std::chrono::duration<double>(debug_mark() - t1).count(); }
-      return;
-    }
-    if (radius_join) {
-      // FP16 survivors were re-scored above and are held to the radius again in FP32; int8
-      // distances are already exact. Lists' ids stay layout rows until here; a scanned corpus
-      // (stored in half precision, every row equal to its half copy) has corpus rows.
-      auto kept = vss::take_within(*w.buffer.candidates,
-                                   w.buffer.pending,
-                                   plan.radius_bound,
-                                   plan.rescore && _lists != nullptr
-                                     ? static_cast<std::int64_t const*>(_lists->row_ids->data())
-                                     : nullptr,
-                                   plan.sqrt_at_end,
-                                   stream,
-                                   mr);
-      if (kept.rows.size() > 0) {
-        auto const pairs = static_cast<std::int64_t>(kept.rows.size());
-        if (!count_only) {
-          found.left.push_back(std::make_unique<cudf::column>(
-            std::move(kept.rows), cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED), 0));
-          found.neighbors.push_back(std::make_unique<cudf::column>(
-            std::move(kept.ids), cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED), 0));
-          found.distances.push_back(
-            std::make_unique<cudf::column>(std::move(kept.distances),
-                                           cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED),
-                                           0));
-        }
-        note_radius_part(pairs);
+    if (kept.rows.size() > 0) {
+      auto const pairs = static_cast<std::int64_t>(kept.rows.size());
+      if (!count_only) {
+        found.left.push_back(std::make_unique<cudf::column>(
+          std::move(kept.rows), cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED), 0));
+        found.neighbors.push_back(std::make_unique<cudf::column>(
+          std::move(kept.ids), cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED), 0));
+        found.distances.push_back(std::make_unique<cudf::column>(
+          std::move(kept.distances), cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED), 0));
       }
-      w.buffer.clear(stream);
-      if (dbg) { w.take_seconds += std::chrono::duration<double>(debug_mark() - t1).count(); }
-      return;
+      note_radius_part(pairs);
     }
-    std::optional<rmm::device_uvector<float>> to_half;
-    if (plan.half_intervals) {
-      // The re-score read the half-rounded rows. The accumulator ranks each pair by the upper end
-      // of its interval, so a row's k-th entry bounds its k-th FP32 distance from above and is a
-      // bound the filter may use.
-      if (!chunk_error) {
-        throw std::logic_error(
-          "[sirius_physical_vector_join_stream] candidates over half-rounded rows outlived "
-          "their chunk");
+    done();
+    return;
+  }
+  if (best_only) {
+    if (plan.rescore) {
+      // The filter's distances are inexact, so a row's nearest by them is re-scored first: its
+      // exact distance bounds the row's best match, and the filter limit of that bound admits
+      // few of the row's other pairs. Those are re-scored too, and the rest never are.
+      rmm::device_uvector<std::int64_t> winner(static_cast<std::size_t>(n_left), stream, mr);
+      vss::best_match_winners(c_rows,
+                              c_ids,
+                              c_dist,
+                              w.buffer.pending,
+                              st.layout_keys,
+                              code_limit_data(),
+                              st.best_scratch->data(),
+                              winner.data(),
+                              n_left,
+                              stream);
+      for (bool const winners : {true, false}) {
+        auto taken   = vss::best_match_take(c_rows,
+                                          c_ids,
+                                          c_dist,
+                                          w.buffer.pending,
+                                          st.layout_keys,
+                                          code_limit_data(),
+                                          winner.data(),
+                                          winners,
+                                          stream,
+                                          mr);
+        auto const n = static_cast<std::int64_t>(taken.rows.size());
+        if (n == 0) { continue; }
+        vss::exact_distances(s.search_queries.data_handle(),
+                             taken.rows.data(),
+                             0,
+                             taken.ids.data(),
+                             taken.distances.data(),
+                             n,
+                             exact_source,
+                             dim,
+                             stream,
+                             mr,
+                             nullptr,
+                             0.f,
+                             ip);
+        fold_best(taken.rows.data(),
+                  taken.ids.data(),
+                  taken.distances.data(),
+                  n,
+                  plan.radius_bound,
+                  {},
+                  s.probe.bound->data());
+        refresh_code_limit(s.probe.bound->data());
+        st.best_rescored += n;
       }
-      to_half.emplace(static_cast<std::size_t>(w.buffer.pending), stream, mr);
-      CUDF_CUDA_TRY(cudaMemcpyAsync(to_half->data(),
-                                    w.buffer.candidates->distances.data(),
-                                    static_cast<std::size_t>(w.buffer.pending) * sizeof(float),
-                                    cudaMemcpyDeviceToDevice,
-                                    stream.get()));
-      vss::half_interval_upper(w.buffer.candidates->distances.data(),
-                               w.buffer.candidates->ids.data(),
-                               chunk_error_base,
-                               chunk_error->data(),
-                               0.f,
-                               vss::half_interval_widening(dim),
-                               w.buffer.pending,
-                               stream,
-                               plan.half_probe ? w.buffer.candidates->rows.data() : nullptr,
-                               plan.half_probe ? s.probe.half_error->data() : nullptr);
+    } else {
+      fold_best(c_rows,
+                c_ids,
+                c_dist,
+                w.buffer.pending,
+                plan.radius_bound,
+                st.pin_keys,
+                s.probe.bound->data());
     }
-    vss::merge_bound_candidates(st.acc_distances->mutable_view().data<float>(),
-                                st.acc_neighbors->mutable_view().data<std::int64_t>(),
-                                n_left,
-                                k_join,
-                                *w.buffer.candidates,
-                                w.buffer.pending,
-                                s.probe.bound->data(),
-                                stream,
-                                mr);
-    refresh_code_limit(s.probe.bound->data());
-    if (to_half && half_times()) {
-      stream.sync();
-      w.ht_merge += std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count();
-      ++w.ht_flushes;
-    }
-    if (to_half) { keep_half_contenders(*to_half); }
+    done();
+    return;
+  }
+  if (!radius_join) { gap_trim(); }
+  w.gap_rescored += plan.rescore ? w.buffer.pending : 0;
+  std::optional<account_scope> rescore_stage;
+  rescore_stage.emplace(acct, in_sweep(vector_join_account::rescore_trim), true);
+  auto const t_rescore = debug_mark();
+  if (plan.rescore && (st.probe_rows_on_host || (plan.half_probe && !_op._route_column))) {
+    rescore_from_host_rows();
+  } else if (plan.rescore) {
+    vss::exact_distances(s.search_queries.data_handle(),
+                         w.buffer.candidates->rows.data(),
+                         0,
+                         w.buffer.candidates->ids.data(),
+                         w.buffer.candidates->distances.data(),
+                         w.buffer.pending,
+                         exact_source,
+                         dim,
+                         stream,
+                         mr,
+                         s.probe.certain_limit ? s.probe.certain_limit->data() : nullptr,
+                         plan.radius_bound,
+                         ip);
+  }
+  rescore_stage.reset();
+  auto const t1 = debug_mark();
+  if (dbg) { w.rescore_seconds += std::chrono::duration<double>(t1 - t_rescore).count(); }
+  if (radius_join && plan.half_intervals) {
+    half_radius_flush();
     w.buffer.clear(stream);
     if (dbg) { w.take_seconds += std::chrono::duration<double>(debug_mark() - t1).count(); }
+    return;
   }
-
-  /// A pair's interval (vss::half_tier::interval_of()). With half_probe, @p to_half is the
-  /// distance between the two rows' half copies and @p error the sum of their rounding errors.
-  /// half_interval_upper() squares its upper end, rounded up (half_tier::upper_squared()).
-  using half_interval = vss::half_tier::interval;
-  [[nodiscard]] half_interval interval_of(float to_half, float error) const
-  {
-    return vss::half_tier::interval_of(
-      to_half, error, static_cast<double>(vss::half_interval_widening(dim)));
-  }
-
-  /// The interval of logged pair @p i: a point once its FP32 row has been read.
-  [[nodiscard]] half_interval logged_interval(std::size_t i) const
-  {
-    if (w.log.exact[i] == 1) { return interval_of(w.log.distances[i], 0.f); }
-    // Added in FP32, as half_interval_upper() adds them: zero only when both are.
-    auto const row    = static_cast<std::size_t>(w.log.rows[i]);
-    float const own   = plan.half_probe ? w.half_probe_error[row] : 0.f;
-    float const error = _op._half_row_error[static_cast<std::size_t>(w.log.ids[i])] + own;
-    return interval_of(w.log.distances[i], error);
-  }
-
-  /// Replaces the logged pairs @p pairs' distances to the half-rounded rows by the FP32 distances
-  /// to the rows themselves: each distinct corpus row is read once, from wherever its batch is
-  /// (vector_chunk_source::read_rows), and scored against the pair's probe row by the kernel every
-  /// re-score uses. Reorders @p pairs.
-
-  /// A settle group holds up to this many distinct corpus rows and a piece as many distinct probe
-  /// rows (128 MiB of each), and up to settle_piece_pairs() pairs: rows near duplicates of each
-  /// other give many pairs over few rows, which would otherwise take a piece each few rows.
-  /// SIRIUS_VSS_SETTLE_PIECE_ROWS=n (tests): n, for many groups and pieces.
-  [[nodiscard]] std::size_t settle_piece_rows() const
-  {
-    if (auto const* v = std::getenv("SIRIUS_VSS_SETTLE_PIECE_ROWS");
-        v != nullptr && std::atoll(v) > 0) {
-      return static_cast<std::size_t>(std::atoll(v));
+  if (radius_join) {
+    // FP16 survivors were re-scored above and are held to the radius again in FP32; int8
+    // distances are already exact. Lists' ids stay layout rows until here; a scanned corpus
+    // (stored in half precision, every row equal to its half copy) has corpus rows.
+    auto kept = vss::take_within(*w.buffer.candidates,
+                                 w.buffer.pending,
+                                 plan.radius_bound,
+                                 plan.rescore && _lists != nullptr
+                                   ? static_cast<std::int64_t const*>(_lists->row_ids->data())
+                                   : nullptr,
+                                 plan.sqrt_at_end,
+                                 stream,
+                                 mr);
+    if (kept.rows.size() > 0) {
+      auto const pairs = static_cast<std::int64_t>(kept.rows.size());
+      if (!count_only) {
+        found.left.push_back(std::make_unique<cudf::column>(
+          std::move(kept.rows), cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED), 0));
+        found.neighbors.push_back(std::make_unique<cudf::column>(
+          std::move(kept.ids), cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED), 0));
+        found.distances.push_back(std::make_unique<cudf::column>(
+          std::move(kept.distances), cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED), 0));
+      }
+      note_radius_part(pairs);
     }
-    return std::max<std::size_t>(
-      1, (std::size_t{128} << 20) / (static_cast<std::size_t>(dim) * sizeof(float)));
+    w.buffer.clear(stream);
+    if (dbg) { w.take_seconds += std::chrono::duration<double>(debug_mark() - t1).count(); }
+    return;
   }
-
-  /// The pairs' own device arrays (16 bytes a pair) stay at 16 MiB.
-  /// SIRIUS_VSS_SETTLE_PIECE_PAIRS=n (tests): n.
-  [[nodiscard]] std::size_t settle_piece_pairs() const
-  {
-    if (auto const* v = std::getenv("SIRIUS_VSS_SETTLE_PIECE_PAIRS");
-        v != nullptr && std::atoll(v) > 0) {
-      return static_cast<std::size_t>(std::atoll(v));
+  std::optional<rmm::device_uvector<float>> to_half;
+  if (plan.half_intervals) {
+    // The re-score read the half-rounded rows. The accumulator ranks each pair by the upper end
+    // of its interval, so a row's k-th entry bounds its k-th FP32 distance from above and is a
+    // bound the filter may use.
+    if (!chunk_error) {
+      throw std::logic_error(
+        "[sirius_physical_vector_join_stream] candidates over half-rounded rows outlived "
+        "their chunk");
     }
-    return std::max(settle_piece_rows(), std::size_t{1} << 20);
+    to_half.emplace(static_cast<std::size_t>(w.buffer.pending), stream, mr);
+    CUDF_CUDA_TRY(cudaMemcpyAsync(to_half->data(),
+                                  w.buffer.candidates->distances.data(),
+                                  static_cast<std::size_t>(w.buffer.pending) * sizeof(float),
+                                  cudaMemcpyDeviceToDevice,
+                                  stream.get()));
+    vss::half_interval_upper(w.buffer.candidates->distances.data(),
+                             w.buffer.candidates->ids.data(),
+                             chunk_error_base,
+                             chunk_error->data(),
+                             0.f,
+                             vss::half_interval_widening(dim),
+                             w.buffer.pending,
+                             stream,
+                             plan.half_probe ? w.buffer.candidates->rows.data() : nullptr,
+                             plan.half_probe ? s.probe.half_error->data() : nullptr);
   }
-
-  /// Settling beside the next walk: raises the most the stream has held past what it held at the
-  /// swap to what it holds now.
-  void note_settle_growth(::cuda::stream_ref on)
-  {
-    if (!st.swap.beside) { return; }
-    auto* gpu =
-      mem_space->get_memory_resource_as<cucascade::memory::reservation_aware_resource_adaptor>();
-    if (gpu == nullptr) { return; }
-    auto const now = gpu->get_allocated_bytes(on);
-    if (now > st.swap.live) { st.settle_growth = std::max(st.settle_growth, now - st.swap.live); }
+  vss::merge_bound_candidates(st.acc_distances->mutable_view().data<float>(),
+                              st.acc_neighbors->mutable_view().data<std::int64_t>(),
+                              n_left,
+                              k_join,
+                              *w.buffer.candidates,
+                              w.buffer.pending,
+                              s.probe.bound->data(),
+                              stream,
+                              mr);
+  refresh_code_limit(s.probe.bound->data());
+  if (to_half && half_times()) {
+    stream.sync();
+    w.ht_merge += std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count();
+    ++w.ht_flushes;
   }
+  if (to_half) { keep_half_contenders(*to_half); }
+  w.buffer.clear(stream);
+  if (dbg) { w.take_seconds += std::chrono::duration<double>(debug_mark() - t1).count(); }
+}
 
-  void read_exact(std::vector<std::uint32_t>& pairs)
-  {
-    read_exact_on(pairs, w.log.vectors(), stream, nullptr);
+/// Replaces the logged pairs @p pairs' distances to the half-rounded rows by the FP32 distances
+/// to the rows themselves: each distinct corpus row is read once, from wherever its batch is
+/// (vector_chunk_source::read_rows), and scored against the pair's probe row by the kernel every
+/// re-score uses. Reorders @p pairs.
+
+/// A settle group holds up to this many distinct corpus rows and a piece as many distinct probe
+/// rows (128 MiB of each), and up to settle_piece_pairs() pairs: rows near duplicates of each
+/// other give many pairs over few rows, which would otherwise take a piece each few rows.
+/// SIRIUS_VSS_SETTLE_PIECE_ROWS=n (tests): n, for many groups and pieces.
+std::size_t sirius_physical_vector_join_stream::clustered_search::settle_piece_rows() const
+{
+  if (auto const* v = std::getenv("SIRIUS_VSS_SETTLE_PIECE_ROWS");
+      v != nullptr && std::atoll(v) > 0) {
+    return static_cast<std::size_t>(std::atoll(v));
   }
+  return std::max<std::size_t>(
+    1, (std::size_t{128} << 20) / (static_cast<std::size_t>(dim) * sizeof(float)));
+}
 
-  /// Where this block's FP32 probe rows are for its settles. A block of carried routes reads them
-  /// as corpus rows, on the walk's stream.
-  [[nodiscard]] probe_row_source settle_probe()
-  {
-    probe_row_source probe;
-    probe.n       = static_cast<std::size_t>(n_left);
-    probe.device  = s.search_queries.data_handle();
-    probe.on_host = st.probe_rows_on_host;
-    probe.host    = st.host_rows.get();
-    if (_op._route_column) {
-      if (settle_probe_rows.empty()) { settle_probe_rows = block_corpus_rows(); }
-      probe.corpus_ids = &settle_probe_rows;
-      probe.read       = [reader = _op.fp32_rows(), on = stream, mr = mr](
-                     std::vector<std::int64_t> const& ids, float* out) {
-        return reader.read(ids, out, on, mr).seconds;
-      };
-    }
-    return probe;
+/// The pairs' own device arrays (16 bytes a pair) stay at 16 MiB.
+/// SIRIUS_VSS_SETTLE_PIECE_PAIRS=n (tests): n.
+std::size_t sirius_physical_vector_join_stream::clustered_search::settle_piece_pairs() const
+{
+  if (auto const* v = std::getenv("SIRIUS_VSS_SETTLE_PIECE_PAIRS");
+      v != nullptr && std::atoll(v) > 0) {
+    return static_cast<std::size_t>(std::atoll(v));
   }
+  return std::max(settle_piece_rows(), std::size_t{1} << 20);
+}
 
-  /// This block's settle_row_cache, made at its first settle, up to the pool bytes planned for it
-  /// with the blocks, in a reservation that grows as rows come. A block whose rows are on the host
-  /// planned its rows and its cache together, so room for the cache is made by moving out what the
-  /// engine may move; any other block takes only what is free, and leaves the corpus batches on the
-  /// host to its walks. Where no room is to be had, the cache keeps no more rows.
-  settle_row_cache& row_cache()
-  {
-    std::lock_guard const made{row_cache_made};
-    if (!row_cache_rows) {
-      cucascade::memory::fixed_size_host_memory_resource* pool = nullptr;
-      std::unique_ptr<cucascade::memory::reservation> room;
-      settle_row_cache::grow_room grow;
-      auto const cap = _op._settle_cache_bytes;
-      if (_op._sirius_ctx != nullptr && cap > 0) {
-        auto const hosts = _op._sirius_ctx->get_memory_manager().get_memory_spaces_for_tier(
-          cucascade::memory::Tier::HOST);
-        if (!hosts.empty()) {
-          auto* const host = const_cast<cucascade::memory::memory_space*>(hosts.front());
-          pool = host->get_memory_resource_as<cucascade::memory::fixed_size_host_memory_resource>();
-          bool const spills =
-            _op._sirius_ctx->get_downgrade_executor(host->get_id()).has_disk_tier() &&
-            st.probe_rows_on_host;
-          auto* const ctx              = _op._sirius_ctx;
-          constexpr std::size_t kFirst = std::size_t{256} << 20;
-          auto const first             = std::min(cap, kFirst);
-          // A failure to make room leaves the cache without one: its rows are read as they come.
+/// Settling beside the next walk: raises the most the stream has held past what it held at the
+/// swap to what it holds now.
+void sirius_physical_vector_join_stream::clustered_search::note_settle_growth(::cuda::stream_ref on)
+{
+  if (!st.swap.beside) { return; }
+  auto* gpu =
+    mem_space->get_memory_resource_as<cucascade::memory::reservation_aware_resource_adaptor>();
+  if (gpu == nullptr) { return; }
+  auto const now = gpu->get_allocated_bytes(on);
+  if (now > st.swap.live) { st.settle_growth = std::max(st.settle_growth, now - st.swap.live); }
+}
+
+void sirius_physical_vector_join_stream::clustered_search::read_exact(
+  std::vector<std::uint32_t>& pairs)
+{
+  read_exact_on(pairs, w.log.vectors(), stream, nullptr);
+}
+
+/// Where this block's FP32 probe rows are for its settles. A block of carried routes reads them
+/// as corpus rows, on the walk's stream.
+probe_row_source sirius_physical_vector_join_stream::clustered_search::settle_probe()
+{
+  probe_row_source probe;
+  probe.n       = static_cast<std::size_t>(n_left);
+  probe.device  = s.search_queries.data_handle();
+  probe.on_host = st.probe_rows_on_host;
+  probe.host    = st.host_rows.get();
+  if (_op._route_column) {
+    if (settle_probe_rows.empty()) { settle_probe_rows = block_corpus_rows(); }
+    probe.corpus_ids = &settle_probe_rows;
+    probe.read       = [reader = _op.fp32_rows(), on = stream, mr = mr](
+                   std::vector<std::int64_t> const& ids, float* out) {
+      return reader.read(ids, out, on, mr).seconds;
+    };
+  }
+  return probe;
+}
+
+/// This block's settle_row_cache, made at its first settle, up to the pool bytes planned for it
+/// with the blocks, in a reservation that grows as rows come. A block whose rows are on the host
+/// planned its rows and its cache together, so room for the cache is made by moving out what the
+/// engine may move; any other block takes only what is free, and leaves the corpus batches on the
+/// host to its walks. Where no room is to be had, the cache keeps no more rows.
+settle_row_cache& sirius_physical_vector_join_stream::clustered_search::row_cache()
+{
+  std::lock_guard const made{row_cache_made};
+  if (!row_cache_rows) {
+    cucascade::memory::fixed_size_host_memory_resource* pool = nullptr;
+    std::unique_ptr<cucascade::memory::reservation> room;
+    settle_row_cache::grow_room grow;
+    auto const cap = _op._settle_cache_bytes;
+    if (_op._sirius_ctx != nullptr && cap > 0) {
+      auto const hosts = _op._sirius_ctx->get_memory_manager().get_memory_spaces_for_tier(
+        cucascade::memory::Tier::HOST);
+      if (!hosts.empty()) {
+        auto* const host = const_cast<cucascade::memory::memory_space*>(hosts.front());
+        pool = host->get_memory_resource_as<cucascade::memory::fixed_size_host_memory_resource>();
+        bool const spills =
+          _op._sirius_ctx->get_downgrade_executor(host->get_id()).has_disk_tier() &&
+          st.probe_rows_on_host;
+        auto* const ctx              = _op._sirius_ctx;
+        constexpr std::size_t kFirst = std::size_t{256} << 20;
+        auto const first             = std::min(cap, kFirst);
+        // A failure to make room leaves the cache without one: its rows are read as they come.
+        try {
+          room = spills ? ctx->get_memory_room().try_reserve(*host, first)
+                        : host->make_reservation_or_null(first);
+        } catch (std::exception const&) {
+          room = nullptr;
+        }
+        grow = [ctx, host, spills](cucascade::memory::reservation& r, std::size_t bytes) {
+          if (r.grow_by(bytes)) { return true; }
+          if (!spills) { return false; }
+          // The downgrade workers test the predicate concurrently: it grows the reservation
+          // once.
+          std::mutex m;
+          bool grown = false;
           try {
-            room = spills ? ctx->get_memory_room().try_reserve(*host, first)
-                          : host->make_reservation_or_null(first);
-          } catch (std::exception const&) {
-            room = nullptr;
-          }
-          grow = [ctx, host, spills](cucascade::memory::reservation& r, std::size_t bytes) {
-            if (r.grow_by(bytes)) { return true; }
-            if (!spills) { return false; }
-            // The downgrade workers test the predicate concurrently: it grows the reservation
-            // once.
-            std::mutex m;
-            bool grown = false;
-            try {
-              return ctx->get_memory_room().make_room(*host, [&] {
-                std::lock_guard<std::mutex> const lock(m);
-                if (!grown) { grown = r.grow_by(bytes); }
-                return grown;
-              });
-            } catch (std::exception const&) {
+            return ctx->get_memory_room().make_room(*host, [&] {
               std::lock_guard<std::mutex> const lock(m);
+              if (!grown) { grown = r.grow_by(bytes); }
               return grown;
-            }
-          };
-        }
+            });
+          } catch (std::exception const&) {
+            std::lock_guard<std::mutex> const lock(m);
+            return grown;
+          }
+        };
       }
-      row_cache_rows.emplace(pool,
-                             static_cast<std::size_t>(dim),
-                             room != nullptr ? cap : 0,
-                             std::move(room),
-                             std::move(grow),
-                             &_op._settle_cache_live);
-      report_host_pool(pool);
     }
-    return *row_cache_rows;
+    row_cache_rows.emplace(pool,
+                           static_cast<std::size_t>(dim),
+                           room != nullptr ? cap : 0,
+                           std::move(room),
+                           std::move(grow),
+                           &_op._settle_cache_live);
+    report_host_pool(pool);
   }
+  return *row_cache_rows;
+}
 
-  /// read_exact() over @p log, on stream @p on; with @p pre, in those buffers instead of buffers
-  /// allocated per piece.
-  void read_exact_on(std::vector<std::uint32_t>& pairs,
-                     vss::log_vectors log,
-                     ::cuda::stream_ref on,
-                     settle_buffers* pre)
-  {
-    auto& rows          = log.rows;
-    auto& ids           = log.ids;
-    auto& dist          = log.distances;
-    auto const probe_at = settle_probe();
-    // A block that holds its rows' half copies (carried_routes()) reads both its probe rows and
-    // its corpus rows from the table by corpus row id; each read row is kept in the block's cache,
-    // which every settle of the block uses for both, until it is full.
-    auto const settle_start = std::chrono::steady_clock::now();
-    struct total_time {
-      settle_reads& reads;
-      std::chrono::steady_clock::time_point from;
-      ~total_time()
-      {
-        if (half_times()) { reads.total_seconds += since(from); }
-      }
-    } const timed_total{w.reads, settle_start};
-    settle_row_cache* const cache = probe_at.carried() ? &row_cache() : nullptr;
-    std::unique_lock<std::mutex> cache_lock;
-    if (cache != nullptr) {
-      auto const l0 = std::chrono::steady_clock::now();
-      cache_lock    = std::unique_lock<std::mutex>{cache->mutex()};
-      if (half_times()) { w.reads.lock_seconds += since(l0); }
-    }
-    // By where the corpus row's FP32 copy is (its corpus row, or its place in the side batches):
-    // a row several probe rows ask for is read once, and a batch's rows together.
-    auto const reader     = _op.fp32_rows();
-    auto const place      = [&](std::uint32_t i) { return reader.place(ids[i]); };
-    auto const sort_start = std::chrono::steady_clock::now();
+/// read_exact() over @p log, on stream @p on; with @p pre, in those buffers instead of buffers
+/// allocated per piece.
+void sirius_physical_vector_join_stream::clustered_search::read_exact_on(
+  std::vector<std::uint32_t>& pairs,
+  vss::log_vectors log,
+  ::cuda::stream_ref on,
+  settle_buffers* pre)
+{
+  auto& rows          = log.rows;
+  auto& ids           = log.ids;
+  auto& dist          = log.distances;
+  auto const probe_at = settle_probe();
+  // A block that holds its rows' half copies (carried_routes()) reads both its probe rows and
+  // its corpus rows from the table by corpus row id; each read row is kept in the block's cache,
+  // which every settle of the block uses for both, until it is full.
+  auto const settle_start = std::chrono::steady_clock::now();
+  struct total_time {
+    settle_reads& reads;
+    std::chrono::steady_clock::time_point from;
+    ~total_time()
     {
-      // Sorted by keys laid out together: a comparison through the log's arrays and the row
-      // sources is a few cache misses, and logs run to millions of pairs.
-      struct keyed {
-        std::int64_t place;
-        std::int32_t row;
-        std::uint32_t pair;
-      };
-      std::vector<keyed> keys(pairs.size());
-      for (std::size_t i = 0; i < pairs.size(); ++i) {
-        keys[i] = {place(pairs[i]), rows[pairs[i]], pairs[i]};
-      }
-      auto const less = [](keyed const& a, keyed const& b) {
-        return a.place != b.place ? a.place < b.place : a.row < b.row;
-      };
-      // In ranges on the log's lanes, then merged in pairs.
-      auto const lanes = vss::contender_log::lanes(keys.size());
-      std::vector<std::size_t> cut(lanes + 1);
-      for (std::size_t t = 0; t <= lanes; ++t) {
-        cut[t] = keys.size() * t / lanes;
-      }
-      auto const at = [&](std::size_t t) {
-        return keys.begin() + static_cast<std::ptrdiff_t>(cut[t]);
-      };
-      vss::run_lanes(lanes, [&](std::size_t t) { std::sort(at(t), at(t + 1), less); });
-      for (std::size_t width = 1; width < lanes; width *= 2) {
-        vss::run_lanes((lanes + 2 * width - 1) / (2 * width), [&](std::size_t m) {
-          auto const lo  = m * 2 * width;
-          auto const mid = std::min(lo + width, lanes);
-          auto const hi  = std::min(lo + 2 * width, lanes);
-          if (mid < hi) { std::inplace_merge(at(lo), at(mid), at(hi), less); }
-        });
-      }
-      for (std::size_t i = 0; i < pairs.size(); ++i) {
-        pairs[i] = keys[i].pair;
-      }
+      if (half_times()) { reads.total_seconds += since(from); }
     }
-    if (half_times()) { w.reads.sort_seconds += since(sort_start); }
-    auto const row_floats = static_cast<std::size_t>(dim);
-    // A group holds up to piece_rows distinct corpus rows and a piece up to as many distinct probe
-    // rows (128 MiB of each), and up to piece_pairs pairs: rows near duplicates of each other give
-    // many pairs over few rows, which would otherwise take a piece each few rows.
-    auto const piece_rows  = settle_piece_rows();
-    auto const piece_pairs = settle_piece_pairs();
-    std::vector<std::uint32_t> probe_stamp(probe_at.staged() ? probe_at.n : 0, 0);
-    std::vector<std::int32_t> slot_of(probe_stamp.size());
-    std::uint32_t piece_number = 0;
-    // The pairs from @p at of up to piece_rows distinct corpus rows.
-    auto const group_size = [&](std::size_t at) {
-      std::size_t corpus = 0, p = 0;
-      for (; at + p < pairs.size(); ++p) {
-        bool const new_corpus = p == 0 || ids[pairs[at + p]] != ids[pairs[at + p - 1]];
-        if (new_corpus && corpus == piece_rows) { break; }
-        corpus += new_corpus ? 1 : 0;
-      }
-      return p;
+  } const timed_total{w.reads, settle_start};
+  settle_row_cache* const cache = probe_at.carried() ? &row_cache() : nullptr;
+  std::unique_lock<std::mutex> cache_lock;
+  if (cache != nullptr) {
+    auto const l0 = std::chrono::steady_clock::now();
+    cache_lock    = std::unique_lock<std::mutex>{cache->mutex()};
+    if (half_times()) { w.reads.lock_seconds += since(l0); }
+  }
+  // By where the corpus row's FP32 copy is (its corpus row, or its place in the side batches):
+  // a row several probe rows ask for is read once, and a batch's rows together.
+  auto const reader     = _op.fp32_rows();
+  auto const place      = [&](std::uint32_t i) { return reader.place(ids[i]); };
+  auto const sort_start = std::chrono::steady_clock::now();
+  {
+    // Sorted by keys laid out together: a comparison through the log's arrays and the row
+    // sources is a few cache misses, and logs run to millions of pairs.
+    struct keyed {
+      std::int64_t place;
+      std::int32_t row;
+      std::uint32_t pair;
     };
-    // The pairs in [from, end) of a piece: up to piece_pairs, and up to piece_rows distinct probe
-    // rows when they come from the host, where the group's pairs are by probe row.
-    auto const piece_size = [&](std::size_t from, std::size_t end) {
-      auto const most = std::min(piece_pairs, end - from);
-      if (probe_stamp.empty()) { return most; }
-      std::size_t probe = 0, p = 0;
-      for (; p < most; ++p) {
-        bool const new_probe = p == 0 || rows[pairs[from + p]] != rows[pairs[from + p - 1]];
-        if (new_probe && probe == piece_rows) { break; }
-        probe += new_probe ? 1 : 0;
-      }
-      return p;
-    };
-    // Pinned buffers of piece_rows rows each for the corpus and the probe rows, from the
-    // operator's spares; pageable vectors where pinned memory cannot be had.
-    auto const pinned_floats = piece_rows * row_floats;
-    std::shared_ptr<void> pinned =
-      _op._settle_spares.take_pinned(2 * pinned_floats * sizeof(float));
-    // Every piece ends in a on sync, so no copy reads the buffers once they go back.
-    struct pinned_return {
-      sirius_physical_vector_join_stream& op;
-      std::shared_ptr<void>& buffer;
-      ~pinned_return()
-      {
-        // As many as probe blocks run at once, at most 4.
-        op._settle_spares.give_pinned(buffer, std::min<std::size_t>(4, scanned_block_tasks()));
-      }
-    } returned{_op, pinned};
-    auto* const pinned_rows = static_cast<float*>(pinned.get());
-    staging_rows corpus_rows(pinned_rows, pinned_floats);
-    staging_rows probe_rows(pinned_rows != nullptr ? pinned_rows + pinned_floats : nullptr,
-                            pinned_floats);
-    std::vector<float> exact;
-    std::vector<std::int32_t> probe_slot, distinct_probe;
-    // The probe rows the cache lacks, each read once for all the pairs here, in the order they
-    // are stored: the pairs come by corpus row, and a probe row recurs across their pieces. They
-    // go to the cache while it takes them, and the rest, up to 4 GiB, to this settle alone; only
-    // probe rows past both are read again, piece by piece.
-    std::vector<float> local_rows;
-    // With the cache: where each probe row of these pairs is held, in the cache or in local_rows,
-    // found once here for every piece; null where neither holds it.
-    std::vector<float const*> probe_row_at;
-    std::vector<float const*> piece_from;
-    if (cache != nullptr) {
-      auto const m0          = std::chrono::steady_clock::now();
-      auto const& corpus_ids = *probe_at.corpus_ids;
-      auto const id_of = [&](std::int32_t r) { return corpus_ids[static_cast<std::size_t>(r)]; };
-      probe_row_at.assign(probe_at.n, nullptr);
-      std::vector<std::uint8_t> listed(probe_at.n, 0);
-      std::vector<std::pair<std::int64_t, std::int32_t>> missing_at;
-      for (auto const i : pairs) {
-        auto const r = static_cast<std::size_t>(rows[i]);
-        if (listed[r] != 0) { continue; }
-        listed[r] = 1;
-        if (auto const* kept = cache->find(id_of(rows[i]))) {
-          probe_row_at[r] = kept;
-        } else {
-          missing_at.emplace_back(reader.place(id_of(rows[i])), rows[i]);
-        }
-      }
-      vss::free_storage(listed);
-      std::sort(missing_at.begin(), missing_at.end());
-      std::vector<std::int32_t> missing(missing_at.size());
-      for (std::size_t m = 0; m < missing_at.size(); ++m) {
-        missing[m] = missing_at[m].second;
-      }
-      vss::free_storage(missing_at);
-      auto const local_cap = (std::size_t{4} << 30) / (row_floats * sizeof(float));
-      missing.resize(std::min(missing.size(), cache->room_rows() + local_cap));
-      std::vector<float> read_rows(std::min(missing.size(), piece_rows) * row_floats);
-      std::vector<std::int64_t> part;
-      std::vector<std::pair<std::int32_t, std::size_t>> local_of;
-      std::vector<float const*> kept;
-      nvtx_scoped_range const range{"vj exact read"};
-      if (half_times()) { w.reads.first_list_seconds += since(m0); }
-      for (std::size_t at = 0; at < missing.size(); at += piece_rows) {
-        auto const n = std::min(piece_rows, missing.size() - at);
-        part.resize(n);
-        for (std::size_t p = 0; p < n; ++p) {
-          part[p] = id_of(missing[at + p]);
-        }
-        auto const q0 = std::chrono::steady_clock::now();
-        w.reads.seconds += probe_at.read(part, read_rows.data());
-        w.reads.probe_rows += static_cast<std::int64_t>(n);
-        auto const q1 = std::chrono::steady_clock::now();
-        if (half_times()) { w.reads.first_read_seconds += since(q0); }
-        struct keep_time {
-          settle_reads& reads;
-          std::chrono::steady_clock::time_point from;
-          ~keep_time()
-          {
-            if (half_times()) { reads.first_keep_seconds += since(from); }
-          }
-        } const timed_keep{w.reads, q1};
-        kept.resize(n);
-        cache->keep_rows(part.data(), read_rows.data(), n, kept.data());
-        for (std::size_t p = 0; p < n; ++p) {
-          auto const* row = read_rows.data() + p * row_floats;
-          auto const r    = static_cast<std::size_t>(missing[at + p]);
-          if (kept[p] != nullptr) {
-            probe_row_at[r] = kept[p];
-            continue;
-          }
-          if (local_rows.size() / row_floats >= local_cap) { continue; }
-          local_of.emplace_back(missing[at + p], local_rows.size());
-          local_rows.insert(local_rows.end(), row, row + row_floats);
-        }
-      }
-      // local_rows grows no more.
-      for (auto const& [r, at] : local_of) {
-        probe_row_at[static_cast<std::size_t>(r)] = local_rows.data() + at;
-      }
+    std::vector<keyed> keys(pairs.size());
+    for (std::size_t i = 0; i < pairs.size(); ++i) {
+      keys[i] = {place(pairs[i]), rows[pairs[i]], pairs[i]};
     }
-    // Reads go by group: the pairs of up to piece_rows distinct corpus rows, whatever their probe
-    // rows, read in one call. A group's pieces split it by probe rows and pairs and score against
-    // its corpus rows. Probe rows on the host are put in order within the group, so each is
-    // brought over once for it. A pair's distance depends on its two rows alone
-    // (exact_distances() sums each pair's components in one order), not on its piece or its place.
-    bool const by_probe = !probe_stamp.empty();
-    std::vector<std::int64_t> ordered_slot;
-    std::vector<std::uint32_t> ordered_pairs;
-    // The next group's table rows are read while this group is scored, into a second pinned
-    // buffer of the same size where one can be had; without it, each group is read when its turn
-    // comes.
-    std::shared_ptr<void> ahead;
-    if (pinned != nullptr) { ahead = _op._settle_spares.take_ahead(pinned_floats * sizeof(float)); }
-    settle_group_reads reads(
-      reader, corpus_rows, std::move(ahead), pinned_floats, [&op = _op](std::shared_ptr<void> b) {
-        // As many as probe blocks run at once, at most 4, as for the settle's staging.
-        op._settle_spares.give_ahead(b, std::min<std::size_t>(4, scanned_block_tasks()));
+    auto const less = [](keyed const& a, keyed const& b) {
+      return a.place != b.place ? a.place < b.place : a.row < b.row;
+    };
+    // In ranges on the log's lanes, then merged in pairs.
+    auto const lanes = vss::contender_log::lanes(keys.size());
+    std::vector<std::size_t> cut(lanes + 1);
+    for (std::size_t t = 0; t <= lanes; ++t) {
+      cut[t] = keys.size() * t / lanes;
+    }
+    auto const at = [&](std::size_t t) {
+      return keys.begin() + static_cast<std::ptrdiff_t>(cut[t]);
+    };
+    vss::run_lanes(lanes, [&](std::size_t t) { std::sort(at(t), at(t + 1), less); });
+    for (std::size_t width = 1; width < lanes; width *= 2) {
+      vss::run_lanes((lanes + 2 * width - 1) / (2 * width), [&](std::size_t m) {
+        auto const lo  = m * 2 * width;
+        auto const mid = std::min(lo + width, lanes);
+        auto const hi  = std::min(lo + 2 * width, lanes);
+        if (mid < hi) { std::inplace_merge(at(lo), at(mid), at(hi), less); }
       });
-    using group_read = settle_group_reads::group;
-    // Group @p i from pair @p at: its pairs, which rows it reads, and each pair's corpus slot.
-    auto const prepare = [&](std::size_t i, std::size_t at) {
-      struct prepare_time {
+    }
+    for (std::size_t i = 0; i < pairs.size(); ++i) {
+      pairs[i] = keys[i].pair;
+    }
+  }
+  if (half_times()) { w.reads.sort_seconds += since(sort_start); }
+  auto const row_floats = static_cast<std::size_t>(dim);
+  // A group holds up to piece_rows distinct corpus rows and a piece up to as many distinct probe
+  // rows (128 MiB of each), and up to piece_pairs pairs: rows near duplicates of each other give
+  // many pairs over few rows, which would otherwise take a piece each few rows.
+  auto const piece_rows  = settle_piece_rows();
+  auto const piece_pairs = settle_piece_pairs();
+  std::vector<std::uint32_t> probe_stamp(probe_at.staged() ? probe_at.n : 0, 0);
+  std::vector<std::int32_t> slot_of(probe_stamp.size());
+  std::uint32_t piece_number = 0;
+  // The pairs from @p at of up to piece_rows distinct corpus rows.
+  auto const group_size = [&](std::size_t at) {
+    std::size_t corpus = 0, p = 0;
+    for (; at + p < pairs.size(); ++p) {
+      bool const new_corpus = p == 0 || ids[pairs[at + p]] != ids[pairs[at + p - 1]];
+      if (new_corpus && corpus == piece_rows) { break; }
+      corpus += new_corpus ? 1 : 0;
+    }
+    return p;
+  };
+  // The pairs in [from, end) of a piece: up to piece_pairs, and up to piece_rows distinct probe
+  // rows when they come from the host, where the group's pairs are by probe row.
+  auto const piece_size = [&](std::size_t from, std::size_t end) {
+    auto const most = std::min(piece_pairs, end - from);
+    if (probe_stamp.empty()) { return most; }
+    std::size_t probe = 0, p = 0;
+    for (; p < most; ++p) {
+      bool const new_probe = p == 0 || rows[pairs[from + p]] != rows[pairs[from + p - 1]];
+      if (new_probe && probe == piece_rows) { break; }
+      probe += new_probe ? 1 : 0;
+    }
+    return p;
+  };
+  // Pinned buffers of piece_rows rows each for the corpus and the probe rows, from the
+  // operator's spares; pageable vectors where pinned memory cannot be had.
+  auto const pinned_floats     = piece_rows * row_floats;
+  std::shared_ptr<void> pinned = _op._settle_spares.take_pinned(2 * pinned_floats * sizeof(float));
+  // Every piece ends in a on sync, so no copy reads the buffers once they go back.
+  struct pinned_return {
+    sirius_physical_vector_join_stream& op;
+    std::shared_ptr<void>& buffer;
+    ~pinned_return()
+    {
+      // As many as probe blocks run at once, at most 4.
+      op._settle_spares.give_pinned(buffer, std::min<std::size_t>(4, scanned_block_tasks()));
+    }
+  } returned{_op, pinned};
+  auto* const pinned_rows = static_cast<float*>(pinned.get());
+  staging_rows corpus_rows(pinned_rows, pinned_floats);
+  staging_rows probe_rows(pinned_rows != nullptr ? pinned_rows + pinned_floats : nullptr,
+                          pinned_floats);
+  std::vector<float> exact;
+  std::vector<std::int32_t> probe_slot, distinct_probe;
+  // The probe rows the cache lacks, each read once for all the pairs here, in the order they
+  // are stored: the pairs come by corpus row, and a probe row recurs across their pieces. They
+  // go to the cache while it takes them, and the rest, up to 4 GiB, to this settle alone; only
+  // probe rows past both are read again, piece by piece.
+  std::vector<float> local_rows;
+  // With the cache: where each probe row of these pairs is held, in the cache or in local_rows,
+  // found once here for every piece; null where neither holds it.
+  std::vector<float const*> probe_row_at;
+  std::vector<float const*> piece_from;
+  if (cache != nullptr) {
+    auto const m0          = std::chrono::steady_clock::now();
+    auto const& corpus_ids = *probe_at.corpus_ids;
+    auto const id_of = [&](std::int32_t r) { return corpus_ids[static_cast<std::size_t>(r)]; };
+    probe_row_at.assign(probe_at.n, nullptr);
+    std::vector<std::uint8_t> listed(probe_at.n, 0);
+    std::vector<std::pair<std::int64_t, std::int32_t>> missing_at;
+    for (auto const i : pairs) {
+      auto const r = static_cast<std::size_t>(rows[i]);
+      if (listed[r] != 0) { continue; }
+      listed[r] = 1;
+      if (auto const* kept = cache->find(id_of(rows[i]))) {
+        probe_row_at[r] = kept;
+      } else {
+        missing_at.emplace_back(reader.place(id_of(rows[i])), rows[i]);
+      }
+    }
+    vss::free_storage(listed);
+    std::sort(missing_at.begin(), missing_at.end());
+    std::vector<std::int32_t> missing(missing_at.size());
+    for (std::size_t m = 0; m < missing_at.size(); ++m) {
+      missing[m] = missing_at[m].second;
+    }
+    vss::free_storage(missing_at);
+    auto const local_cap = (std::size_t{4} << 30) / (row_floats * sizeof(float));
+    missing.resize(std::min(missing.size(), cache->room_rows() + local_cap));
+    std::vector<float> read_rows(std::min(missing.size(), piece_rows) * row_floats);
+    std::vector<std::int64_t> part;
+    std::vector<std::pair<std::int32_t, std::size_t>> local_of;
+    std::vector<float const*> kept;
+    nvtx_scoped_range const range{"vj exact read"};
+    if (half_times()) { w.reads.first_list_seconds += since(m0); }
+    for (std::size_t at = 0; at < missing.size(); at += piece_rows) {
+      auto const n = std::min(piece_rows, missing.size() - at);
+      part.resize(n);
+      for (std::size_t p = 0; p < n; ++p) {
+        part[p] = id_of(missing[at + p]);
+      }
+      auto const q0 = std::chrono::steady_clock::now();
+      w.reads.seconds += probe_at.read(part, read_rows.data());
+      w.reads.probe_rows += static_cast<std::int64_t>(n);
+      auto const q1 = std::chrono::steady_clock::now();
+      if (half_times()) { w.reads.first_read_seconds += since(q0); }
+      struct keep_time {
         settle_reads& reads;
         std::chrono::steady_clock::time_point from;
-        ~prepare_time()
+        ~keep_time()
         {
-          if (half_times()) { reads.prepare_seconds += since(from); }
+          if (half_times()) { reads.first_keep_seconds += since(from); }
         }
-      } const timed{w.reads, std::chrono::steady_clock::now()};
-      auto& gr = reads.remake(i);
-      gr.at    = at;
-      gr.g     = group_size(at);
-      gr.slot.resize(gr.g);
-      auto const g = gr.g;
-      if (cache == nullptr) {
-        for (std::size_t p = 0; p < g; ++p) {
-          auto const id = ids[pairs[gr.at + p]];
-          if (p == 0 || id != ids[pairs[gr.at + p - 1]]) { reader.add(gr.plan, id); }
-          gr.slot[p] = static_cast<std::int64_t>(gr.plan.rows() - 1);
+      } const timed_keep{w.reads, q1};
+      kept.resize(n);
+      cache->keep_rows(part.data(), read_rows.data(), n, kept.data());
+      for (std::size_t p = 0; p < n; ++p) {
+        auto const* row = read_rows.data() + p * row_floats;
+        auto const r    = static_cast<std::size_t>(missing[at + p]);
+        if (kept[p] != nullptr) {
+          probe_row_at[r] = kept[p];
+          continue;
         }
-        gr.rows->resize(gr.plan.rows() * row_floats);
-        return;
+        if (local_rows.size() / row_floats >= local_cap) { continue; }
+        local_of.emplace_back(missing[at + p], local_rows.size());
+        local_rows.insert(local_rows.end(), row, row + row_floats);
       }
-      // Rows the cache holds go after the rows read, numbered from -1 down until the reads are
-      // counted.
-      std::int64_t row_slot = 0;
+    }
+    // local_rows grows no more.
+    for (auto const& [r, at] : local_of) {
+      probe_row_at[static_cast<std::size_t>(r)] = local_rows.data() + at;
+    }
+  }
+  // Reads go by group: the pairs of up to piece_rows distinct corpus rows, whatever their probe
+  // rows, read in one call. A group's pieces split it by probe rows and pairs and score against
+  // its corpus rows. Probe rows on the host are put in order within the group, so each is
+  // brought over once for it. A pair's distance depends on its two rows alone
+  // (exact_distances() sums each pair's components in one order), not on its piece or its place.
+  bool const by_probe = !probe_stamp.empty();
+  std::vector<std::int64_t> ordered_slot;
+  std::vector<std::uint32_t> ordered_pairs;
+  // The next group's table rows are read while this group is scored, into a second pinned
+  // buffer of the same size where one can be had; without it, each group is read when its turn
+  // comes.
+  std::shared_ptr<void> ahead;
+  if (pinned != nullptr) { ahead = _op._settle_spares.take_ahead(pinned_floats * sizeof(float)); }
+  settle_group_reads reads(
+    reader, corpus_rows, std::move(ahead), pinned_floats, [&op = _op](std::shared_ptr<void> b) {
+      // As many as probe blocks run at once, at most 4, as for the settle's staging.
+      op._settle_spares.give_ahead(b, std::min<std::size_t>(4, scanned_block_tasks()));
+    });
+  using group_read = settle_group_reads::group;
+  // Group @p i from pair @p at: its pairs, which rows it reads, and each pair's corpus slot.
+  auto const prepare = [&](std::size_t i, std::size_t at) {
+    struct prepare_time {
+      settle_reads& reads;
+      std::chrono::steady_clock::time_point from;
+      ~prepare_time()
+      {
+        if (half_times()) { reads.prepare_seconds += since(from); }
+      }
+    } const timed{w.reads, std::chrono::steady_clock::now()};
+    auto& gr = reads.remake(i);
+    gr.at    = at;
+    gr.g     = group_size(at);
+    gr.slot.resize(gr.g);
+    auto const g = gr.g;
+    if (cache == nullptr) {
       for (std::size_t p = 0; p < g; ++p) {
         auto const id = ids[pairs[gr.at + p]];
-        if (p == 0 || id != ids[pairs[gr.at + p - 1]]) {
-          if (auto const* kept = cache->find(id)) {
-            gr.cached.push_back(kept);
-            row_slot = -static_cast<std::int64_t>(gr.cached.size());
-          } else {
-            reader.add(gr.plan, id);
-            gr.read_ids.push_back(id);
-            row_slot = static_cast<std::int64_t>(gr.read_ids.size()) - 1;
-          }
-        }
-        gr.slot[p] = row_slot;
+        if (p == 0 || id != ids[pairs[gr.at + p - 1]]) { reader.add(gr.plan, id); }
+        gr.slot[p] = static_cast<std::int64_t>(gr.plan.rows() - 1);
       }
-      auto const read = static_cast<std::int64_t>(gr.plan.rows());
-      for (auto& slot : gr.slot) {
-        if (slot < 0) { slot = read - 1 - slot; }
-      }
-      gr.rows->resize((gr.plan.rows() + gr.cached.size()) * row_floats);
-      copy_rows(gr.cached, row_floats, gr.rows->data() + gr.plan.rows() * row_floats);
-    };
-    // Group @p i's rows in its buffer: the table's from its read ahead, if one ran, the rest here.
-    auto const finish = [&](std::size_t i) {
-      auto const e0 = std::chrono::steady_clock::now();
-      auto& gr      = reads.at(i);
-      if (!gr.plan.table_rowids.empty()) {
-        auto const seconds = reads.table_rows(i, w.reads.wait_seconds);
-        w.reads.seconds += seconds;
-        w.reads.table_seconds += seconds;
-        w.reads.table_rows += static_cast<std::int64_t>(gr.plan.table_rowids.size());
-      }
-      if (!gr.plan.refs.empty()) {
-        auto* const to = gr.rows->data() + gr.plan.table_rowids.size() * row_floats;
-        w.reads.seconds += reader.read_batches(gr.plan, to, on, mr);
-      }
-      auto const e1 = std::chrono::steady_clock::now();
-      if (cache != nullptr) {
-        for (std::size_t r = 0; r < gr.read_ids.size(); ++r) {
-          cache->keep(gr.read_ids[r], gr.rows->data() + r * row_floats);
-        }
-        w.reads.cached_rows += static_cast<std::int64_t>(gr.cached.size());
-      }
-      if (half_times()) {
-        w.reads.finish_seconds += std::chrono::duration<double>(e1 - e0).count();
-        w.reads.keep_seconds += since(e1);
-      }
-      w.reads.rows += static_cast<std::int64_t>(gr.plan.rows());
-      w.reads.pairs += static_cast<std::int64_t>(gr.g);
-      ++w.reads.groups;
-    };
-    std::size_t current = 0;
-    for (std::size_t at = 0; at < pairs.size();) {
-      // The walk's check for an ended query does not run while it settles, nor on a thread settling
-      // off it.
-      _op.stop_if_query_ended();
-      std::optional<nvtx_scoped_range> settle_range{std::in_place, "vj exact read"};
-      group_read& gr = reads.at(current);
-      if (gr.rows == nullptr || gr.at != at) { prepare(current, at); }
-      finish(current);
-      auto const g = gr.g;
-      reads.forget(1 - current);
-      if (reads.reads_ahead() && at + g < pairs.size()) {
-        prepare(1 - current, at + g);
-        if (!reads.at(1 - current).plan.table_rowids.empty()) {
-          reads.read_table_ahead(1 - current);
-        }
-      }
-      auto& group_slot = gr.slot;
-      auto& group_rows = *gr.rows;
-
-      if (by_probe) {
-        // A counting sort on the probe row, the corpus order kept within each.
-        auto const o0 = std::chrono::steady_clock::now();
-        ++piece_number;
-        distinct_probe.clear();
-        for (std::size_t p = 0; p < g; ++p) {
-          auto const r = static_cast<std::size_t>(rows[pairs[at + p]]);
-          if (probe_stamp[r] != piece_number) {
-            probe_stamp[r] = piece_number;
-            slot_of[r]     = 0;
-            distinct_probe.push_back(rows[pairs[at + p]]);
-          }
-          ++slot_of[r];
-        }
-        std::sort(distinct_probe.begin(), distinct_probe.end());
-        std::int32_t next = 0;
-        for (auto const r : distinct_probe) {
-          auto const count                     = slot_of[static_cast<std::size_t>(r)];
-          slot_of[static_cast<std::size_t>(r)] = next;
-          next += count;
-        }
-        ordered_pairs.resize(g);
-        ordered_slot.resize(g);
-        for (std::size_t p = 0; p < g; ++p) {
-          auto const i  = pairs[at + p];
-          auto const to = static_cast<std::size_t>(slot_of[static_cast<std::size_t>(rows[i])]++);
-          ordered_pairs[to] = i;
-          ordered_slot[to]  = group_slot[p];
-        }
-        std::copy(ordered_pairs.begin(),
-                  ordered_pairs.end(),
-                  pairs.begin() + static_cast<std::ptrdiff_t>(at));
-        group_slot.swap(ordered_slot);
-        if (half_times()) { w.reads.order_seconds += since(o0); }
-      }
-
-      auto const most_pairs = std::min(g, piece_pairs);
-      std::optional<settle_buffers> own;
-      if (pre == nullptr) { own.emplace(group_rows.size(), most_pairs, 0, on, mr); }
-      auto& buffers = pre != nullptr ? *pre : *own;
-      if (buffers.corpus.size() < group_rows.size() || buffers.rows.size() < most_pairs) {
-        throw std::logic_error(
-          "[sirius_physical_vector_join_stream] a settle piece larger than its buffers");
-      }
-      auto& device_probe      = buffers.probe;
-      float const* const base = buffers.corpus.data();
-      // The group's rows' buffer is written again only after its last piece's on sync below.
-      CUDF_CUDA_TRY(cudaMemcpyAsync(buffers.corpus.data(),
-                                    group_rows.data(),
-                                    group_rows.size() * sizeof(float),
-                                    cudaMemcpyHostToDevice,
-                                    on.get()));
-      CUDF_CUDA_TRY(cudaMemcpyAsync(
-        buffers.base.data(), &base, sizeof(base), cudaMemcpyHostToDevice, on.get()));
-      if (half_times()) {
-        auto const c0 = std::chrono::steady_clock::now();
-        on.sync();
-        w.reads.corpus_copy_seconds += since(c0);
-      }
-      for (std::size_t from = at, end = at + g; from < end;) {
-        if (from > at) { _op.stop_if_query_ended(); }
-        auto const n  = piece_size(from, end);
-        auto const r0 = std::chrono::steady_clock::now();
-        probe_slot.resize(n);
-        float const* probe = nullptr;
-        if (by_probe) {
-          distinct_probe.clear();
-          for (std::size_t p = 0; p < n; ++p) {
-            auto const r = rows[pairs[from + p]];
-            if (p == 0 || r != distinct_probe.back()) { distinct_probe.push_back(r); }
-            probe_slot[p] = static_cast<std::int32_t>(distinct_probe.size() - 1);
-          }
-        }
-        if (probe_at.staged()) {
-          probe_rows.resize(distinct_probe.size() * row_floats);
-          if (cache != nullptr) {
-            // From where the probe rows were found above, else the cache, the rest read for this
-            // piece and kept while there is room.
-            std::vector<std::int64_t> missing;
-            std::vector<std::size_t> missing_at;
-            piece_from.resize(distinct_probe.size());
-            for (std::size_t p = 0; p < distinct_probe.size(); ++p) {
-              auto const r     = static_cast<std::size_t>(distinct_probe[p]);
-              auto const* kept = probe_row_at[r];
-              if (kept == nullptr) { kept = cache->find((*probe_at.corpus_ids)[r]); }
-              piece_from[p] = kept;
-              if (kept == nullptr) {
-                missing.push_back((*probe_at.corpus_ids)[r]);
-                missing_at.push_back(p);
-              }
-            }
-            copy_rows(piece_from, row_floats, probe_rows.data());
-            w.reads.cached_rows +=
-              static_cast<std::int64_t>(distinct_probe.size() - missing.size());
-            if (!missing.empty()) {
-              auto const p0 = std::chrono::steady_clock::now();
-              std::vector<float> read_rows(missing.size() * row_floats);
-              w.reads.seconds += probe_at.read(missing, read_rows.data());
-              if (half_times()) { w.reads.probe_read_seconds += since(p0); }
-              w.reads.probe_rows += static_cast<std::int64_t>(missing.size());
-              for (std::size_t m = 0; m < missing.size(); ++m) {
-                auto const* row = read_rows.data() + m * row_floats;
-                std::memcpy(
-                  probe_rows.data() + missing_at[m] * row_floats, row, row_floats * sizeof(float));
-                cache->keep(missing[m], row);
-              }
-            }
-          } else {
-            probe_at.host->gather(distinct_probe.data(), distinct_probe.size(), probe_rows.data());
-          }
-          auto const h1 = std::chrono::steady_clock::now();
-          if (half_times()) {
-            w.reads.probe_host_seconds += std::chrono::duration<double>(h1 - r0).count();
-          }
-          if (pre == nullptr) {
-            device_probe.resize(probe_rows.size(), on);
-          } else if (device_probe.size() < probe_rows.size()) {
-            throw std::logic_error(
-              "[sirius_physical_vector_join_stream] a settle piece's probe rows larger than its "
-              "buffer");
-          }
-          // The rows' buffers are written again only after the piece's on sync below.
-          CUDF_CUDA_TRY(cudaMemcpyAsync(device_probe.data(),
-                                        probe_rows.data(),
-                                        probe_rows.size() * sizeof(float),
-                                        cudaMemcpyHostToDevice,
-                                        on.get()));
-          if (half_times()) {
-            on.sync();
-            w.reads.probe_copy_seconds += since(h1);
-          }
-          probe = device_probe.data();
+      gr.rows->resize(gr.plan.rows() * row_floats);
+      return;
+    }
+    // Rows the cache holds go after the rows read, numbered from -1 down until the reads are
+    // counted.
+    std::int64_t row_slot = 0;
+    for (std::size_t p = 0; p < g; ++p) {
+      auto const id = ids[pairs[gr.at + p]];
+      if (p == 0 || id != ids[pairs[gr.at + p - 1]]) {
+        if (auto const* kept = cache->find(id)) {
+          gr.cached.push_back(kept);
+          row_slot = -static_cast<std::int64_t>(gr.cached.size());
         } else {
-          for (std::size_t p = 0; p < n; ++p) {
-            probe_slot[p] = rows[pairs[from + p]];
-          }
-          probe = probe_at.device;
+          reader.add(gr.plan, id);
+          gr.read_ids.push_back(id);
+          row_slot = static_cast<std::int64_t>(gr.read_ids.size()) - 1;
         }
-        ++w.reads.pieces;
+      }
+      gr.slot[p] = row_slot;
+    }
+    auto const read = static_cast<std::int64_t>(gr.plan.rows());
+    for (auto& slot : gr.slot) {
+      if (slot < 0) { slot = read - 1 - slot; }
+    }
+    gr.rows->resize((gr.plan.rows() + gr.cached.size()) * row_floats);
+    copy_rows(gr.cached, row_floats, gr.rows->data() + gr.plan.rows() * row_floats);
+  };
+  // Group @p i's rows in its buffer: the table's from its read ahead, if one ran, the rest here.
+  auto const finish = [&](std::size_t i) {
+    auto const e0 = std::chrono::steady_clock::now();
+    auto& gr      = reads.at(i);
+    if (!gr.plan.table_rowids.empty()) {
+      auto const seconds = reads.table_rows(i, w.reads.wait_seconds);
+      w.reads.seconds += seconds;
+      w.reads.table_seconds += seconds;
+      w.reads.table_rows += static_cast<std::int64_t>(gr.plan.table_rowids.size());
+    }
+    if (!gr.plan.refs.empty()) {
+      auto* const to = gr.rows->data() + gr.plan.table_rowids.size() * row_floats;
+      w.reads.seconds += reader.read_batches(gr.plan, to, on, mr);
+    }
+    auto const e1 = std::chrono::steady_clock::now();
+    if (cache != nullptr) {
+      for (std::size_t r = 0; r < gr.read_ids.size(); ++r) {
+        cache->keep(gr.read_ids[r], gr.rows->data() + r * row_floats);
+      }
+      w.reads.cached_rows += static_cast<std::int64_t>(gr.cached.size());
+    }
+    if (half_times()) {
+      w.reads.finish_seconds += std::chrono::duration<double>(e1 - e0).count();
+      w.reads.keep_seconds += since(e1);
+    }
+    w.reads.rows += static_cast<std::int64_t>(gr.plan.rows());
+    w.reads.pairs += static_cast<std::int64_t>(gr.g);
+    ++w.reads.groups;
+  };
+  std::size_t current = 0;
+  for (std::size_t at = 0; at < pairs.size();) {
+    // The walk's check for an ended query does not run while it settles, nor on a thread settling
+    // off it.
+    _op.stop_if_query_ended();
+    std::optional<nvtx_scoped_range> settle_range{std::in_place, "vj exact read"};
+    group_read& gr = reads.at(current);
+    if (gr.rows == nullptr || gr.at != at) { prepare(current, at); }
+    finish(current);
+    auto const g = gr.g;
+    reads.forget(1 - current);
+    if (reads.reads_ahead() && at + g < pairs.size()) {
+      prepare(1 - current, at + g);
+      if (!reads.at(1 - current).plan.table_rowids.empty()) { reads.read_table_ahead(1 - current); }
+    }
+    auto& group_slot = gr.slot;
+    auto& group_rows = *gr.rows;
+
+    if (by_probe) {
+      // A counting sort on the probe row, the corpus order kept within each.
+      auto const o0 = std::chrono::steady_clock::now();
+      ++piece_number;
+      distinct_probe.clear();
+      for (std::size_t p = 0; p < g; ++p) {
+        auto const r = static_cast<std::size_t>(rows[pairs[at + p]]);
+        if (probe_stamp[r] != piece_number) {
+          probe_stamp[r] = piece_number;
+          slot_of[r]     = 0;
+          distinct_probe.push_back(rows[pairs[at + p]]);
+        }
+        ++slot_of[r];
+      }
+      std::sort(distinct_probe.begin(), distinct_probe.end());
+      std::int32_t next = 0;
+      for (auto const r : distinct_probe) {
+        auto const count                     = slot_of[static_cast<std::size_t>(r)];
+        slot_of[static_cast<std::size_t>(r)] = next;
+        next += count;
+      }
+      ordered_pairs.resize(g);
+      ordered_slot.resize(g);
+      for (std::size_t p = 0; p < g; ++p) {
+        auto const i      = pairs[at + p];
+        auto const to     = static_cast<std::size_t>(slot_of[static_cast<std::size_t>(rows[i])]++);
+        ordered_pairs[to] = i;
+        ordered_slot[to]  = group_slot[p];
+      }
+      std::copy(ordered_pairs.begin(),
+                ordered_pairs.end(),
+                pairs.begin() + static_cast<std::ptrdiff_t>(at));
+      group_slot.swap(ordered_slot);
+      if (half_times()) { w.reads.order_seconds += since(o0); }
+    }
+
+    auto const most_pairs = std::min(g, piece_pairs);
+    std::optional<settle_buffers> own;
+    if (pre == nullptr) { own.emplace(group_rows.size(), most_pairs, 0, on, mr); }
+    auto& buffers = pre != nullptr ? *pre : *own;
+    if (buffers.corpus.size() < group_rows.size() || buffers.rows.size() < most_pairs) {
+      throw std::logic_error(
+        "[sirius_physical_vector_join_stream] a settle piece larger than its buffers");
+    }
+    auto& device_probe      = buffers.probe;
+    float const* const base = buffers.corpus.data();
+    // The group's rows' buffer is written again only after its last piece's on sync below.
+    CUDF_CUDA_TRY(cudaMemcpyAsync(buffers.corpus.data(),
+                                  group_rows.data(),
+                                  group_rows.size() * sizeof(float),
+                                  cudaMemcpyHostToDevice,
+                                  on.get()));
+    CUDF_CUDA_TRY(
+      cudaMemcpyAsync(buffers.base.data(), &base, sizeof(base), cudaMemcpyHostToDevice, on.get()));
+    if (half_times()) {
+      auto const c0 = std::chrono::steady_clock::now();
+      on.sync();
+      w.reads.corpus_copy_seconds += since(c0);
+    }
+    for (std::size_t from = at, end = at + g; from < end;) {
+      if (from > at) { _op.stop_if_query_ended(); }
+      auto const n  = piece_size(from, end);
+      auto const r0 = std::chrono::steady_clock::now();
+      probe_slot.resize(n);
+      float const* probe = nullptr;
+      if (by_probe) {
+        distinct_probe.clear();
+        for (std::size_t p = 0; p < n; ++p) {
+          auto const r = rows[pairs[from + p]];
+          if (p == 0 || r != distinct_probe.back()) { distinct_probe.push_back(r); }
+          probe_slot[p] = static_cast<std::int32_t>(distinct_probe.size() - 1);
+        }
+      }
+      if (probe_at.staged()) {
+        probe_rows.resize(distinct_probe.size() * row_floats);
+        if (cache != nullptr) {
+          // From where the probe rows were found above, else the cache, the rest read for this
+          // piece and kept while there is room.
+          std::vector<std::int64_t> missing;
+          std::vector<std::size_t> missing_at;
+          piece_from.resize(distinct_probe.size());
+          for (std::size_t p = 0; p < distinct_probe.size(); ++p) {
+            auto const r     = static_cast<std::size_t>(distinct_probe[p]);
+            auto const* kept = probe_row_at[r];
+            if (kept == nullptr) { kept = cache->find((*probe_at.corpus_ids)[r]); }
+            piece_from[p] = kept;
+            if (kept == nullptr) {
+              missing.push_back((*probe_at.corpus_ids)[r]);
+              missing_at.push_back(p);
+            }
+          }
+          copy_rows(piece_from, row_floats, probe_rows.data());
+          w.reads.cached_rows += static_cast<std::int64_t>(distinct_probe.size() - missing.size());
+          if (!missing.empty()) {
+            auto const p0 = std::chrono::steady_clock::now();
+            std::vector<float> read_rows(missing.size() * row_floats);
+            w.reads.seconds += probe_at.read(missing, read_rows.data());
+            if (half_times()) { w.reads.probe_read_seconds += since(p0); }
+            w.reads.probe_rows += static_cast<std::int64_t>(missing.size());
+            for (std::size_t m = 0; m < missing.size(); ++m) {
+              auto const* row = read_rows.data() + m * row_floats;
+              std::memcpy(
+                probe_rows.data() + missing_at[m] * row_floats, row, row_floats * sizeof(float));
+              cache->keep(missing[m], row);
+            }
+          }
+        } else {
+          probe_at.host->gather(distinct_probe.data(), distinct_probe.size(), probe_rows.data());
+        }
+        auto const h1 = std::chrono::steady_clock::now();
+        if (half_times()) {
+          w.reads.probe_host_seconds += std::chrono::duration<double>(h1 - r0).count();
+        }
+        if (pre == nullptr) {
+          device_probe.resize(probe_rows.size(), on);
+        } else if (device_probe.size() < probe_rows.size()) {
+          throw std::logic_error(
+            "[sirius_physical_vector_join_stream] a settle piece's probe rows larger than its "
+            "buffer");
+        }
+        // The rows' buffers are written again only after the piece's on sync below.
+        CUDF_CUDA_TRY(cudaMemcpyAsync(device_probe.data(),
+                                      probe_rows.data(),
+                                      probe_rows.size() * sizeof(float),
+                                      cudaMemcpyHostToDevice,
+                                      on.get()));
         if (half_times()) {
           on.sync();
-          w.reads.probe_seconds += since(r0);
-          w.reads.probe_rows_moved +=
-            probe_at.on_host ? static_cast<std::int64_t>(distinct_probe.size()) : 0;
+          w.reads.probe_copy_seconds += since(h1);
         }
-        auto const r1 = std::chrono::steady_clock::now();
-        if (pre == nullptr) { note_settle_growth(on); }
-        settle_range.emplace("vj exact score");
-        auto& device_rows  = buffers.rows;
-        auto& device_ids   = buffers.ids;
-        auto& device_exact = buffers.exact;
-        CUDF_CUDA_TRY(cudaMemcpyAsync(device_rows.data(),
-                                      probe_slot.data(),
-                                      n * sizeof(std::int32_t),
-                                      cudaMemcpyHostToDevice,
-                                      on.get()));
-        CUDF_CUDA_TRY(cudaMemcpyAsync(device_ids.data(),
-                                      group_slot.data() + (from - at),
-                                      n * sizeof(std::int64_t),
-                                      cudaMemcpyHostToDevice,
-                                      on.get()));
-        vss::exact_rows fetched;
-        fetched.copy_blocks    = buffers.base.data();
-        fetched.rows_per_block = std::numeric_limits<std::int64_t>::max();
-        vss::exact_distances(probe,
-                             device_rows.data(),
-                             0,
-                             device_ids.data(),
-                             device_exact.data(),
-                             static_cast<std::int64_t>(n),
-                             fetched,
-                             dim,
-                             on,
-                             mr);
-        exact.resize(n);
-        CUDF_CUDA_TRY(cudaMemcpyAsync(
-          exact.data(), device_exact.data(), n * sizeof(float), cudaMemcpyDeviceToHost, on.get()));
-        on.sync();
-        if (half_times()) { w.reads.kernel_seconds += since(r1); }
+        probe = device_probe.data();
+      } else {
         for (std::size_t p = 0; p < n; ++p) {
-          dist[pairs[from + p]]      = exact[p];
-          log.exact[pairs[from + p]] = 1;
+          probe_slot[p] = rows[pairs[from + p]];
         }
-        settle_range.emplace("vj exact read");
-        from += n;
+        probe = probe_at.device;
       }
-      current = reads.reads_ahead() ? 1 - current : 0;
-      at += g;
-    }
-  }
-
-  /// The reads of a crowded settle (settle_crowded_rows()) over the pairs @p crowded, of which
-  /// @p unread are not yet at their FP32 distances: every unread pair is read, except in the rows
-  /// whose settle at append paid (settle_crowded_tail()), or every row with SIRIUS_VSS_HALF_ROW_CAP
-  /// set, which settle lowest first (settle_lowest_first()): the pairs it drops go to @p dropped
-  /// and out of @p crowded. Either way every pair left in @p crowded is at its FP32 distance.
-  void read_crowded(std::vector<std::uint32_t>& crowded,
-                    std::vector<std::uint32_t>& unread,
-                    std::vector<std::uint32_t>& dropped)
-  {
-    if (!row_cap_on()) {
-      read_exact(unread);
-      return;
-    }
-    if (!row_cap_adapts()) {
-      settle_lowest_first(crowded, dropped);
-      return;
-    }
-    ensure_half_caps();
-    auto const paid = [&](std::uint32_t i) {
-      return w.log.cap_paid[static_cast<std::size_t>(w.log.rows[i])] == 1;
-    };
-    std::vector<std::uint32_t> lowest, rest;
-    for (auto const i : crowded) {
-      (paid(i) ? lowest : rest).push_back(i);
-    }
-    unread.erase(std::remove_if(unread.begin(), unread.end(), paid), unread.end());
-    read_exact(unread);
-    if (!lowest.empty()) { settle_lowest_first(lowest, dropped); }
-    rest.insert(rest.end(), lowest.begin(), lowest.end());
-    crowded.swap(rest);
-  }
-
-  /// Bounds the log: every row holding more than @p most pairs (@p held counts them) has the FP32
-  /// rows of its pairs read and keeps its k nearest by (FP32 distance, corpus row). The pairs
-  /// dropped each have k pairs before them in that order, so none is among the row's k nearest
-  /// except as one of several tied at the k-th distance. Without this a group of rows within their
-  /// rounding error of each other (duplicates, padding) would stay in the log whole, for every
-  /// probe row near it.
-  void settle_crowded_rows(std::vector<std::uint32_t>& held, std::size_t most)
-  {
-    auto const k     = static_cast<std::size_t>(k_join);
-    auto const total = w.log.rows.size();
-    auto const lanes = vss::contender_log::lanes(total);
-    std::vector<std::vector<std::uint32_t>> crowded_of(lanes), unread_of(lanes);
-    vss::contender_log::over_ranges(
-      total, lanes, [&](std::size_t first, std::size_t last, std::size_t t) {
-        for (auto i = first; i < last; ++i) {
-          if (held[static_cast<std::size_t>(w.log.rows[i])] <= most) { continue; }
-          crowded_of[t].push_back(static_cast<std::uint32_t>(i));
-          auto const v = logged_interval(i);
-          if (v.lower != v.upper) { unread_of[t].push_back(static_cast<std::uint32_t>(i)); }
-        }
-      });
-    std::vector<std::uint32_t> crowded, unread;
-    std::size_t lane_bytes = 0;
-    for (std::size_t t = 0; t < lanes; ++t) {
-      lane_bytes += (crowded_of[t].capacity() + unread_of[t].capacity()) * sizeof(std::uint32_t);
-      crowded.insert(crowded.end(), crowded_of[t].begin(), crowded_of[t].end());
-      unread.insert(unread.end(), unread_of[t].begin(), unread_of[t].end());
-      vss::free_storage(crowded_of[t]);
-      vss::free_storage(unread_of[t]);
-    }
-    note_crowded_bytes(lane_bytes +
-                       (crowded.capacity() + unread.capacity()) * sizeof(std::uint32_t));
-    if (crowded.empty()) { return; }
-    std::vector<std::uint32_t> dropped;
-    read_crowded(crowded, unread, dropped);
-    vss::free_storage(unread);
-    // The crowded pairs grouped by row, rows in order; each row's then sorted as below.
-    auto const n = static_cast<std::size_t>(n_left);
-    std::vector<std::uint32_t> start(n + 1, 0);
-    for (auto const i : crowded) {
-      ++start[static_cast<std::size_t>(w.log.rows[i]) + 1];
-    }
-    for (std::size_t r = 0; r < n; ++r) {
-      start[r + 1] += start[r];
-    }
-    std::vector<std::uint32_t> grouped(crowded.size());
-    {
-      auto at = start;
-      for (auto const i : crowded) {
-        grouped[at[static_cast<std::size_t>(w.log.rows[i])]++] = i;
-      }
-    }
-    std::vector<std::uint8_t> keep(total, 1);
-    for (auto const i : dropped) {
-      keep[i] = 0;
-    }
-    note_crowded_bytes((start.capacity() + grouped.capacity() + crowded.capacity()) *
-                         sizeof(std::uint32_t) +
-                       keep.capacity());
-    vss::free_storage(crowded);
-    std::vector<std::size_t> settled_of(lanes, 0);
-    vss::contender_log::over_ranges(
-      n,
-      std::min(lanes, std::max<std::size_t>(1, n / 1024)),
-      [&](std::size_t first, std::size_t last, std::size_t t) {
-        for (auto r = first; r < last; ++r) {
-          if (start[r + 1] == start[r]) { continue; }
-          auto* const b = grouped.data() + start[r];
-          auto* const e = grouped.data() + start[r + 1];
-          std::sort(b, e, [&](std::uint32_t x, std::uint32_t y) {
-            if (w.log.distances[x] != w.log.distances[y]) {
-              return w.log.distances[x] < w.log.distances[y];
-            }
-            return w.log.ids[x] < w.log.ids[y];
-          });
-          for (auto* p = b; p != e; ++p) {
-            // Each distance is now the FP32 one, whether its row was read or equals its half copy.
-            w.log.exact[*p] = 1;
-            if (static_cast<std::size_t>(p - b) >= k) { keep[*p] = 0; }
-          }
-          held[r] = static_cast<std::uint32_t>(std::min<std::size_t>(e - b, k));
-          ++settled_of[t];
-        }
-      });
-    for (auto const s : settled_of) {
-      w.log.rows_settled_early += static_cast<std::int64_t>(s);
-    }
-    w.log.compact(keep);
-  }
-
-  /// Finished blocks' logs kept for later blocks: SIRIUS_VSS_HALF_LOG_SPARES, by default as many
-  /// as probe blocks run at once, at most 4.
-  static std::size_t half_log_spares()
-  {
-    if (auto const* v = vss::switch_value("SIRIUS_VSS_HALF_LOG_SPARES"); v != nullptr) {
-      return static_cast<std::size_t>(std::strtoull(v, nullptr, 10));
-    }
-    return std::min<std::size_t>(4, scanned_block_tasks());
-  }
-
-  void note_crowded_bytes(std::size_t bytes) { raise_to(_op._half_host.crowded_peak, bytes); }
-
-  /// Empties the log, and keeps its storage for a later block (contender_log::grow()).
-  void release_half_log() { w.log.release(_op._settle_spares, _op._half_host, half_log_spares()); }
-
-  /// After a merge over half-rounded rows: the merged candidates that may still be among their
-  /// row's k nearest -- the lower end of the interval within the row's bound -- go to the host
-  /// log with their distances to the half rows (@p to_half, as the re-score left them). The test
-  /// here uses the chunk's largest error and a wider margin, so it keeps a superset of them;
-  /// settle_half_intervals() applies each row's own.
-  static bool half_times()
-  {
-    static bool const on = [] {
-      auto const* v = std::getenv("SIRIUS_VSS_HALF_TIMES");
-      return v != nullptr && std::string_view{v} == "1";
-    }();
-    return on;
-  }
-  static double since(std::chrono::steady_clock::time_point t)
-  {
-    return std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count();
-  }
-
-  /// Logs the merged candidates that may be among their row's k nearest: those the shared test
-  /// (vss::half_verdicts()) leaves open against the row's bound, its k-th upper end and its cap.
-  void keep_half_contenders(rmm::device_uvector<float> const& to_half)
-  {
-    auto const k = static_cast<std::size_t>(k_join);
-    auto const n = static_cast<std::size_t>(n_left);
-    // SIRIUS_VSS_HALF_LOG_PAIRS sets the limit itself (tests: a small one settles rows early).
-    auto const forced_limit = [] {
-      auto const* v = std::getenv("SIRIUS_VSS_HALF_LOG_PAIRS");
-      return v != nullptr ? static_cast<std::size_t>(std::strtoull(v, nullptr, 10))
-                          : std::size_t{0};
-    }();
-    auto const limit_pairs =
-      forced_limit > 0 ? forced_limit : std::max<std::size_t>(std::size_t{1} << 22, 3 * k * n);
-    w.log.limit_pairs = limit_pairs;
-    // The merged candidates go to the log a part at a time, so the caps a part's crowded rows get
-    // (settle_crowded_tail()) already hold the later parts' pairs on the device. Pairs are
-    // addressed by 32-bit positions in the log: before a part that would pass that, the log is
-    // pruned to at most k pairs a row.
-    constexpr std::size_t most = std::numeric_limits<std::uint32_t>::max();
-    auto const pending         = static_cast<std::size_t>(w.buffer.pending);
-    rmm::device_uvector<std::uint8_t> verdict(std::min(kHalfLogPart, pending), stream, mr);
-    for (std::size_t first = 0; first < pending; first += kHalfLogPart) {
-      auto const m  = std::min(kHalfLogPart, pending - first);
-      auto const h1 = std::chrono::steady_clock::now();
-      vss::half_verdicts(
-        to_half.data() + first,
-        w.buffer.candidates->ids.data() + first,
-        chunk_error_base,
-        chunk_error->data(),
-        w.buffer.candidates->rows.data() + first,
-        plan.half_probe ? s.probe.half_error->data() : nullptr,
-        static_cast<double>(vss::half_interval_widening(dim)),
-        vss::half_join_bound::per_row(s.probe.bound->data(),
-                                      w.half_cap_dev ? w.half_cap_dev->data() : nullptr),
-        false,
-        verdict.data(),
-        static_cast<std::int64_t>(m),
-        stream);
-      CUDF_CUDA_TRY(cudaMemcpyAsync(w.buffer.candidates->distances.data() + first,
-                                    to_half.data() + first,
-                                    m * sizeof(float),
-                                    cudaMemcpyDeviceToDevice,
-                                    stream.get()));
-      auto open       = vss::take_verdict(*w.buffer.candidates,
-                                    static_cast<std::int64_t>(first),
-                                    static_cast<std::int64_t>(m),
-                                    verdict.data(),
-                                    static_cast<std::uint8_t>(vss::half_tier::verdict::open),
-                                    false,
-                                    stream,
-                                    mr);
-      auto const take = open.rows.size();
+      ++w.reads.pieces;
       if (half_times()) {
-        w.ht_log_select += since(h1);
-        w.ht_log_kept += static_cast<std::int64_t>(take);
+        on.sync();
+        w.reads.probe_seconds += since(r0);
+        w.reads.probe_rows_moved +=
+          probe_at.on_host ? static_cast<std::int64_t>(distinct_probe.size()) : 0;
       }
-      if (take == 0) { continue; }
-      if (w.log.rows.size() + take > most && !w.log.rows.empty()) {
-        prune_half_log(limit_pairs, true);
-      }
-      auto const held = w.log.rows.size();
-      if (held + take > most) {
-        throw std::runtime_error(
-          "[sirius_physical_vector_join_stream] the contender log of a block of " +
-          std::to_string(n_left) +
-          " probe rows holds more than 2^32 pairs at k a row; use "
-          "smaller probe blocks or set SIRIUS_VSS_TIER_HALF=0");
-      }
-      auto const h2 = std::chrono::steady_clock::now();
-      w.log.grow(held + take, limit_pairs, _op._settle_spares);
-      w.log.rows.resize(held + take);
-      w.log.ids.resize(held + take);
-      w.log.distances.resize(held + take);
-      w.log.exact.resize(held + take, 0);
-      w.log.logged += static_cast<std::int64_t>(take);
-      CUDF_CUDA_TRY(cudaMemcpyAsync(w.log.rows.data() + held,
-                                    open.rows.data(),
-                                    take * sizeof(std::int32_t),
-                                    cudaMemcpyDeviceToHost,
-                                    stream.get()));
-      CUDF_CUDA_TRY(cudaMemcpyAsync(w.log.ids.data() + held,
-                                    open.ids.data(),
-                                    take * sizeof(std::int64_t),
-                                    cudaMemcpyDeviceToHost,
-                                    stream.get()));
-      CUDF_CUDA_TRY(cudaMemcpyAsync(w.log.distances.data() + held,
-                                    open.distances.data(),
-                                    take * sizeof(float),
-                                    cudaMemcpyDeviceToHost,
-                                    stream.get()));
-      stream.sync();
-      if (half_times()) { w.ht_log_copy += since(h2); }
-      settle_crowded_tail(held);
-      prune_half_log(limit_pairs, false);
-    }
-  }
-
-  /// SIRIUS_VSS_HALF_ROW_CAP=<c>: a row holding more than c k logged pairs after an append is
-  /// settled then (settle_crowded_tail()); 16 when unset, 0 turns the caps off.
-  [[nodiscard]] std::size_t row_cap_multiple() const
-  {
-    auto const* v = vss::switch_value("SIRIUS_VSS_HALF_ROW_CAP");
-    return v == nullptr ? 16 : static_cast<std::size_t>(std::strtoull(v, nullptr, 10));
-  }
-  [[nodiscard]] bool row_cap_on() const { return row_cap_multiple() > 0; }
-  /// Whether a row's settle at append that removes fewer pairs than it reads raises the row's
-  /// trigger (settle_crowded_tail()): unless SIRIUS_VSS_HALF_ROW_CAP is set, which settles every
-  /// row past c k pairs whatever it removes.
-  [[nodiscard]] static bool row_cap_adapts()
-  {
-    return vss::switch_value("SIRIUS_VSS_HALF_ROW_CAP") == nullptr;
-  }
-
-  void ensure_half_caps()
-  {
-    auto const n = static_cast<std::size_t>(n_left);
-    if (w.log.held.size() != n) {
-      w.log.held.assign(n, 0);
-      w.log.cap.assign(n, std::numeric_limits<float>::infinity());
-      w.log.cap_trigger.assign(n,
-                               static_cast<std::uint32_t>(std::min<std::size_t>(
-                                 row_cap_multiple() * static_cast<std::size_t>(k_join),
-                                 std::numeric_limits<std::uint32_t>::max())));
-      w.log.cap_paid.assign(n, 0);
-      for (auto const r : w.log.rows) {
-        ++w.log.held[static_cast<std::size_t>(r)];
-      }
-    }
-  }
-
-  /// Settles the probe rows of the logged pairs @p pairs as far as their k nearest go, reading as
-  /// few FP32 rows as it can. Per row, in order of interval lower ends, it reads the FP32 rows of
-  /// 2 k pairs, then of every pair whose lower end is under sqrt(D), with D the k-th smallest FP32
-  /// distance read, or the row's cap if that is smaller. D is the k-th distance of k distinct pairs
-  /// of the row (or the cap, which is), so the row's true k-th distance is at most D. Every pair
-  /// left unread has an FP32 distance of at least sqrt(D), and every pair read has one past it is
-  /// farther still: neither is strictly nearer than the row's k-th neighbour, so each can only tie,
-  /// and they go to @p dropped, except a pair already at its FP32 distance within D, which may be
-  /// one of the k that make D. The pairs read within D stay in @p pairs with their FP32 distances,
-  /// at least k a row when the row has k, so the pairs that make D stay in the log. D becomes the
-  /// row's cap, on the host and the device (keep_half_contenders()). With @p most_reads, a row
-  /// stops after reading that many pairs: the pairs past it whose lower ends are under sqrt(D) stay
-  /// in @p pairs unread. With @p yields, adds each settled row with the pairs it read and the pairs
-  /// it dropped.
-  struct row_yield {
-    std::size_t row, read, dropped;
-  };
-  void settle_lowest_first(std::vector<std::uint32_t>& pairs,
-                           std::vector<std::uint32_t>& dropped,
-                           std::size_t most_reads         = std::numeric_limits<std::size_t>::max(),
-                           std::vector<row_yield>* yields = nullptr)
-  {
-    ensure_half_caps();
-    auto const k = static_cast<std::size_t>(k_join);
-    std::vector<double> lower_of(pairs.size());
-    {
-      std::vector<std::size_t> order(pairs.size());
-      std::iota(order.begin(), order.end(), std::size_t{0});
-      std::vector<double> lower(pairs.size());
-      for (std::size_t p = 0; p < pairs.size(); ++p) {
-        lower[p] = logged_interval(pairs[p]).lower;
-      }
-      std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
-        auto const ra = w.log.rows[pairs[a]], rb = w.log.rows[pairs[b]];
-        if (ra != rb) { return ra < rb; }
-        if (lower[a] != lower[b]) { return lower[a] < lower[b]; }
-        return w.log.ids[pairs[a]] < w.log.ids[pairs[b]];
-      });
-      std::vector<std::uint32_t> sorted(pairs.size());
-      for (std::size_t p = 0; p < order.size(); ++p) {
-        sorted[p]   = pairs[order[p]];
-        lower_of[p] = lower[order[p]];
-      }
-      pairs.swap(sorted);
-    }
-    struct row_run {
-      std::size_t begin, next, end, round;
-      float reach;
-      bool done;
-      std::size_t read;
-    };
-    std::vector<row_run> runs;
-    for (std::size_t g = 0; g < pairs.size();) {
-      auto e = g;
-      while (e < pairs.size() && w.log.rows[pairs[e]] == w.log.rows[pairs[g]]) {
-        ++e;
-      }
-      runs.push_back(
-        {g, g, e, 2 * k, w.log.cap[static_cast<std::size_t>(w.log.rows[pairs[g]])], false, 0});
-      g = e;
-    }
-    std::vector<std::uint32_t> to_read;
-    std::vector<float> exact;
-    for (bool active = !runs.empty(); active;) {
-      to_read.clear();
-      for (auto& run : runs) {
-        if (run.done) { continue; }
-        // The first round reads 2 k pairs; the second every pair whose lower end is under sqrt(D).
-        auto const room = run.begin + std::min(run.end - run.begin, std::max(most_reads, k));
-        auto until      = std::min(room, run.next + run.round);
-        if (run.next > run.begin) {
-          auto const reach = std::sqrt(static_cast<double>(run.reach));
-          until            = run.next;
-          while (until < room && lower_of[until] < reach) {
-            ++until;
-          }
-        }
-        for (auto p = run.next; p < until; ++p) {
-          auto const v = logged_interval(pairs[p]);
-          if (v.lower != v.upper) {
-            to_read.push_back(pairs[p]);
-            ++run.read;
-          }
-        }
-        run.next = until;
-      }
-      w.log.cap_read += static_cast<std::int64_t>(to_read.size());
-      if (!to_read.empty()) { read_exact(to_read); }
-      active = false;
-      for (auto& run : runs) {
-        if (run.done) { continue; }
-        if (run.next - run.begin >= k) {
-          exact.clear();
-          for (auto p = run.begin; p < run.next; ++p) {
-            exact.push_back(w.log.distances[pairs[p]]);
-          }
-          std::nth_element(
-            exact.begin(), exact.begin() + static_cast<std::ptrdiff_t>(k - 1), exact.end());
-          run.reach = std::min(run.reach, exact[k - 1]);
-        }
-        run.done = run.next == run.end || run.next - run.begin >= std::max(most_reads, k) ||
-                   lower_of[run.next] >= std::sqrt(static_cast<double>(run.reach)) ||
-                   run.round == 0;
-        run.round = 0;
-        active    = active || !run.done;
-      }
-    }
-    std::vector<std::uint32_t> kept;
-    std::vector<std::int32_t> changed_rows;
-    std::vector<float> changed_caps;
-    for (auto const& run : runs) {
-      auto const dropped_before = dropped.size();
-      for (auto p = run.begin; p < run.next; ++p) {
-        auto const i = pairs[p];
-        // Each distance is now the FP32 one, whether its row was read or equals its half copy.
-        w.log.exact[i] = 1;
-        if (w.log.distances[i] > run.reach) {
-          dropped.push_back(i);
-        } else {
-          kept.push_back(i);
-        }
-      }
-      // A pair already at its FP32 distance and within D stays: it may be one of the k that make D.
-      auto const reach = std::sqrt(static_cast<double>(run.reach));
-      for (auto p = run.next; p < run.end; ++p) {
-        auto const v = logged_interval(pairs[p]);
-        if (lower_of[p] >= reach &&
-            !(v.lower == v.upper && w.log.distances[pairs[p]] <= run.reach)) {
-          dropped.push_back(pairs[p]);
-        } else {
-          if (v.lower == v.upper) { w.log.exact[pairs[p]] = 1; }
-          kept.push_back(pairs[p]);
-        }
-      }
-      auto const row = static_cast<std::size_t>(w.log.rows[pairs[run.begin]]);
-      if (yields != nullptr) {
-        yields->push_back({row, run.read, dropped.size() - dropped_before});
-      }
-      if (run.reach < w.log.cap[row]) {
-        w.log.cap[row] = run.reach;
-        changed_rows.push_back(static_cast<std::int32_t>(row));
-        changed_caps.push_back(run.reach);
-      }
-    }
-    w.log.cap_rows += static_cast<std::int64_t>(runs.size());
-    pairs.swap(kept);
-    if (changed_rows.empty()) { return; }
-    auto const n = static_cast<std::size_t>(n_left);
-    if (!w.half_cap_dev) {
-      w.half_cap_dev.emplace(n, stream, mr);
-      std::vector<float> none(n, std::numeric_limits<float>::infinity());
-      CUDF_CUDA_TRY(cudaMemcpyAsync(w.half_cap_dev->data(),
-                                    none.data(),
-                                    n * sizeof(float),
+      auto const r1 = std::chrono::steady_clock::now();
+      if (pre == nullptr) { note_settle_growth(on); }
+      settle_range.emplace("vj exact score");
+      auto& device_rows  = buffers.rows;
+      auto& device_ids   = buffers.ids;
+      auto& device_exact = buffers.exact;
+      CUDF_CUDA_TRY(cudaMemcpyAsync(device_rows.data(),
+                                    probe_slot.data(),
+                                    n * sizeof(std::int32_t),
                                     cudaMemcpyHostToDevice,
-                                    stream.get()));
-      stream.sync();
+                                    on.get()));
+      CUDF_CUDA_TRY(cudaMemcpyAsync(device_ids.data(),
+                                    group_slot.data() + (from - at),
+                                    n * sizeof(std::int64_t),
+                                    cudaMemcpyHostToDevice,
+                                    on.get()));
+      vss::exact_rows fetched;
+      fetched.copy_blocks    = buffers.base.data();
+      fetched.rows_per_block = std::numeric_limits<std::int64_t>::max();
+      vss::exact_distances(probe,
+                           device_rows.data(),
+                           0,
+                           device_ids.data(),
+                           device_exact.data(),
+                           static_cast<std::int64_t>(n),
+                           fetched,
+                           dim,
+                           on,
+                           mr);
+      exact.resize(n);
+      CUDF_CUDA_TRY(cudaMemcpyAsync(
+        exact.data(), device_exact.data(), n * sizeof(float), cudaMemcpyDeviceToHost, on.get()));
+      on.sync();
+      if (half_times()) { w.reads.kernel_seconds += since(r1); }
+      for (std::size_t p = 0; p < n; ++p) {
+        dist[pairs[from + p]]      = exact[p];
+        log.exact[pairs[from + p]] = 1;
+      }
+      settle_range.emplace("vj exact read");
+      from += n;
     }
-    rmm::device_uvector<std::int32_t> at(changed_rows.size(), stream, mr);
-    rmm::device_uvector<float> values(changed_caps.size(), stream, mr);
-    CUDF_CUDA_TRY(cudaMemcpyAsync(at.data(),
-                                  changed_rows.data(),
-                                  changed_rows.size() * sizeof(std::int32_t),
-                                  cudaMemcpyHostToDevice,
-                                  stream.get()));
-    CUDF_CUDA_TRY(cudaMemcpyAsync(values.data(),
-                                  changed_caps.data(),
-                                  changed_caps.size() * sizeof(float),
-                                  cudaMemcpyHostToDevice,
-                                  stream.get()));
-    vss::scatter_floats(w.half_cap_dev->data(),
-                        at.data(),
-                        values.data(),
-                        static_cast<std::int64_t>(at.size()),
-                        stream);
-    stream.sync();
+    current = reads.reads_ahead() ? 1 - current : 0;
+    at += g;
   }
+}
 
-  /// After an append of the log's pairs from @p from on (row_cap_on()): the new pairs of each
-  /// probe row then holding more than its trigger (row_cap_multiple() k pairs at first) are
-  /// settled (settle_lowest_first()), so the row keeps about k of them and the device keeps no
-  /// later pair that can only tie its cap. A group of g exact duplicates then logs a bounded number
-  /// of pairs a row instead of g. A row whose pairs lie within their rounding errors of each other
-  /// without being equal gains little: the settle reads most of what it settles and drops few. So
-  /// a settle that drops fewer pairs than it reads doubles the row's trigger over what the row then
-  /// holds (row_cap_adapts()), and such a row is settled again only as its log doubles: its reads
-  /// at append stay within a few rounds of 4 k, where the final settle reads its open pairs once.
-  /// The log's crowded settles read such a row's pairs whole as well (read_crowded()).
-  void settle_crowded_tail(std::size_t from)
-  {
-    auto const multiple = row_cap_multiple();
-    if (multiple == 0) { return; }
-    auto const t0    = std::chrono::steady_clock::now();
-    auto const total = w.log.rows.size();
-    auto const k     = static_cast<std::size_t>(k_join);
-    ensure_half_caps();
-    for (auto i = from; i < total; ++i) {
-      ++w.log.held[static_cast<std::size_t>(w.log.rows[i])];
-    }
-    std::vector<std::uint32_t> tail;
-    for (auto i = from; i < total; ++i) {
-      auto const row = static_cast<std::size_t>(w.log.rows[i]);
-      if (w.log.held[row] > w.log.cap_trigger[row]) {
-        tail.push_back(static_cast<std::uint32_t>(i));
-      }
-    }
-    if (tail.empty()) { return; }
-    std::vector<std::uint32_t> dropped;
-    std::vector<row_yield> yields;
-    settle_lowest_first(tail, dropped, 4 * k, &yields);
-    if (!dropped.empty()) {
-      std::vector<std::uint8_t> keep(total - from, 1);
-      for (auto const i : dropped) {
-        keep[i - from] = 0;
-        --w.log.held[static_cast<std::size_t>(w.log.rows[i])];
-      }
-      auto to = from;
-      for (auto i = from; i < total; ++i) {
-        if (keep[i - from] == 0) { continue; }
-        w.log.rows[to]      = w.log.rows[i];
-        w.log.ids[to]       = w.log.ids[i];
-        w.log.distances[to] = w.log.distances[i];
-        w.log.exact[to]     = w.log.exact[i];
-        ++to;
-      }
-      w.log.rows.resize(to);
-      w.log.ids.resize(to);
-      w.log.distances.resize(to);
-      w.log.exact.resize(to);
-      w.log.cap_dropped += static_cast<std::int64_t>(dropped.size());
-    }
-    if (row_cap_adapts()) {
-      for (auto const& y : yields) {
-        w.log.cap_paid[y.row] = y.dropped >= y.read ? 1 : 2;
-        if (y.dropped >= y.read) { continue; }
-        auto const raised = std::max<std::size_t>(multiple * k, 2 * std::size_t{w.log.held[y.row]});
-        w.log.cap_trigger[y.row] = static_cast<std::uint32_t>(
-          std::min<std::size_t>(raised, std::numeric_limits<std::uint32_t>::max()));
-        ++w.log.cap_backoffs;
-      }
-    }
-    w.log.cap_seconds += since(t0);
+/// The reads of a crowded settle (settle_crowded_rows()) over the pairs @p crowded, of which
+/// @p unread are not yet at their FP32 distances: every unread pair is read, except in the rows
+/// whose settle at append paid (settle_crowded_tail()), or every row with SIRIUS_VSS_HALF_ROW_CAP
+/// set, which settle lowest first (settle_lowest_first()): the pairs it drops go to @p dropped
+/// and out of @p crowded. Either way every pair left in @p crowded is at its FP32 distance.
+void sirius_physical_vector_join_stream::clustered_search::read_crowded(
+  std::vector<std::uint32_t>& crowded,
+  std::vector<std::uint32_t>& unread,
+  std::vector<std::uint32_t>& dropped)
+{
+  if (!row_cap_on()) {
+    read_exact(unread);
+    return;
   }
+  if (!row_cap_adapts()) {
+    settle_lowest_first(crowded, dropped);
+    return;
+  }
+  ensure_half_caps();
+  auto const paid = [&](std::uint32_t i) {
+    return w.log.cap_paid[static_cast<std::size_t>(w.log.rows[i])] == 1;
+  };
+  std::vector<std::uint32_t> lowest, rest;
+  for (auto const i : crowded) {
+    (paid(i) ? lowest : rest).push_back(i);
+  }
+  unread.erase(std::remove_if(unread.begin(), unread.end(), paid), unread.end());
+  read_exact(unread);
+  if (!lowest.empty()) { settle_lowest_first(lowest, dropped); }
+  rest.insert(rest.end(), lowest.begin(), lowest.end());
+  crowded.swap(rest);
+}
 
-  /// Holds the log to @p limit_pairs pairs; @p force prunes below that too and settles every row
-  /// holding more than k, which leaves at most k a row.
-  void prune_half_log(std::size_t limit_pairs, bool force)
+/// Bounds the log: every row holding more than @p most pairs (@p held counts them) has the FP32
+/// rows of its pairs read and keeps its k nearest by (FP32 distance, corpus row). The pairs
+/// dropped each have k pairs before them in that order, so none is among the row's k nearest
+/// except as one of several tied at the k-th distance. Without this a group of rows within their
+/// rounding error of each other (duplicates, padding) would stay in the log whole, for every
+/// probe row near it.
+void sirius_physical_vector_join_stream::clustered_search::settle_crowded_rows(
+  std::vector<std::uint32_t>& held, std::size_t most)
+{
+  auto const k     = static_cast<std::size_t>(k_join);
+  auto const total = w.log.rows.size();
+  auto const lanes = vss::contender_log::lanes(total);
+  std::vector<std::vector<std::uint32_t>> crowded_of(lanes), unread_of(lanes);
+  vss::contender_log::over_ranges(
+    total, lanes, [&](std::size_t first, std::size_t last, std::size_t t) {
+      for (auto i = first; i < last; ++i) {
+        if (held[static_cast<std::size_t>(w.log.rows[i])] <= most) { continue; }
+        crowded_of[t].push_back(static_cast<std::uint32_t>(i));
+        auto const v = logged_interval(i);
+        if (v.lower != v.upper) { unread_of[t].push_back(static_cast<std::uint32_t>(i)); }
+      }
+    });
+  std::vector<std::uint32_t> crowded, unread;
+  std::size_t lane_bytes = 0;
+  for (std::size_t t = 0; t < lanes; ++t) {
+    lane_bytes += (crowded_of[t].capacity() + unread_of[t].capacity()) * sizeof(std::uint32_t);
+    crowded.insert(crowded.end(), crowded_of[t].begin(), crowded_of[t].end());
+    unread.insert(unread.end(), unread_of[t].begin(), unread_of[t].end());
+    vss::free_storage(crowded_of[t]);
+    vss::free_storage(unread_of[t]);
+  }
+  note_crowded_bytes(lane_bytes + (crowded.capacity() + unread.capacity()) * sizeof(std::uint32_t));
+  if (crowded.empty()) { return; }
+  std::vector<std::uint32_t> dropped;
+  read_crowded(crowded, unread, dropped);
+  vss::free_storage(unread);
+  // The crowded pairs grouped by row, rows in order; each row's then sorted as below.
+  auto const n = static_cast<std::size_t>(n_left);
+  std::vector<std::uint32_t> start(n + 1, 0);
+  for (auto const i : crowded) {
+    ++start[static_cast<std::size_t>(w.log.rows[i]) + 1];
+  }
+  for (std::size_t r = 0; r < n; ++r) {
+    start[r + 1] += start[r];
+  }
+  std::vector<std::uint32_t> grouped(crowded.size());
   {
-    auto const k  = static_cast<std::size_t>(k_join);
-    auto const n  = static_cast<std::size_t>(n_left);
+    auto at = start;
+    for (auto const i : crowded) {
+      grouped[at[static_cast<std::size_t>(w.log.rows[i])]++] = i;
+    }
+  }
+  std::vector<std::uint8_t> keep(total, 1);
+  for (auto const i : dropped) {
+    keep[i] = 0;
+  }
+  note_crowded_bytes((start.capacity() + grouped.capacity() + crowded.capacity()) *
+                       sizeof(std::uint32_t) +
+                     keep.capacity());
+  vss::free_storage(crowded);
+  std::vector<std::size_t> settled_of(lanes, 0);
+  vss::contender_log::over_ranges(n,
+                                  std::min(lanes, std::max<std::size_t>(1, n / 1024)),
+                                  [&](std::size_t first, std::size_t last, std::size_t t) {
+                                    for (auto r = first; r < last; ++r) {
+                                      if (start[r + 1] == start[r]) { continue; }
+                                      auto* const b = grouped.data() + start[r];
+                                      auto* const e = grouped.data() + start[r + 1];
+                                      std::sort(b, e, [&](std::uint32_t x, std::uint32_t y) {
+                                        if (w.log.distances[x] != w.log.distances[y]) {
+                                          return w.log.distances[x] < w.log.distances[y];
+                                        }
+                                        return w.log.ids[x] < w.log.ids[y];
+                                      });
+                                      for (auto* p = b; p != e; ++p) {
+                                        // Each distance is now the FP32 one, whether its row was
+                                        // read or equals its half copy.
+                                        w.log.exact[*p] = 1;
+                                        if (static_cast<std::size_t>(p - b) >= k) { keep[*p] = 0; }
+                                      }
+                                      held[r] =
+                                        static_cast<std::uint32_t>(std::min<std::size_t>(e - b, k));
+                                      ++settled_of[t];
+                                    }
+                                  });
+  for (auto const s : settled_of) {
+    w.log.rows_settled_early += static_cast<std::int64_t>(s);
+  }
+  w.log.compact(keep);
+}
+
+/// Finished blocks' logs kept for later blocks: SIRIUS_VSS_HALF_LOG_SPARES, by default as many
+/// as probe blocks run at once, at most 4.
+std::size_t sirius_physical_vector_join_stream::clustered_search::half_log_spares()
+{
+  if (auto const* v = vss::switch_value("SIRIUS_VSS_HALF_LOG_SPARES"); v != nullptr) {
+    return static_cast<std::size_t>(std::strtoull(v, nullptr, 10));
+  }
+  return std::min<std::size_t>(4, scanned_block_tasks());
+}
+
+void sirius_physical_vector_join_stream::clustered_search::note_crowded_bytes(std::size_t bytes)
+{
+  raise_to(_op._half_host.crowded_peak, bytes);
+}
+
+/// After a merge over half-rounded rows: the merged candidates that may still be among their
+/// row's k nearest -- the lower end of the interval within the row's bound -- go to the host
+/// log with their distances to the half rows (@p to_half, as the re-score left them). The test
+/// here uses the chunk's largest error and a wider margin, so it keeps a superset of them;
+/// settle_half_intervals() applies each row's own.
+bool sirius_physical_vector_join_stream::clustered_search::half_times()
+{
+  static bool const on = [] {
+    auto const* v = std::getenv("SIRIUS_VSS_HALF_TIMES");
+    return v != nullptr && std::string_view{v} == "1";
+  }();
+  return on;
+}
+
+double sirius_physical_vector_join_stream::clustered_search::since(
+  std::chrono::steady_clock::time_point t)
+{
+  return std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count();
+}
+
+/// Logs the merged candidates that may be among their row's k nearest: those the shared test
+/// (vss::half_verdicts()) leaves open against the row's bound, its k-th upper end and its cap.
+void sirius_physical_vector_join_stream::clustered_search::keep_half_contenders(
+  rmm::device_uvector<float> const& to_half)
+{
+  auto const k = static_cast<std::size_t>(k_join);
+  auto const n = static_cast<std::size_t>(n_left);
+  // SIRIUS_VSS_HALF_LOG_PAIRS sets the limit itself (tests: a small one settles rows early).
+  auto const forced_limit = [] {
+    auto const* v = std::getenv("SIRIUS_VSS_HALF_LOG_PAIRS");
+    return v != nullptr ? static_cast<std::size_t>(std::strtoull(v, nullptr, 10)) : std::size_t{0};
+  }();
+  auto const limit_pairs =
+    forced_limit > 0 ? forced_limit : std::max<std::size_t>(std::size_t{1} << 22, 3 * k * n);
+  w.log.limit_pairs = limit_pairs;
+  // The merged candidates go to the log a part at a time, so the caps a part's crowded rows get
+  // (settle_crowded_tail()) already hold the later parts' pairs on the device. Pairs are
+  // addressed by 32-bit positions in the log: before a part that would pass that, the log is
+  // pruned to at most k pairs a row.
+  constexpr std::size_t most = std::numeric_limits<std::uint32_t>::max();
+  auto const pending         = static_cast<std::size_t>(w.buffer.pending);
+  rmm::device_uvector<std::uint8_t> verdict(std::min(kHalfLogPart, pending), stream, mr);
+  for (std::size_t first = 0; first < pending; first += kHalfLogPart) {
+    auto const m  = std::min(kHalfLogPart, pending - first);
+    auto const h1 = std::chrono::steady_clock::now();
+    vss::half_verdicts(to_half.data() + first,
+                       w.buffer.candidates->ids.data() + first,
+                       chunk_error_base,
+                       chunk_error->data(),
+                       w.buffer.candidates->rows.data() + first,
+                       plan.half_probe ? s.probe.half_error->data() : nullptr,
+                       static_cast<double>(vss::half_interval_widening(dim)),
+                       vss::half_join_bound::per_row(
+                         s.probe.bound->data(), w.half_cap_dev ? w.half_cap_dev->data() : nullptr),
+                       false,
+                       verdict.data(),
+                       static_cast<std::int64_t>(m),
+                       stream);
+    CUDF_CUDA_TRY(cudaMemcpyAsync(w.buffer.candidates->distances.data() + first,
+                                  to_half.data() + first,
+                                  m * sizeof(float),
+                                  cudaMemcpyDeviceToDevice,
+                                  stream.get()));
+    auto open       = vss::take_verdict(*w.buffer.candidates,
+                                  static_cast<std::int64_t>(first),
+                                  static_cast<std::int64_t>(m),
+                                  verdict.data(),
+                                  static_cast<std::uint8_t>(vss::half_tier::verdict::open),
+                                  false,
+                                  stream,
+                                  mr);
+    auto const take = open.rows.size();
+    if (half_times()) {
+      w.ht_log_select += since(h1);
+      w.ht_log_kept += static_cast<std::int64_t>(take);
+    }
+    if (take == 0) { continue; }
+    if (w.log.rows.size() + take > most && !w.log.rows.empty()) {
+      prune_half_log(limit_pairs, true);
+    }
+    auto const held = w.log.rows.size();
+    if (held + take > most) {
+      throw std::runtime_error(
+        "[sirius_physical_vector_join_stream] the contender log of a block of " +
+        std::to_string(n_left) +
+        " probe rows holds more than 2^32 pairs at k a row; use "
+        "smaller probe blocks or set SIRIUS_VSS_TIER_HALF=0");
+    }
     auto const h2 = std::chrono::steady_clock::now();
-    struct prune_time {
-      bool on;
-      double& sum;
-      std::chrono::steady_clock::time_point t;
-      ~prune_time()
-      {
-        if (on) {
-          sum += std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count();
-        }
-      }
-    } prune_timer{half_times(), w.ht_log_prune, h2};
-    // The log is held to 3 k pairs a probe row. Past that: the bounds only fall, so pairs logged
-    // under an earlier, looser one go; then a row still holding more than 2 k is settled to k
-    // (settle_crowded_rows()), and if that leaves more than half the limit, every row holding
-    // more than k is, which leaves at most k a row.
-    if (!force && w.log.rows.size() < limit_pairs) { return; }
-    raise_to(_op._half_host.log_largest, w.log.bytes());
-    if (vss::contender_log::checks_on()) { w.log.check_pairs_once(); }
-    std::vector<float> bound(n);
-    CUDF_CUDA_TRY(cudaMemcpyAsync(bound.data(),
-                                  s.probe.bound->data(),
-                                  bound.size() * sizeof(float),
+    w.log.grow(held + take, limit_pairs, _op._settle_spares);
+    w.log.rows.resize(held + take);
+    w.log.ids.resize(held + take);
+    w.log.distances.resize(held + take);
+    w.log.exact.resize(held + take, 0);
+    w.log.logged += static_cast<std::int64_t>(take);
+    CUDF_CUDA_TRY(cudaMemcpyAsync(w.log.rows.data() + held,
+                                  open.rows.data(),
+                                  take * sizeof(std::int32_t),
+                                  cudaMemcpyDeviceToHost,
+                                  stream.get()));
+    CUDF_CUDA_TRY(cudaMemcpyAsync(w.log.ids.data() + held,
+                                  open.ids.data(),
+                                  take * sizeof(std::int64_t),
+                                  cudaMemcpyDeviceToHost,
+                                  stream.get()));
+    CUDF_CUDA_TRY(cudaMemcpyAsync(w.log.distances.data() + held,
+                                  open.distances.data(),
+                                  take * sizeof(float),
                                   cudaMemcpyDeviceToHost,
                                   stream.get()));
     stream.sync();
-    std::vector<std::uint32_t> per_row(n, 0);
-    std::vector<std::uint8_t> keep(w.log.rows.size(), 0);
-    auto const lanes = vss::contender_log::lanes(keep.size());
-    vss::contender_log::over_ranges(
-      keep.size(), lanes, [&](std::size_t first, std::size_t last, std::size_t) {
-        for (auto i = first; i < last; ++i) {
-          auto const row = static_cast<std::size_t>(w.log.rows[i]);
-          // Compared as distances: a root squared need not round back to what it was taken of.
-          keep[i] = logged_interval(i).lower <= std::sqrt(static_cast<double>(bound[row])) ? 1 : 0;
+    if (half_times()) { w.ht_log_copy += since(h2); }
+    settle_crowded_tail(held);
+    prune_half_log(limit_pairs, false);
+  }
+}
+
+/// SIRIUS_VSS_HALF_ROW_CAP=<c>: a row holding more than c k logged pairs after an append is
+/// settled then (settle_crowded_tail()); 16 when unset, 0 turns the caps off.
+std::size_t sirius_physical_vector_join_stream::clustered_search::row_cap_multiple() const
+{
+  auto const* v = vss::switch_value("SIRIUS_VSS_HALF_ROW_CAP");
+  return v == nullptr ? 16 : static_cast<std::size_t>(std::strtoull(v, nullptr, 10));
+}
+
+/// Whether a row's settle at append that removes fewer pairs than it reads raises the row's
+/// trigger (settle_crowded_tail()): unless SIRIUS_VSS_HALF_ROW_CAP is set, which settles every
+/// row past c k pairs whatever it removes.
+bool sirius_physical_vector_join_stream::clustered_search::row_cap_adapts()
+{
+  return vss::switch_value("SIRIUS_VSS_HALF_ROW_CAP") == nullptr;
+}
+
+void sirius_physical_vector_join_stream::clustered_search::ensure_half_caps()
+{
+  auto const n = static_cast<std::size_t>(n_left);
+  if (w.log.held.size() != n) {
+    w.log.held.assign(n, 0);
+    w.log.cap.assign(n, std::numeric_limits<float>::infinity());
+    w.log.cap_trigger.assign(n,
+                             static_cast<std::uint32_t>(std::min<std::size_t>(
+                               row_cap_multiple() * static_cast<std::size_t>(k_join),
+                               std::numeric_limits<std::uint32_t>::max())));
+    w.log.cap_paid.assign(n, 0);
+    for (auto const r : w.log.rows) {
+      ++w.log.held[static_cast<std::size_t>(r)];
+    }
+  }
+}
+
+/// Settles the probe rows of the logged pairs @p pairs as far as their k nearest go, reading as
+/// few FP32 rows as it can. Per row, in order of interval lower ends, it reads the FP32 rows of
+/// 2 k pairs, then of every pair whose lower end is under sqrt(D), with D the k-th smallest FP32
+/// distance read, or the row's cap if that is smaller. D is the k-th distance of k distinct pairs
+/// of the row (or the cap, which is), so the row's true k-th distance is at most D. Every pair
+/// left unread has an FP32 distance of at least sqrt(D), and every pair read has one past it is
+/// farther still: neither is strictly nearer than the row's k-th neighbour, so each can only tie,
+/// and they go to @p dropped, except a pair already at its FP32 distance within D, which may be
+/// one of the k that make D. The pairs read within D stay in @p pairs with their FP32 distances,
+/// at least k a row when the row has k, so the pairs that make D stay in the log. D becomes the
+/// row's cap, on the host and the device (keep_half_contenders()). With @p most_reads, a row
+/// stops after reading that many pairs: the pairs past it whose lower ends are under sqrt(D) stay
+/// in @p pairs unread. With @p yields, adds each settled row with the pairs it read and the pairs
+/// it dropped.
+void sirius_physical_vector_join_stream::clustered_search::settle_lowest_first(
+  std::vector<std::uint32_t>& pairs,
+  std::vector<std::uint32_t>& dropped,
+  std::size_t most_reads,
+  std::vector<row_yield>* yields)
+{
+  ensure_half_caps();
+  auto const k = static_cast<std::size_t>(k_join);
+  std::vector<double> lower_of(pairs.size());
+  {
+    std::vector<std::size_t> order(pairs.size());
+    std::iota(order.begin(), order.end(), std::size_t{0});
+    std::vector<double> lower(pairs.size());
+    for (std::size_t p = 0; p < pairs.size(); ++p) {
+      lower[p] = logged_interval(pairs[p]).lower;
+    }
+    std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
+      auto const ra = w.log.rows[pairs[a]], rb = w.log.rows[pairs[b]];
+      if (ra != rb) { return ra < rb; }
+      if (lower[a] != lower[b]) { return lower[a] < lower[b]; }
+      return w.log.ids[pairs[a]] < w.log.ids[pairs[b]];
+    });
+    std::vector<std::uint32_t> sorted(pairs.size());
+    for (std::size_t p = 0; p < order.size(); ++p) {
+      sorted[p]   = pairs[order[p]];
+      lower_of[p] = lower[order[p]];
+    }
+    pairs.swap(sorted);
+  }
+  struct row_run {
+    std::size_t begin, next, end, round;
+    float reach;
+    bool done;
+    std::size_t read;
+  };
+  std::vector<row_run> runs;
+  for (std::size_t g = 0; g < pairs.size();) {
+    auto e = g;
+    while (e < pairs.size() && w.log.rows[pairs[e]] == w.log.rows[pairs[g]]) {
+      ++e;
+    }
+    runs.push_back(
+      {g, g, e, 2 * k, w.log.cap[static_cast<std::size_t>(w.log.rows[pairs[g]])], false, 0});
+    g = e;
+  }
+  std::vector<std::uint32_t> to_read;
+  std::vector<float> exact;
+  for (bool active = !runs.empty(); active;) {
+    to_read.clear();
+    for (auto& run : runs) {
+      if (run.done) { continue; }
+      // The first round reads 2 k pairs; the second every pair whose lower end is under sqrt(D).
+      auto const room = run.begin + std::min(run.end - run.begin, std::max(most_reads, k));
+      auto until      = std::min(room, run.next + run.round);
+      if (run.next > run.begin) {
+        auto const reach = std::sqrt(static_cast<double>(run.reach));
+        until            = run.next;
+        while (until < room && lower_of[until] < reach) {
+          ++until;
         }
-      });
-    for (std::size_t i = 0; i < keep.size(); ++i) {
-      per_row[static_cast<std::size_t>(w.log.rows[i])] += keep[i];
-    }
-    w.log.compact(keep);
-    ++w.log.prunes;
-    auto const c0 = std::chrono::steady_clock::now();
-    settle_crowded_rows(per_row, 2 * k);
-    if (force || w.log.rows.size() > limit_pairs / 2) { settle_crowded_rows(per_row, k); }
-    w.log.recount_held();
-    if (half_times()) { w.ht_log_crowded += since(c0); }
-  }
-
-  [[nodiscard]] bool joins_group(std::int64_t m, std::int64_t n)
-  {
-    return plan.group_launch &&
-           (m <= plan.group_m_max || m * n <= plan.group_work_max || n <= plan.group_slice_rows);
-  }
-
-  void launch_bounded(bounded_slice const& sl)
-  {
-    if (acct != nullptr && sweep == 1) {
-      acct->timed(
-        acct->acc.filter_gpu, acct->acc.filter_launches, [&] { launch_bounded_untimed(sl); });
-      return;
-    }
-    launch_bounded_untimed(sl);
-  }
-
-  void launch_bounded_untimed(bounded_slice const& sl)
-  {
-    if (plan.f16_bounded) {
-      vss::bound_filter_f16(static_cast<std::uint16_t const*>(sl.x),
-                            static_cast<float const*>(sl.x_sq),
-                            sl.n,
-                            sl.id_base,
-                            s.probe.f16->data(),
-                            probe_filter_sq(),
-                            sl.rows,
-                            sl.m,
-                            dim,
-                            code_limit_data(),
-                            *w.buffer.candidates,
-                            stream);
-      return;
-    }
-    vss::bound_filter_int8(static_cast<std::int8_t const*>(sl.x),
-                           static_cast<std::int32_t const*>(sl.x_sq),
-                           sl.n,
-                           sl.id_base,
-                           sl.id_map,
-                           s.probe.i8->data(),
-                           s.probe.sq->data(),
-                           sl.rows,
-                           sl.m,
-                           dim,
-                           plan.codes_int8 ? code_limit_data() : s.probe.bound->data(),
-                           *w.buffer.candidates,
-                           stream);
-  }
-
-  [[nodiscard]] std::int64_t read_count()
-  {
-    auto const total = w.buffer.read_count(stream);
-    if (acct != nullptr) { acct->harvest(); }
-    return total;
-  }
-
-  void launch_deferred()
-  {
-    if (!deferred.empty() && acct != nullptr && sweep == 1) {
-      acct->timed(
-        acct->acc.filter_gpu, acct->acc.filter_launches, [&] { launch_deferred_untimed(); });
-      return;
-    }
-    launch_deferred_untimed();
-  }
-
-  void launch_deferred_untimed()
-  {
-    if (!deferred.empty()) {
-      vss::bound_filter_group(
-        deferred,
-        plan.f16_bounded,
-        plan.f16_bounded ? static_cast<void const*>(s.probe.f16->data())
-                         : static_cast<void const*>(s.probe.i8->data()),
-        plan.f16_bounded ? static_cast<void const*>(probe_filter_sq())
-                         : static_cast<void const*>(s.probe.sq->data()),
-        dim,
-        plan.f16_bounded || plan.codes_int8 ? code_limit_data() : s.probe.bound->data(),
-        *w.buffer.candidates,
-        stream,
-        mr);
-      deferred.clear();
-    }
-  }
-
-  // A single FLOAT16 or INT8 list holds its pairs through the pieces instead of re-scoring
-  // between them. Each row's bound falls to B_r of the lemma above gap_trim, from the k smallest
-  // codes held and its accumulator: the codes are of k distinct pairs, none in the accumulator,
-  // as a piece's rows are new and a rollback discards what was not committed. A pair past its
-  // limit has delta > B_r >= delta*_r, strictly past the k-th, and is dropped unread; the limit
-  // is applied to the next piece too. Each trim's B_r stands on its own, so seeing a pair in
-  // several trims changes nothing, and bounds only fall. All that is left reaches the last flush,
-  // or an earlier one when the buffer stays too full. The first piece's bound is infinite, so all
-  // its pairs pass, and the buffer has room for them. The same codes and U_r as the seed's bound.
-  void hold_trim()
-  {
-    if (w.buffer.pending == 0) { return; }
-    account_scope const in_stage{acct, in_sweep(vector_join_account::rescore_trim), true};
-    auto const t0          = debug_mark();
-    auto const held_before = w.buffer.pending;
-    w.bounded_emitted += w.buffer.pending - w.buffer.pairs_back;
-    w.buffer.bound_from_codes(st.acc_distances->view().data<float>(),
-                              n_left,
-                              k_join,
-                              s.probe.bound->data(),
-                              code_terms(),
-                              stream,
-                              mr);
-    CUDF_CUDA_TRY(cudaMemcpyAsync(s.probe.bound->data(),
-                                  w.buffer.gap_limit->data(),
-                                  static_cast<std::size_t>(n_left) * sizeof(float),
-                                  cudaMemcpyDeviceToDevice,
-                                  stream.get()));
-    refresh_code_limit(s.probe.bound->data());
-    w.buffer.keep_within(code_limit_data(), stream, mr);
-    w.buffer.pairs_back = w.buffer.pending;
-    w.buffer.rollback(stream);
-    if (dbg) {
-      auto const dt = std::chrono::duration<double>(debug_mark() - t0).count();
-      w.trim_seconds += dt;
-      std::fprintf(stderr,
-                   "[vecjoin-phase] hold trim: %lld -> %lld held (%.3f s)\n",
-                   static_cast<long long>(held_before),
-                   static_cast<long long>(w.buffer.pending),
-                   dt);
-    }
-  }
-
-  /// What a flush of @p pending pairs allocates beside the buffer (flush_scratch()).
-  [[nodiscard]] std::size_t flush_bytes(std::int64_t pending) const
-  {
-    return flush_scratch(pending,
-                         n_left,
-                         k_join,
-                         plan.half_intervals,
-                         plan.rescore && exact_source.pin_blocks != nullptr);
-  }
-
-  [[nodiscard]] std::size_t device_room()
-  {
-    auto const free_bytes = mem_space->get_available_memory(stream);
-    return free_bytes > kFlushMargin ? free_bytes - kFlushMargin : std::size_t{0};
-  }
-
-  void move_pairs_to_host()
-  {
-    if (w.buffer.pending == 0) { return; }
-    account_scope const in_stage{acct, vector_join_account::pairs_to_host, true};
-    auto const t0 = debug_mark();
-    w.bounded_emitted += w.buffer.pending - w.buffer.pairs_back;
-    w.buffer.pairs_back = 0;
-    if (!w.buffer.moved_codes) {
-      w.buffer.moved_codes.emplace(static_cast<std::size_t>(n_left * k_join), stream, mr);
-      vss::fill_bound(w.buffer.moved_codes->data(),
-                      n_left * k_join,
-                      std::numeric_limits<float>::infinity(),
-                      stream);
-    }
-    w.buffer.merge_moved_codes(n_left, k_join, s.probe.bound->data(), code_terms(), stream, mr);
-    refresh_code_limit(s.probe.bound->data());
-    w.buffer.keep_within(code_limit_data(), stream, mr);
-    if (!w.buffer.host_pairs.reserve(w.buffer.pending, plan.pair_budget)) {
-      w.buffer.pairs_back = w.buffer.pending;
-      auto const need     = flush_bytes(w.buffer.pending);
-      auto const room     = device_room();
-      if (plan.budget_flush_refused || need > room) {
-        throw std::runtime_error(
-          std::format("[sirius_physical_vector_join_stream] vector join of '{}' and '{}' (k {}, "
-                      "{} probes): {} pairs of this task wait on the host and {} more in the "
-                      "buffer have nowhere to go. The host budget for waiting pairs is {} MiB "
-                      "(half the host pool, less what the join already holds beside it), and a "
-                      "flush needs about {} MiB with {} MiB free on the device. A larger host "
-                      "pool or a smaller k may let it run.",
-                      _request.left.table,
-                      _request.right.table,
-                      k_join,
-                      _request.n_probes,
-                      w.pairs_moved,
-                      w.buffer.pending,
-                      plan.pair_budget >> 20,
-                      need >> 20,
-                      room >> 20));
       }
-      ++w.budget_flushes;
-      w.buffer.rollback(stream);
-      flush();
-      return;
+      for (auto p = run.next; p < until; ++p) {
+        auto const v = logged_interval(pairs[p]);
+        if (v.lower != v.upper) {
+          to_read.push_back(pairs[p]);
+          ++run.read;
+        }
+      }
+      run.next = until;
     }
-    w.pairs_moved += w.buffer.move_pending_to_host(stream);
-    ++w.pair_moves;
-    if (dbg) { w.host_seconds += std::chrono::duration<double>(debug_mark() - t0).count(); }
+    w.log.cap_read += static_cast<std::int64_t>(to_read.size());
+    if (!to_read.empty()) { read_exact(to_read); }
+    active = false;
+    for (auto& run : runs) {
+      if (run.done) { continue; }
+      if (run.next - run.begin >= k) {
+        exact.clear();
+        for (auto p = run.begin; p < run.next; ++p) {
+          exact.push_back(w.log.distances[pairs[p]]);
+        }
+        std::nth_element(
+          exact.begin(), exact.begin() + static_cast<std::ptrdiff_t>(k - 1), exact.end());
+        run.reach = std::min(run.reach, exact[k - 1]);
+      }
+      run.done = run.next == run.end || run.next - run.begin >= std::max(most_reads, k) ||
+                 lower_of[run.next] >= std::sqrt(static_cast<double>(run.reach)) || run.round == 0;
+      run.round = 0;
+      active    = active || !run.done;
+    }
   }
-
-  // The task's end: every row's bound is final once the last pairs have moved, and each piece's
-  // flush trims against it.
-  void bring_pairs_back()
-  {
-    account_scope const in_stage{acct, vector_join_account::pairs_to_host, true};
-    move_pairs_to_host();
-    // The largest piece whose flush fits the room, found on the flush's own scratch, which grows
-    // with the piece; never fewer pairs than the floor.
-    auto const most    = std::min(kBackPiecePairs, w.buffer.candidates->capacity());
-    auto const least   = std::min<std::int64_t>(std::int64_t{1} << 16, most);
-    auto const room    = device_room();
-    std::int64_t piece = least;
-    for (std::int64_t lo = least, hi = most; lo <= hi;) {
-      auto const mid = lo + (hi - lo) / 2;
-      if (flush_bytes(mid) <= room) {
-        piece = mid;
-        lo    = mid + 1;
+  std::vector<std::uint32_t> kept;
+  std::vector<std::int32_t> changed_rows;
+  std::vector<float> changed_caps;
+  for (auto const& run : runs) {
+    auto const dropped_before = dropped.size();
+    for (auto p = run.begin; p < run.next; ++p) {
+      auto const i = pairs[p];
+      // Each distance is now the FP32 one, whether its row was read or equals its half copy.
+      w.log.exact[i] = 1;
+      if (w.log.distances[i] > run.reach) {
+        dropped.push_back(i);
       } else {
-        hi = mid - 1;
+        kept.push_back(i);
       }
     }
-    std::int64_t filled = 0;
-    auto flush_piece    = [&] {
-      if (filled == 0) { return; }
-      w.buffer.hold_back(filled, stream);
-      flush();
-      filled = 0;
-    };
-    while (!w.buffer.host_pairs.empty()) {
-      auto const& block = w.buffer.host_pairs.front();
-      for (std::int64_t at = 0; at < block.n;) {
-        auto const take = std::min(block.n - at, piece - filled);
-        w.buffer.copy_from_host(block, at, take, filled, stream);
-        at += take;
-        filled += take;
-        if (filled == piece) { flush_piece(); }
+    // A pair already at its FP32 distance and within D stays: it may be one of the k that make D.
+    auto const reach = std::sqrt(static_cast<double>(run.reach));
+    for (auto p = run.next; p < run.end; ++p) {
+      auto const v = logged_interval(pairs[p]);
+      if (lower_of[p] >= reach && !(v.lower == v.upper && w.log.distances[pairs[p]] <= run.reach)) {
+        dropped.push_back(pairs[p]);
+      } else {
+        if (v.lower == v.upper) { w.log.exact[pairs[p]] = 1; }
+        kept.push_back(pairs[p]);
       }
-      w.buffer.host_pairs.drop_front();
     }
-    flush_piece();
+    auto const row = static_cast<std::size_t>(w.log.rows[pairs[run.begin]]);
+    if (yields != nullptr) { yields->push_back({row, run.read, dropped.size() - dropped_before}); }
+    if (run.reach < w.log.cap[row]) {
+      w.log.cap[row] = run.reach;
+      changed_rows.push_back(static_cast<std::int32_t>(row));
+      changed_caps.push_back(run.reach);
+    }
   }
+  w.log.cap_rows += static_cast<std::int64_t>(runs.size());
+  pairs.swap(kept);
+  if (changed_rows.empty()) { return; }
+  auto const n = static_cast<std::size_t>(n_left);
+  if (!w.half_cap_dev) {
+    w.half_cap_dev.emplace(n, stream, mr);
+    std::vector<float> none(n, std::numeric_limits<float>::infinity());
+    CUDF_CUDA_TRY(cudaMemcpyAsync(w.half_cap_dev->data(),
+                                  none.data(),
+                                  n * sizeof(float),
+                                  cudaMemcpyHostToDevice,
+                                  stream.get()));
+    stream.sync();
+  }
+  rmm::device_uvector<std::int32_t> at(changed_rows.size(), stream, mr);
+  rmm::device_uvector<float> values(changed_caps.size(), stream, mr);
+  CUDF_CUDA_TRY(cudaMemcpyAsync(at.data(),
+                                changed_rows.data(),
+                                changed_rows.size() * sizeof(std::int32_t),
+                                cudaMemcpyHostToDevice,
+                                stream.get()));
+  CUDF_CUDA_TRY(cudaMemcpyAsync(values.data(),
+                                changed_caps.data(),
+                                changed_caps.size() * sizeof(float),
+                                cudaMemcpyHostToDevice,
+                                stream.get()));
+  vss::scatter_floats(
+    w.half_cap_dev->data(), at.data(), values.data(), static_cast<std::int64_t>(at.size()), stream);
+  stream.sync();
+}
 
-  void make_room()
-  {
-    if (plan.hold_codes_pairs) {
-      auto const before = w.buffer.pending;
-      hold_trim();
-      if (w.buffer.pending == before || w.buffer.pending > w.buffer.candidates->capacity() / 2) {
-        flush();
+/// After an append of the log's pairs from @p from on (row_cap_on()): the new pairs of each
+/// probe row then holding more than its trigger (row_cap_multiple() k pairs at first) are
+/// settled (settle_lowest_first()), so the row keeps about k of them and the device keeps no
+/// later pair that can only tie its cap. A group of g exact duplicates then logs a bounded number
+/// of pairs a row instead of g. A row whose pairs lie within their rounding errors of each other
+/// without being equal gains little: the settle reads most of what it settles and drops few. So
+/// a settle that drops fewer pairs than it reads doubles the row's trigger over what the row then
+/// holds (row_cap_adapts()), and such a row is settled again only as its log doubles: its reads
+/// at append stay within a few rounds of 4 k, where the final settle reads its open pairs once.
+/// The log's crowded settles read such a row's pairs whole as well (read_crowded()).
+void sirius_physical_vector_join_stream::clustered_search::settle_crowded_tail(std::size_t from)
+{
+  auto const multiple = row_cap_multiple();
+  if (multiple == 0) { return; }
+  auto const t0    = std::chrono::steady_clock::now();
+  auto const total = w.log.rows.size();
+  auto const k     = static_cast<std::size_t>(k_join);
+  ensure_half_caps();
+  for (auto i = from; i < total; ++i) {
+    ++w.log.held[static_cast<std::size_t>(w.log.rows[i])];
+  }
+  std::vector<std::uint32_t> tail;
+  for (auto i = from; i < total; ++i) {
+    auto const row = static_cast<std::size_t>(w.log.rows[i]);
+    if (w.log.held[row] > w.log.cap_trigger[row]) { tail.push_back(static_cast<std::uint32_t>(i)); }
+  }
+  if (tail.empty()) { return; }
+  std::vector<std::uint32_t> dropped;
+  std::vector<row_yield> yields;
+  settle_lowest_first(tail, dropped, 4 * k, &yields);
+  if (!dropped.empty()) {
+    std::vector<std::uint8_t> keep(total - from, 1);
+    for (auto const i : dropped) {
+      keep[i - from] = 0;
+      --w.log.held[static_cast<std::size_t>(w.log.rows[i])];
+    }
+    auto to = from;
+    for (auto i = from; i < total; ++i) {
+      if (keep[i - from] == 0) { continue; }
+      w.log.rows[to]      = w.log.rows[i];
+      w.log.ids[to]       = w.log.ids[i];
+      w.log.distances[to] = w.log.distances[i];
+      w.log.exact[to]     = w.log.exact[i];
+      ++to;
+    }
+    w.log.rows.resize(to);
+    w.log.ids.resize(to);
+    w.log.distances.resize(to);
+    w.log.exact.resize(to);
+    w.log.cap_dropped += static_cast<std::int64_t>(dropped.size());
+  }
+  if (row_cap_adapts()) {
+    for (auto const& y : yields) {
+      w.log.cap_paid[y.row] = y.dropped >= y.read ? 1 : 2;
+      if (y.dropped >= y.read) { continue; }
+      auto const raised = std::max<std::size_t>(multiple * k, 2 * std::size_t{w.log.held[y.row]});
+      w.log.cap_trigger[y.row] = static_cast<std::uint32_t>(
+        std::min<std::size_t>(raised, std::numeric_limits<std::uint32_t>::max()));
+      ++w.log.cap_backoffs;
+    }
+  }
+  w.log.cap_seconds += since(t0);
+}
+
+/// Holds the log to @p limit_pairs pairs; @p force prunes below that too and settles every row
+/// holding more than k, which leaves at most k a row.
+void sirius_physical_vector_join_stream::clustered_search::prune_half_log(std::size_t limit_pairs,
+                                                                          bool force)
+{
+  auto const k  = static_cast<std::size_t>(k_join);
+  auto const n  = static_cast<std::size_t>(n_left);
+  auto const h2 = std::chrono::steady_clock::now();
+  struct prune_time {
+    bool on;
+    double& sum;
+    std::chrono::steady_clock::time_point t;
+    ~prune_time()
+    {
+      if (on) {
+        sum += std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count();
       }
-    } else if (plan.pairs_to_host &&
-               (plan.pairs_to_host_forced || flush_bytes(w.buffer.pending) > device_room())) {
-      move_pairs_to_host();
+    }
+  } prune_timer{half_times(), w.ht_log_prune, h2};
+  // The log is held to 3 k pairs a probe row. Past that: the bounds only fall, so pairs logged
+  // under an earlier, looser one go; then a row still holding more than 2 k is settled to k
+  // (settle_crowded_rows()), and if that leaves more than half the limit, every row holding
+  // more than k is, which leaves at most k a row.
+  if (!force && w.log.rows.size() < limit_pairs) { return; }
+  raise_to(_op._half_host.log_largest, w.log.bytes());
+  if (vss::contender_log::checks_on()) { w.log.check_pairs_once(); }
+  std::vector<float> bound(n);
+  CUDF_CUDA_TRY(cudaMemcpyAsync(bound.data(),
+                                s.probe.bound->data(),
+                                bound.size() * sizeof(float),
+                                cudaMemcpyDeviceToHost,
+                                stream.get()));
+  stream.sync();
+  std::vector<std::uint32_t> per_row(n, 0);
+  std::vector<std::uint8_t> keep(w.log.rows.size(), 0);
+  auto const lanes = vss::contender_log::lanes(keep.size());
+  vss::contender_log::over_ranges(
+    keep.size(), lanes, [&](std::size_t first, std::size_t last, std::size_t) {
+      for (auto i = first; i < last; ++i) {
+        auto const row = static_cast<std::size_t>(w.log.rows[i]);
+        // Compared as distances: a root squared need not round back to what it was taken of.
+        keep[i] = logged_interval(i).lower <= std::sqrt(static_cast<double>(bound[row])) ? 1 : 0;
+      }
+    });
+  for (std::size_t i = 0; i < keep.size(); ++i) {
+    per_row[static_cast<std::size_t>(w.log.rows[i])] += keep[i];
+  }
+  w.log.compact(keep);
+  ++w.log.prunes;
+  auto const c0 = std::chrono::steady_clock::now();
+  settle_crowded_rows(per_row, 2 * k);
+  if (force || w.log.rows.size() > limit_pairs / 2) { settle_crowded_rows(per_row, k); }
+  w.log.recount_held();
+  if (half_times()) { w.ht_log_crowded += since(c0); }
+}
+
+bool sirius_physical_vector_join_stream::clustered_search::joins_group(std::int64_t m,
+                                                                       std::int64_t n)
+{
+  return plan.group_launch &&
+         (m <= plan.group_m_max || m * n <= plan.group_work_max || n <= plan.group_slice_rows);
+}
+
+void sirius_physical_vector_join_stream::clustered_search::launch_bounded(bounded_slice const& sl)
+{
+  if (acct != nullptr && sweep == 1) {
+    acct->timed(
+      acct->acc.filter_gpu, acct->acc.filter_launches, [&] { launch_bounded_untimed(sl); });
+    return;
+  }
+  launch_bounded_untimed(sl);
+}
+
+void sirius_physical_vector_join_stream::clustered_search::launch_bounded_untimed(
+  bounded_slice const& sl)
+{
+  if (plan.f16_bounded) {
+    vss::bound_filter_f16(static_cast<std::uint16_t const*>(sl.x),
+                          static_cast<float const*>(sl.x_sq),
+                          sl.n,
+                          sl.id_base,
+                          s.probe.f16->data(),
+                          probe_filter_sq(),
+                          sl.rows,
+                          sl.m,
+                          dim,
+                          code_limit_data(),
+                          *w.buffer.candidates,
+                          stream);
+    return;
+  }
+  vss::bound_filter_int8(static_cast<std::int8_t const*>(sl.x),
+                         static_cast<std::int32_t const*>(sl.x_sq),
+                         sl.n,
+                         sl.id_base,
+                         sl.id_map,
+                         s.probe.i8->data(),
+                         s.probe.sq->data(),
+                         sl.rows,
+                         sl.m,
+                         dim,
+                         plan.codes_int8 ? code_limit_data() : s.probe.bound->data(),
+                         *w.buffer.candidates,
+                         stream);
+}
+
+std::int64_t sirius_physical_vector_join_stream::clustered_search::read_count()
+{
+  auto const total = w.buffer.read_count(stream);
+  if (acct != nullptr) { acct->harvest(); }
+  return total;
+}
+
+void sirius_physical_vector_join_stream::clustered_search::launch_deferred()
+{
+  if (!deferred.empty() && acct != nullptr && sweep == 1) {
+    acct->timed(
+      acct->acc.filter_gpu, acct->acc.filter_launches, [&] { launch_deferred_untimed(); });
+    return;
+  }
+  launch_deferred_untimed();
+}
+
+void sirius_physical_vector_join_stream::clustered_search::launch_deferred_untimed()
+{
+  if (!deferred.empty()) {
+    vss::bound_filter_group(
+      deferred,
+      plan.f16_bounded,
+      plan.f16_bounded ? static_cast<void const*>(s.probe.f16->data())
+                       : static_cast<void const*>(s.probe.i8->data()),
+      plan.f16_bounded ? static_cast<void const*>(probe_filter_sq())
+                       : static_cast<void const*>(s.probe.sq->data()),
+      dim,
+      plan.f16_bounded || plan.codes_int8 ? code_limit_data() : s.probe.bound->data(),
+      *w.buffer.candidates,
+      stream,
+      mr);
+    deferred.clear();
+  }
+}
+
+// A single FLOAT16 or INT8 list holds its pairs through the pieces instead of re-scoring
+// between them. Each row's bound falls to B_r of the lemma above gap_trim, from the k smallest
+// codes held and its accumulator: the codes are of k distinct pairs, none in the accumulator,
+// as a piece's rows are new and a rollback discards what was not committed. A pair past its
+// limit has delta > B_r >= delta*_r, strictly past the k-th, and is dropped unread; the limit
+// is applied to the next piece too. Each trim's B_r stands on its own, so seeing a pair in
+// several trims changes nothing, and bounds only fall. All that is left reaches the last flush,
+// or an earlier one when the buffer stays too full. The first piece's bound is infinite, so all
+// its pairs pass, and the buffer has room for them. The same codes and U_r as the seed's bound.
+void sirius_physical_vector_join_stream::clustered_search::hold_trim()
+{
+  if (w.buffer.pending == 0) { return; }
+  account_scope const in_stage{acct, in_sweep(vector_join_account::rescore_trim), true};
+  auto const t0          = debug_mark();
+  auto const held_before = w.buffer.pending;
+  w.bounded_emitted += w.buffer.pending - w.buffer.pairs_back;
+  w.buffer.bound_from_codes(st.acc_distances->view().data<float>(),
+                            n_left,
+                            k_join,
+                            s.probe.bound->data(),
+                            code_terms(),
+                            stream,
+                            mr);
+  CUDF_CUDA_TRY(cudaMemcpyAsync(s.probe.bound->data(),
+                                w.buffer.gap_limit->data(),
+                                static_cast<std::size_t>(n_left) * sizeof(float),
+                                cudaMemcpyDeviceToDevice,
+                                stream.get()));
+  refresh_code_limit(s.probe.bound->data());
+  w.buffer.keep_within(code_limit_data(), stream, mr);
+  w.buffer.pairs_back = w.buffer.pending;
+  w.buffer.rollback(stream);
+  if (dbg) {
+    auto const dt = std::chrono::duration<double>(debug_mark() - t0).count();
+    w.trim_seconds += dt;
+    std::fprintf(stderr,
+                 "[vecjoin-phase] hold trim: %lld -> %lld held (%.3f s)\n",
+                 static_cast<long long>(held_before),
+                 static_cast<long long>(w.buffer.pending),
+                 dt);
+  }
+}
+
+/// What a flush of @p pending pairs allocates beside the buffer (flush_scratch()).
+std::size_t sirius_physical_vector_join_stream::clustered_search::flush_bytes(
+  std::int64_t pending) const
+{
+  return flush_scratch(pending,
+                       n_left,
+                       k_join,
+                       plan.half_intervals,
+                       plan.rescore && exact_source.pin_blocks != nullptr);
+}
+
+std::size_t sirius_physical_vector_join_stream::clustered_search::device_room()
+{
+  auto const free_bytes = mem_space->get_available_memory(stream);
+  return free_bytes > kFlushMargin ? free_bytes - kFlushMargin : std::size_t{0};
+}
+
+void sirius_physical_vector_join_stream::clustered_search::move_pairs_to_host()
+{
+  if (w.buffer.pending == 0) { return; }
+  account_scope const in_stage{acct, vector_join_account::pairs_to_host, true};
+  auto const t0 = debug_mark();
+  w.bounded_emitted += w.buffer.pending - w.buffer.pairs_back;
+  w.buffer.pairs_back = 0;
+  if (!w.buffer.moved_codes) {
+    w.buffer.moved_codes.emplace(static_cast<std::size_t>(n_left * k_join), stream, mr);
+    vss::fill_bound(w.buffer.moved_codes->data(),
+                    n_left * k_join,
+                    std::numeric_limits<float>::infinity(),
+                    stream);
+  }
+  w.buffer.merge_moved_codes(n_left, k_join, s.probe.bound->data(), code_terms(), stream, mr);
+  refresh_code_limit(s.probe.bound->data());
+  w.buffer.keep_within(code_limit_data(), stream, mr);
+  if (!w.buffer.host_pairs.reserve(w.buffer.pending, plan.pair_budget)) {
+    w.buffer.pairs_back = w.buffer.pending;
+    auto const need     = flush_bytes(w.buffer.pending);
+    auto const room     = device_room();
+    if (plan.budget_flush_refused || need > room) {
+      throw std::runtime_error(
+        std::format("[sirius_physical_vector_join_stream] vector join of '{}' and '{}' (k {}, "
+                    "{} probes): {} pairs of this task wait on the host and {} more in the "
+                    "buffer have nowhere to go. The host budget for waiting pairs is {} MiB "
+                    "(half the host pool, less what the join already holds beside it), and a "
+                    "flush needs about {} MiB with {} MiB free on the device. A larger host "
+                    "pool or a smaller k may let it run.",
+                    _request.left.table,
+                    _request.right.table,
+                    k_join,
+                    _request.n_probes,
+                    w.pairs_moved,
+                    w.buffer.pending,
+                    plan.pair_budget >> 20,
+                    need >> 20,
+                    room >> 20));
+    }
+    ++w.budget_flushes;
+    w.buffer.rollback(stream);
+    flush();
+    return;
+  }
+  w.pairs_moved += w.buffer.move_pending_to_host(stream);
+  ++w.pair_moves;
+  if (dbg) { w.host_seconds += std::chrono::duration<double>(debug_mark() - t0).count(); }
+}
+
+// The task's end: every row's bound is final once the last pairs have moved, and each piece's
+// flush trims against it.
+void sirius_physical_vector_join_stream::clustered_search::bring_pairs_back()
+{
+  account_scope const in_stage{acct, vector_join_account::pairs_to_host, true};
+  move_pairs_to_host();
+  // The largest piece whose flush fits the room, found on the flush's own scratch, which grows
+  // with the piece; never fewer pairs than the floor.
+  auto const most    = std::min(kBackPiecePairs, w.buffer.candidates->capacity());
+  auto const least   = std::min<std::int64_t>(std::int64_t{1} << 16, most);
+  auto const room    = device_room();
+  std::int64_t piece = least;
+  for (std::int64_t lo = least, hi = most; lo <= hi;) {
+    auto const mid = lo + (hi - lo) / 2;
+    if (flush_bytes(mid) <= room) {
+      piece = mid;
+      lo    = mid + 1;
     } else {
+      hi = mid - 1;
+    }
+  }
+  std::int64_t filled = 0;
+  auto flush_piece    = [&] {
+    if (filled == 0) { return; }
+    w.buffer.hold_back(filled, stream);
+    flush();
+    filled = 0;
+  };
+  while (!w.buffer.host_pairs.empty()) {
+    auto const& block = w.buffer.host_pairs.front();
+    for (std::int64_t at = 0; at < block.n;) {
+      auto const take = std::min(block.n - at, piece - filled);
+      w.buffer.copy_from_host(block, at, take, filled, stream);
+      at += take;
+      filled += take;
+      if (filled == piece) { flush_piece(); }
+    }
+    w.buffer.host_pairs.drop_front();
+  }
+  flush_piece();
+}
+
+void sirius_physical_vector_join_stream::clustered_search::make_room()
+{
+  if (plan.hold_codes_pairs) {
+    auto const before = w.buffer.pending;
+    hold_trim();
+    if (w.buffer.pending == before || w.buffer.pending > w.buffer.candidates->capacity() / 2) {
       flush();
     }
+  } else if (plan.pairs_to_host &&
+             (plan.pairs_to_host_forced || flush_bytes(w.buffer.pending) > device_room())) {
+    move_pairs_to_host();
+  } else {
+    flush();
   }
+}
 
-  // The slice is launched again after each change: the buffer's room, and the bound.
-  void replay_slice(bounded_slice const& sl)
-  {
-    while (true) {
-      launch_bounded(sl);
-      ++w.replay_launches;
-      w.replay_padded += ((sl.n + 127) / 128) * ((sl.m + 127) / 128);
-      auto const total = read_count();
-      if (total <= w.buffer.candidates->capacity()) {
-        w.buffer.pending = total;
-        return;
-      }
-      auto const slice_pairs = total - w.buffer.pending;
-      w.buffer.rollback(stream);
-      if (w.buffer.pending > 0) {
-        make_room();
-        continue;
-      }
-      auto const want = slice_pairs + slice_pairs / 4;
-      // A larger buffer takes only room the block's other steps do not need; past that the slice
-      // is cut, whatever SIRIUS_VSS_PAIRS_TO_HOST says.
-      bool const grows =
-        static_cast<std::size_t>(want) * 16 + step_room(want) <=
-        device_room() + static_cast<std::size_t>(w.buffer.candidates->capacity()) * 16;
-      // A radius join over half-rounded rows cuts instead: its filter can pass most pairs, and
-      // a buffer that only amortizes the flush need not grow (radius_join's first size).
-      bool const cut_radius = radius_join && plan.half_intervals;
-      if (sl.n > 1 && ((plan.cut_large_slices && plan.slice_cuts_forced) || !grows || cut_radius)) {
-        ++w.slice_cuts;
-        auto lo = sl;
-        lo.n    = sl.n / 2;
-        auto hi = sl;
-        hi.x    = static_cast<std::byte const*>(sl.x) + static_cast<std::size_t>(lo.n) *
-                                                       static_cast<std::size_t>(dim) *
-                                                       (plan.f16_bounded ? 2 : 1);
-        hi.x_sq = static_cast<std::byte const*>(sl.x_sq) + static_cast<std::size_t>(lo.n) * 4;
-        hi.n    = sl.n - lo.n;
-        hi.id_base += lo.n;
-        if (hi.id_map != nullptr) { hi.id_map += lo.n; }
-        replay_slice(lo);
-        make_room();
-        replay_slice(hi);
-        return;
-      }
-      w.buffer.remake(want, stream, mr);
-      st.candidates_grown = true;
-    }
-  }
-
-  // The buffer's fill is read back once per group of slices, not per slice: a group that
-  // overflowed is rolled back to the count before it and replayed a slice at a time, first
-  // after the buffered pairs are merged, which tightens the bound, then into a bigger buffer.
-  void check_group()
-  {
-    if (group.empty()) { return; }
-    account_scope const in_stage{acct, in_sweep(vector_join_account::filter)};
-    launch_deferred();
-    auto total = read_count();
-    if (total > w.buffer.candidates->capacity()) {
-      w.buffer.rollback(stream);
-      for (auto const& sl : group) {
-        replay_slice(sl);
-      }
-      total = w.buffer.pending;
-    }
-    w.buffer.pending = total;
-    group.clear();
-    if (plan.pairs_to_host_forced || w.buffer.pending > w.buffer.candidates->capacity() / 2 ||
-        (radius_join && flush_pairs && w.buffer.pending > *flush_pairs)) {
-      make_room();
-    }
-  }
-
-  // A group's launches are checked together, so an overflow re-runs them all. A launch that
-  // screens 2^27 pairs or more takes far longer than reading the count back, so it is checked
-  // as soon as it is queued: an overflow then re-runs that launch alone. Not with grouped
-  // launches still deferred, which only check_group starts.
-  // A corpus read again from the engine's tiers checks only at a group's end: the launch runs
-  // while the task reads its next chunk, and waiting on the count would give that overlap up.
-  static constexpr std::int64_t kCheckedLaunchPairs = std::int64_t{1} << 27;
-  bool check_launch(bounded_slice const& sl)
-  {
-    if (!deferred.empty() || sl.n * sl.m < kCheckedLaunchPairs || _op.corpus_reread()) {
-      return false;
-    }
-    check_group();
-    return true;
-  }
-
-  void release_staged(staged_vector_chunk& chunk)
-  {
-    if (chunk.owner) {
-      auto mut = chunk.owner->to_mutable();
-      mut.rebind_stream(stream);
-    }
-    if (chunk.buffer) { chunk.buffer->set_stream(stream); }
-    if (chunk.half) { chunk.half->set_stream(stream); }
-    if (chunk.reader) { walk.hold(std::move(*chunk.reader)); }
-    chunk = staged_vector_chunk{};
-  }
-
-  [[nodiscard]] std::size_t staged_rows_bytes(std::int64_t rows)
-  {
-    return (static_cast<std::size_t>(rows + 4) * _lists->row_bytes() + 255) / 256 * 256;
-  }
-
-  [[nodiscard]] staged_vector_chunk stage_compact(std::size_t j)
-  {
-    auto const rows = _lists->rows_in_chunk(static_cast<std::int64_t>(j));
-    auto const bytes =
-      staged_rows_bytes(rows) + (s.list_norms != nullptr ? static_cast<std::size_t>(rows) * 4 : 0);
-    if (_op._sirius_ctx != nullptr) { _op._sirius_ctx->record_vector_join_corpus_stage(bytes); }
-    if (pair_step == nullptr &&
-        !vss::make_staging_room(nullptr, *mem_space, walk.stage_on(), bytes)) {
-      vss::throw_staging_shortfall(
-        *mem_space, bytes, "[sirius_physical_vector_join_stream] lists chunk " + std::to_string(j));
-    }
-    auto buffer     = std::make_unique<rmm::device_buffer>(bytes, walk.stage_on(), mr);
-    auto* out       = static_cast<std::byte*>(buffer->data());
-    auto const lock = vss::lock_host_list_chunk(*_lists, j, walk.stage_on());
-    vss::copy_host_list_rows(*_lists, lock, 0, rows, out, walk.stage_on());
-    if (s.list_norms != nullptr) {
-      CUDF_CUDA_TRY(cudaMemcpyAsync(
-        out + staged_rows_bytes(rows),
-        static_cast<std::byte const*>(s.list_norms) +
-          static_cast<std::size_t>(static_cast<std::int64_t>(j) * _lists->chunk_rows) * 4,
-        static_cast<std::size_t>(rows) * 4,
-        cudaMemcpyDefault,
-        walk.stage_on().get()));
-    }
-    // As the chunk sources do: the host waits on the copy while the device runs what the
-    // previous chunk issued, and the copy is complete before anything reads it. The read lock
-    // ends with it.
-    walk.stage_on().sync();
-    staged_vector_chunk staged{cudf::column_view{}, nullptr};
-    staged.buffer = std::move(buffer);
-    return staged;
-  }
-
-  [[nodiscard]] bool can_keep()
-  {
-    return mem_space->make_reservation_or_null(mem_space->get_max_memory() / 12) != nullptr;
-  }
-
-  void check_chunk_base(std::size_t j, std::int64_t chunk_base)
-  {
-    if (chunk_base != static_cast<std::int64_t>(j) * _lists->chunk_rows) {
-      throw std::runtime_error("[sirius_physical_vector_join_stream] lists chunk " +
-                               std::to_string(j) + " starts at row " +
-                               std::to_string(static_cast<std::int64_t>(j) * _lists->chunk_rows) +
-                               " but its cluster runs at " + std::to_string(chunk_base));
-    }
-  }
-
-  [[nodiscard]] staged_vector_chunk stage_next(std::size_t j)
-  {
-    if (copy_compact) {
-      if (auto it = kept.find(j); it != kept.end()) {
-        auto chunk = std::move(it->second);
-        kept.erase(it);
-        return chunk;
-      }
-      return stage_compact(j);
-    }
-    auto& source = s.exact_lists_corpus ? *s.exact_lists_corpus
-                   : plan.fp32_corpus   ? *_op._corpus_exact
-                                        : *_op._corpus;
-    if (direct) { return staged_vector_chunk{}; }
-    return stage_for_fold(source, j, *mem_space, walk.stage_on(), stream);
-  }
-
-  /// As stage_next(), with the read of a streamed chunk on disk left to the read-ahead thread.
-  /// take_prefetched() waits for it.
-  void prefetch(std::size_t j)
-  {
-    account_scope const in_stage{acct, vector_join_account::chunk_stage};
-    if (!walk.reads_ahead() || copy_compact || direct) {
-      walk.prefetch(stage_next(j));
-      note_staged_ahead(false);
+// The slice is launched again after each change: the buffer's room, and the bound.
+void sirius_physical_vector_join_stream::clustered_search::replay_slice(bounded_slice const& sl)
+{
+  while (true) {
+    launch_bounded(sl);
+    ++w.replay_launches;
+    w.replay_padded += ((sl.n + 127) / 128) * ((sl.m + 127) / 128);
+    auto const total = read_count();
+    if (total <= w.buffer.candidates->capacity()) {
+      w.buffer.pending = total;
       return;
     }
-    vector_chunk_source* source = plan.fp32_corpus ? _op._corpus_exact.get() : _op._corpus.get();
-    if (s.exact_lists_corpus) { source = &*s.exact_lists_corpus; }
+    auto const slice_pairs = total - w.buffer.pending;
+    w.buffer.rollback(stream);
+    if (w.buffer.pending > 0) {
+      make_room();
+      continue;
+    }
+    auto const want = slice_pairs + slice_pairs / 4;
+    // A larger buffer takes only room the block's other steps do not need; past that the slice
+    // is cut, whatever SIRIUS_VSS_PAIRS_TO_HOST says.
+    bool const grows =
+      static_cast<std::size_t>(want) * 16 + step_room(want) <=
+      device_room() + static_cast<std::size_t>(w.buffer.candidates->capacity()) * 16;
+    // A radius join over half-rounded rows cuts instead: its filter can pass most pairs, and
+    // a buffer that only amortizes the flush need not grow (radius_join's first size).
+    bool const cut_radius = radius_join && plan.half_intervals;
+    if (sl.n > 1 && ((plan.cut_large_slices && plan.slice_cuts_forced) || !grows || cut_radius)) {
+      ++w.slice_cuts;
+      auto lo = sl;
+      lo.n    = sl.n / 2;
+      auto hi = sl;
+      hi.x    = static_cast<std::byte const*>(sl.x) + static_cast<std::size_t>(lo.n) *
+                                                     static_cast<std::size_t>(dim) *
+                                                     (plan.f16_bounded ? 2 : 1);
+      hi.x_sq = static_cast<std::byte const*>(sl.x_sq) + static_cast<std::size_t>(lo.n) * 4;
+      hi.n    = sl.n - lo.n;
+      hi.id_base += lo.n;
+      if (hi.id_map != nullptr) { hi.id_map += lo.n; }
+      replay_slice(lo);
+      make_room();
+      replay_slice(hi);
+      return;
+    }
+    w.buffer.remake(want, stream, mr);
+    st.candidates_grown = true;
+  }
+}
+
+// The buffer's fill is read back once per group of slices, not per slice: a group that
+// overflowed is rolled back to the count before it and replayed a slice at a time, first
+// after the buffered pairs are merged, which tightens the bound, then into a bigger buffer.
+void sirius_physical_vector_join_stream::clustered_search::check_group()
+{
+  if (group.empty()) { return; }
+  account_scope const in_stage{acct, in_sweep(vector_join_account::filter)};
+  launch_deferred();
+  auto total = read_count();
+  if (total > w.buffer.candidates->capacity()) {
+    w.buffer.rollback(stream);
+    for (auto const& sl : group) {
+      replay_slice(sl);
+    }
+    total = w.buffer.pending;
+  }
+  w.buffer.pending = total;
+  group.clear();
+  if (plan.pairs_to_host_forced || w.buffer.pending > w.buffer.candidates->capacity() / 2 ||
+      (radius_join && flush_pairs && w.buffer.pending > *flush_pairs)) {
+    make_room();
+  }
+}
+
+bool sirius_physical_vector_join_stream::clustered_search::check_launch(bounded_slice const& sl)
+{
+  if (!deferred.empty() || sl.n * sl.m < kCheckedLaunchPairs || _op.corpus_reread()) {
+    return false;
+  }
+  check_group();
+  return true;
+}
+
+void sirius_physical_vector_join_stream::clustered_search::release_staged(
+  staged_vector_chunk& chunk)
+{
+  if (chunk.owner) {
+    auto mut = chunk.owner->to_mutable();
+    mut.rebind_stream(stream);
+  }
+  if (chunk.buffer) { chunk.buffer->set_stream(stream); }
+  if (chunk.half) { chunk.half->set_stream(stream); }
+  if (chunk.reader) { walk.hold(std::move(*chunk.reader)); }
+  chunk = staged_vector_chunk{};
+}
+
+std::size_t sirius_physical_vector_join_stream::clustered_search::staged_rows_bytes(
+  std::int64_t rows)
+{
+  return (static_cast<std::size_t>(rows + 4) * _lists->row_bytes() + 255) / 256 * 256;
+}
+
+staged_vector_chunk sirius_physical_vector_join_stream::clustered_search::stage_compact(
+  std::size_t j)
+{
+  auto const rows = _lists->rows_in_chunk(static_cast<std::int64_t>(j));
+  auto const bytes =
+    staged_rows_bytes(rows) + (s.list_norms != nullptr ? static_cast<std::size_t>(rows) * 4 : 0);
+  if (_op._sirius_ctx != nullptr) { _op._sirius_ctx->record_vector_join_corpus_stage(bytes); }
+  if (pair_step == nullptr &&
+      !vss::make_staging_room(nullptr, *mem_space, walk.stage_on(), bytes)) {
+    vss::throw_staging_shortfall(
+      *mem_space, bytes, "[sirius_physical_vector_join_stream] lists chunk " + std::to_string(j));
+  }
+  auto buffer     = std::make_unique<rmm::device_buffer>(bytes, walk.stage_on(), mr);
+  auto* out       = static_cast<std::byte*>(buffer->data());
+  auto const lock = vss::lock_host_list_chunk(*_lists, j, walk.stage_on());
+  vss::copy_host_list_rows(*_lists, lock, 0, rows, out, walk.stage_on());
+  if (s.list_norms != nullptr) {
+    CUDF_CUDA_TRY(cudaMemcpyAsync(
+      out + staged_rows_bytes(rows),
+      static_cast<std::byte const*>(s.list_norms) +
+        static_cast<std::size_t>(static_cast<std::int64_t>(j) * _lists->chunk_rows) * 4,
+      static_cast<std::size_t>(rows) * 4,
+      cudaMemcpyDefault,
+      walk.stage_on().get()));
+  }
+  // As the chunk sources do: the host waits on the copy while the device runs what the
+  // previous chunk issued, and the copy is complete before anything reads it. The read lock
+  // ends with it.
+  walk.stage_on().sync();
+  staged_vector_chunk staged{cudf::column_view{}, nullptr};
+  staged.buffer = std::move(buffer);
+  return staged;
+}
+
+bool sirius_physical_vector_join_stream::clustered_search::can_keep()
+{
+  return mem_space->make_reservation_or_null(mem_space->get_max_memory() / 12) != nullptr;
+}
+
+void sirius_physical_vector_join_stream::clustered_search::check_chunk_base(std::size_t j,
+                                                                            std::int64_t chunk_base)
+{
+  if (chunk_base != static_cast<std::int64_t>(j) * _lists->chunk_rows) {
+    throw std::runtime_error("[sirius_physical_vector_join_stream] lists chunk " +
+                             std::to_string(j) + " starts at row " +
+                             std::to_string(static_cast<std::int64_t>(j) * _lists->chunk_rows) +
+                             " but its cluster runs at " + std::to_string(chunk_base));
+  }
+}
+
+staged_vector_chunk sirius_physical_vector_join_stream::clustered_search::stage_next(std::size_t j)
+{
+  if (copy_compact) {
+    if (auto it = kept.find(j); it != kept.end()) {
+      auto chunk = std::move(it->second);
+      kept.erase(it);
+      return chunk;
+    }
+    return stage_compact(j);
+  }
+  auto& source = s.exact_lists_corpus ? *s.exact_lists_corpus
+                 : plan.fp32_corpus   ? *_op._corpus_exact
+                                      : *_op._corpus;
+  if (direct) { return staged_vector_chunk{}; }
+  return stage_for_fold(source, j, *mem_space, walk.stage_on(), stream);
+}
+
+/// As stage_next(), with the read of a streamed chunk on disk left to the read-ahead thread.
+/// take_prefetched() waits for it.
+void sirius_physical_vector_join_stream::clustered_search::prefetch(std::size_t j)
+{
+  account_scope const in_stage{acct, vector_join_account::chunk_stage};
+  if (!walk.reads_ahead() || copy_compact || direct) {
+    walk.prefetch(stage_next(j));
+    note_staged_ahead(false);
+    return;
+  }
+  vector_chunk_source* source = plan.fp32_corpus ? _op._corpus_exact.get() : _op._corpus.get();
+  if (s.exact_lists_corpus) { source = &*s.exact_lists_corpus; }
+  deferred_vector_chunk next;
+  try {
+    next = source->stage_deferred(j, *mem_space, walk.stage_on());
+  } catch (rmm::out_of_memory const&) {
+    if (acct != nullptr) { ++acct->acc.stage_fallbacks; }
+    // As stage_for_fold(): from the task's own reservation, on its stream.
+    next = deferred_vector_chunk{source->stage_for_task(j, *mem_space, stream), nullptr};
+  }
+  note_staged_ahead(walk.prefetch(std::move(next)));
+}
+
+void sirius_physical_vector_join_stream::clustered_search::note_staged_ahead(bool read_from_disk)
+{
+  if (_op._sirius_ctx != nullptr) {
+    _op._sirius_ctx->record_vector_join_corpus_staged_ahead(read_from_disk);
+  }
+}
+
+/// What the block's own steps may still need beside what it holds: the largest per-chunk step of
+/// its model, the next chunk, and what the block keeps but has still to make (the candidate
+/// buffer and the nearest-cluster sweep's per-row bounds). Without the model, a flush of a full
+/// buffer. With @p grown_to, the steps beside a candidate buffer grown to that many pairs, the
+/// buffer itself not counted.
+std::size_t sirius_physical_vector_join_stream::clustered_search::step_room(std::int64_t grown_to)
+{
+  auto const first = std::max<std::int64_t>(std::int64_t{1} << 22, 4 * n_left * k_join);
+  if (!_op.scanned_model_applies()) {
+    return flush_bytes(grown_to > 0          ? grown_to
+                       : w.buffer.candidates ? w.buffer.candidates->capacity()
+                                             : first);
+  }
+  if (!plan.f16_bounded) { return fp32_step_room(); }
+  auto const b =
+    _op.scanned_block_estimate(static_cast<std::size_t>(n_left), static_cast<std::size_t>(k_join));
+  auto transient = b.transient;
+  if (grown_to > 0) {
+    transient =
+      std::max(transient, flush_bytes(grown_to) + (std::size_t{256} << 20) + b.chunk_half);
+  }
+  auto to_make = w.buffer.candidates ? 0 : b.candidates;
+  // bound, code_limit, certain_limit and the strict radius: four floats a row.
+  if (sweep == 0 && plan.any_bounded) { to_make += static_cast<std::size_t>(n_left) * 16; }
+  return transient + to_make + _op._max_chunk_bytes;
+}
+
+/// step_room() for a scanned block searched in FP32 (a probe row outside half's range): a slice's
+/// GEMM over the probe rows routed to it, folded in place, and the next chunk. It has no
+/// candidate buffer and no flush.
+std::size_t sirius_physical_vector_join_stream::clustered_search::fp32_step_room()
+{
+  auto const b =
+    _op.scanned_block_estimate(static_cast<std::size_t>(n_left), static_cast<std::size_t>(k_join));
+  auto const per_row = static_cast<std::size_t>(dim + 4) * sizeof(float) +
+                       static_cast<std::size_t>(k_join) * (sizeof(float) + sizeof(std::int64_t));
+  return b.chunk_prep + static_cast<std::size_t>(s.max_routed) * per_row + _op._max_chunk_bytes;
+}
+
+/// Whether chunk @p j may be queued: the block's model holds the chunk searched and the next, so
+/// a read queued past them takes only room left over beside what the block's steps may need.
+bool sirius_physical_vector_join_stream::clustered_search::room_to_read_ahead(
+  vector_chunk_source const& source, std::size_t j)
+{
+  if (block != nullptr && block->read_ahead_off) { return false; }
+  // A pair task's own room is for the chunk it searches and its steps (pair_task_bytes()); a
+  // chunk after it goes only where no task's room is.
+  if (pair_step != nullptr) {
+    return mem_space->get_available_memory() >= source.chunk_bytes(j) + kFlushMargin;
+  }
+  return device_room() >= source.chunk_bytes(j) + step_room();
+}
+
+/// Queues the reads of the chunks after pass position @p ci, up to read_ahead_depth of them
+/// beyond the one prefetch() stages, so the reader always has a chunk to read while the task
+/// works. Each takes its device room now, on the task's thread; when there is none the queue
+/// simply stays as short as it is.
+void sirius_physical_vector_join_stream::clustered_search::read_further(std::size_t ci)
+{
+  if (!walk.reads_ahead() || walk.read_ahead_depth() < 2 || copy_compact || direct) { return; }
+  account_scope const in_stage{acct, vector_join_account::chunk_stage};
+  vector_chunk_source* source = plan.fp32_corpus ? _op._corpus_exact.get() : _op._corpus.get();
+  if (s.exact_lists_corpus) { source = &*s.exact_lists_corpus; }
+  // Position ci + 1 is prefetch()'s, taken at the end of this chunk from the queue's front when
+  // it holds one.
+  while (walk.queued() < walk.read_ahead_depth() && ci + 1 + walk.queued() < chunks->size()) {
+    auto const j = (*chunks)[ci + 1 + walk.queued()];
+    if (!room_to_read_ahead(*source, j)) { return; }
     deferred_vector_chunk next;
     try {
       next = source->stage_deferred(j, *mem_space, walk.stage_on());
     } catch (rmm::out_of_memory const&) {
       if (acct != nullptr) { ++acct->acc.stage_fallbacks; }
-      // As stage_for_fold(): from the task's own reservation, on its stream.
-      next = deferred_vector_chunk{source->stage_for_task(j, *mem_space, stream), nullptr};
+      return;
     }
-    note_staged_ahead(walk.prefetch(std::move(next)));
+    note_staged_ahead(walk.queue(std::move(next), j, false));
   }
+  // SIRIUS_VSS_TEST_BLOCK_OOM_READ_AHEAD=1 (tests only): a probe block's attempt runs out of
+  // memory as soon as it holds a chunk read ahead past the next.
+  if (auto const* t = std::getenv("SIRIUS_VSS_TEST_BLOCK_OOM_READ_AHEAD");
+      t != nullptr && std::string_view{t} == "1" && block != nullptr && walk.queued() != 0) {
+    throw rmm::out_of_memory("injected probe block shortage holding chunks read ahead");
+  }
+  // Past this pass's last chunk the queue goes on into the next pass's, while the task ends this
+  // pass and sets up the next (begin_sweep()).
+  auto const* following = walk.following();
+  if (following == nullptr || ci + 1 + (walk.queued() - walk.carried()) < chunks->size()) {
+    return;
+  }
+  while (walk.queued() < walk.read_ahead_depth() && walk.carried() < following->size()) {
+    auto const j = (*following)[walk.carried()];
+    if (!room_to_read_ahead(*source, j)) { return; }
+    deferred_vector_chunk next;
+    try {
+      next = source->stage_deferred(j, *mem_space, walk.stage_on());
+    } catch (rmm::out_of_memory const&) {
+      if (acct != nullptr) { ++acct->acc.stage_fallbacks; }
+      return;
+    }
+    note_staged_ahead(walk.queue(std::move(next), j, true));
+  }
+}
 
-  void note_staged_ahead(bool read_from_disk)
-  {
+/// Starts a pass at its first chunk: the one read ahead for it, if the queue went on into it
+/// (read_further()), or staged now.
+void sirius_physical_vector_join_stream::clustered_search::stage_first_of_pass()
+{
+  // What is queued is the previous pass's reads into this one.
+  if (auto const carried = walk.start_pass_from_queue(*chunks); carried > 0) {
     if (_op._sirius_ctx != nullptr) {
-      _op._sirius_ctx->record_vector_join_corpus_staged_ahead(read_from_disk);
-    }
-  }
-
-  /// What the block's own steps may still need beside what it holds: the largest per-chunk step of
-  /// its model, the next chunk, and what the block keeps but has still to make (the candidate
-  /// buffer and the nearest-cluster sweep's per-row bounds). Without the model, a flush of a full
-  /// buffer. With @p grown_to, the steps beside a candidate buffer grown to that many pairs, the
-  /// buffer itself not counted.
-  [[nodiscard]] std::size_t step_room(std::int64_t grown_to = 0)
-  {
-    auto const first = std::max<std::int64_t>(std::int64_t{1} << 22, 4 * n_left * k_join);
-    if (!_op.scanned_model_applies()) {
-      return flush_bytes(grown_to > 0          ? grown_to
-                         : w.buffer.candidates ? w.buffer.candidates->capacity()
-                                               : first);
-    }
-    if (!plan.f16_bounded) { return fp32_step_room(); }
-    auto const b   = _op.scanned_block_estimate(static_cast<std::size_t>(n_left),
-                                              static_cast<std::size_t>(k_join));
-    auto transient = b.transient;
-    if (grown_to > 0) {
-      transient =
-        std::max(transient, flush_bytes(grown_to) + (std::size_t{256} << 20) + b.chunk_half);
-    }
-    auto to_make = w.buffer.candidates ? 0 : b.candidates;
-    // bound, code_limit, certain_limit and the strict radius: four floats a row.
-    if (sweep == 0 && plan.any_bounded) { to_make += static_cast<std::size_t>(n_left) * 16; }
-    return transient + to_make + _op._max_chunk_bytes;
-  }
-
-  /// step_room() for a scanned block searched in FP32 (a probe row outside half's range): a slice's
-  /// GEMM over the probe rows routed to it, folded in place, and the next chunk. It has no
-  /// candidate buffer and no flush.
-  [[nodiscard]] std::size_t fp32_step_room()
-  {
-    auto const b       = _op.scanned_block_estimate(static_cast<std::size_t>(n_left),
-                                              static_cast<std::size_t>(k_join));
-    auto const per_row = static_cast<std::size_t>(dim + 4) * sizeof(float) +
-                         static_cast<std::size_t>(k_join) * (sizeof(float) + sizeof(std::int64_t));
-    return b.chunk_prep + static_cast<std::size_t>(s.max_routed) * per_row + _op._max_chunk_bytes;
-  }
-
-  /// Whether chunk @p j may be queued: the block's model holds the chunk searched and the next, so
-  /// a read queued past them takes only room left over beside what the block's steps may need.
-  [[nodiscard]] bool room_to_read_ahead(vector_chunk_source const& source, std::size_t j)
-  {
-    if (block != nullptr && block->read_ahead_off) { return false; }
-    // A pair task's own room is for the chunk it searches and its steps (pair_task_bytes()); a
-    // chunk after it goes only where no task's room is.
-    if (pair_step != nullptr) {
-      return mem_space->get_available_memory() >= source.chunk_bytes(j) + kFlushMargin;
-    }
-    return device_room() >= source.chunk_bytes(j) + step_room();
-  }
-
-  /// Queues the reads of the chunks after pass position @p ci, up to read_ahead_depth of them
-  /// beyond the one prefetch() stages, so the reader always has a chunk to read while the task
-  /// works. Each takes its device room now, on the task's thread; when there is none the queue
-  /// simply stays as short as it is.
-  void read_further(std::size_t ci)
-  {
-    if (!walk.reads_ahead() || walk.read_ahead_depth() < 2 || copy_compact || direct) { return; }
-    account_scope const in_stage{acct, vector_join_account::chunk_stage};
-    vector_chunk_source* source = plan.fp32_corpus ? _op._corpus_exact.get() : _op._corpus.get();
-    if (s.exact_lists_corpus) { source = &*s.exact_lists_corpus; }
-    // Position ci + 1 is prefetch()'s, taken at the end of this chunk from the queue's front when
-    // it holds one.
-    while (walk.queued() < walk.read_ahead_depth() && ci + 1 + walk.queued() < chunks->size()) {
-      auto const j = (*chunks)[ci + 1 + walk.queued()];
-      if (!room_to_read_ahead(*source, j)) { return; }
-      deferred_vector_chunk next;
-      try {
-        next = source->stage_deferred(j, *mem_space, walk.stage_on());
-      } catch (rmm::out_of_memory const&) {
-        if (acct != nullptr) { ++acct->acc.stage_fallbacks; }
-        return;
+      for (std::size_t i = 0; i < carried; ++i) {
+        _op._sirius_ctx->record_vector_join_block_event(
+          duckdb::SiriusContext::vector_join_block_event::chunk_read_across);
       }
-      note_staged_ahead(walk.queue(std::move(next), j, false));
     }
-    // SIRIUS_VSS_TEST_BLOCK_OOM_READ_AHEAD=1 (tests only): a probe block's attempt runs out of
-    // memory as soon as it holds a chunk read ahead past the next.
-    if (auto const* t = std::getenv("SIRIUS_VSS_TEST_BLOCK_OOM_READ_AHEAD");
-        t != nullptr && std::string_view{t} == "1" && block != nullptr && walk.queued() != 0) {
-      throw rmm::out_of_memory("injected probe block shortage holding chunks read ahead");
-    }
-    // Past this pass's last chunk the queue goes on into the next pass's, while the task ends this
-    // pass and sets up the next (begin_sweep()).
-    auto const* following = walk.following();
-    if (following == nullptr || ci + 1 + (walk.queued() - walk.carried()) < chunks->size()) {
-      return;
-    }
-    while (walk.queued() < walk.read_ahead_depth() && walk.carried() < following->size()) {
-      auto const j = (*following)[walk.carried()];
-      if (!room_to_read_ahead(*source, j)) { return; }
-      deferred_vector_chunk next;
-      try {
-        next = source->stage_deferred(j, *mem_space, walk.stage_on());
-      } catch (rmm::out_of_memory const&) {
-        if (acct != nullptr) { ++acct->acc.stage_fallbacks; }
-        return;
-      }
-      note_staged_ahead(walk.queue(std::move(next), j, true));
-    }
+    return;
   }
-
-  /// Starts a pass at its first chunk: the one read ahead for it, if the queue went on into it
-  /// (read_further()), or staged now.
-  void stage_first_of_pass()
-  {
-    // What is queued is the previous pass's reads into this one.
-    if (auto const carried = walk.start_pass_from_queue(*chunks); carried > 0) {
-      if (_op._sirius_ctx != nullptr) {
-        for (std::size_t i = 0; i < carried; ++i) {
-          _op._sirius_ctx->record_vector_join_block_event(
-            duckdb::SiriusContext::vector_join_block_event::chunk_read_across);
-        }
-      }
-      return;
-    }
-    {
-      account_scope const in_stage{acct, vector_join_account::chunk_wait};
-      // What is still being read is only the previous pass's reads into this one, which go unused:
-      // one that failed fails nothing, as this pass reads its chunks again.
-      walk.wait_for_queued();
-    }
-    walk.drop_queued();
-    account_scope const in_stage{acct, vector_join_account::chunk_stage};
-    walk.prefetch(chunks->empty() ? staged_vector_chunk{} : stage_next((*chunks)[0]));
-  }
-
-  /// The chunk after pass position @p ci becomes the one take_prefetched() returns.
-  void prefetch_after(std::size_t ci)
-  {
-    account_scope const in_stage{acct, vector_join_account::chunk_stage};
-    if (walk.prefetch_queued()) { return; }
-    auto const next = (*chunks)[ci + 1];
-    if (pair_step != nullptr && !room_to_read_ahead(walk_source(), next)) {
-      // Staged in its own turn instead (search_chunk()).
-      prefetch_waits = true;
-      return;
-    }
-    prefetch(next);
-  }
-
-  /// Where a walk's chunks come from, as prefetch() and read_further() read them.
-  [[nodiscard]] vector_chunk_source& walk_source() const
-  {
-    if (s.exact_lists_corpus) { return *s.exact_lists_corpus; }
-    return plan.fp32_corpus ? *_op._corpus_exact : *_op._corpus;
-  }
-
-  [[nodiscard]] staged_vector_chunk take_prefetched()
   {
     account_scope const in_stage{acct, vector_join_account::chunk_wait};
-    if (acct != nullptr) { ++acct->acc.chunks; }
-    auto chunk = walk.take_prefetched();
-    vss::audit_device_accounting(
-      "chunk staged", block != nullptr ? block - _op._blocks.data() : -1, *mem_space, stream);
-    return chunk;
+    // What is still being read is only the previous pass's reads into this one, which go unused:
+    // one that failed fails nothing, as this pass reads its chunks again.
+    walk.wait_for_queued();
   }
+  walk.drop_queued();
+  account_scope const in_stage{acct, vector_join_account::chunk_stage};
+  walk.prefetch(chunks->empty() ? staged_vector_chunk{} : stage_next((*chunks)[0]));
+}
 
-  // A sample is a quarter of its cluster, at least eight times k rows (and 64) and at most the
-  // larger of that and kSeedSample: a sample near the whole cluster is the sweep again, on CUDA
-  // cores. Past kSeedSample rows the seed ranks it through device memory, not shared memory.
-  [[nodiscard]] std::int64_t seed_rows(std::int64_t size)
-  {
-    auto const floor = std::max<std::int64_t>(64, 8 * k_join);
-    return std::min(
-      size,
-      std::clamp<std::int64_t>(size / 4, floor, std::max<std::int64_t>(floor, vss::kSeedSample)));
+/// The chunk after pass position @p ci becomes the one take_prefetched() returns.
+void sirius_physical_vector_join_stream::clustered_search::prefetch_after(std::size_t ci)
+{
+  account_scope const in_stage{acct, vector_join_account::chunk_stage};
+  if (walk.prefetch_queued()) { return; }
+  auto const next = (*chunks)[ci + 1];
+  if (pair_step != nullptr && !room_to_read_ahead(walk_source(), next)) {
+    // Staged in its own turn instead (search_chunk()).
+    prefetch_waits = true;
+    return;
   }
+  prefetch(next);
+}
 
-  void seed_bound()
+/// Where a walk's chunks come from, as prefetch() and read_further() read them.
+vector_chunk_source& sirius_physical_vector_join_stream::clustered_search::walk_source() const
+{
+  if (s.exact_lists_corpus) { return *s.exact_lists_corpus; }
+  return plan.fp32_corpus ? *_op._corpus_exact : *_op._corpus;
+}
+
+staged_vector_chunk sirius_physical_vector_join_stream::clustered_search::take_prefetched()
+{
+  account_scope const in_stage{acct, vector_join_account::chunk_wait};
+  if (acct != nullptr) { ++acct->acc.chunks; }
+  auto chunk = walk.take_prefetched();
+  vss::audit_device_accounting(
+    "chunk staged", block != nullptr ? block - _op._blocks.data() : -1, *mem_space, stream);
+  return chunk;
+}
+
+// A sample is a quarter of its cluster, at least eight times k rows (and 64) and at most the
+// larger of that and kSeedSample: a sample near the whole cluster is the sweep again, on CUDA
+// cores. Past kSeedSample rows the seed ranks it through device memory, not shared memory.
+std::int64_t sirius_physical_vector_join_stream::clustered_search::seed_rows(std::int64_t size)
+{
+  auto const floor = std::max<std::int64_t>(64, 8 * k_join);
+  return std::min(
+    size,
+    std::clamp<std::int64_t>(size / 4, floor, std::max<std::int64_t>(floor, vss::kSeedSample)));
+}
+
+void sirius_physical_vector_join_stream::clustered_search::seed_bound()
+{
+  std::vector<std::int64_t> first(static_cast<std::size_t>(n_left));
+  std::vector<std::int32_t> count(static_cast<std::size_t>(n_left));
+  std::int64_t max_count = 0;
+  for (std::int64_t r = 0; r < n_left; ++r) {
+    auto const c  = static_cast<std::size_t>(s.nearest_cluster[static_cast<std::size_t>(r)]);
+    auto const lo = _lists->offsets[c];
+    first[static_cast<std::size_t>(r)] = lo;
+    count[static_cast<std::size_t>(r)] =
+      static_cast<std::int32_t>(seed_rows(_lists->offsets[c + 1] - lo));
+    max_count = std::max<std::int64_t>(max_count, count[static_cast<std::size_t>(r)]);
+  }
+  // Probe rows by nearest cluster, so the kernel reads one cluster's sample at a time.
+  std::vector<std::int64_t> order(static_cast<std::size_t>(n_left));
   {
-    std::vector<std::int64_t> first(static_cast<std::size_t>(n_left));
-    std::vector<std::int32_t> count(static_cast<std::size_t>(n_left));
-    std::int64_t max_count = 0;
+    std::vector<std::int64_t> at(_lists->offsets.size(), 0);
     for (std::int64_t r = 0; r < n_left; ++r) {
-      auto const c  = static_cast<std::size_t>(s.nearest_cluster[static_cast<std::size_t>(r)]);
-      auto const lo = _lists->offsets[c];
-      first[static_cast<std::size_t>(r)] = lo;
-      count[static_cast<std::size_t>(r)] =
-        static_cast<std::int32_t>(seed_rows(_lists->offsets[c + 1] - lo));
-      max_count = std::max<std::int64_t>(max_count, count[static_cast<std::size_t>(r)]);
+      ++at[static_cast<std::size_t>(s.nearest_cluster[static_cast<std::size_t>(r)]) + 1];
     }
-    // Probe rows by nearest cluster, so the kernel reads one cluster's sample at a time.
-    std::vector<std::int64_t> order(static_cast<std::size_t>(n_left));
-    {
-      std::vector<std::int64_t> at(_lists->offsets.size(), 0);
-      for (std::int64_t r = 0; r < n_left; ++r) {
-        ++at[static_cast<std::size_t>(s.nearest_cluster[static_cast<std::size_t>(r)]) + 1];
-      }
-      std::partial_sum(at.begin(), at.end(), at.begin());
-      for (std::int64_t r = 0; r < n_left; ++r) {
-        auto const c = static_cast<std::size_t>(s.nearest_cluster[static_cast<std::size_t>(r)]);
-        order[static_cast<std::size_t>(at[c]++)] = r;
-      }
+    std::partial_sum(at.begin(), at.end(), at.begin());
+    for (std::int64_t r = 0; r < n_left; ++r) {
+      auto const c = static_cast<std::size_t>(s.nearest_cluster[static_cast<std::size_t>(r)]);
+      order[static_cast<std::size_t>(at[c]++)] = r;
     }
-    rmm::device_uvector<std::int64_t> order_d(order.size(), stream, mr);
-    CUDF_CUDA_TRY(cudaMemcpyAsync(order_d.data(),
-                                  order.data(),
-                                  order.size() * sizeof(std::int64_t),
-                                  cudaMemcpyHostToDevice,
-                                  stream.get()));
-    rmm::device_uvector<std::int64_t> first_d(first.size(), stream, mr);
-    rmm::device_uvector<std::int32_t> count_d(count.size(), stream, mr);
-    CUDF_CUDA_TRY(cudaMemcpyAsync(first_d.data(),
-                                  first.data(),
-                                  first.size() * sizeof(std::int64_t),
-                                  cudaMemcpyHostToDevice,
-                                  stream.get()));
-    CUDF_CUDA_TRY(cudaMemcpyAsync(count_d.data(),
-                                  count.data(),
-                                  count.size() * sizeof(std::int32_t),
-                                  cudaMemcpyHostToDevice,
-                                  stream.get()));
-    if (plan.f16_bounded) {
-      vss::seed_bound_f16(static_cast<std::uint16_t const*>(_lists->device_vectors->data()),
-                          s.probe.ip_row_zero_sq
-                            ? s.probe.ip_row_zero_sq->data()
-                            : static_cast<float const*>(_lists->row_sq_f32->data()),
-                          s.probe.f16->data(),
-                          probe_filter_sq(),
-                          first_d.data(),
-                          count_d.data(),
-                          order_d.data(),
-                          n_left,
-                          dim,
-                          static_cast<int>(k_join),
-                          max_count,
-                          s.probe.bound->data(),
-                          stream,
-                          mr);
+  }
+  rmm::device_uvector<std::int64_t> order_d(order.size(), stream, mr);
+  CUDF_CUDA_TRY(cudaMemcpyAsync(order_d.data(),
+                                order.data(),
+                                order.size() * sizeof(std::int64_t),
+                                cudaMemcpyHostToDevice,
+                                stream.get()));
+  rmm::device_uvector<std::int64_t> first_d(first.size(), stream, mr);
+  rmm::device_uvector<std::int32_t> count_d(count.size(), stream, mr);
+  CUDF_CUDA_TRY(cudaMemcpyAsync(first_d.data(),
+                                first.data(),
+                                first.size() * sizeof(std::int64_t),
+                                cudaMemcpyHostToDevice,
+                                stream.get()));
+  CUDF_CUDA_TRY(cudaMemcpyAsync(count_d.data(),
+                                count.data(),
+                                count.size() * sizeof(std::int32_t),
+                                cudaMemcpyHostToDevice,
+                                stream.get()));
+  if (plan.f16_bounded) {
+    vss::seed_bound_f16(static_cast<std::uint16_t const*>(_lists->device_vectors->data()),
+                        s.probe.ip_row_zero_sq
+                          ? s.probe.ip_row_zero_sq->data()
+                          : static_cast<float const*>(_lists->row_sq_f32->data()),
+                        s.probe.f16->data(),
+                        probe_filter_sq(),
+                        first_d.data(),
+                        count_d.data(),
+                        order_d.data(),
+                        n_left,
+                        dim,
+                        static_cast<int>(k_join),
+                        max_count,
+                        s.probe.bound->data(),
+                        stream,
+                        mr);
+    vss::float16_seed_upper_bound(s.probe.bound->data(),
+                                  s.probe.sqf->data(),
+                                  s.probe.half_error->data(),
+                                  _lists->half_error,
+                                  _lists->max_row_norm,
+                                  dim,
+                                  n_left,
+                                  stream,
+                                  ip);
+  } else {
+    vss::seed_bound_int8(static_cast<std::int8_t const*>(_lists->device_vectors->data()),
+                         static_cast<std::int32_t const*>(_lists->row_sq->data()),
+                         s.probe.i8->data(),
+                         s.probe.sq->data(),
+                         first_d.data(),
+                         count_d.data(),
+                         order_d.data(),
+                         n_left,
+                         dim,
+                         static_cast<int>(k_join),
+                         max_count,
+                         s.probe.bound->data(),
+                         stream,
+                         mr);
+    if (plan.codes_int8) {
+      vss::int8_seed_upper_bound(s.probe.bound->data(),
+                                 s.probe.code_error->data(),
+                                 _lists->code_error,
+                                 _lists->code_scale,
+                                 n_left,
+                                 stream);
+    }
+  }
+  if (plan.rescore) {
+    s.probe.code_limit.emplace(static_cast<std::size_t>(n_left), stream, mr);
+    refresh_code_limit(s.probe.bound->data());
+  }
+}
+
+// Where each stretch of a cluster of @p size rows ends, in rows from its start: the sample,
+// then doubling; a last stretch under a quarter of the one before it joins that one.
+std::vector<std::int64_t> sirius_physical_vector_join_stream::clustered_search::stretch_ends(
+  std::int64_t size)
+{
+  std::vector<std::int64_t> ends;
+  for (auto e = seed_rows(size);; e *= 2) {
+    if (size - e < e / 4 + 1) {
+      ends.push_back(size);
+      return ends;
+    }
+    ends.push_back(e);
+  }
+}
+
+/// Which chunks a pass reads and how: what a task needs at hand of a sweep the block is set for.
+void sirius_physical_vector_join_stream::clustered_search::set_sweep(int which)
+{
+  sweep = which;
+  if (sweep == 1 && !kept.empty()) {
+    for (auto const& entry : kept) {
+      kept_first.push_back(entry.first);
+    }
+    for (auto const j : s.needed_chunks) {
+      if (kept.count(j) == 0) { kept_first.push_back(j); }
+    }
+  }
+  chunks = plan.any_bounded && sweep == 0 ? &s.nearest_chunks
+           : kept_first.empty()           ? &s.needed_chunks
+                                          : &kept_first;
+  // A sweep that reads the lists in place stages nothing. FP16 lists on the host are copied
+  // in compact for sweep 0 as well (and widened on the device when it ranks in FP32), so that
+  // copy can be kept.
+  direct = _lists != nullptr &&
+           (plan.int8_search || (plan.f16_bounded && (sweep == 1 || plan.seed)) || plan.f16_sweep0);
+  widen_compact = plan.lists_on_host && plan.f16_bounded && sweep == 0 && !direct;
+  copy_compact  = (direct && plan.lists_on_host) || widen_compact;
+  // Sweep 0 over lossy rows only sets each probe row's bound, which sweep 1 re-searches past:
+  // every cluster in one launch over the device lists (nearest_cluster_topk) instead of one
+  // GEMM and top-k call per cluster, whose ~0.18 ms of host setup dwarfs its arithmetic once
+  // each cluster has only tens of probe rows. SIRIUS_VSS_GROUPED_SWEEP0=0 keeps the calls.
+  grouped_sweep0 = sweep == 0 && plan.rescore && !plan.seed && !plan.ranked_sweep0 &&
+                   !radius_join && !ip && st.earlier_cut == nullptr && k_join <= 64 &&
+                   !plan.lists_on_host &&
+                   ((plan.int8_search && s.probe.i8) || (plan.f16_sweep0 && s.probe.f16)) && [] {
+                     auto const* v = std::getenv("SIRIUS_VSS_GROUPED_SWEEP0");
+                     return v == nullptr || std::string_view{v} != "0";
+                   }();
+}
+
+/// Sets up a pass over the corpus: which chunks it reads and how, and the bounds it starts from.
+void sirius_physical_vector_join_stream::clustered_search::begin_sweep(int which)
+{
+  set_sweep(which);
+  // Host probe rows are gathered only by sweep 0, or by the first-met ranking in sweep 1.
+  if (which == 1 && st.probe_rows_on_host && !plan.first_met && routed_queries) {
+    routed_queries.reset();
+  }
+  stretches.clear();
+  if (!building_for_pairs) { stage_first_of_pass(); }
+  // Over a scanned corpus both sweeps stage the same chunks the same way, and sweep 1's are known
+  // now: sweep 0's read-ahead runs on into them. SIRIUS_VSS_READ_AHEAD_ACROSS=0 stops it at the
+  // pass's end.
+  auto const* across_env = std::getenv("SIRIUS_VSS_READ_AHEAD_ACROSS");
+  bool const across      = across_env == nullptr || std::string_view{across_env} != "0";
+  walk.set_following(which == 0 && plan.any_bounded && _lists == nullptr && !building_for_pairs &&
+                         across
+                       ? &s.needed_chunks
+                       : nullptr);
+  if (sweep == 0 && plan.seed) { start_seeded_sweep0(); }
+  if (sweep == 1) { start_sweep1(); }
+  if (grouped_sweep0) { search_nearest_grouped(); }
+}
+
+/// Sweep 0's starting bound when it is seeded: infinite for lists on the host and a single list
+/// without a seed (their first piece serves as the sample), the seed's otherwise; and the
+/// candidate buffer.
+void sirius_physical_vector_join_stream::clustered_search::start_seeded_sweep0()
+{
+  s.probe.bound.emplace(static_cast<std::size_t>(n_left), stream, mr);
+  if (plan.lists_on_host || plan.list_no_seed) {
+    vss::fill_bound(s.probe.bound->data(), n_left, std::numeric_limits<float>::infinity(), stream);
+    if (plan.rescore) {
+      s.probe.code_limit.emplace(static_cast<std::size_t>(n_left), stream, mr);
+      refresh_code_limit(s.probe.bound->data());
+    }
+  } else {
+    seed_bound();
+  }
+  w.buffer.candidates.emplace(
+    std::max<std::int64_t>({std::int64_t{1} << 22,
+                            4 * n_left * k_join,
+                            plan.list_no_seed ? n_left * plan.running_bound_rows * 5 / 4 : 0}),
+    stream,
+    mr);
+}
+
+/// Merges what a seeded sweep 0 left, then sets sweep 1's starting bound, from sweep 0's answers
+/// or the radius, the limits made from it, and the candidate buffer.
+void sirius_physical_vector_join_stream::clustered_search::start_sweep1()
+{
+  if (plan.seed) {
+    check_group();
+    flush();
+  }
+  if (dbg && plan.seed) {
+    std::string per_stretch;
+    for (auto const p : w.stretch_pairs) {
+      per_stretch += " " + std::to_string(p);
+    }
+    std::fprintf(stderr,
+                 "[vecjoin-phase] sweep 0: %lld pairs passed, %lld merges, %zu stretches:%s\n",
+                 static_cast<long long>(w.bounded_emitted),
+                 static_cast<long long>(w.bounded_merges),
+                 w.stretch_pairs.size(),
+                 per_stretch.c_str());
+  }
+  phase("nearest-cluster sweep");
+  s.probe.bound.emplace(static_cast<std::size_t>(n_left), stream, mr);
+  if (radius_join) {
+    auto const filter_bound = plan.scan_f16             ? half_radius_filter_bound()
+                              : plan.f16_bounded && !ip ? half_lists_filter_bound()
+                                                        : plan.radius_bound;
+    vss::fill_bound(s.probe.bound->data(), n_left, filter_bound, stream);
+  } else if (plan.first_met) {
+    // No sweep came before: each row is bounded as the read reaches its first cluster.
+    vss::fill_bound(s.probe.bound->data(), n_left, std::numeric_limits<float>::infinity(), stream);
+  } else if (plan.rescore && !plan.seed) {
+    // A scanned corpus re-scored sweep 0's answers chunk by chunk, while each was staged.
+    if (_lists != nullptr && !plan.sweep0_bound_from_codes) {
+      vss::exact_distances(s.search_queries.data_handle(),
+                           nullptr,
+                           k_join,
+                           st.acc_neighbors->view().data<std::int64_t>(),
+                           st.acc_distances->mutable_view().data<float>(),
+                           n_left * k_join,
+                           exact_source,
+                           dim,
+                           stream,
+                           mr,
+                           nullptr,
+                           0.f,
+                           ip);
+    }
+    vss::row_max_bound(
+      st.acc_distances->view().data<float>(), n_left, k_join, s.probe.bound->data(), stream);
+    if (plan.sweep0_bound_from_codes) {
       vss::float16_seed_upper_bound(s.probe.bound->data(),
                                     s.probe.sqf->data(),
                                     s.probe.half_error->data(),
@@ -7728,529 +7508,244 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
                                     dim,
                                     n_left,
                                     stream,
-                                    ip);
-    } else {
-      vss::seed_bound_int8(static_cast<std::int8_t const*>(_lists->device_vectors->data()),
-                           static_cast<std::int32_t const*>(_lists->row_sq->data()),
-                           s.probe.i8->data(),
-                           s.probe.sq->data(),
-                           first_d.data(),
-                           count_d.data(),
-                           order_d.data(),
-                           n_left,
-                           dim,
-                           static_cast<int>(k_join),
-                           max_count,
-                           s.probe.bound->data(),
-                           stream,
-                           mr);
-      if (plan.codes_int8) {
-        vss::int8_seed_upper_bound(s.probe.bound->data(),
-                                   s.probe.code_error->data(),
-                                   _lists->code_error,
-                                   _lists->code_scale,
-                                   n_left,
-                                   stream);
-      }
+                                    false);
     }
-    if (plan.rescore) {
-      s.probe.code_limit.emplace(static_cast<std::size_t>(n_left), stream, mr);
-      refresh_code_limit(s.probe.bound->data());
-    }
+    vss::fill_misses(st.acc_distances->mutable_view().data<float>(),
+                     st.acc_neighbors->mutable_view().data<std::int64_t>(),
+                     n_left * k_join,
+                     stream);
+  } else {
+    vss::kth_distance_bound(
+      st.acc_distances->view().data<float>(), n_left, k_join, s.probe.bound->data(), stream);
   }
-
-  // Where each stretch of a cluster of @p size rows ends, in rows from its start: the sample,
-  // then doubling; a last stretch under a quarter of the one before it joins that one.
-  [[nodiscard]] std::vector<std::int64_t> stretch_ends(std::int64_t size)
-  {
-    std::vector<std::int64_t> ends;
-    for (auto e = seed_rows(size);; e *= 2) {
-      if (size - e < e / 4 + 1) {
-        ends.push_back(size);
-        return ends;
-      }
-      ends.push_back(e);
-    }
+  if (plan.rescore) {
+    s.probe.code_limit.emplace(static_cast<std::size_t>(n_left), stream, mr);
+    refresh_code_limit(s.probe.bound->data());
   }
-
-  /// Which chunks a pass reads and how: what a task needs at hand of a sweep the block is set for.
-  void set_sweep(int which)
-  {
-    sweep = which;
-    if (sweep == 1 && !kept.empty()) {
-      for (auto const& entry : kept) {
-        kept_first.push_back(entry.first);
-      }
-      for (auto const j : s.needed_chunks) {
-        if (kept.count(j) == 0) { kept_first.push_back(j); }
-      }
-    }
-    chunks = plan.any_bounded && sweep == 0 ? &s.nearest_chunks
-             : kept_first.empty()           ? &s.needed_chunks
-                                            : &kept_first;
-    // A sweep that reads the lists in place stages nothing. FP16 lists on the host are copied
-    // in compact for sweep 0 as well (and widened on the device when it ranks in FP32), so that
-    // copy can be kept.
-    direct =
-      _lists != nullptr &&
-      (plan.int8_search || (plan.f16_bounded && (sweep == 1 || plan.seed)) || plan.f16_sweep0);
-    widen_compact = plan.lists_on_host && plan.f16_bounded && sweep == 0 && !direct;
-    copy_compact  = (direct && plan.lists_on_host) || widen_compact;
-    // Sweep 0 over lossy rows only sets each probe row's bound, which sweep 1 re-searches past:
-    // every cluster in one launch over the device lists (nearest_cluster_topk) instead of one
-    // GEMM and top-k call per cluster, whose ~0.18 ms of host setup dwarfs its arithmetic once
-    // each cluster has only tens of probe rows. SIRIUS_VSS_GROUPED_SWEEP0=0 keeps the calls.
-    grouped_sweep0 = sweep == 0 && plan.rescore && !plan.seed && !plan.ranked_sweep0 &&
-                     !radius_join && !ip && st.earlier_cut == nullptr && k_join <= 64 &&
-                     !plan.lists_on_host &&
-                     ((plan.int8_search && s.probe.i8) || (plan.f16_sweep0 && s.probe.f16)) && [] {
-                       auto const* v = std::getenv("SIRIUS_VSS_GROUPED_SWEEP0");
-                       return v == nullptr || std::string_view{v} != "0";
-                     }();
+  if (plan.skip_certain) {
+    s.probe.certain_limit.emplace(static_cast<std::size_t>(n_left), stream, mr);
+    // A pair skips its re-score only when its code distance proves D <= b (1 - 2 rho), rho
+    // the re-score's relative error: its FP32 distance is then below b, so the join returns
+    // exactly the pairs whose FP32 distance is within the radius.
+    auto const rho = 1.01 * (static_cast<double>((dim + 31) / 32) + 7) * 0x1p-24;
+    rmm::device_uvector<float> strict(static_cast<std::size_t>(n_left), stream, mr);
+    vss::fill_bound(
+      strict.data(), n_left, static_cast<float>(plan.radius_bound * (1 - 2 * rho)), stream);
+    code_limits(strict.data(), s.probe.certain_limit->data(), true);
   }
-
-  /// Sets up a pass over the corpus: which chunks it reads and how, and the bounds it starts from.
-  void begin_sweep(int which)
-  {
-    set_sweep(which);
-    // Host probe rows are gathered only by sweep 0, or by the first-met ranking in sweep 1.
-    if (which == 1 && st.probe_rows_on_host && !plan.first_met && routed_queries) {
-      routed_queries.reset();
-    }
-    stretches.clear();
-    if (!building_for_pairs) { stage_first_of_pass(); }
-    // Over a scanned corpus both sweeps stage the same chunks the same way, and sweep 1's are known
-    // now: sweep 0's read-ahead runs on into them. SIRIUS_VSS_READ_AHEAD_ACROSS=0 stops it at the
-    // pass's end.
-    auto const* across_env = std::getenv("SIRIUS_VSS_READ_AHEAD_ACROSS");
-    bool const across      = across_env == nullptr || std::string_view{across_env} != "0";
-    walk.set_following(which == 0 && plan.any_bounded && _lists == nullptr && !building_for_pairs &&
-                           across
-                         ? &s.needed_chunks
-                         : nullptr);
-    if (sweep == 0 && plan.seed) { start_seeded_sweep0(); }
-    if (sweep == 1) { start_sweep1(); }
-    if (grouped_sweep0) { search_nearest_grouped(); }
-  }
-
-  /// Sweep 0's starting bound when it is seeded: infinite for lists on the host and a single list
-  /// without a seed (their first piece serves as the sample), the seed's otherwise; and the
-  /// candidate buffer.
-  void start_seeded_sweep0()
-  {
-    s.probe.bound.emplace(static_cast<std::size_t>(n_left), stream, mr);
-    if (plan.lists_on_host || plan.list_no_seed) {
-      vss::fill_bound(
-        s.probe.bound->data(), n_left, std::numeric_limits<float>::infinity(), stream);
-      if (plan.rescore) {
-        s.probe.code_limit.emplace(static_cast<std::size_t>(n_left), stream, mr);
-        refresh_code_limit(s.probe.bound->data());
-      }
-    } else {
-      seed_bound();
-    }
+  // A radius join's buffer only has to amortize the flush that appends it to the result.
+  if (!building_for_pairs) {
     w.buffer.candidates.emplace(
-      std::max<std::int64_t>({std::int64_t{1} << 22,
-                              4 * n_left * k_join,
-                              plan.list_no_seed ? n_left * plan.running_bound_rows * 5 / 4 : 0}),
+      radius_join ? std::int64_t{1} << 22
+                  : std::max<std::int64_t>(std::int64_t{1} << 22, 4 * n_left * k_join),
       stream,
       mr);
   }
+}
 
-  /// Merges what a seeded sweep 0 left, then sets sweep 1's starting bound, from sweep 0's answers
-  /// or the radius, the limits made from it, and the candidate buffer.
-  void start_sweep1()
-  {
-    if (plan.seed) {
-      check_group();
-      flush();
+/// Sweep 0 over device lists as one grouped ranking of each row's nearest cluster.
+void sirius_physical_vector_join_stream::clustered_search::search_nearest_grouped()
+{
+  auto const& edge_begin    = s.routed->edge_begin;
+  auto const& nearest_edges = s.routed->nearest_edges;
+  // Each cluster is contiguous in the device lists, so one task group covers it whole.
+  std::vector<vss::nearest_task> tasks;
+  auto const& offsets = _lists->offsets;
+  for (std::size_t c = 0; c + 1 < offsets.size(); ++c) {
+    auto const nearest = static_cast<std::int64_t>(nearest_edges[c]);
+    auto const n_rows  = offsets[c + 1] - offsets[c];
+    if (nearest == 0 || n_rows == 0) { continue; }
+    for (std::int64_t e = 0; e < nearest; e += vss::kNearestTaskProbes) {
+      tasks.push_back(
+        {offsets[c],
+         n_rows,
+         edge_begin[c] + e,
+         static_cast<std::int32_t>(std::min<std::int64_t>(vss::kNearestTaskProbes, nearest - e)),
+         offsets[c]});
     }
-    if (dbg && plan.seed) {
-      std::string per_stretch;
-      for (auto const p : w.stretch_pairs) {
-        per_stretch += " " + std::to_string(p);
-      }
-      std::fprintf(stderr,
-                   "[vecjoin-phase] sweep 0: %lld pairs passed, %lld merges, %zu stretches:%s\n",
-                   static_cast<long long>(w.bounded_emitted),
-                   static_cast<long long>(w.bounded_merges),
-                   w.stretch_pairs.size(),
-                   per_stretch.c_str());
-    }
-    phase("nearest-cluster sweep");
-    s.probe.bound.emplace(static_cast<std::size_t>(n_left), stream, mr);
-    if (radius_join) {
-      auto const filter_bound = plan.scan_f16             ? half_radius_filter_bound()
-                                : plan.f16_bounded && !ip ? half_lists_filter_bound()
-                                                          : plan.radius_bound;
-      vss::fill_bound(s.probe.bound->data(), n_left, filter_bound, stream);
-    } else if (plan.first_met) {
-      // No sweep came before: each row is bounded as the read reaches its first cluster.
-      vss::fill_bound(
-        s.probe.bound->data(), n_left, std::numeric_limits<float>::infinity(), stream);
-    } else if (plan.rescore && !plan.seed) {
-      // A scanned corpus re-scored sweep 0's answers chunk by chunk, while each was staged.
-      if (_lists != nullptr && !plan.sweep0_bound_from_codes) {
-        vss::exact_distances(s.search_queries.data_handle(),
-                             nullptr,
-                             k_join,
-                             st.acc_neighbors->view().data<std::int64_t>(),
-                             st.acc_distances->mutable_view().data<float>(),
-                             n_left * k_join,
-                             exact_source,
-                             dim,
-                             stream,
-                             mr,
-                             nullptr,
-                             0.f,
-                             ip);
-      }
-      vss::row_max_bound(
-        st.acc_distances->view().data<float>(), n_left, k_join, s.probe.bound->data(), stream);
-      if (plan.sweep0_bound_from_codes) {
-        vss::float16_seed_upper_bound(s.probe.bound->data(),
-                                      s.probe.sqf->data(),
-                                      s.probe.half_error->data(),
-                                      _lists->half_error,
-                                      _lists->max_row_norm,
-                                      dim,
-                                      n_left,
-                                      stream,
-                                      false);
-      }
-      vss::fill_misses(st.acc_distances->mutable_view().data<float>(),
-                       st.acc_neighbors->mutable_view().data<std::int64_t>(),
-                       n_left * k_join,
-                       stream);
-    } else {
-      vss::kth_distance_bound(
-        st.acc_distances->view().data<float>(), n_left, k_join, s.probe.bound->data(), stream);
-    }
-    if (plan.rescore) {
-      s.probe.code_limit.emplace(static_cast<std::size_t>(n_left), stream, mr);
-      refresh_code_limit(s.probe.bound->data());
-    }
-    if (plan.skip_certain) {
-      s.probe.certain_limit.emplace(static_cast<std::size_t>(n_left), stream, mr);
-      // A pair skips its re-score only when its code distance proves D <= b (1 - 2 rho), rho
-      // the re-score's relative error: its FP32 distance is then below b, so the join returns
-      // exactly the pairs whose FP32 distance is within the radius.
-      auto const rho = 1.01 * (static_cast<double>((dim + 31) / 32) + 7) * 0x1p-24;
-      rmm::device_uvector<float> strict(static_cast<std::size_t>(n_left), stream, mr);
-      vss::fill_bound(
-        strict.data(), n_left, static_cast<float>(plan.radius_bound * (1 - 2 * rho)), stream);
-      code_limits(strict.data(), s.probe.certain_limit->data(), true);
-    }
-    // A radius join's buffer only has to amortize the flush that appends it to the result.
-    if (!building_for_pairs) {
-      w.buffer.candidates.emplace(
-        radius_join ? std::int64_t{1} << 22
-                    : std::max<std::int64_t>(std::int64_t{1} << 22, 4 * n_left * k_join),
-        stream,
-        mr);
-    }
+    w.scanned_pairs += n_rows * nearest;
   }
+  rmm::device_uvector<vss::nearest_task> device_tasks(tasks.size(), stream, mr);
+  // From a pageable vector, so the copy has completed when the call returns.
+  CUDF_CUDA_TRY(cudaMemcpyAsync(device_tasks.data(),
+                                tasks.data(),
+                                tasks.size() * sizeof(vss::nearest_task),
+                                cudaMemcpyHostToDevice,
+                                stream.get()));
+  bool const f16 = !plan.int8_search;
+  vss::nearest_cluster_topk(
+    device_tasks.data(),
+    static_cast<std::int64_t>(tasks.size()),
+    f16,
+    _lists->device_vectors->data(),
+    static_cast<std::int64_t>(_lists->row_bytes()),
+    f16 ? static_cast<void const*>(_lists->row_sq_f32->data()) : _lists->row_sq->data(),
+    s.routed_rows,
+    f16 ? static_cast<void const*>(s.probe.f16->data()) : s.probe.i8->data(),
+    f16 ? static_cast<void const*>(s.probe.sqf->data()) : s.probe.sq->data(),
+    k_join,
+    st.acc_distances->mutable_view().data<float>(),
+    st.acc_neighbors->mutable_view().data<std::int64_t>(),
+    stream);
+}
 
-  /// Sweep 0 over device lists as one grouped ranking of each row's nearest cluster.
-  void search_nearest_grouped()
-  {
-    auto const& edge_begin    = s.routed->edge_begin;
-    auto const& nearest_edges = s.routed->nearest_edges;
-    // Each cluster is contiguous in the device lists, so one task group covers it whole.
-    std::vector<vss::nearest_task> tasks;
-    auto const& offsets = _lists->offsets;
-    for (std::size_t c = 0; c + 1 < offsets.size(); ++c) {
-      auto const nearest = static_cast<std::int64_t>(nearest_edges[c]);
-      auto const n_rows  = offsets[c + 1] - offsets[c];
-      if (nearest == 0 || n_rows == 0) { continue; }
-      for (std::int64_t e = 0; e < nearest; e += vss::kNearestTaskProbes) {
-        tasks.push_back(
-          {offsets[c],
-           n_rows,
-           edge_begin[c] + e,
-           static_cast<std::int32_t>(std::min<std::int64_t>(vss::kNearestTaskProbes, nearest - e)),
-           offsets[c]});
-      }
-      w.scanned_pairs += n_rows * nearest;
-    }
-    rmm::device_uvector<vss::nearest_task> device_tasks(tasks.size(), stream, mr);
-    // From a pageable vector, so the copy has completed when the call returns.
-    CUDF_CUDA_TRY(cudaMemcpyAsync(device_tasks.data(),
-                                  tasks.data(),
-                                  tasks.size() * sizeof(vss::nearest_task),
-                                  cudaMemcpyHostToDevice,
-                                  stream.get()));
-    bool const f16 = !plan.int8_search;
-    vss::nearest_cluster_topk(
-      device_tasks.data(),
-      static_cast<std::int64_t>(tasks.size()),
-      f16,
-      _lists->device_vectors->data(),
-      static_cast<std::int64_t>(_lists->row_bytes()),
-      f16 ? static_cast<void const*>(_lists->row_sq_f32->data()) : _lists->row_sq->data(),
-      s.routed_rows,
-      f16 ? static_cast<void const*>(s.probe.f16->data()) : s.probe.i8->data(),
-      f16 ? static_cast<void const*>(s.probe.sqf->data()) : s.probe.sq->data(),
-      k_join,
-      st.acc_distances->mutable_view().data<float>(),
-      st.acc_neighbors->mutable_view().data<std::int64_t>(),
-      stream);
+/// Decides whether this block reads the scanned corpus once, and if so reorders @p clusters so
+/// each row leads with the cluster the read reaches first.
+///
+/// The bounded search over a scanned corpus bounds each row by the k-th distance within one of
+/// its clusters before it filters the others. With the nearest cluster as that one, the bound is
+/// tight but is set by a sweep of its own, which reads every chunk holding some row's nearest
+/// cluster: a part of the corpus when the probe rows arrive in cluster order (a self-join's
+/// block), all of it when they do not (any other probe table), and then a block reads the corpus
+/// twice. Any cluster's k-th bounds the row, so the first one the filter's own read reaches can
+/// set it as its chunk is staged, and the merges after each chunk lower it from there: one read,
+/// for more candidates re-scored. Taken when the first sweep would read more than half the
+/// chunks. SIRIUS_VSS_FIRST_MET=1 | 0 forces either.
+bool sirius_physical_vector_join_stream::clustered_search::first_met_rule(
+  rmm::device_uvector<std::int32_t>& clusters)
+{
+  auto const* forced = std::getenv("SIRIUS_VSS_FIRST_MET");
+  if (forced != nullptr && std::string_view{forced} == "0") { return false; }
+  if (!_op.block_rows_on_host() || radius_join || pair_step != nullptr || building_for_pairs ||
+      st.earlier_cut != nullptr || ip || _op._chunk_cluster_runs.empty()) {
+    return false;
   }
-
-  [[nodiscard]] static std::int64_t first_met_key(std::size_t chunk, std::size_t run)
-  {
-    return (static_cast<std::int64_t>(chunk) << 24) | static_cast<std::int64_t>(run);
-  }
-
-  /// Decides whether this block reads the scanned corpus once, and if so reorders @p clusters so
-  /// each row leads with the cluster the read reaches first.
-  ///
-  /// The bounded search over a scanned corpus bounds each row by the k-th distance within one of
-  /// its clusters before it filters the others. With the nearest cluster as that one, the bound is
-  /// tight but is set by a sweep of its own, which reads every chunk holding some row's nearest
-  /// cluster: a part of the corpus when the probe rows arrive in cluster order (a self-join's
-  /// block), all of it when they do not (any other probe table), and then a block reads the corpus
-  /// twice. Any cluster's k-th bounds the row, so the first one the filter's own read reaches can
-  /// set it as its chunk is staged, and the merges after each chunk lower it from there: one read,
-  /// for more candidates re-scored. Taken when the first sweep would read more than half the
-  /// chunks. SIRIUS_VSS_FIRST_MET=1 | 0 forces either.
-  [[nodiscard]] bool first_met_rule(rmm::device_uvector<std::int32_t>& clusters)
-  {
-    auto const* forced = std::getenv("SIRIUS_VSS_FIRST_MET");
-    if (forced != nullptr && std::string_view{forced} == "0") { return false; }
-    if (!_op.block_rows_on_host() || radius_join || pair_step != nullptr || building_for_pairs ||
-        st.earlier_cut != nullptr || ip || _op._chunk_cluster_runs.empty()) {
-      return false;
-    }
-    auto const n_clusters = static_cast<std::size_t>(_op._n_clusters);
-    // Where the read meets each cluster: its first run of enough rows to hold k neighbours with
-    // room, so a sliver cut off by a chunk's end sets no row's bound.
-    auto const enough = std::max<std::int64_t>(k_join, 64);
-    std::vector<std::int32_t> order(n_clusters, std::numeric_limits<std::int32_t>::max());
-    std::vector<std::int64_t> met_at(n_clusters, -1);
-    std::int32_t at = 0;
-    for (std::size_t j = 0; j < _op._chunk_cluster_runs.size(); ++j) {
-      auto const& runs = _op._chunk_cluster_runs[j];
-      for (std::size_t run = 0; run < runs.size(); ++run, ++at) {
-        auto const c = static_cast<std::size_t>(runs[run].cluster);
-        if (met_at[c] < 0 && runs[run].end - runs[run].begin >= enough) {
-          met_at[c] = first_met_key(j, run);
-          order[c]  = at;
-        }
-      }
-    }
-    std::size_t led_chunks = 0;
-    {
-      auto const led = vss::clusters_leading_a_row(
-        clusters, n_left, plan.n_probes, static_cast<std::int32_t>(n_clusters), stream, mr);
-      for (auto const& runs : _op._chunk_cluster_runs) {
-        for (auto const& run : runs) {
-          if (led[static_cast<std::size_t>(run.cluster)] != 0) {
-            ++led_chunks;
-            break;
-          }
-        }
-      }
-    }
-    bool const wanted = forced != nullptr ? std::string_view{forced} == "1"
-                                          : 2 * led_chunks > _op._chunk_cluster_runs.size();
-    if (dbg) {
-      std::fprintf(stderr,
-                   "[vecjoin-phase] first-met rule: a nearest-cluster sweep would read %zu of %zu "
-                   "chunks: %s\n",
-                   led_chunks,
-                   _op._chunk_cluster_runs.size(),
-                   wanted ? "one read, bounds set as clusters are met" : "nearest-cluster sweep");
-    }
-    if (!wanted) { return false; }
-    vss::lead_with_first_in_order(clusters, n_left, plan.n_probes, order, stream, mr);
-    s.first_met_at = std::move(met_at);
-    return true;
-  }
-
-  /// Bounds the rows chunk @p j's clusters lead (first_met_rule()): each is ranked against its
-  /// cluster's run here in FP32, and the largest of its k exact distances becomes its bound, before
-  /// the chunk's filter reads it.
-  void bound_first_met(std::size_t j, float const* chunk_data, std::int64_t chunk_n)
-  {
-    account_scope const in_stage{acct, vector_join_account::first_bound, true};
-    auto const& runs          = runs_of(j);
-    auto const& edge_begin    = s.routed->edge_begin;
-    auto const& nearest_edges = s.routed->nearest_edges;
-    std::vector<std::size_t> met;
-    for (std::size_t run = 0; run < runs.size(); ++run) {
+  auto const n_clusters = static_cast<std::size_t>(_op._n_clusters);
+  // Where the read meets each cluster: its first run of enough rows to hold k neighbours with
+  // room, so a sliver cut off by a chunk's end sets no row's bound.
+  auto const enough = std::max<std::int64_t>(k_join, 64);
+  std::vector<std::int32_t> order(n_clusters, std::numeric_limits<std::int32_t>::max());
+  std::vector<std::int64_t> met_at(n_clusters, -1);
+  std::int32_t at = 0;
+  for (std::size_t j = 0; j < _op._chunk_cluster_runs.size(); ++j) {
+    auto const& runs = _op._chunk_cluster_runs[j];
+    for (std::size_t run = 0; run < runs.size(); ++run, ++at) {
       auto const c = static_cast<std::size_t>(runs[run].cluster);
-      if (nearest_edges[c] > 0 && s.first_met_at[c] == first_met_key(j, run)) {
-        met.push_back(run);
-      }
-    }
-    if (met.empty()) { return; }
-    std::vector<float const*> bases;
-    bases.reserve(met.size());
-    for (auto const run : met) {
-      if (runs[run].end > chunk_n) {
-        throw std::runtime_error("[sirius_physical_vector_join_stream] cluster column chunk " +
-                                 std::to_string(j) + " describes row " +
-                                 std::to_string(runs[run].end) + " but the vector column's chunk " +
-                                 "holds " + std::to_string(chunk_n));
-      }
-      bases.push_back(chunk_data + runs[run].begin * dim);
-    }
-    rmm::device_uvector<float const*> device_bases(bases.size(), stream, mr);
-    // From a pageable vector, so the copy has completed when the call returns.
-    CUDF_CUDA_TRY(cudaMemcpyAsync(device_bases.data(),
-                                  bases.data(),
-                                  bases.size() * sizeof(float const*),
-                                  cudaMemcpyHostToDevice,
-                                  stream.get()));
-    std::vector<std::int64_t> host_rows_c;
-    for (std::size_t i = 0; i < met.size(); ++i) {
-      auto const& slice     = runs[met[i]];
-      auto const c          = static_cast<std::size_t>(slice.cluster);
-      auto const slice_rows = slice.end - slice.begin;
-      auto const slice_view =
-        raft::make_device_matrix_view<const float, std::int64_t, raft::row_major>(
-          chunk_data + slice.begin * dim, slice_rows, dim);
-      vss::exact_rows source;
-      source.copy_blocks    = device_bases.data() + i;
-      source.rows_per_block = std::numeric_limits<std::int64_t>::max();
-      auto const led        = static_cast<std::int64_t>(nearest_edges[c]);
-      for (std::int64_t at = 0; at < led; at += kFirstMetPieceRows) {
-        auto const m       = std::min(kFirstMetPieceRows, led - at);
-        auto const* rows_c = s.routed_rows + edge_begin[c] + at;
-        if (st.probe_rows_on_host) {
-          host_rows_c.resize(static_cast<std::size_t>(m));
-          CUDF_CUDA_TRY(cudaMemcpyAsync(host_rows_c.data(),
-                                        rows_c,
-                                        host_rows_c.size() * sizeof(std::int64_t),
-                                        cudaMemcpyDeviceToHost,
-                                        stream.get()));
-          stream.sync();
-          auto const floats = static_cast<std::size_t>(m * dim);
-          auto* const gathered =
-            w.query_stage.next(std::max(floats, static_cast<std::size_t>(routed_queries->size())));
-          st.host_rows->gather(host_rows_c.data(), static_cast<std::size_t>(m), gathered);
-          CUDF_CUDA_TRY(cudaMemcpyAsync(routed_queries->data(),
-                                        gathered,
-                                        floats * sizeof(float),
-                                        cudaMemcpyHostToDevice,
-                                        stream.get()));
-          w.query_stage.sent(stream);
-        } else {
-          vss::gather_rows(
-            s.search_queries.data_handle(), dim, rows_c, m, routed_queries->data(), stream);
-        }
-        auto const queries_view =
-          raft::make_device_matrix_view<const float, std::int64_t, raft::row_major>(
-            routed_queries->data(), m, dim);
-        auto const knn =
-          gemm_search_enabled() && vss::gemm_search_supports(plan.search_metric)
-            ? vss::gemm_topk(res, slice_view, queries_view, k_join, plan.search_metric, mr)
-            : vss::brute_force_knn_untrimmed(
-                res,
-                vss::brute_force_build(res, slice_view, plan.search_metric),
-                queries_view,
-                k_join,
-                mr);
-        vss::exact_distances(routed_queries->data(),
-                             nullptr,
-                             knn.k,
-                             knn.neighbors->view().data<std::int64_t>(),
-                             knn.distances->mutable_view().data<float>(),
-                             m * knn.k,
-                             source,
-                             dim,
-                             stream,
-                             mr,
-                             nullptr,
-                             0.f,
-                             ip);
-        if (plan.half_intervals) {
-          vss::half_interval_upper(knn.distances->mutable_view().data<float>(),
-                                   nullptr,
-                                   0,
-                                   nullptr,
-                                   bound_rounding(j),
-                                   vss::half_interval_widening(dim),
-                                   m * knn.k,
-                                   stream);
-        }
-        if (knn.k == k_join) {
-          vss::lower_bound_to_row_max(
-            knn.distances->view().data<float>(), rows_c, m, knn.k, s.probe.bound->data(), stream);
-        }
-        w.scanned_pairs += slice_rows * m;
-        ++w.first_met_slices;
-        // The answer's columns go with this scope; the bound's kernel reads them.
-        stream.sync();
+      if (met_at[c] < 0 && runs[run].end - runs[run].begin >= enough) {
+        met_at[c] = first_met_key(j, run);
+        order[c]  = at;
       }
     }
   }
-
-  /// Sweep 0 over a scanned corpus with the block's rows on the host: the @p m rows whose nearest
-  /// cluster is @p slice's ranked against it in FP32 a piece of kFirstMetPieceRows at a time, each
-  /// row's k made exact from the slice's rows and folded into its answer. Rows are ranked
-  /// independently, so the pieces give what one search would.
-  void rank_on_host_rows(chunk_cluster_run const& slice,
-                         std::size_t j,
-                         vss::dataset_matrix_view slice_view,
-                         std::int64_t const* rows_c,
-                         std::int64_t m,
-                         std::int64_t k_eff,
-                         std::int64_t id_base,
-                         vss::exact_rows const& source)
+  std::size_t led_chunks = 0;
   {
-    auto const& edge_begin    = s.routed->edge_begin;
-    auto const& nearest_edges = s.routed->nearest_edges;
-    auto const cluster        = static_cast<std::size_t>(slice.cluster);
-    // A cluster's nearest rows are read on the host for every slice, and a copy per slice
-    // would wait for the search of the slice before it, so they all come over once.
-    if (w.nearest_at.empty()) {
-      w.nearest_at.assign(nearest_edges.size() + 1, 0);
-      for (std::size_t c = 0; c < nearest_edges.size(); ++c) {
-        w.nearest_at[c + 1] = w.nearest_at[c] + static_cast<std::int64_t>(nearest_edges[c]);
+    auto const led = vss::clusters_leading_a_row(
+      clusters, n_left, plan.n_probes, static_cast<std::int32_t>(n_clusters), stream, mr);
+    for (auto const& runs : _op._chunk_cluster_runs) {
+      for (auto const& run : runs) {
+        if (led[static_cast<std::size_t>(run.cluster)] != 0) {
+          ++led_chunks;
+          break;
+        }
       }
-      w.nearest_rows.resize(static_cast<std::size_t>(w.nearest_at.back()));
-      for (std::size_t c = 0; c < nearest_edges.size(); ++c) {
-        if (nearest_edges[c] == 0) { continue; }
-        CUDF_CUDA_TRY(
-          cudaMemcpyAsync(w.nearest_rows.data() + w.nearest_at[c],
-                          s.routed_rows + edge_begin[c],
-                          static_cast<std::size_t>(nearest_edges[c]) * sizeof(std::int64_t),
-                          cudaMemcpyDeviceToHost,
-                          stream.get()));
-      }
-      stream.sync();
     }
-    auto const* host_rows_c = w.nearest_rows.data() + w.nearest_at[cluster];
-    auto const piece_rows   = static_cast<std::int64_t>(routed_queries->size()) / dim;
-    auto const ranked       = plan.search_metric;
-    for (std::int64_t at = 0; at < m; at += piece_rows) {
-      auto const n      = std::min(piece_rows, m - at);
-      auto const floats = static_cast<std::size_t>(n * dim);
-      auto* const gathered =
-        w.query_stage.next(std::max(floats, static_cast<std::size_t>(routed_queries->size())));
-      st.host_rows->gather(host_rows_c + at, static_cast<std::size_t>(n), gathered);
-      CUDF_CUDA_TRY(cudaMemcpyAsync(routed_queries->data(),
-                                    gathered,
-                                    floats * sizeof(float),
-                                    cudaMemcpyHostToDevice,
-                                    stream.get()));
-      w.query_stage.sent(stream);
+  }
+  bool const wanted = forced != nullptr ? std::string_view{forced} == "1"
+                                        : 2 * led_chunks > _op._chunk_cluster_runs.size();
+  if (dbg) {
+    std::fprintf(stderr,
+                 "[vecjoin-phase] first-met rule: a nearest-cluster sweep would read %zu of %zu "
+                 "chunks: %s\n",
+                 led_chunks,
+                 _op._chunk_cluster_runs.size(),
+                 wanted ? "one read, bounds set as clusters are met" : "nearest-cluster sweep");
+  }
+  if (!wanted) { return false; }
+  vss::lead_with_first_in_order(clusters, n_left, plan.n_probes, order, stream, mr);
+  s.first_met_at = std::move(met_at);
+  return true;
+}
+
+/// Bounds the rows chunk @p j's clusters lead (first_met_rule()): each is ranked against its
+/// cluster's run here in FP32, and the largest of its k exact distances becomes its bound, before
+/// the chunk's filter reads it.
+void sirius_physical_vector_join_stream::clustered_search::bound_first_met(std::size_t j,
+                                                                           float const* chunk_data,
+                                                                           std::int64_t chunk_n)
+{
+  account_scope const in_stage{acct, vector_join_account::first_bound, true};
+  auto const& runs          = runs_of(j);
+  auto const& edge_begin    = s.routed->edge_begin;
+  auto const& nearest_edges = s.routed->nearest_edges;
+  std::vector<std::size_t> met;
+  for (std::size_t run = 0; run < runs.size(); ++run) {
+    auto const c = static_cast<std::size_t>(runs[run].cluster);
+    if (nearest_edges[c] > 0 && s.first_met_at[c] == first_met_key(j, run)) { met.push_back(run); }
+  }
+  if (met.empty()) { return; }
+  std::vector<float const*> bases;
+  bases.reserve(met.size());
+  for (auto const run : met) {
+    if (runs[run].end > chunk_n) {
+      throw std::runtime_error("[sirius_physical_vector_join_stream] cluster column chunk " +
+                               std::to_string(j) + " describes row " +
+                               std::to_string(runs[run].end) + " but the vector column's chunk " +
+                               "holds " + std::to_string(chunk_n));
+    }
+    bases.push_back(chunk_data + runs[run].begin * dim);
+  }
+  rmm::device_uvector<float const*> device_bases(bases.size(), stream, mr);
+  // From a pageable vector, so the copy has completed when the call returns.
+  CUDF_CUDA_TRY(cudaMemcpyAsync(device_bases.data(),
+                                bases.data(),
+                                bases.size() * sizeof(float const*),
+                                cudaMemcpyHostToDevice,
+                                stream.get()));
+  std::vector<std::int64_t> host_rows_c;
+  for (std::size_t i = 0; i < met.size(); ++i) {
+    auto const& slice     = runs[met[i]];
+    auto const c          = static_cast<std::size_t>(slice.cluster);
+    auto const slice_rows = slice.end - slice.begin;
+    auto const slice_view =
+      raft::make_device_matrix_view<const float, std::int64_t, raft::row_major>(
+        chunk_data + slice.begin * dim, slice_rows, dim);
+    vss::exact_rows source;
+    source.copy_blocks    = device_bases.data() + i;
+    source.rows_per_block = std::numeric_limits<std::int64_t>::max();
+    auto const led        = static_cast<std::int64_t>(nearest_edges[c]);
+    for (std::int64_t at = 0; at < led; at += kFirstMetPieceRows) {
+      auto const m       = std::min(kFirstMetPieceRows, led - at);
+      auto const* rows_c = s.routed_rows + edge_begin[c] + at;
+      if (st.probe_rows_on_host) {
+        host_rows_c.resize(static_cast<std::size_t>(m));
+        CUDF_CUDA_TRY(cudaMemcpyAsync(host_rows_c.data(),
+                                      rows_c,
+                                      host_rows_c.size() * sizeof(std::int64_t),
+                                      cudaMemcpyDeviceToHost,
+                                      stream.get()));
+        stream.sync();
+        auto const floats = static_cast<std::size_t>(m * dim);
+        auto* const gathered =
+          w.query_stage.next(std::max(floats, static_cast<std::size_t>(routed_queries->size())));
+        st.host_rows->gather(host_rows_c.data(), static_cast<std::size_t>(m), gathered);
+        CUDF_CUDA_TRY(cudaMemcpyAsync(routed_queries->data(),
+                                      gathered,
+                                      floats * sizeof(float),
+                                      cudaMemcpyHostToDevice,
+                                      stream.get()));
+        w.query_stage.sent(stream);
+      } else {
+        vss::gather_rows(
+          s.search_queries.data_handle(), dim, rows_c, m, routed_queries->data(), stream);
+      }
       auto const queries_view =
         raft::make_device_matrix_view<const float, std::int64_t, raft::row_major>(
-          routed_queries->data(), n, dim);
+          routed_queries->data(), m, dim);
       auto const knn =
-        gemm_search_enabled() && vss::gemm_search_supports(ranked)
-          ? vss::gemm_topk(res, slice_view, queries_view, k_eff, ranked, mr)
+        gemm_search_enabled() && vss::gemm_search_supports(plan.search_metric)
+          ? vss::gemm_topk(res, slice_view, queries_view, k_join, plan.search_metric, mr)
           : vss::brute_force_knn_untrimmed(
-              res, vss::brute_force_build(res, slice_view, ranked), queries_view, k_eff, mr);
+              res,
+              vss::brute_force_build(res, slice_view, plan.search_metric),
+              queries_view,
+              k_join,
+              mr);
       vss::exact_distances(routed_queries->data(),
                            nullptr,
                            knn.k,
                            knn.neighbors->view().data<std::int64_t>(),
                            knn.distances->mutable_view().data<float>(),
-                           n * knn.k,
+                           m * knn.k,
                            source,
                            dim,
                            stream,
@@ -8265,683 +7760,103 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
                                  nullptr,
                                  bound_rounding(j),
                                  vss::half_interval_widening(dim),
-                                 n * knn.k,
+                                 m * knn.k,
                                  stream);
       }
-      vss::fold_topk_rows(st.acc_distances->mutable_view().data<float>(),
-                          st.acc_neighbors->mutable_view().data<std::int64_t>(),
-                          k_join,
-                          knn.distances->view().data<float>(),
-                          knn.neighbors->view().data<std::int64_t>(),
-                          knn.k,
-                          k_eff,
-                          rows_c + at,
-                          n,
-                          id_base,
-                          stream,
-                          nullptr);
-    }
-  }
-
-  /// Filters or ranks one chunk of the pass against every probe row routed to its clusters, then
-  /// stages the next chunk while the device works on this one.
-  void search_chunk(std::size_t ci)
-  {
-    auto const j = (*chunks)[ci];
-    _op.stop_if_query_ended();
-    if (std::exchange(prefetch_waits, false)) {
-      account_scope const in_stage{acct, vector_join_account::chunk_stage};
-      walk.prefetch(stage_next(j));
-    }
-    auto staged = take_prefetched();
-    // A throw frees the staged chunk on the stream it was read on: the kernels reading it on this
-    // one end first.
-    sync_stream_on_throw const staged_in_use{stream};
-    read_further(ci);
-    if (pair_step == nullptr && block != nullptr) {
-      inject_test_oom("SIRIUS_VSS_TEST_WALK_OOM_ONE_IN", "in a block's walk");
-    }
-    // Only sweep 1's filter over a scanned corpus reads the rows as stored.
-    if (staged.half && !(plan.scan_f16 && sweep == 1 && !plan.direct_cosine)) {
-      staged.half->set_stream(stream);
-      staged.half.reset();
-    }
-    chunk_rows rows;
-    rows.j    = j;
-    rows.base = _op._chunk_row_base[j];
-    read_chunk_rows(staged, rows);
-    if (plan.first_met && sweep == 1 && rows.n > 0) { bound_first_met(j, rows.data, rows.n); }
-    if (plan.scan_f16 && rows.n > 0) { code_scanned_chunk(staged, rows); }
-
-    auto const& edge_begin    = s.routed->edge_begin;
-    auto const& nearest_edges = s.routed->nearest_edges;
-    auto const& runs          = grouped_sweep0 ? no_runs : runs_of(rows.j);
-    auto const first_run      = pair_step != nullptr ? pair_at.run : std::size_t{0};
-    for (auto run = first_run; run < runs.size(); ++run) {
-      auto const& slice = runs[run];
-      // With a fixed count to let pairs out at, what the filter found so far is decided first.
-      if (pair_step != nullptr && flush_pairs && plan.any_bounded && run > first_run) {
-        check_group();
+      if (knn.k == k_join) {
+        vss::lower_bound_to_row_max(
+          knn.distances->view().data<float>(), rows_c, m, knn.k, s.probe.bound->data(), stream);
       }
-      if (pair_step != nullptr && holds_enough_to_stop()) {
-        stopped_at = rest_of_chunk(run, 0, pair_at.call_rows);
-        break;
-      }
-      auto eb          = edge_begin[static_cast<std::size_t>(slice.cluster)];
-      auto ee          = edge_begin[static_cast<std::size_t>(slice.cluster) + 1];
-      auto const split = eb + nearest_edges[static_cast<std::size_t>(slice.cluster)];
-      if (plan.any_bounded && !radius_join && (!plan.rescore || plan.seed)) {
-        (sweep == 0 ? ee : eb) = split;
-      }
-      if (plan.rescore && sweep == 0) { ee = split; }
-      if (eb == ee) { continue; }
-      // The slice was cut from the cluster column's chunk j; this is the first point at
-      // which the vector column's chunk j is resident and its row count exactly known. The
-      // two are the same pin's row groups, so a mismatch is a broken invariant rather than
-      // a user error -- but it would read past the end of the chunk, so it is checked.
-      if (slice.end > rows.n) {
-        throw std::runtime_error(
-          "[sirius_physical_vector_join_stream] cluster column chunk " + std::to_string(rows.j) +
-          " describes row " + std::to_string(slice.end) + " but the vector column's chunk " +
-          "holds " + std::to_string(rows.n) + "; both must come from the same pin");
-      }
-      auto slice_rows = slice.end - slice.begin;
-      if (st.earlier_cut != nullptr) {
-        auto const* first = st.earlier_cut + rows.base + slice.begin;
-        slice_rows        = std::lower_bound(first, first + slice_rows, st.probe_key_max) - first;
-        if (slice_rows == 0) { continue; }
-      }
-      auto const slice_view =
-        raft::make_device_matrix_view<const float, std::int64_t, raft::row_major>(
-          rows.data == nullptr ? nullptr : rows.data + slice.begin * dim, slice_rows, dim);
-      auto const k_eff = std::min<std::int64_t>(k_join, slice_rows);
-
-      // ONE search per slice: every row routed here searches the same dataset, and the
-      // fold's dominant term is per call rather than per pair (X1 measured 278 us/call at
-      // 42-96% of runtime). The rows are gathered into one query matrix; a row is gathered
-      // once per cluster it visits, so the copies total n_probes probe batches per join --
-      // the price of routing rows rather than runs.
-      auto const m       = ee - eb;
-      auto const* rows_c = s.routed_rows + eb;
-      if (st.probe_rows_on_host && sweep == 0) {
-        w.scanned_pairs += slice_rows * m;
-        rank_on_host_rows(slice,
-                          rows.j,
-                          slice_view,
-                          rows_c,
-                          m,
-                          k_eff,
-                          rows.base + slice.begin,
-                          rows.scan_source(run));
-        continue;
-      }
-      gather_routed_probe(m, rows_c);
-      // Sweep 1 over host probe rows gathers none: it reads no probe row here.
-      auto const queries_view =
-        raft::make_device_matrix_view<const float, std::int64_t, raft::row_major>(
-          routed_queries ? routed_queries->data() : nullptr, m, dim);
       w.scanned_pairs += slice_rows * m;
-      // Neighbour ids come back local to the slice; the slice's own start in corpus row
-      // space is the base that makes them corpus row ids, exactly as the chunk offset does
-      // in the exhaustive fold.
-      auto const id_base = rows.base + slice.begin;
-      // Lists are in cluster order, not pin order; their row map turns a layout row back into
-      // the pin row every later stage reads the corpus by.
-      auto const* id_map = _lists != nullptr
-                             ? static_cast<const std::int64_t*>(_lists->row_ids->data()) + id_base
-                             : nullptr;
-
-      routed_slice const rs{&slice,
-                            run,
-                            first_run,
-                            slice_rows,
-                            m,
-                            rows_c,
-                            id_base,
-                            id_map,
-                            k_eff,
-                            slice_view,
-                            queries_view};
-      if (sweep == 1 || plan.seed) {
-        if (!search_bounded_slice(rows, rs)) { break; }
-        continue;
-      }
-      if (radius_join && pair_step != nullptr) {
-        if (!search_slice_of_pair(
-              run, slice_view, rows_c, m, id_base, id_map, run == first_run ? pair_at.row : 0)) {
-          break;
-        }
-        continue;
-      }
-      if (radius_join) {
-        search_radius_slice(rs);
-        continue;
-      }
-      search_ranked_slice(rows, rs);
-    }
-
-    // The searches above are issued, not finished. Staging the next needed chunk now runs its
-    // H2D while the GPU works on this one.
-    if (plan.lists_on_host) { launch_deferred(); }
-    if (!stopped_at && ci + 1 < chunks->size()) {
-      prefetch_after(ci);
-    } else {
-      walk.prefetch(staged_vector_chunk{});
-    }
-    if (plan.keep_chunks && sweep == 0 && can_keep()) {
-      kept.emplace(rows.j, std::move(staged));
-    } else {
-      // A group that overflowed replays its slices, which read this chunk's staged rows: check
-      // it while they are still there. A scanned chunk's candidates are re-scored from its
-      // rows, so they are merged before it goes too.
-      if (plan.scan_f16 && sweep == 1) {
-        check_group();
-        flush();
-        // A buffer grown for one slice goes back to its first size once empty.
-        auto const first = std::max<std::int64_t>(std::int64_t{1} << 22, 4 * n_left * k_join);
-        if (w.buffer.pending == 0 && w.buffer.candidates &&
-            w.buffer.candidates->capacity() > first) {
-          w.buffer.remake(first, stream, mr);
-        }
-        exact_source = vss::exact_rows{};
-        chunk_error.reset();
-      } else if (plan.any_bounded && (staged.buffer || staged.owner || staged.reader)) {
-        check_group();
-      }
-      release_staged(staged);
+      ++w.first_met_slices;
+      // The answer's columns go with this scope; the bound's kernel reads them.
+      stream.sync();
     }
   }
+}
 
-  /// A staged chunk's rows as the searches of one step read them, and what was made for them
-  /// there: the widened or normalized rows, and a scanned chunk's half rows, norms and row blocks
-  /// for the re-score. The buffers go as the step ends, in reverse order of declaration.
-  struct chunk_rows {
-    std::size_t j{0};
-    std::int64_t base{0};
-    float const* data{nullptr};
-    std::int64_t n{0};
-    // The stored rows and their norms, where a direct sweep reads them.
-    std::byte const* compact{nullptr};
-    std::byte const* norms{nullptr};
-    std::optional<rmm::device_buffer> widened;
-    // A cosine chunk normalized for the every-cluster search (direct_cosine).
-    std::optional<rmm::device_uvector<float>> unit;
-    // A scanned chunk read by the re-score: sweep 1's candidates carry corpus rows, which the
-    // one block below maps onto the chunk (rows_per_block past any row, so block 0 always, its
-    // base the chunk's first row's distance before it); sweep 0's ranked answers carry rows local
-    // to their slice, one block per slice.
-    std::optional<rmm::device_uvector<float const*>> scan_blocks;
-    std::optional<rmm::device_uvector<std::uint16_t>> scan_f16_rows;
-    std::optional<rmm::device_uvector<float>> scan_sqf;
-
-    [[nodiscard]] vss::exact_rows scan_source(std::size_t block) const
-    {
-      vss::exact_rows src;
-      src.copy_blocks    = scan_blocks->data() + block;
-      src.rows_per_block = std::numeric_limits<std::int64_t>::max();
-      return src;
+/// Sweep 0 over a scanned corpus with the block's rows on the host: the @p m rows whose nearest
+/// cluster is @p slice's ranked against it in FP32 a piece of kFirstMetPieceRows at a time, each
+/// row's k made exact from the slice's rows and folded into its answer. Rows are ranked
+/// independently, so the pieces give what one search would.
+void sirius_physical_vector_join_stream::clustered_search::rank_on_host_rows(
+  chunk_cluster_run const& slice,
+  std::size_t j,
+  vss::dataset_matrix_view slice_view,
+  std::int64_t const* rows_c,
+  std::int64_t m,
+  std::int64_t k_eff,
+  std::int64_t id_base,
+  vss::exact_rows const& source)
+{
+  auto const& edge_begin    = s.routed->edge_begin;
+  auto const& nearest_edges = s.routed->nearest_edges;
+  auto const cluster        = static_cast<std::size_t>(slice.cluster);
+  // A cluster's nearest rows are read on the host for every slice, and a copy per slice
+  // would wait for the search of the slice before it, so they all come over once.
+  if (w.nearest_at.empty()) {
+    w.nearest_at.assign(nearest_edges.size() + 1, 0);
+    for (std::size_t c = 0; c < nearest_edges.size(); ++c) {
+      w.nearest_at[c + 1] = w.nearest_at[c] + static_cast<std::int64_t>(nearest_edges[c]);
     }
-  };
-
-  /// One cluster's rows of a chunk against the probe rows routed to it, as each search form reads
-  /// them: the cluster's run of the chunk, its rows and the routed rows' count and numbers, and
-  /// the base and map that make its ids corpus rows.
-  struct routed_slice {
-    chunk_cluster_run const* slice;
-    std::size_t run;
-    std::size_t first_run;
-    std::int64_t rows;
-    std::int64_t m;
-    std::int64_t const* rows_c;
-    std::int64_t id_base;
-    std::int64_t const* id_map;
-    std::int64_t k_eff;
-    vss::dataset_matrix_view slice_view;
-    vss::dataset_matrix_view queries_view;
-  };
-
-  /// The chunk's rows where the searches read them: the stored rows of a direct sweep, the
-  /// widened ones, or the staged FP32 rows, normalized for a direct cosine.
-  void read_chunk_rows(staged_vector_chunk const& staged, chunk_rows& rows)
-  {
-    if (direct) {
-      rows.n = _lists->rows_in_chunk(static_cast<std::int64_t>(rows.j));
-      check_chunk_base(rows.j, rows.base);
-      rows.compact = copy_compact ? static_cast<std::byte const*>(staged.buffer->data())
-                                  : static_cast<std::byte const*>(_lists->device_vectors->data()) +
-                                      static_cast<std::size_t>(rows.base) * _lists->row_bytes();
-      if (s.list_norms != nullptr) {
-        rows.norms = copy_compact ? rows.compact + staged_rows_bytes(rows.n)
-                                  : static_cast<std::byte const*>(s.list_norms) +
-                                      static_cast<std::size_t>(rows.base) * 4;
-      }
-    } else if (widen_compact) {
-      rows.n = _lists->rows_in_chunk(static_cast<std::int64_t>(rows.j));
-      check_chunk_base(rows.j, rows.base);
-      rows.widened.emplace(static_cast<std::size_t>(rows.n * dim) * sizeof(float), stream, mr);
-      vss::widen_float16(static_cast<std::uint16_t const*>(staged.buffer->data()),
-                         rows.n * dim,
-                         static_cast<float*>(rows.widened->data()),
-                         stream);
-      rows.data = static_cast<float const*>(rows.widened->data());
-    } else {
-      auto const chunk_view = vss::list_column_as_dataset_view(staged.view, dim);
-      rows.data             = chunk_view.data_handle();
-      rows.n                = chunk_view.extent(0);
-      if (plan.direct_cosine && rows.n > 0) {
-        rows.unit.emplace(static_cast<std::size_t>(rows.n * dim), stream, mr);
-        vss::normalize_rows(rows.data, rows.n, dim, rows.unit->data(), stream);
-        rows.data = rows.unit->data();
-      }
+    w.nearest_rows.resize(static_cast<std::size_t>(w.nearest_at.back()));
+    for (std::size_t c = 0; c < nearest_edges.size(); ++c) {
+      if (nearest_edges[c] == 0) { continue; }
+      CUDF_CUDA_TRY(
+        cudaMemcpyAsync(w.nearest_rows.data() + w.nearest_at[c],
+                        s.routed_rows + edge_begin[c],
+                        static_cast<std::size_t>(nearest_edges[c]) * sizeof(std::int64_t),
+                        cudaMemcpyDeviceToHost,
+                        stream.get()));
     }
+    stream.sync();
   }
-
-  /// A scanned chunk coded for the bounded FP16 search: the row blocks the re-score reads, and in
-  /// sweep 1 its half rows, their norms, largest rounding error and norm, the rows' recorded
-  /// errors and the filter limit.
-  void code_scanned_chunk(staged_vector_chunk& staged, chunk_rows& rows)
-  {
-    auto const& runs = runs_of(rows.j);
-    std::vector<float const*> bases;
-    if (sweep == 1) {
-      // Unsigned arithmetic: the base may lie before the allocation, and only rows of the
-      // chunk are ever added back onto it.
-      bases.push_back(reinterpret_cast<float const*>(
-        reinterpret_cast<std::uintptr_t>(rows.data) -
-        static_cast<std::uintptr_t>(rows.base) * static_cast<std::uintptr_t>(dim) * sizeof(float)));
-    } else {
-      for (auto const& slice : runs) {
-        bases.push_back(rows.data + slice.begin * dim);
-      }
-    }
-    rows.scan_blocks.emplace(bases.size(), stream, mr);
-    // From a pageable vector, so the copy has completed when the call returns.
-    CUDF_CUDA_TRY(cudaMemcpyAsync(rows.scan_blocks->data(),
-                                  bases.data(),
-                                  bases.size() * sizeof(float const*),
+  auto const* host_rows_c = w.nearest_rows.data() + w.nearest_at[cluster];
+  auto const piece_rows   = static_cast<std::int64_t>(routed_queries->size()) / dim;
+  auto const ranked       = plan.search_metric;
+  for (std::int64_t at = 0; at < m; at += piece_rows) {
+    auto const n      = std::min(piece_rows, m - at);
+    auto const floats = static_cast<std::size_t>(n * dim);
+    auto* const gathered =
+      w.query_stage.next(std::max(floats, static_cast<std::size_t>(routed_queries->size())));
+    st.host_rows->gather(host_rows_c + at, static_cast<std::size_t>(n), gathered);
+    CUDF_CUDA_TRY(cudaMemcpyAsync(routed_queries->data(),
+                                  gathered,
+                                  floats * sizeof(float),
                                   cudaMemcpyHostToDevice,
                                   stream.get()));
-    if (sweep == 1) {
-      // The chunk as the FLOAT16 lists would hold it: rounded rows, their norms, and the
-      // largest rounding error and norm, which this chunk's filter limit allows for.
-      // A chunk stored in half precision came with those rows; rounding its widened copy would
-      // only make them again.
-      std::uint16_t const* half_rows = nullptr;
-      if (staged.half) {
-        half_rows = reinterpret_cast<std::uint16_t const*>(
-          static_cast<std::byte const*>(staged.half->data()) + staged.half_values_at);
-      } else {
-        rows.scan_f16_rows.emplace(static_cast<std::size_t>(rows.n * dim), stream, mr);
-        vss::narrow_to_float16(rows.data, rows.n * dim, rows.scan_f16_rows->data(), stream);
-        half_rows = rows.scan_f16_rows->data();
-      }
-      rows.scan_sqf.emplace(static_cast<std::size_t>(rows.n), stream, mr);
-      rmm::device_uvector<unsigned int> maxima(2, stream, mr);
-      CUDF_CUDA_TRY(cudaMemsetAsync(maxima.data(), 0, 2 * sizeof(unsigned int), stream.get()));
-      vss::half_rows_norms(rows.data,
-                           half_rows,
-                           rows.n,
-                           dim,
-                           rows.scan_sqf->data(),
-                           nullptr,
-                           maxima.data(),
-                           maxima.data() + 1,
-                           stream);
-      unsigned int bits[2] = {0, 0};
-      CUDF_CUDA_TRY(
-        cudaMemcpyAsync(bits, maxima.data(), sizeof(bits), cudaMemcpyDeviceToHost, stream.get()));
-      stream.sync();
-      float max_sq = 0;
-      std::memcpy(&row_half_error, &bits[0], sizeof(float));
-      std::memcpy(&max_sq, &bits[1], sizeof(float));
-      row_norm_max = std::sqrt(max_sq);
-      if (plan.half_intervals) {
-        // The staged rows are the half copies themselves; what the rounding took from each
-        // FP32 row is on record, and the filter limit allows for the chunk's largest.
-        if (_op._half_row_error.size() < static_cast<std::size_t>(rows.base + rows.n)) {
-          throw std::runtime_error("[sirius_physical_vector_join_stream] corpus chunk " +
-                                   std::to_string(rows.j) +
-                                   " has rows without a half-precision rounding error on record");
-        }
-        row_half_error = _op._half_chunk_error[rows.j];
-        chunk_error.emplace(static_cast<std::size_t>(rows.n), stream, mr);
-        chunk_error_base = rows.base;
-        // From a pageable vector, so the copy has completed when the call returns.
-        CUDF_CUDA_TRY(cudaMemcpyAsync(chunk_error->data(),
-                                      _op._half_row_error.data() + rows.base,
-                                      static_cast<std::size_t>(rows.n) * sizeof(float),
-                                      cudaMemcpyHostToDevice,
-                                      stream.get()));
-      }
-      if (!(row_norm_max < 65504.f)) {
-        throw std::runtime_error(
-          "[sirius_physical_vector_join_stream] a corpus row norm of " +
-          std::to_string(row_norm_max) +
-          " is outside float16's range for the bounded search over a scanned corpus; "
-          "SIRIUS_VSS_SCAN_BOUNDED=0 searches it in FP32");
-      }
-      refresh_code_limit(s.probe.bound->data());
-      rows.compact = reinterpret_cast<std::byte const*>(half_rows);
-      rows.norms   = reinterpret_cast<std::byte const*>(rows.scan_sqf->data());
-      exact_source = rows.scan_source(0);
-    }
-  }
-
-  /// The @p m probe rows @p rows_c routed to a slice's cluster gathered where the search reads
-  /// them. Rows on the host are read in sweep 0 only, by rank_on_host_rows().
-  void gather_routed_probe(std::int64_t m, std::int64_t const* rows_c)
-  {
-    if (!st.probe_rows_on_host && !direct && pair_step == nullptr) {
-      vss::gather_rows(
-        s.search_queries.data_handle(), dim, rows_c, m, routed_queries->data(), stream);
-    }
-  }
-
-  /// The bounded search of a slice: cut into the stretches of a seeded sweep 0, into parts for a
-  /// pair task that may stop between them, into the running bound's pieces, or launched whole or
-  /// in the group. False when the task stops here.
-  [[nodiscard]] bool search_bounded_slice(chunk_rows const& rows, routed_slice const& rs)
-  {
-    auto const& slice     = *rs.slice;
-    auto const run        = rs.run;
-    auto const first_run  = rs.first_run;
-    auto const slice_rows = rs.rows;
-    auto const m          = rs.m;
-    auto const* rows_c    = rs.rows_c;
-    auto const id_base    = rs.id_base;
-    auto const* id_map    = rs.id_map;
-    bounded_slice const sl =
-      plan.f16_bounded
-        ? bounded_slice{reinterpret_cast<std::uint16_t const*>(rows.compact) + slice.begin * dim,
-                        reinterpret_cast<float const*>(rows.norms) + slice.begin,
-                        slice_rows,
-                        id_base,
-                        nullptr,
-                        rows_c,
-                        m}
-        : bounded_slice{reinterpret_cast<std::int8_t const*>(rows.compact) + slice.begin * dim,
-                        reinterpret_cast<std::int32_t const*>(rows.norms) + slice.begin,
-                        slice_rows,
-                        id_base,
-                        plan.rescore ? nullptr : id_map,
-                        rows_c,
-                        m};
-    if (plan.stretch_sweep0 && sweep == 0) {
-      // The slice's rows, from row `at` of its cluster, cut where the cluster's stretches
-      // end; each piece waits for its stretch's round (after this loop).
-      auto const c    = static_cast<std::size_t>(slice.cluster);
-      auto const at   = id_base - _lists->offsets[c];
-      auto const ends = stretch_ends(_lists->offsets[c + 1] - _lists->offsets[c]);
-      if (stretches.size() < ends.size()) { stretches.resize(ends.size()); }
-      for (std::size_t i = 0; i < ends.size(); ++i) {
-        auto const from = std::max(i == 0 ? std::int64_t{0} : ends[i - 1], at);
-        auto const to   = std::min(ends[i], at + slice_rows);
-        if (from >= to) { continue; }
-        auto const o = from - at;
-        auto piece   = sl;
-        piece.x      = static_cast<std::byte const*>(sl.x) + o * dim * (plan.f16_bounded ? 2 : 1);
-        piece.x_sq   = static_cast<std::byte const*>(sl.x_sq) + o * 4;
-        piece.n      = to - from;
-        piece.id_base += o;
-        if (piece.id_map != nullptr) { piece.id_map += o; }
-        stretches[i].push_back(piece);
-      }
-      return true;
-    }
-    if (pair_step != nullptr && bound_pairs && flush_pairs) {
-      // A bounded pair task reads a run's rows a part at a time: one run can close into more
-      // pairs than the host pool holds, so it may stop between parts, as between runs.
-      auto const part = std::max<std::int64_t>(1, *flush_pairs / std::max<std::int64_t>(1, m));
-      auto const from = run == first_run ? std::min(pair_at.row, slice_rows) : 0;
-      for (std::int64_t o = from; o < slice_rows;) {
-        if (o > from) {
-          check_group();
-          if (holds_enough_to_stop()) {
-            stopped_at = rest_of_chunk(run, o, pair_at.call_rows);
-            break;
-          }
-        }
-        auto const n = std::min(slice_rows - o, part);
-        auto piece   = sl;
-        piece.x      = static_cast<std::byte const*>(sl.x) + o * dim * (plan.f16_bounded ? 2 : 1);
-        piece.x_sq   = static_cast<std::byte const*>(sl.x_sq) + o * 4;
-        piece.n      = n;
-        piece.id_base += o;
-        if (piece.id_map != nullptr) { piece.id_map += o; }
-        launch_bounded(piece);
-        ++w.bounded_launches;
-        w.bounded_padded += ((n + 127) / 128) * ((m + 127) / 128);
-        group.push_back(piece);
-        o += n;
-      }
-      return !stopped_at;
-    }
-    if (plan.running_bound_rows > 0) {
-      for (std::int64_t o = 0; o < slice_rows;) {
-        auto const n = std::min(slice_rows - o, w.running_piece - w.since_merge);
-        auto piece   = sl;
-        piece.x      = static_cast<std::byte const*>(sl.x) + o * dim * (plan.f16_bounded ? 2 : 1);
-        piece.x_sq   = static_cast<std::byte const*>(sl.x_sq) + o * 4;
-        piece.n      = n;
-        piece.id_base += o;
-        if (piece.id_map != nullptr) { piece.id_map += o; }
-        launch_bounded(piece);
-        ++w.bounded_launches;
-        w.bounded_padded += ((n + 127) / 128) * ((m + 127) / 128);
-        group.push_back(piece);
-        o += n;
-        w.since_merge += n;
-        if (w.since_merge >= w.running_piece) {
-          check_group();
-          if (plan.hold_codes_pairs) {
-            hold_trim();
-          } else {
-            flush();
-          }
-          w.since_merge   = 0;
-          w.running_piece = std::min<std::int64_t>(2 * w.running_piece, std::int64_t{1} << 22);
-        } else if (group.size() >= plan.bounded_group) {
-          check_group();
-        } else {
-          check_launch(piece);
-        }
-      }
-      return true;
-    }
-    if (joins_group(m, slice_rows)) {
-      deferred.push_back(sl);
-    } else {
-      launch_bounded(sl);
-    }
-    ++w.bounded_launches;
-    w.bounded_padded += ((slice_rows + 127) / 128) * ((m + 127) / 128);
-    group.push_back(sl);
-    if (group.size() >= plan.bounded_group) {
-      check_group();
-    } else {
-      check_launch(sl);
-    }
-    return true;
-  }
-
-  /// The exact radius search of a slice: its pairs are final when found.
-  void search_radius_slice(routed_slice const& rs)
-  {
-    auto const& slice        = *rs.slice;
-    auto const* rows_c       = rs.rows_c;
-    auto const id_base       = rs.id_base;
-    auto const* id_map       = rs.id_map;
-    auto const& slice_view   = rs.slice_view;
-    auto const& queries_view = rs.queries_view;
-    ++w.plain_slices;
-    // Same construction as the exhaustive radius path: a slice's in-range pairs are
-    // final when produced, so they are appended, never folded, and there is no k. The
-    // kernel numbers query rows within the gathered matrix; rows_c maps them back.
-    auto edges = threshold_search(res,
-                                  slice_view,
-                                  queries_view,
-                                  plan.search_radius,
-                                  plan.ranked_metric,
-                                  mr,
-                                  0,
-                                  count_only && !keyed,
-                                  &w.slices_screen);
-    if (count_only && !keyed) {
-      note_radius_part(edges.n_edges);
-    } else if (edges.n_edges > 0) {
-      auto left =
-        cudf::make_numeric_column(cudf::data_type{cudf::type_id::INT32},
-                                  vss::column_size(edges.n_edges, "vector join threshold"),
-                                  cudf::mask_state::UNALLOCATED,
-                                  stream,
-                                  mr);
-      vss::remap_radius_edges(edges.query_rows->view().data<std::int64_t>(),
-                              rows_c,
-                              left->mutable_view().data<std::int32_t>(),
-                              edges.neighbors->mutable_view().data<std::int64_t>(),
-                              edges.n_edges,
-                              id_base,
-                              stream,
-                              id_map);
-      if (best_only) {
-        fold_best(left->view().data<std::int32_t>(),
-                  edges.neighbors->view().data<std::int64_t>(),
-                  edges.distances->view().data<float>(),
-                  edges.n_edges,
-                  std::numeric_limits<float>::infinity(),
-                  st.pin_keys,
-                  nullptr);
-        return;
-      }
-      if (keyed) {
-        keep_keyed(left->view().data<std::int32_t>(),
-                   edges.neighbors->view().data<std::int64_t>(),
-                   edges.distances->view().data<float>(),
-                   edges.n_edges);
-        return;
-      }
-      found.left.push_back(std::move(left));
-      found.neighbors.push_back(std::move(edges.neighbors));
-      found.distances.push_back(std::move(edges.distances));
-      note_radius_part(edges.n_edges);
-    }
-  }
-
-  /// The ranked search of a slice, folded into each row's top k: screened, or the GEMM over FP32,
-  /// FP16 or INT8 rows, made exact over a scanned corpus.
-  void search_ranked_slice(chunk_rows const& rows, routed_slice const& rs)
-  {
-    auto const& slice        = *rs.slice;
-    auto const slice_rows    = rs.rows;
-    auto const m             = rs.m;
-    auto const* rows_c       = rs.rows_c;
-    auto const id_base       = rs.id_base;
-    auto const* id_map       = rs.id_map;
-    auto const k_eff         = rs.k_eff;
-    auto const& slice_view   = rs.slice_view;
-    auto const& queries_view = rs.queries_view;
-    if (!plan.rescore && !plan.int8_search && !plan.f16_sweep0) { ++w.plain_slices; }
-    if (!plan.rescore && !plan.int8_search && gemm_search_enabled() && w.slices_screen.open() &&
-        vss::exact_screen_applies(plan.ranked_metric, m, slice_rows)) {
-      bool worthwhile = true;
-      vss::screened_topk_fold(res,
-                              slice_view,
-                              queries_view,
-                              k_eff,
-                              plan.ranked_metric,
-                              {st.acc_distances->mutable_view().data<float>(),
-                               st.acc_neighbors->mutable_view().data<std::int64_t>(),
-                               n_left,
-                               k_join,
-                               rows_c,
-                               id_base,
-                               id_map},
-                              mr,
-                              &worthwhile);
-      w.slices_screen.note(worthwhile);
-      return;
-    }
-
-    // The GEMM-ranked search, as in the exhaustive fold: it also carries none of cuVS's
-    // per-call device synchronization, which is paid here once per slice.
-    auto const knn = [&] {
-      if (plan.f16_sweep0) {
-        vss::gather_bytes(s.probe.f16->data(),
-                          dim * static_cast<std::int64_t>(sizeof(std::uint16_t)),
-                          rows_c,
-                          m,
-                          routed_f16->data(),
-                          stream);
-        vss::gather_rows(s.probe.sqf->data(), 1, rows_c, m, routed_sqf->data(), stream);
-        return vss::gemm_f16_topk(
-          res,
-          reinterpret_cast<std::uint16_t const*>(rows.compact) + slice.begin * dim,
-          reinterpret_cast<float const*>(rows.norms) + slice.begin,
-          slice_rows,
-          routed_f16->data(),
-          routed_sqf->data(),
-          m,
-          dim,
-          k_eff,
-          /*take_sqrt=*/false,
-          mr);
-      }
-      if (plan.int8_search) {
-        vss::gather_bytes(s.probe.i8->data(), dim, rows_c, m, routed_i8->data(), stream);
-        vss::gather_int32(s.probe.sq->data(), rows_c, m, routed_sq->data(), stream);
-        return vss::gemm_int8_topk(
-          res,
-          reinterpret_cast<std::int8_t const*>(rows.compact) + slice.begin * dim,
-          reinterpret_cast<std::int32_t const*>(rows.norms) + slice.begin,
-          slice_rows,
-          routed_i8->data(),
-          routed_sq->data(),
-          m,
-          dim,
-          k_eff,
-          plan.search_metric == cuvs::distance::DistanceType::L2SqrtExpanded && !plan.bounded,
-          mr);
-      }
-      // A re-scored sweep 0 only sets each row's bound, so it keeps the GEMM.
-      auto const ranked = plan.rescore ? plan.search_metric : plan.ranked_metric;
-      return gemm_search_enabled() && vss::gemm_search_supports(ranked)
-               ? vss::gemm_topk(res, slice_view, queries_view, k_eff, ranked, mr)
-               : vss::brute_force_knn_untrimmed(
-                   res, vss::brute_force_build(res, slice_view, ranked), queries_view, k_eff, mr);
-    }();
-
-    // Over a scanned corpus this sweep only sets each row's bound, the largest of its k
-    // distances, so they are made exact first, read from the slice's rows. The accumulator
-    // may then be out of order; only that largest distance is read before it is reset.
-    if (plan.scan_f16) {
-      auto const s = static_cast<std::size_t>(&slice - runs_of(rows.j).data());
-      vss::exact_distances(routed_queries->data(),
-                           nullptr,
-                           knn.k,
-                           knn.neighbors->view().data<std::int64_t>(),
-                           knn.distances->mutable_view().data<float>(),
-                           m * knn.k,
-                           rows.scan_source(s),
-                           dim,
-                           stream,
-                           mr,
-                           nullptr,
-                           0.f,
-                           ip);
-    }
+    w.query_stage.sent(stream);
+    auto const queries_view =
+      raft::make_device_matrix_view<const float, std::int64_t, raft::row_major>(
+        routed_queries->data(), n, dim);
+    auto const knn =
+      gemm_search_enabled() && vss::gemm_search_supports(ranked)
+        ? vss::gemm_topk(res, slice_view, queries_view, k_eff, ranked, mr)
+        : vss::brute_force_knn_untrimmed(
+            res, vss::brute_force_build(res, slice_view, ranked), queries_view, k_eff, mr);
+    vss::exact_distances(routed_queries->data(),
+                         nullptr,
+                         knn.k,
+                         knn.neighbors->view().data<std::int64_t>(),
+                         knn.distances->mutable_view().data<float>(),
+                         n * knn.k,
+                         source,
+                         dim,
+                         stream,
+                         mr,
+                         nullptr,
+                         0.f,
+                         ip);
     if (plan.half_intervals) {
-      // The bound this sweep leaves is the largest of k upper ends.
       vss::half_interval_upper(knn.distances->mutable_view().data<float>(),
                                nullptr,
                                0,
                                nullptr,
-                               bound_rounding(rows.j),
+                               bound_rounding(j),
                                vss::half_interval_widening(dim),
-                               m * knn.k,
+                               n * knn.k,
                                stream);
     }
-    // Fold in place: a row is routed to a cluster at most once, so the rows of one slice
-    // are distinct and no two threads of the fold write the same accumulator row.
     vss::fold_topk_rows(st.acc_distances->mutable_view().data<float>(),
                         st.acc_neighbors->mutable_view().data<std::int64_t>(),
                         k_join,
@@ -8949,1051 +7864,1621 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
                         knn.neighbors->view().data<std::int64_t>(),
                         knn.k,
                         k_eff,
-                        rows_c,
-                        m,
+                        rows_c + at,
+                        n,
                         id_base,
                         stream,
-                        plan.rescore ? nullptr : id_map);
+                        nullptr);
+  }
+}
+
+/// Filters or ranks one chunk of the pass against every probe row routed to its clusters, then
+/// stages the next chunk while the device works on this one.
+void sirius_physical_vector_join_stream::clustered_search::search_chunk(std::size_t ci)
+{
+  auto const j = (*chunks)[ci];
+  _op.stop_if_query_ended();
+  if (std::exchange(prefetch_waits, false)) {
+    account_scope const in_stage{acct, vector_join_account::chunk_stage};
+    walk.prefetch(stage_next(j));
+  }
+  auto staged = take_prefetched();
+  // A throw frees the staged chunk on the stream it was read on: the kernels reading it on this
+  // one end first.
+  sync_stream_on_throw const staged_in_use{stream};
+  read_further(ci);
+  if (pair_step == nullptr && block != nullptr) {
+    inject_test_oom("SIRIUS_VSS_TEST_WALK_OOM_ONE_IN", "in a block's walk");
+  }
+  // Only sweep 1's filter over a scanned corpus reads the rows as stored.
+  if (staged.half && !(plan.scan_f16 && sweep == 1 && !plan.direct_cosine)) {
+    staged.half->set_stream(stream);
+    staged.half.reset();
+  }
+  chunk_rows rows;
+  rows.j    = j;
+  rows.base = _op._chunk_row_base[j];
+  read_chunk_rows(staged, rows);
+  if (plan.first_met && sweep == 1 && rows.n > 0) { bound_first_met(j, rows.data, rows.n); }
+  if (plan.scan_f16 && rows.n > 0) { code_scanned_chunk(staged, rows); }
+
+  auto const& edge_begin    = s.routed->edge_begin;
+  auto const& nearest_edges = s.routed->nearest_edges;
+  auto const& runs          = grouped_sweep0 ? no_runs : runs_of(rows.j);
+  auto const first_run      = pair_step != nullptr ? pair_at.run : std::size_t{0};
+  for (auto run = first_run; run < runs.size(); ++run) {
+    auto const& slice = runs[run];
+    // With a fixed count to let pairs out at, what the filter found so far is decided first.
+    if (pair_step != nullptr && flush_pairs && plan.any_bounded && run > first_run) {
+      check_group();
+    }
+    if (pair_step != nullptr && holds_enough_to_stop()) {
+      stopped_at = rest_of_chunk(run, 0, pair_at.call_rows);
+      break;
+    }
+    auto eb          = edge_begin[static_cast<std::size_t>(slice.cluster)];
+    auto ee          = edge_begin[static_cast<std::size_t>(slice.cluster) + 1];
+    auto const split = eb + nearest_edges[static_cast<std::size_t>(slice.cluster)];
+    if (plan.any_bounded && !radius_join && (!plan.rescore || plan.seed)) {
+      (sweep == 0 ? ee : eb) = split;
+    }
+    if (plan.rescore && sweep == 0) { ee = split; }
+    if (eb == ee) { continue; }
+    // The slice was cut from the cluster column's chunk j; this is the first point at
+    // which the vector column's chunk j is resident and its row count exactly known. The
+    // two are the same pin's row groups, so a mismatch is a broken invariant rather than
+    // a user error -- but it would read past the end of the chunk, so it is checked.
+    if (slice.end > rows.n) {
+      throw std::runtime_error(
+        "[sirius_physical_vector_join_stream] cluster column chunk " + std::to_string(rows.j) +
+        " describes row " + std::to_string(slice.end) + " but the vector column's chunk " +
+        "holds " + std::to_string(rows.n) + "; both must come from the same pin");
+    }
+    auto slice_rows = slice.end - slice.begin;
+    if (st.earlier_cut != nullptr) {
+      auto const* first = st.earlier_cut + rows.base + slice.begin;
+      slice_rows        = std::lower_bound(first, first + slice_rows, st.probe_key_max) - first;
+      if (slice_rows == 0) { continue; }
+    }
+    auto const slice_view =
+      raft::make_device_matrix_view<const float, std::int64_t, raft::row_major>(
+        rows.data == nullptr ? nullptr : rows.data + slice.begin * dim, slice_rows, dim);
+    auto const k_eff = std::min<std::int64_t>(k_join, slice_rows);
+
+    // ONE search per slice: every row routed here searches the same dataset, and the
+    // fold's dominant term is per call rather than per pair (X1 measured 278 us/call at
+    // 42-96% of runtime). The rows are gathered into one query matrix; a row is gathered
+    // once per cluster it visits, so the copies total n_probes probe batches per join --
+    // the price of routing rows rather than runs.
+    auto const m       = ee - eb;
+    auto const* rows_c = s.routed_rows + eb;
+    if (st.probe_rows_on_host && sweep == 0) {
+      w.scanned_pairs += slice_rows * m;
+      rank_on_host_rows(slice,
+                        rows.j,
+                        slice_view,
+                        rows_c,
+                        m,
+                        k_eff,
+                        rows.base + slice.begin,
+                        rows.scan_source(run));
+      continue;
+    }
+    gather_routed_probe(m, rows_c);
+    // Sweep 1 over host probe rows gathers none: it reads no probe row here.
+    auto const queries_view =
+      raft::make_device_matrix_view<const float, std::int64_t, raft::row_major>(
+        routed_queries ? routed_queries->data() : nullptr, m, dim);
+    w.scanned_pairs += slice_rows * m;
+    // Neighbour ids come back local to the slice; the slice's own start in corpus row
+    // space is the base that makes them corpus row ids, exactly as the chunk offset does
+    // in the exhaustive fold.
+    auto const id_base = rows.base + slice.begin;
+    // Lists are in cluster order, not pin order; their row map turns a layout row back into
+    // the pin row every later stage reads the corpus by.
+    auto const* id_map = _lists != nullptr
+                           ? static_cast<const std::int64_t*>(_lists->row_ids->data()) + id_base
+                           : nullptr;
+
+    routed_slice const rs{&slice,
+                          run,
+                          first_run,
+                          slice_rows,
+                          m,
+                          rows_c,
+                          id_base,
+                          id_map,
+                          k_eff,
+                          slice_view,
+                          queries_view};
+    if (sweep == 1 || plan.seed) {
+      if (!search_bounded_slice(rows, rs)) { break; }
+      continue;
+    }
+    if (radius_join && pair_step != nullptr) {
+      if (!search_slice_of_pair(
+            run, slice_view, rows_c, m, id_base, id_map, run == first_run ? pair_at.row : 0)) {
+        break;
+      }
+      continue;
+    }
+    if (radius_join) {
+      search_radius_slice(rs);
+      continue;
+    }
+    search_ranked_slice(rows, rs);
   }
 
-  /// One cluster's rows of this chunk against the block rows routed to it, a part of them at a
-  /// time, from @p first_row on. False when the task should stop here, with @ref stopped_at saying
-  /// where.
-  [[nodiscard]] bool search_slice_of_pair(std::size_t run,
-                                          vss::dataset_matrix_view slice_view,
-                                          std::int64_t const* rows_c,
-                                          std::int64_t m,
-                                          std::int64_t id_base,
-                                          std::int64_t const* id_map,
-                                          std::int64_t first_row)
-  {
-    auto call_rows = first_call_rows();
-    for (auto at = first_row; at < m;) {
-      auto const rows =
-        std::min({call_rows, m - at, static_cast<std::int64_t>(routed_queries->size()) / dim});
-      vss::gather_rows(
-        s.search_queries.data_handle(), dim, rows_c + at, rows, routed_queries->data(), stream);
-      auto const queries =
-        raft::make_device_matrix_view<const float, std::int64_t, raft::row_major>(
-          routed_queries->data(), rows, dim);
-      std::optional<vss::threshold_join_result> edges;
-      ++radius_calls;
-      try {
-        edges.emplace(threshold_search(
-          res, slice_view, queries, plan.search_radius, plan.ranked_metric, mr, 0, count_only));
-      } catch (std::exception const& shortage) {
-        if (!search_can_shrink(shortage)) { throw; }
-        stream.sync();
-        if (found.held > 0) {
-          stopped_at = rest_of_chunk(run, at, call_rows);
-          return false;
+  // The searches above are issued, not finished. Staging the next needed chunk now runs its
+  // H2D while the GPU works on this one.
+  if (plan.lists_on_host) { launch_deferred(); }
+  if (!stopped_at && ci + 1 < chunks->size()) {
+    prefetch_after(ci);
+  } else {
+    walk.prefetch(staged_vector_chunk{});
+  }
+  if (plan.keep_chunks && sweep == 0 && can_keep()) {
+    kept.emplace(rows.j, std::move(staged));
+  } else {
+    // A group that overflowed replays its slices, which read this chunk's staged rows: check
+    // it while they are still there. A scanned chunk's candidates are re-scored from its
+    // rows, so they are merged before it goes too.
+    if (plan.scan_f16 && sweep == 1) {
+      check_group();
+      flush();
+      // A buffer grown for one slice goes back to its first size once empty.
+      auto const first = std::max<std::int64_t>(std::int64_t{1} << 22, 4 * n_left * k_join);
+      if (w.buffer.pending == 0 && w.buffer.candidates && w.buffer.candidates->capacity() > first) {
+        w.buffer.remake(first, stream, mr);
+      }
+      exact_source = vss::exact_rows{};
+      chunk_error.reset();
+    } else if (plan.any_bounded && (staged.buffer || staged.owner || staged.reader)) {
+      check_group();
+    }
+    release_staged(staged);
+  }
+}
+
+/// The chunk's rows where the searches read them: the stored rows of a direct sweep, the
+/// widened ones, or the staged FP32 rows, normalized for a direct cosine.
+void sirius_physical_vector_join_stream::clustered_search::read_chunk_rows(
+  staged_vector_chunk const& staged, chunk_rows& rows)
+{
+  if (direct) {
+    rows.n = _lists->rows_in_chunk(static_cast<std::int64_t>(rows.j));
+    check_chunk_base(rows.j, rows.base);
+    rows.compact = copy_compact ? static_cast<std::byte const*>(staged.buffer->data())
+                                : static_cast<std::byte const*>(_lists->device_vectors->data()) +
+                                    static_cast<std::size_t>(rows.base) * _lists->row_bytes();
+    if (s.list_norms != nullptr) {
+      rows.norms = copy_compact ? rows.compact + staged_rows_bytes(rows.n)
+                                : static_cast<std::byte const*>(s.list_norms) +
+                                    static_cast<std::size_t>(rows.base) * 4;
+    }
+  } else if (widen_compact) {
+    rows.n = _lists->rows_in_chunk(static_cast<std::int64_t>(rows.j));
+    check_chunk_base(rows.j, rows.base);
+    rows.widened.emplace(static_cast<std::size_t>(rows.n * dim) * sizeof(float), stream, mr);
+    vss::widen_float16(static_cast<std::uint16_t const*>(staged.buffer->data()),
+                       rows.n * dim,
+                       static_cast<float*>(rows.widened->data()),
+                       stream);
+    rows.data = static_cast<float const*>(rows.widened->data());
+  } else {
+    auto const chunk_view = vss::list_column_as_dataset_view(staged.view, dim);
+    rows.data             = chunk_view.data_handle();
+    rows.n                = chunk_view.extent(0);
+    if (plan.direct_cosine && rows.n > 0) {
+      rows.unit.emplace(static_cast<std::size_t>(rows.n * dim), stream, mr);
+      vss::normalize_rows(rows.data, rows.n, dim, rows.unit->data(), stream);
+      rows.data = rows.unit->data();
+    }
+  }
+}
+
+/// A scanned chunk coded for the bounded FP16 search: the row blocks the re-score reads, and in
+/// sweep 1 its half rows, their norms, largest rounding error and norm, the rows' recorded
+/// errors and the filter limit.
+void sirius_physical_vector_join_stream::clustered_search::code_scanned_chunk(
+  staged_vector_chunk& staged, chunk_rows& rows)
+{
+  auto const& runs = runs_of(rows.j);
+  std::vector<float const*> bases;
+  if (sweep == 1) {
+    // Unsigned arithmetic: the base may lie before the allocation, and only rows of the
+    // chunk are ever added back onto it.
+    bases.push_back(reinterpret_cast<float const*>(
+      reinterpret_cast<std::uintptr_t>(rows.data) -
+      static_cast<std::uintptr_t>(rows.base) * static_cast<std::uintptr_t>(dim) * sizeof(float)));
+  } else {
+    for (auto const& slice : runs) {
+      bases.push_back(rows.data + slice.begin * dim);
+    }
+  }
+  rows.scan_blocks.emplace(bases.size(), stream, mr);
+  // From a pageable vector, so the copy has completed when the call returns.
+  CUDF_CUDA_TRY(cudaMemcpyAsync(rows.scan_blocks->data(),
+                                bases.data(),
+                                bases.size() * sizeof(float const*),
+                                cudaMemcpyHostToDevice,
+                                stream.get()));
+  if (sweep == 1) {
+    // The chunk as the FLOAT16 lists would hold it: rounded rows, their norms, and the
+    // largest rounding error and norm, which this chunk's filter limit allows for.
+    // A chunk stored in half precision came with those rows; rounding its widened copy would
+    // only make them again.
+    std::uint16_t const* half_rows = nullptr;
+    if (staged.half) {
+      half_rows = reinterpret_cast<std::uint16_t const*>(
+        static_cast<std::byte const*>(staged.half->data()) + staged.half_values_at);
+    } else {
+      rows.scan_f16_rows.emplace(static_cast<std::size_t>(rows.n * dim), stream, mr);
+      vss::narrow_to_float16(rows.data, rows.n * dim, rows.scan_f16_rows->data(), stream);
+      half_rows = rows.scan_f16_rows->data();
+    }
+    rows.scan_sqf.emplace(static_cast<std::size_t>(rows.n), stream, mr);
+    rmm::device_uvector<unsigned int> maxima(2, stream, mr);
+    CUDF_CUDA_TRY(cudaMemsetAsync(maxima.data(), 0, 2 * sizeof(unsigned int), stream.get()));
+    vss::half_rows_norms(rows.data,
+                         half_rows,
+                         rows.n,
+                         dim,
+                         rows.scan_sqf->data(),
+                         nullptr,
+                         maxima.data(),
+                         maxima.data() + 1,
+                         stream);
+    unsigned int bits[2] = {0, 0};
+    CUDF_CUDA_TRY(
+      cudaMemcpyAsync(bits, maxima.data(), sizeof(bits), cudaMemcpyDeviceToHost, stream.get()));
+    stream.sync();
+    float max_sq = 0;
+    std::memcpy(&row_half_error, &bits[0], sizeof(float));
+    std::memcpy(&max_sq, &bits[1], sizeof(float));
+    row_norm_max = std::sqrt(max_sq);
+    if (plan.half_intervals) {
+      // The staged rows are the half copies themselves; what the rounding took from each
+      // FP32 row is on record, and the filter limit allows for the chunk's largest.
+      if (_op._half_row_error.size() < static_cast<std::size_t>(rows.base + rows.n)) {
+        throw std::runtime_error("[sirius_physical_vector_join_stream] corpus chunk " +
+                                 std::to_string(rows.j) +
+                                 " has rows without a half-precision rounding error on record");
+      }
+      row_half_error = _op._half_chunk_error[rows.j];
+      chunk_error.emplace(static_cast<std::size_t>(rows.n), stream, mr);
+      chunk_error_base = rows.base;
+      // From a pageable vector, so the copy has completed when the call returns.
+      CUDF_CUDA_TRY(cudaMemcpyAsync(chunk_error->data(),
+                                    _op._half_row_error.data() + rows.base,
+                                    static_cast<std::size_t>(rows.n) * sizeof(float),
+                                    cudaMemcpyHostToDevice,
+                                    stream.get()));
+    }
+    if (!(row_norm_max < 65504.f)) {
+      throw std::runtime_error(
+        "[sirius_physical_vector_join_stream] a corpus row norm of " +
+        std::to_string(row_norm_max) +
+        " is outside float16's range for the bounded search over a scanned corpus; "
+        "SIRIUS_VSS_SCAN_BOUNDED=0 searches it in FP32");
+    }
+    refresh_code_limit(s.probe.bound->data());
+    rows.compact = reinterpret_cast<std::byte const*>(half_rows);
+    rows.norms   = reinterpret_cast<std::byte const*>(rows.scan_sqf->data());
+    exact_source = rows.scan_source(0);
+  }
+}
+
+/// The @p m probe rows @p rows_c routed to a slice's cluster gathered where the search reads
+/// them. Rows on the host are read in sweep 0 only, by rank_on_host_rows().
+void sirius_physical_vector_join_stream::clustered_search::gather_routed_probe(
+  std::int64_t m, std::int64_t const* rows_c)
+{
+  if (!st.probe_rows_on_host && !direct && pair_step == nullptr) {
+    vss::gather_rows(
+      s.search_queries.data_handle(), dim, rows_c, m, routed_queries->data(), stream);
+  }
+}
+
+/// The bounded search of a slice: cut into the stretches of a seeded sweep 0, into parts for a
+/// pair task that may stop between them, into the running bound's pieces, or launched whole or
+/// in the group. False when the task stops here.
+bool sirius_physical_vector_join_stream::clustered_search::search_bounded_slice(
+  chunk_rows const& rows, routed_slice const& rs)
+{
+  auto const& slice     = *rs.slice;
+  auto const run        = rs.run;
+  auto const first_run  = rs.first_run;
+  auto const slice_rows = rs.rows;
+  auto const m          = rs.m;
+  auto const* rows_c    = rs.rows_c;
+  auto const id_base    = rs.id_base;
+  auto const* id_map    = rs.id_map;
+  bounded_slice const sl =
+    plan.f16_bounded
+      ? bounded_slice{reinterpret_cast<std::uint16_t const*>(rows.compact) + slice.begin * dim,
+                      reinterpret_cast<float const*>(rows.norms) + slice.begin,
+                      slice_rows,
+                      id_base,
+                      nullptr,
+                      rows_c,
+                      m}
+      : bounded_slice{reinterpret_cast<std::int8_t const*>(rows.compact) + slice.begin * dim,
+                      reinterpret_cast<std::int32_t const*>(rows.norms) + slice.begin,
+                      slice_rows,
+                      id_base,
+                      plan.rescore ? nullptr : id_map,
+                      rows_c,
+                      m};
+  if (plan.stretch_sweep0 && sweep == 0) {
+    // The slice's rows, from row `at` of its cluster, cut where the cluster's stretches
+    // end; each piece waits for its stretch's round (after this loop).
+    auto const c    = static_cast<std::size_t>(slice.cluster);
+    auto const at   = id_base - _lists->offsets[c];
+    auto const ends = stretch_ends(_lists->offsets[c + 1] - _lists->offsets[c]);
+    if (stretches.size() < ends.size()) { stretches.resize(ends.size()); }
+    for (std::size_t i = 0; i < ends.size(); ++i) {
+      auto const from = std::max(i == 0 ? std::int64_t{0} : ends[i - 1], at);
+      auto const to   = std::min(ends[i], at + slice_rows);
+      if (from >= to) { continue; }
+      auto const o = from - at;
+      auto piece   = sl;
+      piece.x      = static_cast<std::byte const*>(sl.x) + o * dim * (plan.f16_bounded ? 2 : 1);
+      piece.x_sq   = static_cast<std::byte const*>(sl.x_sq) + o * 4;
+      piece.n      = to - from;
+      piece.id_base += o;
+      if (piece.id_map != nullptr) { piece.id_map += o; }
+      stretches[i].push_back(piece);
+    }
+    return true;
+  }
+  if (pair_step != nullptr && bound_pairs && flush_pairs) {
+    // A bounded pair task reads a run's rows a part at a time: one run can close into more
+    // pairs than the host pool holds, so it may stop between parts, as between runs.
+    auto const part = std::max<std::int64_t>(1, *flush_pairs / std::max<std::int64_t>(1, m));
+    auto const from = run == first_run ? std::min(pair_at.row, slice_rows) : 0;
+    for (std::int64_t o = from; o < slice_rows;) {
+      if (o > from) {
+        check_group();
+        if (holds_enough_to_stop()) {
+          stopped_at = rest_of_chunk(run, o, pair_at.call_rows);
+          break;
         }
-        if (rows == 1) { throw; }
-        call_rows = rows / 2;
-        continue;
       }
-      call_rows = rows_for_next_call(call_rows, rows, edges->n_edges);
-      if (count_only) {
-        note_radius_part(edges->n_edges);
-      } else if (edges->n_edges > 0) {
-        auto left =
-          cudf::make_numeric_column(cudf::data_type{cudf::type_id::INT32},
-                                    vss::column_size(edges->n_edges, "vector join threshold"),
-                                    cudf::mask_state::UNALLOCATED,
-                                    stream,
-                                    mr);
-        vss::remap_radius_edges(edges->query_rows->view().data<std::int64_t>(),
-                                rows_c + at,
-                                left->mutable_view().data<std::int32_t>(),
-                                edges->neighbors->mutable_view().data<std::int64_t>(),
-                                edges->n_edges,
-                                id_base,
-                                stream,
-                                id_map);
-        auto const pairs = edges->n_edges;
-        found.left.push_back(std::move(left));
-        found.neighbors.push_back(std::move(edges->neighbors));
-        found.distances.push_back(std::move(edges->distances));
-        note_radius_part(pairs, /*may_stop=*/true);
-      }
-      at += rows;
-      if (at < m && holds_enough_to_stop()) {
-        stopped_at = rest_of_chunk(run, at, call_rows);
-        return false;
+      auto const n = std::min(slice_rows - o, part);
+      auto piece   = sl;
+      piece.x      = static_cast<std::byte const*>(sl.x) + o * dim * (plan.f16_bounded ? 2 : 1);
+      piece.x_sq   = static_cast<std::byte const*>(sl.x_sq) + o * 4;
+      piece.n      = n;
+      piece.id_base += o;
+      if (piece.id_map != nullptr) { piece.id_map += o; }
+      launch_bounded(piece);
+      ++w.bounded_launches;
+      w.bounded_padded += ((n + 127) / 128) * ((m + 127) / 128);
+      group.push_back(piece);
+      o += n;
+    }
+    return !stopped_at;
+  }
+  if (plan.running_bound_rows > 0) {
+    for (std::int64_t o = 0; o < slice_rows;) {
+      auto const n = std::min(slice_rows - o, w.running_piece - w.since_merge);
+      auto piece   = sl;
+      piece.x      = static_cast<std::byte const*>(sl.x) + o * dim * (plan.f16_bounded ? 2 : 1);
+      piece.x_sq   = static_cast<std::byte const*>(sl.x_sq) + o * 4;
+      piece.n      = n;
+      piece.id_base += o;
+      if (piece.id_map != nullptr) { piece.id_map += o; }
+      launch_bounded(piece);
+      ++w.bounded_launches;
+      w.bounded_padded += ((n + 127) / 128) * ((m + 127) / 128);
+      group.push_back(piece);
+      o += n;
+      w.since_merge += n;
+      if (w.since_merge >= w.running_piece) {
+        check_group();
+        if (plan.hold_codes_pairs) {
+          hold_trim();
+        } else {
+          flush();
+        }
+        w.since_merge   = 0;
+        w.running_piece = std::min<std::int64_t>(2 * w.running_piece, std::int64_t{1} << 22);
+      } else if (group.size() >= plan.bounded_group) {
+        check_group();
+      } else {
+        check_launch(piece);
       }
     }
     return true;
   }
-
-  /// Chunk @p j's cluster runs.
-  [[nodiscard]] std::vector<chunk_cluster_run> const& runs_of(std::size_t j) const
-  {
-    return _op._chunk_cluster_runs[j];
+  if (joins_group(m, slice_rows)) {
+    deferred.push_back(sl);
+  } else {
+    launch_bounded(sl);
   }
-
-  /// The FP32 rows of corpus rows @p ids (distinct) into @p out, dim floats each, in that order,
-  /// from wherever the corpus keeps them: the stored table, the side batches, or the corpus
-  /// batches' FP32 column. Returns the seconds the reads took.
-  double read_fp32_rows(std::vector<std::int64_t> const& ids, float* out)
-  {
-    return _op.fp32_rows().read(ids, out, stream, mr).seconds;
+  ++w.bounded_launches;
+  w.bounded_padded += ((slice_rows + 127) / 128) * ((m + 127) / 128);
+  group.push_back(sl);
+  if (group.size() >= plan.bounded_group) {
+    check_group();
+  } else {
+    check_launch(sl);
   }
+  return true;
+}
 
-  /// SIRIUS_VSS_TEST_BLOCK_OOM_ROWS=<rows> (tests only): every attempt at a probe block of more
-  /// rows runs out of memory once its search is done, as one whose answer does not fit would.
-  /// SIRIUS_VSS_TEST_BLOCK_OOM_PARTIAL=1 (tests only): a block's first attempt does, if it holds
-  /// less than all the device it could be given.
-  void test_block_out_of_memory() const
-  {
-    auto const* v    = std::getenv("SIRIUS_VSS_TEST_BLOCK_OOM_ROWS");
-    auto const limit = v != nullptr ? std::atoll(v) : 0LL;
-    if (limit > 0 && block != nullptr && block->rows > limit) {
-      throw rmm::out_of_memory("probe block test: out of memory after the block's search");
+/// The exact radius search of a slice: its pairs are final when found.
+void sirius_physical_vector_join_stream::clustered_search::search_radius_slice(
+  routed_slice const& rs)
+{
+  auto const& slice        = *rs.slice;
+  auto const* rows_c       = rs.rows_c;
+  auto const id_base       = rs.id_base;
+  auto const* id_map       = rs.id_map;
+  auto const& slice_view   = rs.slice_view;
+  auto const& queries_view = rs.queries_view;
+  ++w.plain_slices;
+  // Same construction as the exhaustive radius path: a slice's in-range pairs are
+  // final when produced, so they are appended, never folded, and there is no k. The
+  // kernel numbers query rows within the gathered matrix; rows_c maps them back.
+  auto edges = threshold_search(res,
+                                slice_view,
+                                queries_view,
+                                plan.search_radius,
+                                plan.ranked_metric,
+                                mr,
+                                0,
+                                count_only && !keyed,
+                                &w.slices_screen);
+  if (count_only && !keyed) {
+    note_radius_part(edges.n_edges);
+  } else if (edges.n_edges > 0) {
+    auto left = cudf::make_numeric_column(cudf::data_type{cudf::type_id::INT32},
+                                          vss::column_size(edges.n_edges, "vector join threshold"),
+                                          cudf::mask_state::UNALLOCATED,
+                                          stream,
+                                          mr);
+    vss::remap_radius_edges(edges.query_rows->view().data<std::int64_t>(),
+                            rows_c,
+                            left->mutable_view().data<std::int32_t>(),
+                            edges.neighbors->mutable_view().data<std::int64_t>(),
+                            edges.n_edges,
+                            id_base,
+                            stream,
+                            id_map);
+    if (best_only) {
+      fold_best(left->view().data<std::int32_t>(),
+                edges.neighbors->view().data<std::int64_t>(),
+                edges.distances->view().data<float>(),
+                edges.n_edges,
+                std::numeric_limits<float>::infinity(),
+                st.pin_keys,
+                nullptr);
+      return;
     }
-    auto const* partial = std::getenv("SIRIUS_VSS_TEST_BLOCK_OOM_PARTIAL");
-    if (partial != nullptr && std::string_view{partial} == "1" && block != nullptr &&
-        !tl_block_whole_device && block->ooms == 0) {
-      throw rmm::out_of_memory("probe block test: out of memory short of the whole device");
+    if (keyed) {
+      keep_keyed(left->view().data<std::int32_t>(),
+                 edges.neighbors->view().data<std::int64_t>(),
+                 edges.distances->view().data<float>(),
+                 edges.n_edges);
+      return;
     }
+    found.left.push_back(std::move(left));
+    found.neighbors.push_back(std::move(edges.neighbors));
+    found.distances.push_back(std::move(edges.distances));
+    note_radius_part(edges.n_edges);
+  }
+}
+
+/// The ranked search of a slice, folded into each row's top k: screened, or the GEMM over FP32,
+/// FP16 or INT8 rows, made exact over a scanned corpus.
+void sirius_physical_vector_join_stream::clustered_search::search_ranked_slice(
+  chunk_rows const& rows, routed_slice const& rs)
+{
+  auto const& slice        = *rs.slice;
+  auto const slice_rows    = rs.rows;
+  auto const m             = rs.m;
+  auto const* rows_c       = rs.rows_c;
+  auto const id_base       = rs.id_base;
+  auto const* id_map       = rs.id_map;
+  auto const k_eff         = rs.k_eff;
+  auto const& slice_view   = rs.slice_view;
+  auto const& queries_view = rs.queries_view;
+  if (!plan.rescore && !plan.int8_search && !plan.f16_sweep0) { ++w.plain_slices; }
+  if (!plan.rescore && !plan.int8_search && gemm_search_enabled() && w.slices_screen.open() &&
+      vss::exact_screen_applies(plan.ranked_metric, m, slice_rows)) {
+    bool worthwhile = true;
+    vss::screened_topk_fold(res,
+                            slice_view,
+                            queries_view,
+                            k_eff,
+                            plan.ranked_metric,
+                            {st.acc_distances->mutable_view().data<float>(),
+                             st.acc_neighbors->mutable_view().data<std::int64_t>(),
+                             n_left,
+                             k_join,
+                             rows_c,
+                             id_base,
+                             id_map},
+                            mr,
+                            &worthwhile);
+    w.slices_screen.note(worthwhile);
+    return;
   }
 
-  void run_stretches()
-  {
-    // The stretched sweep 0: round i filters stretch i of every cluster, under the bounds the
-    // merge after round i - 1 left (the seed for round 0). The device lists stay put, so the
-    // pieces' rows are where the slices left them. A group grows past bounded_group slices while
-    // even all of its pairs would fit the buffer, so it cannot overflow: with few probe rows a
-    // round is a few launches, not one per bounded_group clusters (10k probes, 4,096 clusters:
-    // 16 checks a round, each reading the buffer's fill back).
-    for (auto const& round : stretches) {
-      auto const emitted_before = w.bounded_emitted;
-      std::int64_t group_pairs  = 0;  // the group's pairs, were every one to pass
-      for (auto const& piece : round) {
-        if (joins_group(piece.m, piece.n)) {
-          deferred.push_back(piece);
-        } else {
-          launch_bounded(piece);
-        }
-        ++w.bounded_launches;
-        w.bounded_padded += ((piece.n + 127) / 128) * ((piece.m + 127) / 128);
-        group.push_back(piece);
-        group_pairs += piece.m * piece.n;
-        if (group.size() >= plan.bounded_group &&
-            group_pairs > w.buffer.candidates->capacity() - w.buffer.pending) {
-          check_group();
-          group_pairs = 0;
-        } else if (check_launch(piece)) {
-          group_pairs = 0;
-        }
+  // The GEMM-ranked search, as in the exhaustive fold: it also carries none of cuVS's
+  // per-call device synchronization, which is paid here once per slice.
+  auto const knn = [&] {
+    if (plan.f16_sweep0) {
+      vss::gather_bytes(s.probe.f16->data(),
+                        dim * static_cast<std::int64_t>(sizeof(std::uint16_t)),
+                        rows_c,
+                        m,
+                        routed_f16->data(),
+                        stream);
+      vss::gather_rows(s.probe.sqf->data(), 1, rows_c, m, routed_sqf->data(), stream);
+      return vss::gemm_f16_topk(
+        res,
+        reinterpret_cast<std::uint16_t const*>(rows.compact) + slice.begin * dim,
+        reinterpret_cast<float const*>(rows.norms) + slice.begin,
+        slice_rows,
+        routed_f16->data(),
+        routed_sqf->data(),
+        m,
+        dim,
+        k_eff,
+        /*take_sqrt=*/false,
+        mr);
+    }
+    if (plan.int8_search) {
+      vss::gather_bytes(s.probe.i8->data(), dim, rows_c, m, routed_i8->data(), stream);
+      vss::gather_int32(s.probe.sq->data(), rows_c, m, routed_sq->data(), stream);
+      return vss::gemm_int8_topk(
+        res,
+        reinterpret_cast<std::int8_t const*>(rows.compact) + slice.begin * dim,
+        reinterpret_cast<std::int32_t const*>(rows.norms) + slice.begin,
+        slice_rows,
+        routed_i8->data(),
+        routed_sq->data(),
+        m,
+        dim,
+        k_eff,
+        plan.search_metric == cuvs::distance::DistanceType::L2SqrtExpanded && !plan.bounded,
+        mr);
+    }
+    // A re-scored sweep 0 only sets each row's bound, so it keeps the GEMM.
+    auto const ranked = plan.rescore ? plan.search_metric : plan.ranked_metric;
+    return gemm_search_enabled() && vss::gemm_search_supports(ranked)
+             ? vss::gemm_topk(res, slice_view, queries_view, k_eff, ranked, mr)
+             : vss::brute_force_knn_untrimmed(
+                 res, vss::brute_force_build(res, slice_view, ranked), queries_view, k_eff, mr);
+  }();
+
+  // Over a scanned corpus this sweep only sets each row's bound, the largest of its k
+  // distances, so they are made exact first, read from the slice's rows. The accumulator
+  // may then be out of order; only that largest distance is read before it is reset.
+  if (plan.scan_f16) {
+    auto const s = static_cast<std::size_t>(&slice - runs_of(rows.j).data());
+    vss::exact_distances(routed_queries->data(),
+                         nullptr,
+                         knn.k,
+                         knn.neighbors->view().data<std::int64_t>(),
+                         knn.distances->mutable_view().data<float>(),
+                         m * knn.k,
+                         rows.scan_source(s),
+                         dim,
+                         stream,
+                         mr,
+                         nullptr,
+                         0.f,
+                         ip);
+  }
+  if (plan.half_intervals) {
+    // The bound this sweep leaves is the largest of k upper ends.
+    vss::half_interval_upper(knn.distances->mutable_view().data<float>(),
+                             nullptr,
+                             0,
+                             nullptr,
+                             bound_rounding(rows.j),
+                             vss::half_interval_widening(dim),
+                             m * knn.k,
+                             stream);
+  }
+  // Fold in place: a row is routed to a cluster at most once, so the rows of one slice
+  // are distinct and no two threads of the fold write the same accumulator row.
+  vss::fold_topk_rows(st.acc_distances->mutable_view().data<float>(),
+                      st.acc_neighbors->mutable_view().data<std::int64_t>(),
+                      k_join,
+                      knn.distances->view().data<float>(),
+                      knn.neighbors->view().data<std::int64_t>(),
+                      knn.k,
+                      k_eff,
+                      rows_c,
+                      m,
+                      id_base,
+                      stream,
+                      plan.rescore ? nullptr : id_map);
+}
+
+/// One cluster's rows of this chunk against the block rows routed to it, a part of them at a
+/// time, from @p first_row on. False when the task should stop here, with @ref stopped_at saying
+/// where.
+bool sirius_physical_vector_join_stream::clustered_search::search_slice_of_pair(
+  std::size_t run,
+  vss::dataset_matrix_view slice_view,
+  std::int64_t const* rows_c,
+  std::int64_t m,
+  std::int64_t id_base,
+  std::int64_t const* id_map,
+  std::int64_t first_row)
+{
+  auto call_rows = first_call_rows();
+  for (auto at = first_row; at < m;) {
+    auto const rows =
+      std::min({call_rows, m - at, static_cast<std::int64_t>(routed_queries->size()) / dim});
+    vss::gather_rows(
+      s.search_queries.data_handle(), dim, rows_c + at, rows, routed_queries->data(), stream);
+    auto const queries = raft::make_device_matrix_view<const float, std::int64_t, raft::row_major>(
+      routed_queries->data(), rows, dim);
+    std::optional<vss::threshold_join_result> edges;
+    ++radius_calls;
+    try {
+      edges.emplace(threshold_search(
+        res, slice_view, queries, plan.search_radius, plan.ranked_metric, mr, 0, count_only));
+    } catch (std::exception const& shortage) {
+      if (!search_can_shrink(shortage)) { throw; }
+      stream.sync();
+      if (found.held > 0) {
+        stopped_at = rest_of_chunk(run, at, call_rows);
+        return false;
       }
-      check_group();
-      flush();
-      if (dbg) { w.stretch_pairs.push_back(w.bounded_emitted - emitted_before); }
+      if (rows == 1) { throw; }
+      call_rows = rows / 2;
+      continue;
+    }
+    call_rows = rows_for_next_call(call_rows, rows, edges->n_edges);
+    if (count_only) {
+      note_radius_part(edges->n_edges);
+    } else if (edges->n_edges > 0) {
+      auto left =
+        cudf::make_numeric_column(cudf::data_type{cudf::type_id::INT32},
+                                  vss::column_size(edges->n_edges, "vector join threshold"),
+                                  cudf::mask_state::UNALLOCATED,
+                                  stream,
+                                  mr);
+      vss::remap_radius_edges(edges->query_rows->view().data<std::int64_t>(),
+                              rows_c + at,
+                              left->mutable_view().data<std::int32_t>(),
+                              edges->neighbors->mutable_view().data<std::int64_t>(),
+                              edges->n_edges,
+                              id_base,
+                              stream,
+                              id_map);
+      auto const pairs = edges->n_edges;
+      found.left.push_back(std::move(left));
+      found.neighbors.push_back(std::move(edges->neighbors));
+      found.distances.push_back(std::move(edges->distances));
+      note_radius_part(pairs, /*may_stop=*/true);
+    }
+    at += rows;
+    if (at < m && holds_enough_to_stop()) {
+      stopped_at = rest_of_chunk(run, at, call_rows);
+      return false;
     }
   }
+  return true;
+}
 
-  /// The bound a radius join's FP16 filter over a scanned corpus runs under. A pair the FP32
-  /// answer keeps (sqrtf(D) <= eps) has D below the square of the next float past eps, and its
-  /// squared distance in exact arithmetic within D's rounding, for FP32 sums of the d terms in any
-  /// order: the filter limit of this bound admits it (vss::float16_bound_limit()).
-  [[nodiscard]] float half_radius_filter_bound() const
-  {
-    auto const next = static_cast<double>(std::nextafter(plan.search_radius, INFINITY));
-    auto const sums = 1.01 * static_cast<double>(dim + 4) * 0x1p-24;
-    return std::nextafter(static_cast<float>(next * next * (1 + 2 * sums)), INFINITY);
+/// Chunk @p j's cluster runs.
+std::vector<sirius_physical_vector_join_stream::chunk_cluster_run> const&
+sirius_physical_vector_join_stream::clustered_search::runs_of(std::size_t j) const
+{
+  return _op._chunk_cluster_runs[j];
+}
+
+/// The FP32 rows of corpus rows @p ids (distinct) into @p out, dim floats each, in that order,
+/// from wherever the corpus keeps them: the stored table, the side batches, or the corpus
+/// batches' FP32 column. Returns the seconds the reads took.
+double sirius_physical_vector_join_stream::clustered_search::read_fp32_rows(
+  std::vector<std::int64_t> const& ids, float* out)
+{
+  return _op.fp32_rows().read(ids, out, stream, mr).seconds;
+}
+
+/// SIRIUS_VSS_TEST_BLOCK_OOM_ROWS=<rows> (tests only): every attempt at a probe block of more
+/// rows runs out of memory once its search is done, as one whose answer does not fit would.
+/// SIRIUS_VSS_TEST_BLOCK_OOM_PARTIAL=1 (tests only): a block's first attempt does, if it holds
+/// less than all the device it could be given.
+void sirius_physical_vector_join_stream::clustered_search::test_block_out_of_memory() const
+{
+  auto const* v    = std::getenv("SIRIUS_VSS_TEST_BLOCK_OOM_ROWS");
+  auto const limit = v != nullptr ? std::atoll(v) : 0LL;
+  if (limit > 0 && block != nullptr && block->rows > limit) {
+    throw rmm::out_of_memory("probe block test: out of memory after the block's search");
   }
-
-  /// The bound a radius join's filter over FLOAT16 lists runs under. A pair the re-score keeps
-  /// (D <= plan.radius_bound) has its squared distance in exact arithmetic within D's rounding, the
-  /// allowance half_radius_filter_bound() makes: the filter limit of this bound admits it.
-  [[nodiscard]] float half_lists_filter_bound() const
-  {
-    auto const sums = 1.01 * static_cast<double>(dim + 4) * 0x1p-24;
-    return std::nextafter(
-      static_cast<float>(static_cast<double>(plan.radius_bound) * (1 + 2 * sums)), INFINITY);
+  auto const* partial = std::getenv("SIRIUS_VSS_TEST_BLOCK_OOM_PARTIAL");
+  if (partial != nullptr && std::string_view{partial} == "1" && block != nullptr &&
+      !tl_block_whole_device && block->ooms == 0) {
+    throw rmm::out_of_memory("probe block test: out of memory short of the whole device");
   }
+}
 
-  void append_radius_pairs(vss::radius_pairs& kept)
-  {
-    if (kept.rows.size() == 0) { return; }
-    auto const pairs = static_cast<std::int64_t>(kept.rows.size());
-    if (!count_only) {
-      found.left.push_back(std::make_unique<cudf::column>(
-        std::move(kept.rows), cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED), 0));
-      found.neighbors.push_back(std::make_unique<cudf::column>(
-        std::move(kept.ids), cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED), 0));
-      found.distances.push_back(std::make_unique<cudf::column>(
-        std::move(kept.distances), cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED), 0));
+void sirius_physical_vector_join_stream::clustered_search::run_stretches()
+{
+  // The stretched sweep 0: round i filters stretch i of every cluster, under the bounds the
+  // merge after round i - 1 left (the seed for round 0). The device lists stay put, so the
+  // pieces' rows are where the slices left them. A group grows past bounded_group slices while
+  // even all of its pairs would fit the buffer, so it cannot overflow: with few probe rows a
+  // round is a few launches, not one per bounded_group clusters (10k probes, 4,096 clusters:
+  // 16 checks a round, each reading the buffer's fill back).
+  for (auto const& round : stretches) {
+    auto const emitted_before = w.bounded_emitted;
+    std::int64_t group_pairs  = 0;  // the group's pairs, were every one to pass
+    for (auto const& piece : round) {
+      if (joins_group(piece.m, piece.n)) {
+        deferred.push_back(piece);
+      } else {
+        launch_bounded(piece);
+      }
+      ++w.bounded_launches;
+      w.bounded_padded += ((piece.n + 127) / 128) * ((piece.m + 127) / 128);
+      group.push_back(piece);
+      group_pairs += piece.m * piece.n;
+      if (group.size() >= plan.bounded_group &&
+          group_pairs > w.buffer.candidates->capacity() - w.buffer.pending) {
+        check_group();
+        group_pairs = 0;
+      } else if (check_launch(piece)) {
+        group_pairs = 0;
+      }
     }
-    note_radius_part(pairs);
+    check_group();
+    flush();
+    if (dbg) { w.stretch_pairs.push_back(w.bounded_emitted - emitted_before); }
   }
+}
 
-  /// Open pairs a radius join logs before it settles them (settle_half_radius()): 16 bytes each
-  /// on the host, whatever share of the pairs straddles the radius.
-  static constexpr std::size_t kHalfRadiusLogPairs = std::size_t{1} << 22;
+/// The bound a radius join's FP16 filter over a scanned corpus runs under. A pair the FP32
+/// answer keeps (sqrtf(D) <= eps) has D below the square of the next float past eps, and its
+/// squared distance in exact arithmetic within D's rounding, for FP32 sums of the d terms in any
+/// order: the filter limit of this bound admits it (vss::float16_bound_limit()).
+float sirius_physical_vector_join_stream::clustered_search::half_radius_filter_bound() const
+{
+  auto const next = static_cast<double>(std::nextafter(plan.search_radius, INFINITY));
+  auto const sums = 1.01 * static_cast<double>(dim + 4) * 0x1p-24;
+  return std::nextafter(static_cast<float>(next * next * (1 + 2 * sums)), INFINITY);
+}
 
-  /// kHalfRadiusLogPairs, or SIRIUS_VSS_HALF_RADIUS_LOG_PAIRS (tests: a small log settles often).
-  [[nodiscard]] static std::size_t read_half_radius_log_pairs()
-  {
-    auto const* v = std::getenv("SIRIUS_VSS_HALF_RADIUS_LOG_PAIRS");
-    return v != nullptr ? std::max<std::size_t>(2, std::strtoull(v, nullptr, 10))
-                        : kHalfRadiusLogPairs;
+/// The bound a radius join's filter over FLOAT16 lists runs under. A pair the re-score keeps
+/// (D <= plan.radius_bound) has its squared distance in exact arithmetic within D's rounding, the
+/// allowance half_radius_filter_bound() makes: the filter limit of this bound admits it.
+float sirius_physical_vector_join_stream::clustered_search::half_lists_filter_bound() const
+{
+  auto const sums = 1.01 * static_cast<double>(dim + 4) * 0x1p-24;
+  return std::nextafter(static_cast<float>(static_cast<double>(plan.radius_bound) * (1 + 2 * sums)),
+                        INFINITY);
+}
+
+void sirius_physical_vector_join_stream::clustered_search::append_radius_pairs(
+  vss::radius_pairs& kept)
+{
+  if (kept.rows.size() == 0) { return; }
+  auto const pairs = static_cast<std::int64_t>(kept.rows.size());
+  if (!count_only) {
+    found.left.push_back(std::make_unique<cudf::column>(
+      std::move(kept.rows), cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED), 0));
+    found.neighbors.push_back(std::make_unique<cudf::column>(
+      std::move(kept.ids), cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED), 0));
+    found.distances.push_back(std::make_unique<cudf::column>(
+      std::move(kept.distances), cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED), 0));
   }
+  note_radius_part(pairs);
+}
 
-  /// A radius join's candidates over a corpus of half-rounded rows, re-scored against the half
-  /// copies: each pair is in, out or open by its interval against the radius
-  /// (vss::half_verdicts()). The in pairs join the answer, reporting the distance to the
-  /// corpus row's half copy (from the probe row's half copy with half_probe), and the open ones
-  /// are logged for settle_half_radius(). With SIRIUS_VSS_HALF_EXACT_DISTANCES=1 and the distance
-  /// read, every pair the rounding touched is open, so each reported distance is the FP32 one.
-  void half_radius_flush()
-  {
-    if (!chunk_error) {
-      throw std::logic_error(
-        "[sirius_physical_vector_join_stream] candidates over half-rounded rows outlived "
-        "their chunk");
-    }
-    auto const n               = w.buffer.pending;
-    bool const exact_distances = [] {
-      auto const* v = std::getenv("SIRIUS_VSS_HALF_EXACT_DISTANCES");
-      return v != nullptr && std::string_view{v} == "1";
-    }();
-    auto const piece = std::min<std::int64_t>(n, kHalfRadiusFlushPiece);
-    rmm::device_uvector<std::uint8_t> verdict(static_cast<std::size_t>(piece), stream, mr);
-    for (std::int64_t first = 0; first < n; first += piece) {
-      auto const count = std::min(piece, n - first);
-      vss::half_verdicts(w.buffer.candidates->distances.data() + first,
-                         w.buffer.candidates->ids.data() + first,
-                         chunk_error_base,
-                         chunk_error->data(),
-                         plan.half_probe ? w.buffer.candidates->rows.data() + first : nullptr,
-                         plan.half_probe ? s.probe.half_error->data() : nullptr,
-                         static_cast<double>(vss::half_interval_widening(dim)),
-                         vss::half_join_bound::radius(plan.search_radius),
-                         exact_distances && !count_only && _request.score_read,
-                         verdict.data(),
-                         count,
-                         stream);
-      auto in = vss::take_verdict(*w.buffer.candidates,
+/// kHalfRadiusLogPairs, or SIRIUS_VSS_HALF_RADIUS_LOG_PAIRS (tests: a small log settles often).
+std::size_t sirius_physical_vector_join_stream::clustered_search::read_half_radius_log_pairs()
+{
+  auto const* v = std::getenv("SIRIUS_VSS_HALF_RADIUS_LOG_PAIRS");
+  return v != nullptr ? std::max<std::size_t>(2, std::strtoull(v, nullptr, 10))
+                      : kHalfRadiusLogPairs;
+}
+
+/// A radius join's candidates over a corpus of half-rounded rows, re-scored against the half
+/// copies: each pair is in, out or open by its interval against the radius
+/// (vss::half_verdicts()). The in pairs join the answer, reporting the distance to the
+/// corpus row's half copy (from the probe row's half copy with half_probe), and the open ones
+/// are logged for settle_half_radius(). With SIRIUS_VSS_HALF_EXACT_DISTANCES=1 and the distance
+/// read, every pair the rounding touched is open, so each reported distance is the FP32 one.
+void sirius_physical_vector_join_stream::clustered_search::half_radius_flush()
+{
+  if (!chunk_error) {
+    throw std::logic_error(
+      "[sirius_physical_vector_join_stream] candidates over half-rounded rows outlived "
+      "their chunk");
+  }
+  auto const n               = w.buffer.pending;
+  bool const exact_distances = [] {
+    auto const* v = std::getenv("SIRIUS_VSS_HALF_EXACT_DISTANCES");
+    return v != nullptr && std::string_view{v} == "1";
+  }();
+  auto const piece = std::min<std::int64_t>(n, kHalfRadiusFlushPiece);
+  rmm::device_uvector<std::uint8_t> verdict(static_cast<std::size_t>(piece), stream, mr);
+  for (std::int64_t first = 0; first < n; first += piece) {
+    auto const count = std::min(piece, n - first);
+    vss::half_verdicts(w.buffer.candidates->distances.data() + first,
+                       w.buffer.candidates->ids.data() + first,
+                       chunk_error_base,
+                       chunk_error->data(),
+                       plan.half_probe ? w.buffer.candidates->rows.data() + first : nullptr,
+                       plan.half_probe ? s.probe.half_error->data() : nullptr,
+                       static_cast<double>(vss::half_interval_widening(dim)),
+                       vss::half_join_bound::radius(plan.search_radius),
+                       exact_distances && !count_only && _request.score_read,
+                       verdict.data(),
+                       count,
+                       stream);
+    auto in = vss::take_verdict(*w.buffer.candidates,
+                                first,
+                                count,
+                                verdict.data(),
+                                static_cast<std::uint8_t>(vss::half_tier::verdict::in),
+                                plan.sqrt_at_end,
+                                stream,
+                                mr);
+    w.half_radius_in += static_cast<std::int64_t>(in.rows.size());
+    append_radius_pairs(in);
+    auto open    = vss::take_verdict(*w.buffer.candidates,
                                   first,
                                   count,
                                   verdict.data(),
-                                  static_cast<std::uint8_t>(vss::half_tier::verdict::in),
-                                  plan.sqrt_at_end,
+                                  static_cast<std::uint8_t>(vss::half_tier::verdict::open),
+                                  false,
                                   stream,
                                   mr);
-      w.half_radius_in += static_cast<std::int64_t>(in.rows.size());
-      append_radius_pairs(in);
-      auto open    = vss::take_verdict(*w.buffer.candidates,
-                                    first,
-                                    count,
-                                    verdict.data(),
-                                    static_cast<std::uint8_t>(vss::half_tier::verdict::open),
-                                    false,
-                                    stream,
-                                    mr);
-      auto const m = open.rows.size();
-      if (m == 0) { continue; }
-      auto const at = w.log.rows.size();
-      w.log.rows.resize(at + m);
-      w.log.ids.resize(at + m);
-      w.log.distances.resize(at + m);
-      w.log.exact.resize(at + m, 0);
-      CUDF_CUDA_TRY(cudaMemcpyAsync(w.log.rows.data() + at,
-                                    open.rows.data(),
-                                    m * sizeof(std::int32_t),
-                                    cudaMemcpyDeviceToHost,
-                                    stream.get()));
-      CUDF_CUDA_TRY(cudaMemcpyAsync(w.log.ids.data() + at,
-                                    open.ids.data(),
-                                    m * sizeof(std::int64_t),
-                                    cudaMemcpyDeviceToHost,
-                                    stream.get()));
-      CUDF_CUDA_TRY(cudaMemcpyAsync(w.log.distances.data() + at,
-                                    open.distances.data(),
-                                    m * sizeof(float),
-                                    cudaMemcpyDeviceToHost,
-                                    stream.get()));
-      stream.sync();
-      w.log.logged += static_cast<std::int64_t>(m);
-      if (settle_off_walk()) {
-        if (w.log.rows.size() >= log_pairs / 2) { start_settle_off_walk(); }
-      } else if (w.log.rows.size() >= log_pairs) {
-        settle_half_radius(false);
-      }
-    }
-    w.half_radius_candidates += n;
-  }
-
-  /// Settles a radius join's logged open pairs: each one's FP32 corpus row is read (read_exact()),
-  /// its distance computed against the probe row's FP32 row by the kernel every re-score uses,
-  /// and the pair kept when the FP32 answer's own test keeps it. Runs whenever the log reaches
-  /// kHalfRadiusLogPairs pairs and, with @p last, at the end of the block's sweep, while its
-  /// probe rows are held.
-  void settle_half_radius(bool last)
-  {
-    nvtx_scoped_range const range{"vj settle"};
-    finish_settle_off_walk();
-    auto const total = w.log.rows.size();
-    if (total > 0) {
-      auto const from = std::chrono::steady_clock::now();
-      std::vector<std::uint32_t> pairs(total);
-      std::iota(pairs.begin(), pairs.end(), 0u);
-      read_exact(pairs);
-      std::vector<std::int32_t> rows;
-      std::vector<std::int64_t> ids;
-      std::vector<float> dist;
-      select_settled(w.log.vectors(), rows, ids, dist);
-      w.log.rows.clear();
-      w.log.ids.clear();
-      w.log.distances.clear();
-      w.log.exact.clear();
-      append_settled(rows, ids, dist);
-      w.half_radius_seconds += since(from);
-    }
-    if (!last) { return; }
-    report_half_radius();
-    vss::free_storage(w.log.rows);
-    vss::free_storage(w.log.ids);
-    vss::free_storage(w.log.distances);
-    vss::free_storage(w.log.exact);
-  }
-
-  /// The settled pairs of @p log within the radius, with the distances the answer reports.
-  void select_settled(vss::log_vectors log,
-                      std::vector<std::int32_t>& rows,
-                      std::vector<std::int64_t>& ids,
-                      std::vector<float>& dist) const
-  {
-    for (std::size_t i = 0; i < log.rows.size(); ++i) {
-      auto const d = log.distances[i];
-      if (!vss::half_tier::within_radius(d, plan.search_radius)) { continue; }
-      rows.push_back(log.rows[i]);
-      ids.push_back(log.ids[i]);
-      dist.push_back(plan.sqrt_at_end ? std::sqrt(std::max(d, 0.f)) : d);
+    auto const m = open.rows.size();
+    if (m == 0) { continue; }
+    auto const at = w.log.rows.size();
+    w.log.rows.resize(at + m);
+    w.log.ids.resize(at + m);
+    w.log.distances.resize(at + m);
+    w.log.exact.resize(at + m, 0);
+    CUDF_CUDA_TRY(cudaMemcpyAsync(w.log.rows.data() + at,
+                                  open.rows.data(),
+                                  m * sizeof(std::int32_t),
+                                  cudaMemcpyDeviceToHost,
+                                  stream.get()));
+    CUDF_CUDA_TRY(cudaMemcpyAsync(w.log.ids.data() + at,
+                                  open.ids.data(),
+                                  m * sizeof(std::int64_t),
+                                  cudaMemcpyDeviceToHost,
+                                  stream.get()));
+    CUDF_CUDA_TRY(cudaMemcpyAsync(w.log.distances.data() + at,
+                                  open.distances.data(),
+                                  m * sizeof(float),
+                                  cudaMemcpyDeviceToHost,
+                                  stream.get()));
+    stream.sync();
+    w.log.logged += static_cast<std::int64_t>(m);
+    if (settle_off_walk()) {
+      if (w.log.rows.size() >= log_pairs / 2) { start_settle_off_walk(); }
+    } else if (w.log.rows.size() >= log_pairs) {
+      settle_half_radius(false);
     }
   }
+  w.half_radius_candidates += n;
+}
 
-  /// Adds one settle's kept pairs to the task's answer, on the task's stream.
-  void append_settled(std::vector<std::int32_t> const& rows,
-                      std::vector<std::int64_t> const& ids,
-                      std::vector<float> const& dist)
-  {
-    ++w.half_radius_settles;
-    w.half_radius_kept += static_cast<std::int64_t>(rows.size());
-    if (!rows.empty()) {
-      vss::radius_pairs kept{rmm::device_uvector<std::int32_t>(rows.size(), stream, mr),
-                             rmm::device_uvector<std::int64_t>(ids.size(), stream, mr),
-                             rmm::device_uvector<float>(dist.size(), stream, mr)};
-      CUDF_CUDA_TRY(cudaMemcpyAsync(kept.rows.data(),
-                                    rows.data(),
-                                    rows.size() * sizeof(std::int32_t),
-                                    cudaMemcpyHostToDevice,
-                                    stream.get()));
-      CUDF_CUDA_TRY(cudaMemcpyAsync(kept.ids.data(),
-                                    ids.data(),
-                                    ids.size() * sizeof(std::int64_t),
-                                    cudaMemcpyHostToDevice,
-                                    stream.get()));
-      CUDF_CUDA_TRY(cudaMemcpyAsync(kept.distances.data(),
-                                    dist.data(),
-                                    dist.size() * sizeof(float),
-                                    cudaMemcpyHostToDevice,
-                                    stream.get()));
-      stream.sync();
-      append_radius_pairs(kept);
+/// Settles a radius join's logged open pairs: each one's FP32 corpus row is read (read_exact()),
+/// its distance computed against the probe row's FP32 row by the kernel every re-score uses,
+/// and the pair kept when the FP32 answer's own test keeps it. Runs whenever the log reaches
+/// kHalfRadiusLogPairs pairs and, with @p last, at the end of the block's sweep, while its
+/// probe rows are held.
+void sirius_physical_vector_join_stream::clustered_search::settle_half_radius(bool last)
+{
+  nvtx_scoped_range const range{"vj settle"};
+  finish_settle_off_walk();
+  auto const total = w.log.rows.size();
+  if (total > 0) {
+    auto const from = std::chrono::steady_clock::now();
+    std::vector<std::uint32_t> pairs(total);
+    std::iota(pairs.begin(), pairs.end(), 0u);
+    read_exact(pairs);
+    std::vector<std::int32_t> rows;
+    std::vector<std::int64_t> ids;
+    std::vector<float> dist;
+    select_settled(w.log.vectors(), rows, ids, dist);
+    w.log.rows.clear();
+    w.log.ids.clear();
+    w.log.distances.clear();
+    w.log.exact.clear();
+    append_settled(rows, ids, dist);
+    w.half_radius_seconds += since(from);
+  }
+  if (!last) { return; }
+  report_half_radius();
+  vss::free_storage(w.log.rows);
+  vss::free_storage(w.log.ids);
+  vss::free_storage(w.log.distances);
+  vss::free_storage(w.log.exact);
+}
+
+/// The settled pairs of @p log within the radius, with the distances the answer reports.
+void sirius_physical_vector_join_stream::clustered_search::select_settled(
+  vss::log_vectors log,
+  std::vector<std::int32_t>& rows,
+  std::vector<std::int64_t>& ids,
+  std::vector<float>& dist) const
+{
+  for (std::size_t i = 0; i < log.rows.size(); ++i) {
+    auto const d = log.distances[i];
+    if (!vss::half_tier::within_radius(d, plan.search_radius)) { continue; }
+    rows.push_back(log.rows[i]);
+    ids.push_back(log.ids[i]);
+    dist.push_back(plan.sqrt_at_end ? std::sqrt(std::max(d, 0.f)) : d);
+  }
+}
+
+/// Adds one settle's kept pairs to the task's answer, on the task's stream.
+void sirius_physical_vector_join_stream::clustered_search::append_settled(
+  std::vector<std::int32_t> const& rows,
+  std::vector<std::int64_t> const& ids,
+  std::vector<float> const& dist)
+{
+  ++w.half_radius_settles;
+  w.half_radius_kept += static_cast<std::int64_t>(rows.size());
+  if (!rows.empty()) {
+    vss::radius_pairs kept{rmm::device_uvector<std::int32_t>(rows.size(), stream, mr),
+                           rmm::device_uvector<std::int64_t>(ids.size(), stream, mr),
+                           rmm::device_uvector<float>(dist.size(), stream, mr)};
+    CUDF_CUDA_TRY(cudaMemcpyAsync(kept.rows.data(),
+                                  rows.data(),
+                                  rows.size() * sizeof(std::int32_t),
+                                  cudaMemcpyHostToDevice,
+                                  stream.get()));
+    CUDF_CUDA_TRY(cudaMemcpyAsync(kept.ids.data(),
+                                  ids.data(),
+                                  ids.size() * sizeof(std::int64_t),
+                                  cudaMemcpyHostToDevice,
+                                  stream.get()));
+    CUDF_CUDA_TRY(cudaMemcpyAsync(kept.distances.data(),
+                                  dist.data(),
+                                  dist.size() * sizeof(float),
+                                  cudaMemcpyHostToDevice,
+                                  stream.get()));
+    stream.sync();
+    append_radius_pairs(kept);
+  }
+}
+
+/// A pair task's full logs are settled off its thread while its walk goes on when their FP32
+/// rows come from the stored table and its probe rows are on the device: the settle then reads
+/// and scores without allocating, and nothing it touches is the walk's.
+bool sirius_physical_vector_join_stream::clustered_search::settle_off_walk() const
+{
+  return off_walk_switch && radius_join && pair_step != nullptr && !st.probe_rows_on_host &&
+         _op._half_table != nullptr && _op._half_position_column.has_value();
+}
+
+/// Hands the full log to the settling thread and goes on with an empty one, after the settle
+/// before it has finished and its pairs have joined the answer. Each log is half the inline
+/// settle's, so the two together hold what one held.
+void sirius_physical_vector_join_stream::clustered_search::start_settle_off_walk()
+{
+  finish_settle_off_walk();
+  auto const row_floats = static_cast<std::size_t>(dim);
+  settle_off.make_buffers(settle_piece_rows() * row_floats,
+                          settle_piece_pairs(),
+                          _op._route_column ? settle_piece_rows() * row_floats : 0,
+                          stream,
+                          mr);
+  if (_op._route_column && settle_probe_rows.empty()) { settle_probe_rows = block_corpus_rows(); }
+  auto& job = settle_off.the_job();
+  std::swap(job.rows, w.log.rows);
+  std::swap(job.ids, w.log.ids);
+  std::swap(job.distances, w.log.distances);
+  std::swap(job.exact, w.log.exact);
+  job.read_inline = false;
+  settle_off.start([this] { run_settle_off_walk(); });
+}
+
+/// On the settling thread: the job's log settled into its kept pairs, unless a row of it is not
+/// in the stored table (then the pair thread settles it at the join).
+void sirius_physical_vector_join_stream::clustered_search::run_settle_off_walk()
+{
+  nvtx_scoped_range const range{"vj settle off walk"};
+  auto& job         = settle_off.the_job();
+  auto const from   = std::chrono::steady_clock::now();
+  auto const reader = _op.fp32_rows();
+  auto const table  = [&](std::int64_t id) {
+    return vss::table_rows::is_table_locator(reader.place(id));
+  };
+  for (std::size_t i = 0; i < job.rows.size(); ++i) {
+    if (!table(job.ids[i]) ||
+        (_op._route_column && !table(settle_probe_rows[static_cast<std::size_t>(job.rows[i])]))) {
+      job.read_inline = true;
+      return;
     }
   }
+  std::vector<std::uint32_t> pairs(job.rows.size());
+  std::iota(pairs.begin(), pairs.end(), 0u);
+  vss::log_vectors const log{job.rows, job.ids, job.distances, job.exact};
+  read_exact_on(pairs, log, settle_off.stream(), &settle_off.buffers());
+  select_settled(log, job.kept_rows, job.kept_ids, job.kept_distances);
+  job.seconds = since(from);
+}
 
-  /// A pair task's full logs are settled off its thread while its walk goes on when their FP32
-  /// rows come from the stored table and its probe rows are on the device: the settle then reads
-  /// and scores without allocating, and nothing it touches is the walk's.
-  [[nodiscard]] bool settle_off_walk() const
-  {
-    return off_walk_switch && radius_join && pair_step != nullptr && !st.probe_rows_on_host &&
-           _op._half_table != nullptr && _op._half_position_column.has_value();
-  }
-
-  /// Hands the full log to the settling thread and goes on with an empty one, after the settle
-  /// before it has finished and its pairs have joined the answer. Each log is half the inline
-  /// settle's, so the two together hold what one held.
-  void start_settle_off_walk()
-  {
-    finish_settle_off_walk();
-    auto const row_floats = static_cast<std::size_t>(dim);
-    settle_off.make_buffers(settle_piece_rows() * row_floats,
-                            settle_piece_pairs(),
-                            _op._route_column ? settle_piece_rows() * row_floats : 0,
-                            stream,
-                            mr);
-    if (_op._route_column && settle_probe_rows.empty()) { settle_probe_rows = block_corpus_rows(); }
-    auto& job = settle_off.the_job();
-    std::swap(job.rows, w.log.rows);
-    std::swap(job.ids, w.log.ids);
-    std::swap(job.distances, w.log.distances);
-    std::swap(job.exact, w.log.exact);
-    job.read_inline = false;
-    settle_off.start([this] { run_settle_off_walk(); });
-  }
-
-  /// On the settling thread: the job's log settled into its kept pairs, unless a row of it is not
-  /// in the stored table (then the pair thread settles it at the join).
-  void run_settle_off_walk()
-  {
-    nvtx_scoped_range const range{"vj settle off walk"};
-    auto& job         = settle_off.the_job();
-    auto const from   = std::chrono::steady_clock::now();
-    auto const reader = _op.fp32_rows();
-    auto const table  = [&](std::int64_t id) {
-      return vss::table_rows::is_table_locator(reader.place(id));
-    };
-    for (std::size_t i = 0; i < job.rows.size(); ++i) {
-      if (!table(job.ids[i]) ||
-          (_op._route_column && !table(settle_probe_rows[static_cast<std::size_t>(job.rows[i])]))) {
-        job.read_inline = true;
-        return;
-      }
-    }
+/// On the pair thread: waits for the settle in flight, rethrowing its error, and adds its pairs
+/// to the answer.
+void sirius_physical_vector_join_stream::clustered_search::finish_settle_off_walk()
+{
+  auto const w0     = std::chrono::steady_clock::now();
+  bool const waited = settle_off.wait();
+  if (half_times()) { w.reads.off_walk_wait_seconds += since(w0); }
+  if (!waited) { return; }
+  auto& job = settle_off.the_job();
+  if (job.read_inline) {
+    auto const from = std::chrono::steady_clock::now();
     std::vector<std::uint32_t> pairs(job.rows.size());
     std::iota(pairs.begin(), pairs.end(), 0u);
     vss::log_vectors const log{job.rows, job.ids, job.distances, job.exact};
-    read_exact_on(pairs, log, settle_off.stream(), &settle_off.buffers());
+    read_exact_on(pairs, log, stream, nullptr);
     select_settled(log, job.kept_rows, job.kept_ids, job.kept_distances);
     job.seconds = since(from);
   }
+  append_settled(job.kept_rows, job.kept_ids, job.kept_distances);
+  w.half_radius_seconds += job.seconds;
+  ++w.half_radius_off_walk;
+  job.rows.clear();
+  job.ids.clear();
+  job.distances.clear();
+  job.exact.clear();
+  job.kept_rows.clear();
+  job.kept_ids.clear();
+  job.kept_distances.clear();
+  job.seconds = 0;
+}
 
-  /// On the pair thread: waits for the settle in flight, rethrowing its error, and adds its pairs
-  /// to the answer.
-  void finish_settle_off_walk()
-  {
-    auto const w0     = std::chrono::steady_clock::now();
-    bool const waited = settle_off.wait();
-    if (half_times()) { w.reads.off_walk_wait_seconds += since(w0); }
-    if (!waited) { return; }
-    auto& job = settle_off.the_job();
-    if (job.read_inline) {
-      auto const from = std::chrono::steady_clock::now();
-      std::vector<std::uint32_t> pairs(job.rows.size());
-      std::iota(pairs.begin(), pairs.end(), 0u);
-      vss::log_vectors const log{job.rows, job.ids, job.distances, job.exact};
-      read_exact_on(pairs, log, stream, nullptr);
-      select_settled(log, job.kept_rows, job.kept_ids, job.kept_distances);
-      job.seconds = since(from);
+/// The block's settle_row_cache, where its settles made one (debug only).
+void sirius_physical_vector_join_stream::clustered_search::report_row_cache() const
+{
+  if (!dbg || !row_cache_rows) { return; }
+  std::fprintf(stderr,
+               "[vecjoin-phase] settle row cache: %zu rows kept in %.1f MiB of a %.1f MiB cap, "
+               "%lld rows taken from it, %lld probe rows read\n",
+               row_cache_rows->rows_held(),
+               static_cast<double>(row_cache_rows->bytes_held()) / 1048576.0,
+               static_cast<double>(row_cache_rows->cap_bytes()) / 1048576.0,
+               static_cast<long long>(w.reads.cached_rows),
+               static_cast<long long>(w.reads.probe_rows));
+}
+
+/// What fills the host pool when this block's settle row cache is made (debug only): the corpus
+/// batches there, the settle row caches, and the rest (the blocks' rows on the host, staging).
+void sirius_physical_vector_join_stream::clustered_search::report_host_pool(
+  cucascade::memory::fixed_size_host_memory_resource const* pool) const
+{
+  if (!dbg || pool == nullptr) { return; }
+  std::size_t corpus_host = 0, corpus_chunks = 0;
+  if (_op._build_side && _op._build_side->repo() != nullptr && _op._corpus != nullptr) {
+    auto const ids = _op._build_side->batch_ids();
+    for (std::size_t j = 0; j < ids.size() && j < _op._corpus->num_chunks(); ++j) {
+      auto batch = _op._build_side->repo()->get_data_batch_by_id(ids[j], 0);
+      if (batch == nullptr) { continue; }
+      auto ro = batch->to_read_only();
+      if (ro.get_current_tier() != cucascade::memory::Tier::HOST || ro.get_data() == nullptr) {
+        continue;
+      }
+      auto const& table =
+        *ro.get_data()->cast<cucascade::host_data_representation>().get_host_table();
+      if (table.allocation) {
+        corpus_host += table.allocation->get_blocks().size() * table.allocation->block_size();
+      }
+      ++corpus_chunks;
     }
-    append_settled(job.kept_rows, job.kept_ids, job.kept_distances);
-    w.half_radius_seconds += job.seconds;
-    ++w.half_radius_off_walk;
-    job.rows.clear();
-    job.ids.clear();
-    job.distances.clear();
-    job.exact.clear();
-    job.kept_rows.clear();
-    job.kept_ids.clear();
-    job.kept_distances.clear();
-    job.seconds = 0;
   }
+  auto const used   = pool->get_total_allocated_bytes();
+  auto const caches = _op._settle_cache_live.load();
+  auto const gib    = [](std::size_t v) { return static_cast<double>(v) / 1073741824.0; };
+  std::fprintf(stderr,
+               "[vecjoin-phase] host pool at a settle row cache's start: %.1f GiB allocated, "
+               "%.1f GiB reserved, %.1f GiB free; corpus batches %.1f GiB (%zu chunks), settle "
+               "row caches %.1f GiB, the rest %.1f GiB; this cache planned %.1f GiB\n",
+               gib(used),
+               gib(pool->get_total_reserved_bytes()),
+               gib(pool->get_available_memory()),
+               gib(corpus_host),
+               corpus_chunks,
+               gib(caches),
+               gib(used > corpus_host + caches ? used - corpus_host - caches : 0),
+               gib(_op._settle_cache_bytes));
+}
 
-  /// The block's settle_row_cache, where its settles made one (debug only).
-  void report_row_cache() const
-  {
-    if (!dbg || !row_cache_rows) { return; }
+/// The settles' wall time by step (SIRIUS_VSS_HALF_TIMES=1).
+void sirius_physical_vector_join_stream::clustered_search::report_settle_steps() const
+{
+  if (!half_times()) { return; }
+  auto const& r = w.reads;
+  std::fprintf(stderr,
+               "[vecjoin-phase] settle steps: total %.3f s = lock %.3f + sort %.3f + first "
+               "probe rows (list %.3f, read %.3f, keep %.3f) + prepare %.3f + finish %.3f (read "
+               "wait %.3f) + keep %.3f + order %.3f + corpus copy %.3f + probe rows (host %.3f, "
+               "of it read %.3f; copy %.3f) + score %.3f; pair thread waited %.3f s for "
+               "settles off the walk\n",
+               r.total_seconds,
+               r.lock_seconds,
+               r.sort_seconds,
+               r.first_list_seconds,
+               r.first_read_seconds,
+               r.first_keep_seconds,
+               r.prepare_seconds,
+               r.finish_seconds,
+               r.wait_seconds,
+               r.keep_seconds,
+               r.order_seconds,
+               r.corpus_copy_seconds,
+               r.probe_host_seconds,
+               r.probe_read_seconds,
+               r.probe_copy_seconds,
+               r.kernel_seconds,
+               r.off_walk_wait_seconds);
+}
+
+/// What this task's radius join over half-rounded rows logged and settled (debug only).
+void sirius_physical_vector_join_stream::clustered_search::report_half_radius() const
+{
+  if (!dbg) { return; }
+  report_row_cache();
+  std::fprintf(
+    stderr,
+    "[vecjoin-phase] half radius: %lld candidates, %lld in, %lld open, %lld open "
+    "kept, %lld settles (%lld off the walk), %lld rows read (%lld from the table) in %.3f "
+    "s, settle "
+    "%.3f s over %lld pieces in %lld reads\n",
+    static_cast<long long>(w.half_radius_candidates),
+    static_cast<long long>(w.half_radius_in),
+    static_cast<long long>(w.log.logged),
+    static_cast<long long>(w.half_radius_kept),
+    static_cast<long long>(w.half_radius_settles),
+    static_cast<long long>(w.half_radius_off_walk),
+    static_cast<long long>(w.reads.rows),
+    static_cast<long long>(w.reads.table_rows),
+    w.reads.seconds,
+    w.half_radius_seconds,
+    static_cast<long long>(w.reads.pieces),
+    static_cast<long long>(w.reads.groups));
+  if (_op._half_table != nullptr) {
+    std::fprintf(
+      stderr, "[vecjoin-phase] table rows so far: %s\n", _op._half_table->stats().c_str());
+  }
+  if (half_times()) {
     std::fprintf(stderr,
-                 "[vecjoin-phase] settle row cache: %zu rows kept in %.1f MiB of a %.1f MiB cap, "
-                 "%lld rows taken from it, %lld probe rows read\n",
-                 row_cache_rows->rows_held(),
-                 static_cast<double>(row_cache_rows->bytes_held()) / 1048576.0,
-                 static_cast<double>(row_cache_rows->cap_bytes()) / 1048576.0,
-                 static_cast<long long>(w.reads.cached_rows),
-                 static_cast<long long>(w.reads.probe_rows));
+                 "[vecjoin-phase] half radius settle times: sort %.3f s, corpus rows %.3f s "
+                 "(waited for %.3f s), order by probe row %.3f s, probe rows %.3f s, score %.3f s "
+                 "over %lld pieces in %lld reads\n",
+                 w.reads.sort_seconds,
+                 w.reads.seconds,
+                 w.reads.wait_seconds,
+                 w.reads.order_seconds,
+                 w.reads.probe_seconds,
+                 w.reads.kernel_seconds,
+                 static_cast<long long>(w.reads.pieces),
+                 static_cast<long long>(w.reads.groups));
+  }
+  report_settle_steps();
+}
+
+/// A pair task starts from the open pairs its block's earlier tasks logged and left unsettled.
+/// A copy: the block's log stays as it was for a retry of this task.
+void sirius_physical_vector_join_stream::clustered_search::take_open_pairs()
+{
+  auto const& open = st.carried_open;
+  w.log.rows       = open.rows;
+  w.log.ids        = open.ids;
+  w.log.distances  = open.distances;
+  w.log.exact      = open.exact;
+}
+
+/// Turns the accumulator of upper ends and the logged pairs into each row's k nearest by FP32
+/// distance to the corpus rows themselves, of which the search has only read half-rounded copies.
+///
+/// For row r let U be its k-th smallest upper end (the accumulator's last entry): k pairs lie
+/// within U, so r's k-th FP32 distance does too. Every pair whose FP32 distance is within U has
+/// its lower end within U, passed the filter under a bound no smaller than U, and is in the log
+/// (or was dropped from it behind k nearer pairs, settle_crowded_rows()).
+/// The CONTENDERS are the logged pairs with lower end <= U; any other pair is farther than U
+/// and so strictly past the k-th. Then:
+///  - exactly k contenders (or fewer, a row with fewer than k candidates): they are the answer;
+///  - otherwise a contender is IN when fewer than k other contenders have a lower end within its
+///    upper end, since then at most k - 1 pairs can be as near as it. The rest are OPEN: the
+///    FP32 row of each is read (one row, from wherever its batch is) and its distance computed
+///    by the kernel every re-score uses, against the same probe row. The answer is the IN pairs
+///    and the nearest of the OPEN ones by those distances, up to k.
+/// A contender whose distance is already that one (its corpus row equals its half copy, and
+/// with half_probe its probe row does too) is not read.
+///
+/// The distance reported is the FP32 one for a pair that was read and, for one that was not,
+/// the distance to the half-rounded corpus row (with half_probe, between the two rows' half
+/// copies): within the corpus row's rounding error of the FP32 one, in distances (plus the probe
+/// row's with half_probe), so a row's distances, and its neighbours' order by them, can differ
+/// by that much from a join over the FP32 rows; the set of neighbours does not, up to ties at
+/// the k-th distance. SIRIUS_VSS_HALF_EXACT_DISTANCES=1 reads the FP32 row of every reported pair
+/// instead, up to k single-row reads a probe row. Runs while the block's probe rows are held.
+void sirius_physical_vector_join_stream::clustered_search::settle_half_intervals()
+{
+  auto const from = std::chrono::steady_clock::now();
+  auto const n    = static_cast<std::size_t>(n_left);
+  auto const k    = static_cast<std::size_t>(k_join);
+  // Read per block, not once per process: a test sets it for some joins only.
+  bool const exact_distances = [] {
+    auto const* v = std::getenv("SIRIUS_VSS_HALF_EXACT_DISTANCES");
+    return v != nullptr && std::string_view{v} == "1";
+  }();
+  std::vector<float> acc_d(n * k);
+  std::vector<std::int64_t> acc_n(n * k);
+  CUDF_CUDA_TRY(cudaMemcpyAsync(acc_d.data(),
+                                st.acc_distances->view().data<float>(),
+                                acc_d.size() * sizeof(float),
+                                cudaMemcpyDeviceToHost,
+                                stream.get()));
+  CUDF_CUDA_TRY(cudaMemcpyAsync(acc_n.data(),
+                                st.acc_neighbors->view().data<std::int64_t>(),
+                                acc_n.size() * sizeof(std::int64_t),
+                                cudaMemcpyDeviceToHost,
+                                stream.get()));
+  stream.sync();
+  if (vss::contender_log::checks_on()) { w.log.check_pairs_once(); }
+  auto& rows       = w.log.rows;
+  auto& ids        = w.log.ids;
+  auto& dist       = w.log.distances;
+  auto const total = rows.size();
+  // The log in row order.
+  std::vector<std::size_t> row_begin(n + 1, 0);
+  for (auto const r : rows) {
+    ++row_begin[static_cast<std::size_t>(r) + 1];
+  }
+  for (std::size_t r = 0; r < n; ++r) {
+    row_begin[r + 1] += row_begin[r];
+  }
+  std::vector<std::uint32_t> order(total);
+  {
+    auto at = row_begin;
+    for (std::size_t i = 0; i < total; ++i) {
+      order[at[static_cast<std::size_t>(rows[i])]++] = static_cast<std::uint32_t>(i);
+    }
+  }
+  enum : std::uint8_t { kOut, kIn, kOpen, kOpenExact };
+  std::vector<std::uint8_t> state(total, kOut);
+
+  // Host work only: no thread here touches the device.
+  auto const n_threads = std::clamp<std::size_t>(vss::usable_cpus(), 1, 64);
+  auto const over_rows = [&](auto const& body) {
+    vss::run_lanes(n_threads,
+                   [&](std::size_t t) { body(n * t / n_threads, n * (t + 1) / n_threads, t); });
+  };
+
+  std::vector<std::vector<std::uint32_t>> open_of(n_threads);
+  std::vector<std::size_t> contenders_of(n_threads, 0), open_rows_of(n_threads, 0);
+  over_rows([&](std::size_t first, std::size_t last, std::size_t t) {
+    std::vector<std::uint32_t> members;
+    std::vector<half_interval> intervals;
+    std::vector<double> lowers;
+    for (auto r = first; r < last; ++r) {
+      // Compared as distances: a root squared need not round back to what it was taken of.
+      auto const within = std::sqrt(static_cast<double>(acc_d[r * k + k - 1]));
+      members.clear();
+      intervals.clear();
+      lowers.clear();
+      for (auto x = row_begin[r]; x < row_begin[r + 1]; ++x) {
+        auto const i = order[x];
+        auto const v = logged_interval(i);
+        if (v.lower <= within) {
+          members.push_back(i);
+          intervals.push_back(v);
+          lowers.push_back(v.lower);
+        }
+      }
+      contenders_of[t] += members.size();
+      bool const settled = members.size() <= k;
+      std::sort(lowers.begin(), lowers.end());
+      bool open_row = false;
+      for (std::size_t m = 0; m < members.size(); ++m) {
+        auto const i     = members[m];
+        bool const exact = intervals[m].lower == intervals[m].upper;
+        // Its own lower end is among those counted.
+        bool const in =
+          settled || static_cast<std::size_t>(
+                       std::upper_bound(lowers.begin(), lowers.end(), intervals[m].upper) -
+                       lowers.begin()) <= k;
+        if (in && (exact || !exact_distances)) {
+          state[i] = kIn;
+        } else if (exact) {
+          state[i] = kOpenExact;
+          open_row = open_row || !in;
+        } else {
+          state[i] = kOpen;
+          open_of[t].push_back(i);
+          open_row = open_row || !in;
+        }
+      }
+      open_rows_of[t] += open_row ? 1 : 0;
+    }
+  });
+  std::vector<std::uint32_t> open;
+  std::size_t contenders = 0, open_rows = 0;
+  for (std::size_t t = 0; t < n_threads; ++t) {
+    open.insert(open.end(), open_of[t].begin(), open_of[t].end());
+    contenders += contenders_of[t];
+    open_rows += open_rows_of[t];
+  }
+  if (half_times()) { w.ht_classify += since(from); }
+  auto const read_before = w.reads.pairs;
+  read_exact(open);
+  auto const f0 = std::chrono::steady_clock::now();
+  for (auto const i : open) {
+    state[i] = kOpenExact;
   }
 
-  /// What fills the host pool when this block's settle row cache is made (debug only): the corpus
-  /// batches there, the settle row caches, and the rest (the blocks' rows on the host, staging).
-  void report_host_pool(cucascade::memory::fixed_size_host_memory_resource const* pool) const
-  {
-    if (!dbg || pool == nullptr) { return; }
-    std::size_t corpus_host = 0, corpus_chunks = 0;
-    if (_op._build_side && _op._build_side->repo() != nullptr && _op._corpus != nullptr) {
-      auto const ids = _op._build_side->batch_ids();
-      for (std::size_t j = 0; j < ids.size() && j < _op._corpus->num_chunks(); ++j) {
-        auto batch = _op._build_side->repo()->get_data_batch_by_id(ids[j], 0);
-        if (batch == nullptr) { continue; }
-        auto ro = batch->to_read_only();
-        if (ro.get_current_tier() != cucascade::memory::Tier::HOST || ro.get_data() == nullptr) {
-          continue;
+  std::atomic<bool> inconsistent{false};
+  over_rows([&](std::size_t first, std::size_t last, std::size_t) {
+    using scored = std::pair<float, std::int64_t>;
+    std::vector<scored> in, opened;
+    for (auto r = first; r < last; ++r) {
+      in.clear();
+      opened.clear();
+      for (auto x = row_begin[r]; x < row_begin[r + 1]; ++x) {
+        auto const i = order[x];
+        if (state[i] == kIn) {
+          in.emplace_back(dist[i], ids[i]);
+        } else if (state[i] == kOpenExact) {
+          opened.emplace_back(dist[i], ids[i]);
         }
-        auto const& table =
-          *ro.get_data()->cast<cucascade::host_data_representation>().get_host_table();
-        if (table.allocation) {
-          corpus_host += table.allocation->get_blocks().size() * table.allocation->block_size();
-        }
-        ++corpus_chunks;
+      }
+      if (in.size() > k) {
+        inconsistent = true;
+        continue;
+      }
+      auto const take = std::min(k - in.size(), opened.size());
+      std::partial_sort(
+        opened.begin(), opened.begin() + static_cast<std::ptrdiff_t>(take), opened.end());
+      in.insert(in.end(), opened.begin(), opened.begin() + static_cast<std::ptrdiff_t>(take));
+      std::sort(in.begin(), in.end());
+      for (std::size_t c = 0; c < k; ++c) {
+        acc_d[r * k + c] = c < in.size() ? in[c].first : std::numeric_limits<float>::infinity();
+        acc_n[r * k + c] = c < in.size() ? in[c].second : std::int64_t{-1};
       }
     }
-    auto const used   = pool->get_total_allocated_bytes();
-    auto const caches = _op._settle_cache_live.load();
-    auto const gib    = [](std::size_t v) { return static_cast<double>(v) / 1073741824.0; };
-    std::fprintf(stderr,
-                 "[vecjoin-phase] host pool at a settle row cache's start: %.1f GiB allocated, "
-                 "%.1f GiB reserved, %.1f GiB free; corpus batches %.1f GiB (%zu chunks), settle "
-                 "row caches %.1f GiB, the rest %.1f GiB; this cache planned %.1f GiB\n",
-                 gib(used),
-                 gib(pool->get_total_reserved_bytes()),
-                 gib(pool->get_available_memory()),
-                 gib(corpus_host),
-                 corpus_chunks,
-                 gib(caches),
-                 gib(used > corpus_host + caches ? used - corpus_host - caches : 0),
-                 gib(_op._settle_cache_bytes));
+  });
+  if (inconsistent) {
+    throw std::logic_error(
+      "[sirius_physical_vector_join_stream] more than k pairs were certain to be among a row's "
+      "k nearest");
   }
-
-  /// The settles' wall time by step (SIRIUS_VSS_HALF_TIMES=1).
-  void report_settle_steps() const
-  {
-    if (!half_times()) { return; }
-    auto const& r = w.reads;
+  if (half_times()) {
+    w.ht_final += since(f0);
     std::fprintf(stderr,
-                 "[vecjoin-phase] settle steps: total %.3f s = lock %.3f + sort %.3f + first "
-                 "probe rows (list %.3f, read %.3f, keep %.3f) + prepare %.3f + finish %.3f (read "
-                 "wait %.3f) + keep %.3f + order %.3f + corpus copy %.3f + probe rows (host %.3f, "
-                 "of it read %.3f; copy %.3f) + score %.3f; pair thread waited %.3f s for "
-                 "settles off the walk\n",
-                 r.total_seconds,
-                 r.lock_seconds,
-                 r.sort_seconds,
-                 r.first_list_seconds,
-                 r.first_read_seconds,
-                 r.first_keep_seconds,
-                 r.prepare_seconds,
-                 r.finish_seconds,
-                 r.wait_seconds,
-                 r.keep_seconds,
-                 r.order_seconds,
-                 r.corpus_copy_seconds,
-                 r.probe_host_seconds,
-                 r.probe_read_seconds,
-                 r.probe_copy_seconds,
-                 r.kernel_seconds,
-                 r.off_walk_wait_seconds);
+                 "[vecjoin-phase] half times: merge %.3f s over %lld flushes; log select %.3f s, "
+                 "copy %.3f s (%lld pairs kept), prune %.3f s (crowded %.3f s); settle classify "
+                 "%.3f s, reads %.3f s, probe rows %.3f s (%lld rows in %lld pieces), kernel "
+                 "%.3f s, final %.3f s\n",
+                 w.ht_merge,
+                 static_cast<long long>(w.ht_flushes),
+                 w.ht_log_select,
+                 w.ht_log_copy,
+                 static_cast<long long>(w.ht_log_kept),
+                 w.ht_log_prune,
+                 w.ht_log_crowded,
+                 w.ht_classify,
+                 w.reads.seconds,
+                 w.reads.probe_seconds,
+                 static_cast<long long>(w.reads.probe_rows_moved),
+                 static_cast<long long>(w.reads.pieces),
+                 w.reads.kernel_seconds,
+                 w.ht_final);
+    report_settle_steps();
   }
-
-  /// What this task's radius join over half-rounded rows logged and settled (debug only).
-  void report_half_radius() const
-  {
-    if (!dbg) { return; }
-    report_row_cache();
+  CUDF_CUDA_TRY(cudaMemcpyAsync(st.acc_distances->mutable_view().data<float>(),
+                                acc_d.data(),
+                                acc_d.size() * sizeof(float),
+                                cudaMemcpyHostToDevice,
+                                stream.get()));
+  CUDF_CUDA_TRY(cudaMemcpyAsync(st.acc_neighbors->mutable_view().data<std::int64_t>(),
+                                acc_n.data(),
+                                acc_n.size() * sizeof(std::int64_t),
+                                cudaMemcpyHostToDevice,
+                                stream.get()));
+  stream.sync();
+  if (dbg) {
     std::fprintf(
       stderr,
-      "[vecjoin-phase] half radius: %lld candidates, %lld in, %lld open, %lld open "
-      "kept, %lld settles (%lld off the walk), %lld rows read (%lld from the table) in %.3f "
-      "s, settle "
-      "%.3f s over %lld pieces in %lld reads\n",
-      static_cast<long long>(w.half_radius_candidates),
-      static_cast<long long>(w.half_radius_in),
+      "[vecjoin-phase] half intervals: %lld pairs logged, %zu held at the end, %.2f contenders "
+      "a row, %zu rows left open, %lld pairs read at the end and %lld before (%lld rows settled "
+      "early in %lld prunes), %lld FP32 corpus rows read in %.3f s (%lld from the table in "
+      "%.3f s), %lld FP32 probe rows read; settled in %.3f s; capped at append: %lld rows, "
+      "%lld pairs read, %lld dropped, %.3f s, %lld rows backed off\n",
       static_cast<long long>(w.log.logged),
-      static_cast<long long>(w.half_radius_kept),
-      static_cast<long long>(w.half_radius_settles),
-      static_cast<long long>(w.half_radius_off_walk),
+      total,
+      n == 0 ? 0.0 : static_cast<double>(contenders) / static_cast<double>(n),
+      open_rows,
+      static_cast<long long>(w.reads.pairs - read_before),
+      static_cast<long long>(read_before),
+      static_cast<long long>(w.log.rows_settled_early),
+      static_cast<long long>(w.log.prunes),
       static_cast<long long>(w.reads.rows),
-      static_cast<long long>(w.reads.table_rows),
       w.reads.seconds,
-      w.half_radius_seconds,
-      static_cast<long long>(w.reads.pieces),
-      static_cast<long long>(w.reads.groups));
+      static_cast<long long>(w.reads.table_rows),
+      w.reads.table_seconds,
+      static_cast<long long>(w.reads.probe_rows),
+      std::chrono::duration<double>(std::chrono::steady_clock::now() - from).count(),
+      static_cast<long long>(w.log.cap_rows),
+      static_cast<long long>(w.log.cap_read),
+      static_cast<long long>(w.log.cap_dropped),
+      w.log.cap_seconds,
+      static_cast<long long>(w.log.cap_backoffs));
+    report_row_cache();
     if (_op._half_table != nullptr) {
       std::fprintf(
         stderr, "[vecjoin-phase] table rows so far: %s\n", _op._half_table->stats().c_str());
     }
-    if (half_times()) {
-      std::fprintf(
-        stderr,
-        "[vecjoin-phase] half radius settle times: sort %.3f s, corpus rows %.3f s "
-        "(waited for %.3f s), order by probe row %.3f s, probe rows %.3f s, score %.3f s "
-        "over %lld pieces in %lld reads\n",
-        w.reads.sort_seconds,
-        w.reads.seconds,
-        w.reads.wait_seconds,
-        w.reads.order_seconds,
-        w.reads.probe_seconds,
-        w.reads.kernel_seconds,
-        static_cast<long long>(w.reads.pieces),
-        static_cast<long long>(w.reads.groups));
-    }
-    report_settle_steps();
   }
+  release_half_log();
+}
 
-  /// A pair task starts from the open pairs its block's earlier tasks logged and left unsettled.
-  /// A copy: the block's log stays as it was for a retry of this task.
-  void take_open_pairs()
-  {
-    auto const& open = st.carried_open;
-    w.log.rows       = open.rows;
-    w.log.ids        = open.ids;
-    w.log.distances  = open.distances;
-    w.log.exact      = open.exact;
+/// A k-NN block past its walk: what only the walk reads goes, and the block gives the next
+/// block's walk its place while it settles (settle_beside_next_walk() of the operator).
+void sirius_physical_vector_join_stream::clustered_search::settle_beside_next_walk()
+{
+  if (pair_step != nullptr || join_in == nullptr || !join_in->block() ||
+      !_op.topk_settle_overlap_planned()) {
+    return;
   }
-
-  /// Turns the accumulator of upper ends and the logged pairs into each row's k nearest by FP32
-  /// distance to the corpus rows themselves, of which the search has only read half-rounded copies.
-  ///
-  /// For row r let U be its k-th smallest upper end (the accumulator's last entry): k pairs lie
-  /// within U, so r's k-th FP32 distance does too. Every pair whose FP32 distance is within U has
-  /// its lower end within U, passed the filter under a bound no smaller than U, and is in the log
-  /// (or was dropped from it behind k nearer pairs, settle_crowded_rows()).
-  /// The CONTENDERS are the logged pairs with lower end <= U; any other pair is farther than U
-  /// and so strictly past the k-th. Then:
-  ///  - exactly k contenders (or fewer, a row with fewer than k candidates): they are the answer;
-  ///  - otherwise a contender is IN when fewer than k other contenders have a lower end within its
-  ///    upper end, since then at most k - 1 pairs can be as near as it. The rest are OPEN: the
-  ///    FP32 row of each is read (one row, from wherever its batch is) and its distance computed
-  ///    by the kernel every re-score uses, against the same probe row. The answer is the IN pairs
-  ///    and the nearest of the OPEN ones by those distances, up to k.
-  /// A contender whose distance is already that one (its corpus row equals its half copy, and
-  /// with half_probe its probe row does too) is not read.
-  ///
-  /// The distance reported is the FP32 one for a pair that was read and, for one that was not,
-  /// the distance to the half-rounded corpus row (with half_probe, between the two rows' half
-  /// copies): within the corpus row's rounding error of the FP32 one, in distances (plus the probe
-  /// row's with half_probe), so a row's distances, and its neighbours' order by them, can differ
-  /// by that much from a join over the FP32 rows; the set of neighbours does not, up to ties at
-  /// the k-th distance. SIRIUS_VSS_HALF_EXACT_DISTANCES=1 reads the FP32 row of every reported pair
-  /// instead, up to k single-row reads a probe row. Runs while the block's probe rows are held.
-  void settle_half_intervals()
-  {
-    auto const from = std::chrono::steady_clock::now();
-    auto const n    = static_cast<std::size_t>(n_left);
-    auto const k    = static_cast<std::size_t>(k_join);
-    // Read per block, not once per process: a test sets it for some joins only.
-    bool const exact_distances = [] {
-      auto const* v = std::getenv("SIRIUS_VSS_HALF_EXACT_DISTANCES");
-      return v != nullptr && std::string_view{v} == "1";
-    }();
-    std::vector<float> acc_d(n * k);
-    std::vector<std::int64_t> acc_n(n * k);
-    CUDF_CUDA_TRY(cudaMemcpyAsync(acc_d.data(),
-                                  st.acc_distances->view().data<float>(),
-                                  acc_d.size() * sizeof(float),
-                                  cudaMemcpyDeviceToHost,
-                                  stream.get()));
-    CUDF_CUDA_TRY(cudaMemcpyAsync(acc_n.data(),
-                                  st.acc_neighbors->view().data<std::int64_t>(),
-                                  acc_n.size() * sizeof(std::int64_t),
-                                  cudaMemcpyDeviceToHost,
-                                  stream.get()));
-    stream.sync();
-    if (vss::contender_log::checks_on()) { w.log.check_pairs_once(); }
-    auto& rows       = w.log.rows;
-    auto& ids        = w.log.ids;
-    auto& dist       = w.log.distances;
-    auto const total = rows.size();
-    // The log in row order.
-    std::vector<std::size_t> row_begin(n + 1, 0);
-    for (auto const r : rows) {
-      ++row_begin[static_cast<std::size_t>(r) + 1];
-    }
-    for (std::size_t r = 0; r < n; ++r) {
-      row_begin[r + 1] += row_begin[r];
-    }
-    std::vector<std::uint32_t> order(total);
-    {
-      auto at = row_begin;
-      for (std::size_t i = 0; i < total; ++i) {
-        order[at[static_cast<std::size_t>(rows[i])]++] = static_cast<std::uint32_t>(i);
-      }
-    }
-    enum : std::uint8_t { kOut, kIn, kOpen, kOpenExact };
-    std::vector<std::uint8_t> state(total, kOut);
-
-    // Host work only: no thread here touches the device.
-    auto const n_threads = std::clamp<std::size_t>(vss::usable_cpus(), 1, 64);
-    auto const over_rows = [&](auto const& body) {
-      vss::run_lanes(n_threads,
-                     [&](std::size_t t) { body(n * t / n_threads, n * (t + 1) / n_threads, t); });
-    };
-
-    std::vector<std::vector<std::uint32_t>> open_of(n_threads);
-    std::vector<std::size_t> contenders_of(n_threads, 0), open_rows_of(n_threads, 0);
-    over_rows([&](std::size_t first, std::size_t last, std::size_t t) {
-      std::vector<std::uint32_t> members;
-      std::vector<half_interval> intervals;
-      std::vector<double> lowers;
-      for (auto r = first; r < last; ++r) {
-        // Compared as distances: a root squared need not round back to what it was taken of.
-        auto const within = std::sqrt(static_cast<double>(acc_d[r * k + k - 1]));
-        members.clear();
-        intervals.clear();
-        lowers.clear();
-        for (auto x = row_begin[r]; x < row_begin[r + 1]; ++x) {
-          auto const i = order[x];
-          auto const v = logged_interval(i);
-          if (v.lower <= within) {
-            members.push_back(i);
-            intervals.push_back(v);
-            lowers.push_back(v.lower);
-          }
-        }
-        contenders_of[t] += members.size();
-        bool const settled = members.size() <= k;
-        std::sort(lowers.begin(), lowers.end());
-        bool open_row = false;
-        for (std::size_t m = 0; m < members.size(); ++m) {
-          auto const i     = members[m];
-          bool const exact = intervals[m].lower == intervals[m].upper;
-          // Its own lower end is among those counted.
-          bool const in =
-            settled || static_cast<std::size_t>(
-                         std::upper_bound(lowers.begin(), lowers.end(), intervals[m].upper) -
-                         lowers.begin()) <= k;
-          if (in && (exact || !exact_distances)) {
-            state[i] = kIn;
-          } else if (exact) {
-            state[i] = kOpenExact;
-            open_row = open_row || !in;
-          } else {
-            state[i] = kOpen;
-            open_of[t].push_back(i);
-            open_row = open_row || !in;
-          }
-        }
-        open_rows_of[t] += open_row ? 1 : 0;
-      }
-    });
-    std::vector<std::uint32_t> open;
-    std::size_t contenders = 0, open_rows = 0;
-    for (std::size_t t = 0; t < n_threads; ++t) {
-      open.insert(open.end(), open_of[t].begin(), open_of[t].end());
-      contenders += contenders_of[t];
-      open_rows += open_rows_of[t];
-    }
-    if (half_times()) { w.ht_classify += since(from); }
-    auto const read_before = w.reads.pairs;
-    read_exact(open);
-    auto const f0 = std::chrono::steady_clock::now();
-    for (auto const i : open) {
-      state[i] = kOpenExact;
-    }
-
-    std::atomic<bool> inconsistent{false};
-    over_rows([&](std::size_t first, std::size_t last, std::size_t) {
-      using scored = std::pair<float, std::int64_t>;
-      std::vector<scored> in, opened;
-      for (auto r = first; r < last; ++r) {
-        in.clear();
-        opened.clear();
-        for (auto x = row_begin[r]; x < row_begin[r + 1]; ++x) {
-          auto const i = order[x];
-          if (state[i] == kIn) {
-            in.emplace_back(dist[i], ids[i]);
-          } else if (state[i] == kOpenExact) {
-            opened.emplace_back(dist[i], ids[i]);
-          }
-        }
-        if (in.size() > k) {
-          inconsistent = true;
-          continue;
-        }
-        auto const take = std::min(k - in.size(), opened.size());
-        std::partial_sort(
-          opened.begin(), opened.begin() + static_cast<std::ptrdiff_t>(take), opened.end());
-        in.insert(in.end(), opened.begin(), opened.begin() + static_cast<std::ptrdiff_t>(take));
-        std::sort(in.begin(), in.end());
-        for (std::size_t c = 0; c < k; ++c) {
-          acc_d[r * k + c] = c < in.size() ? in[c].first : std::numeric_limits<float>::infinity();
-          acc_n[r * k + c] = c < in.size() ? in[c].second : std::int64_t{-1};
-        }
-      }
-    });
-    if (inconsistent) {
-      throw std::logic_error(
-        "[sirius_physical_vector_join_stream] more than k pairs were certain to be among a row's "
-        "k nearest");
-    }
-    if (half_times()) {
-      w.ht_final += since(f0);
-      std::fprintf(stderr,
-                   "[vecjoin-phase] half times: merge %.3f s over %lld flushes; log select %.3f s, "
-                   "copy %.3f s (%lld pairs kept), prune %.3f s (crowded %.3f s); settle classify "
-                   "%.3f s, reads %.3f s, probe rows %.3f s (%lld rows in %lld pieces), kernel "
-                   "%.3f s, final %.3f s\n",
-                   w.ht_merge,
-                   static_cast<long long>(w.ht_flushes),
-                   w.ht_log_select,
-                   w.ht_log_copy,
-                   static_cast<long long>(w.ht_log_kept),
-                   w.ht_log_prune,
-                   w.ht_log_crowded,
-                   w.ht_classify,
-                   w.reads.seconds,
-                   w.reads.probe_seconds,
-                   static_cast<long long>(w.reads.probe_rows_moved),
-                   static_cast<long long>(w.reads.pieces),
-                   w.reads.kernel_seconds,
-                   w.ht_final);
-      report_settle_steps();
-    }
-    CUDF_CUDA_TRY(cudaMemcpyAsync(st.acc_distances->mutable_view().data<float>(),
-                                  acc_d.data(),
-                                  acc_d.size() * sizeof(float),
-                                  cudaMemcpyHostToDevice,
-                                  stream.get()));
-    CUDF_CUDA_TRY(cudaMemcpyAsync(st.acc_neighbors->mutable_view().data<std::int64_t>(),
-                                  acc_n.data(),
-                                  acc_n.size() * sizeof(std::int64_t),
-                                  cudaMemcpyHostToDevice,
-                                  stream.get()));
-    stream.sync();
+  s.routed.reset();
+  w.buffer.candidates.reset();
+  w.buffer.gap_limit.reset();
+  s.probe.release_walk_only();
+  routed_queries.reset();
+  routed_i8.reset();
+  routed_sq.reset();
+  routed_f16.reset();
+  routed_sqf.reset();
+  chunk_error.reset();
+  own_code_limit.reset();
+  stream.sync();
+  walk.synchronize_staging();
+  auto const block_number = static_cast<long long>(*join_in->block());
+  vss::audit_device_accounting("walk end", block_number, *mem_space, stream);
+  if (_op.settle_beside_next_walk(
+        *join_in, *mem_space, stream, n_left, !st.probe_rows_on_host, st.swap)) {
+    vss::audit_device_accounting("settle beside the next walk", block_number, *mem_space, stream);
     if (dbg) {
       std::fprintf(
-        stderr,
-        "[vecjoin-phase] half intervals: %lld pairs logged, %zu held at the end, %.2f contenders "
-        "a row, %zu rows left open, %lld pairs read at the end and %lld before (%lld rows settled "
-        "early in %lld prunes), %lld FP32 corpus rows read in %.3f s (%lld from the table in "
-        "%.3f s), %lld FP32 probe rows read; settled in %.3f s; capped at append: %lld rows, "
-        "%lld pairs read, %lld dropped, %.3f s, %lld rows backed off\n",
-        static_cast<long long>(w.log.logged),
-        total,
-        n == 0 ? 0.0 : static_cast<double>(contenders) / static_cast<double>(n),
-        open_rows,
-        static_cast<long long>(w.reads.pairs - read_before),
-        static_cast<long long>(read_before),
-        static_cast<long long>(w.log.rows_settled_early),
-        static_cast<long long>(w.log.prunes),
-        static_cast<long long>(w.reads.rows),
-        w.reads.seconds,
-        static_cast<long long>(w.reads.table_rows),
-        w.reads.table_seconds,
-        static_cast<long long>(w.reads.probe_rows),
-        std::chrono::duration<double>(std::chrono::steady_clock::now() - from).count(),
-        static_cast<long long>(w.log.cap_rows),
-        static_cast<long long>(w.log.cap_read),
-        static_cast<long long>(w.log.cap_dropped),
-        w.log.cap_seconds,
-        static_cast<long long>(w.log.cap_backoffs));
-      report_row_cache();
-      if (_op._half_table != nullptr) {
+        stderr, "[vecjoin-phase] block %lld settles beside the next block's walk\n", block_number);
+    }
+  }
+  inject_test_oom("SIRIUS_VSS_TEST_SETTLE_OOM_ONE_IN", "in a k-NN block's settle");
+}
+
+/// Takes in what is still waiting, and leaves the accumulators as the answer reads them.
+void sirius_physical_vector_join_stream::clustered_search::finish()
+{
+  if (plan.any_bounded && !kept.empty()) { check_group(); }
+  for (auto& entry : kept) {
+    release_staged(entry.second);
+  }
+  kept.clear();
+  if (plan.any_bounded) {
+    check_group();
+    if (w.buffer.host_pairs.empty()) {
+      flush();
+    } else {
+      bring_pairs_back();
+    }
+    if (plan.half_intervals && !radius_join) { settle_beside_next_walk(); }
+    if (plan.half_intervals) { radius_join ? settle_half_radius(true) : settle_half_intervals(); }
+    // Lists hold layout rows; a scanned corpus's candidates already carry corpus rows.
+    if (plan.rescore && !radius_join && _lists != nullptr) {
+      vss::map_ids(st.acc_neighbors->mutable_view().data<std::int64_t>(),
+                   n_left * k_join,
+                   static_cast<std::int64_t const*>(_lists->row_ids->data()),
+                   stream);
+    }
+    if (dbg) {
+      std::fprintf(stderr,
+                   "[vecjoin-phase] bounded: %lld pairs passed, %lld merges, %lld launches, "
+                   "%lld 128x128 tiles; re-score %.3f s, take/merge %.3f s\n",
+                   static_cast<long long>(w.bounded_emitted),
+                   static_cast<long long>(w.bounded_merges),
+                   static_cast<long long>(w.bounded_launches),
+                   static_cast<long long>(w.bounded_padded),
+                   w.rescore_seconds,
+                   w.take_seconds);
+      if (plan.first_met) {
+        std::fprintf(stderr,
+                     "[vecjoin-phase] first-met: %lld (cluster, piece) rankings set the bounds\n",
+                     static_cast<long long>(w.first_met_slices));
+      }
+      std::fprintf(stderr,
+                   "[vecjoin-phase] replays: %lld launches, %lld 128x128 tiles made again after "
+                   "the buffer overflowed\n",
+                   static_cast<long long>(w.replay_launches),
+                   static_cast<long long>(w.replay_padded));
+      if (auto const* gpu =
+            mem_space
+              ->get_memory_resource_as<cucascade::memory::reservation_aware_resource_adaptor>();
+          gpu != nullptr) {
+        std::fprintf(stderr,
+                     "[vecjoin-phase] device bytes peak so far: %zu\n",
+                     gpu->get_peak_total_allocated_bytes());
+      }
+      if (w.pair_moves > 0 || w.slice_cuts > 0 || w.budget_flushes > 0) {
+        std::fprintf(stderr,
+                     "[vecjoin-phase] pairs to host: %lld moves, %lld pairs, %lld slice cuts, "
+                     "%lld flushes past the budget, %.3f s\n",
+                     static_cast<long long>(w.pair_moves),
+                     static_cast<long long>(w.pairs_moved),
+                     static_cast<long long>(w.slice_cuts),
+                     static_cast<long long>(w.budget_flushes),
+                     w.host_seconds);
+      }
+      if (plan.f16_bounded) {
+        auto const l = vss::f16_filter_launch_counts();
+        std::fprintf(stderr,
+                     "[vecjoin-phase] FP16 filter launches so far in this process: CUTLASS %lld "
+                     "single, %lld grouped; fused %lld single\n",
+                     static_cast<long long>(l.cutlass_single),
+                     static_cast<long long>(l.cutlass_group),
+                     static_cast<long long>(l.fused_single));
+      }
+      if (best_only) {
+        std::fprintf(stderr,
+                     "[vecjoin-phase] best match: %lld of those pairs re-scored\n",
+                     static_cast<long long>(st.best_rescored));
+      }
+      if (plan.gap_rescore) {
         std::fprintf(
-          stderr, "[vecjoin-phase] table rows so far: %s\n", _op._half_table->stats().c_str());
+          stderr,
+          "[vecjoin-phase] gap re-score: %lld of %lld candidates re-scored (trim %.3f s)\n",
+          static_cast<long long>(w.gap_rescored),
+          static_cast<long long>(w.bounded_emitted),
+          w.trim_seconds);
       }
     }
-    release_half_log();
+    if (plan.sqrt_at_end && !radius_join) {
+      vss::sqrt_in_place(st.acc_distances->mutable_view().data<float>(), n_left * k_join, stream);
+    }
   }
-
-  /// A k-NN block past its walk: what only the walk reads goes, and the block gives the next
-  /// block's walk its place while it settles (settle_beside_next_walk() of the operator).
-  void settle_beside_next_walk()
-  {
-    if (pair_step != nullptr || join_in == nullptr || !join_in->block() ||
-        !_op.topk_settle_overlap_planned()) {
-      return;
-    }
-    s.routed.reset();
-    w.buffer.candidates.reset();
-    w.buffer.gap_limit.reset();
-    s.probe.release_walk_only();
-    routed_queries.reset();
-    routed_i8.reset();
-    routed_sq.reset();
-    routed_f16.reset();
-    routed_sqf.reset();
-    chunk_error.reset();
-    own_code_limit.reset();
-    stream.sync();
-    walk.synchronize_staging();
-    auto const block_number = static_cast<long long>(*join_in->block());
-    vss::audit_device_accounting("walk end", block_number, *mem_space, stream);
-    if (_op.settle_beside_next_walk(
-          *join_in, *mem_space, stream, n_left, !st.probe_rows_on_host, st.swap)) {
-      vss::audit_device_accounting("settle beside the next walk", block_number, *mem_space, stream);
-      if (dbg) {
-        std::fprintf(stderr,
-                     "[vecjoin-phase] block %lld settles beside the next block's walk\n",
-                     block_number);
-      }
-    }
-    inject_test_oom("SIRIUS_VSS_TEST_SETTLE_OOM_ONE_IN", "in a k-NN block's settle");
+  if (dbg) {
+    std::fprintf(stderr,
+                 "[vecjoin-phase] plain FP32 search: %lld slices so far\n",
+                 static_cast<long long>(w.plain_slices));
   }
-
-  /// Takes in what is still waiting, and leaves the accumulators as the answer reads them.
-  void finish()
-  {
-    if (plan.any_bounded && !kept.empty()) { check_group(); }
-    for (auto& entry : kept) {
-      release_staged(entry.second);
-    }
-    kept.clear();
-    if (plan.any_bounded) {
-      check_group();
-      if (w.buffer.host_pairs.empty()) {
-        flush();
-      } else {
-        bring_pairs_back();
+  if (best_only) {
+    st.best_ids_are_layout = plan.any_bounded && plan.rescore;
+    st.best_take_sqrt      = plan.sqrt_at_end;
+    emit_best();
+  }
+  if (plan.unit_cosine || plan.direct_cosine) {
+    if (radius_join) {
+      for (auto& part : found.distances) {
+        vss::scale_in_place(part->mutable_view().data<float>(), part->size(), 0.5f, stream);
       }
-      if (plan.half_intervals && !radius_join) { settle_beside_next_walk(); }
-      if (plan.half_intervals) { radius_join ? settle_half_radius(true) : settle_half_intervals(); }
-      // Lists hold layout rows; a scanned corpus's candidates already carry corpus rows.
-      if (plan.rescore && !radius_join && _lists != nullptr) {
-        vss::map_ids(st.acc_neighbors->mutable_view().data<std::int64_t>(),
-                     n_left * k_join,
-                     static_cast<std::int64_t const*>(_lists->row_ids->data()),
-                     stream);
-      }
-      if (dbg) {
-        std::fprintf(stderr,
-                     "[vecjoin-phase] bounded: %lld pairs passed, %lld merges, %lld launches, "
-                     "%lld 128x128 tiles; re-score %.3f s, take/merge %.3f s\n",
-                     static_cast<long long>(w.bounded_emitted),
-                     static_cast<long long>(w.bounded_merges),
-                     static_cast<long long>(w.bounded_launches),
-                     static_cast<long long>(w.bounded_padded),
-                     w.rescore_seconds,
-                     w.take_seconds);
-        if (plan.first_met) {
-          std::fprintf(stderr,
-                       "[vecjoin-phase] first-met: %lld (cluster, piece) rankings set the bounds\n",
-                       static_cast<long long>(w.first_met_slices));
-        }
-        std::fprintf(stderr,
-                     "[vecjoin-phase] replays: %lld launches, %lld 128x128 tiles made again after "
-                     "the buffer overflowed\n",
-                     static_cast<long long>(w.replay_launches),
-                     static_cast<long long>(w.replay_padded));
-        if (auto const* gpu =
-              mem_space
-                ->get_memory_resource_as<cucascade::memory::reservation_aware_resource_adaptor>();
-            gpu != nullptr) {
-          std::fprintf(stderr,
-                       "[vecjoin-phase] device bytes peak so far: %zu\n",
-                       gpu->get_peak_total_allocated_bytes());
-        }
-        if (w.pair_moves > 0 || w.slice_cuts > 0 || w.budget_flushes > 0) {
-          std::fprintf(stderr,
-                       "[vecjoin-phase] pairs to host: %lld moves, %lld pairs, %lld slice cuts, "
-                       "%lld flushes past the budget, %.3f s\n",
-                       static_cast<long long>(w.pair_moves),
-                       static_cast<long long>(w.pairs_moved),
-                       static_cast<long long>(w.slice_cuts),
-                       static_cast<long long>(w.budget_flushes),
-                       w.host_seconds);
-        }
-        if (plan.f16_bounded) {
-          auto const l = vss::f16_filter_launch_counts();
-          std::fprintf(stderr,
-                       "[vecjoin-phase] FP16 filter launches so far in this process: CUTLASS %lld "
-                       "single, %lld grouped; fused %lld single\n",
-                       static_cast<long long>(l.cutlass_single),
-                       static_cast<long long>(l.cutlass_group),
-                       static_cast<long long>(l.fused_single));
-        }
-        if (best_only) {
-          std::fprintf(stderr,
-                       "[vecjoin-phase] best match: %lld of those pairs re-scored\n",
-                       static_cast<long long>(st.best_rescored));
-        }
-        if (plan.gap_rescore) {
-          std::fprintf(
-            stderr,
-            "[vecjoin-phase] gap re-score: %lld of %lld candidates re-scored (trim %.3f s)\n",
-            static_cast<long long>(w.gap_rescored),
-            static_cast<long long>(w.bounded_emitted),
-            w.trim_seconds);
-        }
-      }
-      if (plan.sqrt_at_end && !radius_join) {
-        vss::sqrt_in_place(st.acc_distances->mutable_view().data<float>(), n_left * k_join, stream);
-      }
-    }
-    if (dbg) {
-      std::fprintf(stderr,
-                   "[vecjoin-phase] plain FP32 search: %lld slices so far\n",
-                   static_cast<long long>(w.plain_slices));
-    }
-    if (best_only) {
-      st.best_ids_are_layout = plan.any_bounded && plan.rescore;
-      st.best_take_sqrt      = plan.sqrt_at_end;
-      emit_best();
-    }
-    if (plan.unit_cosine || plan.direct_cosine) {
-      if (radius_join) {
-        for (auto& part : found.distances) {
-          vss::scale_in_place(part->mutable_view().data<float>(), part->size(), 0.5f, stream);
-        }
-      } else {
-        vss::scale_in_place(
-          st.acc_distances->mutable_view().data<float>(), n_left * k_join, 0.5f, stream);
-      }
-    }
-
-    // What the pruning did, reported as a value rather than only a print: an approximate join
-    // that skipped nothing returns a correct answer, so nothing in the result set distinguishes
-    // it from one that pruned hard. This is what a test can assert on.
-    auto const exhaustive_pairs = n_left * _op._right_total_rows;
-    if (_op._sirius_ctx != nullptr) {
-      _op._sirius_ctx->record_vector_join_prune(static_cast<std::uint64_t>(w.scanned_pairs),
-                                                static_cast<std::uint64_t>(exhaustive_pairs),
-                                                s.needed_chunks.size(),
-                                                _op._chunk_cluster_runs.size());
+    } else {
+      vss::scale_in_place(
+        st.acc_distances->mutable_view().data<float>(), n_left * k_join, 0.5f, stream);
     }
   }
 
-  block_state::search_state& s;
-  block_state::search_run& w;
-  /// The block's search plan. Only the routing and the plan of the task that prepares the block
-  /// write it, through s.plan.
-  search_plan const& plan;
-  bool dbg;
-  // Read once a task, so a test may set them per statement: the log's checks run at every append.
-  bool off_walk_switch;
-  std::size_t log_pairs;
-  std::chrono::steady_clock::time_point phase_t0;
-  // The gather buffers: a slice's probe rows as its search reads them.
-  std::optional<rmm::device_uvector<float>> routed_queries;
-  /// The walk's chunks: how they are staged, the next one and those read ahead of it.
-  chunk_walk walk;
-  std::optional<rmm::device_uvector<std::int8_t>> routed_i8;
-  std::optional<rmm::device_uvector<std::int32_t>> routed_sq;
-  float row_half_error{0.f};
-  float row_norm_max{0.f};
-  /// With half_intervals, the staged chunk's per-row rounding errors and its first corpus row.
-  std::optional<rmm::device_uvector<float>> chunk_error;
-  /// A pair task's own filter limit (code_limit_data()).
-  std::optional<rmm::device_uvector<float>> own_code_limit;
-  std::int64_t chunk_error_base{0};
-  std::optional<rmm::device_uvector<std::uint16_t>> routed_f16;
-  std::optional<rmm::device_uvector<float>> routed_sqf;
-  vss::exact_rows exact_source{};
-  std::vector<bounded_slice> group, deferred;
-  /// A pair task's next chunk, left to be staged when its search starts: there was no room.
-  bool prefetch_waits{false};
-  /// Searches of a part of a slice's rows (search_slice_of_pair()), each reading its count back.
-  std::int64_t radius_calls{0};
-  int const exceptions_at_start{std::uncaught_exceptions()};
-  // The compact chunks sweep 0 copied in stay on the device for sweep 1 while the budget still
-  // has a margin free, and sweep 1 starts with them: lists that nearly fit are read about once.
-  std::map<std::size_t, staged_vector_chunk> kept;
-  std::vector<std::size_t> kept_first;
-
-  // The pass under way.
-  int sweep{0};
-  std::vector<std::size_t> const* chunks{nullptr};
-  bool direct{false};
-  bool widen_compact{false};
-  bool copy_compact{false};
-  bool grouped_sweep0{false};
-  std::vector<chunk_cluster_run> const no_runs;
-  // The stretched sweep 0's pieces, by stretch (see stretch_sweep0).
-  std::vector<std::vector<bounded_slice>> stretches;
-  // A build task leaves out what only a walk over chunks reads.
-  bool building_for_pairs{false};
-  std::optional<vss::pair_schedule::step> stopped_at;
-  /// The block's rows as corpus rows, for the settle's reads of their FP32 rows (read_exact()).
-  std::vector<std::int64_t> settle_probe_rows;
-  /// The FP32 rows this block's settles read by id (carried routes), made by its first settle.
-  std::optional<settle_row_cache> row_cache_rows;
-  std::mutex row_cache_made;
-  /// The settle off the walk (start_settle_off_walk()). Declared last: it goes first, and its
-  /// destructor waits for a settle still running, which reads the members above.
-  off_walk_settler settle_off;
-};
+  // What the pruning did, reported as a value rather than only a print: an approximate join
+  // that skipped nothing returns a correct answer, so nothing in the result set distinguishes
+  // it from one that pruned hard. This is what a test can assert on.
+  auto const exhaustive_pairs = n_left * _op._right_total_rows;
+  if (_op._sirius_ctx != nullptr) {
+    _op._sirius_ctx->record_vector_join_prune(static_cast<std::uint64_t>(w.scanned_pairs),
+                                              static_cast<std::uint64_t>(exhaustive_pairs),
+                                              s.needed_chunks.size(),
+                                              _op._chunk_cluster_runs.size());
+  }
+}
 
 /// SIRIUS_VSS_JOIN_ACCOUNT=1 over a clustered join: a task's account (block_account), printed as
 /// the task ends, however it ends, and added to the join's.
