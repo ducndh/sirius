@@ -397,3 +397,50 @@ TEST_CASE("a request for room left behind by a cancelled wait does nothing", "[m
   CHECK_THAT(outcome, Catch::Matchers::ContainsSubstring("was cancelled"));
   CHECK(f.host->get_available_memory() == free_before);
 }
+
+// With no reservation outstanding the allocator would settle for what is free. Data the executor
+// can move is moved first, so the reservation comes back whole.
+TEST_CASE("a host reservation in an idle space spills before it settles for less",
+          "[memory_room]")
+{
+  host_fixture f(/*disk=*/true, 0, 20 * kMiB);
+  REQUIRE(f.host->get_active_reservation_count() == 0);
+  REQUIRE_FALSE(f.host->should_downgrade_memory());
+  sirius::parallel::memory_room const room{&f.executors};
+  auto pending = std::async(std::launch::async, [&] {
+    return sirius::memory::reserve_host_memory(*f.manager, host_request, 24 * kMiB, {}, room);
+  });
+  bool const in_time = pending.wait_for(20s) == std::future_status::ready;
+  CHECK(in_time);
+  if (!in_time) { f.executors.front()->stop(); }
+  auto reservation = pending.get();
+  REQUIRE(reservation != nullptr);
+  CHECK(reservation->size() >= 24 * kMiB);
+}
+
+// Nothing holds a reservation and nothing can be moved, so no release would ever end the wait: it
+// takes what is free, as a wait without an executor does.
+TEST_CASE("a host reservation in an idle space with nothing to spill takes what is free",
+          "[memory_room]")
+{
+  host_fixture f(/*disk=*/false, 0, 20 * kMiB);
+  REQUIRE(f.host->get_active_reservation_count() == 0);
+  sirius::parallel::memory_room const room{&f.executors};
+  std::atomic<bool> give_up{false};
+  auto pending       = std::async(std::launch::async, [&] {
+    return sirius::memory::reserve_host_memory(
+      *f.manager,
+      host_request,
+      24 * kMiB,
+      [&] {
+        if (give_up.load()) { throw std::runtime_error("the wait did not end by itself"); }
+      },
+      room);
+  });
+  bool const in_time = pending.wait_for(20s) == std::future_status::ready;
+  give_up            = true;
+  CHECK(in_time);
+  auto reservation = pending.get();
+  REQUIRE(reservation != nullptr);
+  CHECK(reservation->size() < 24 * kMiB);
+}

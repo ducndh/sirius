@@ -16,6 +16,8 @@
 
 #include "catch.hpp"
 #include "cuda/gpu_completion.hpp"
+#include "data/data_repository_manager_registry.hpp"
+#include "downgrade/downgrade_executor.hpp"
 #include "exec/channel.hpp"
 #include "exec/config.hpp"
 #include "pipeline/gpu_pipeline_executor.hpp"
@@ -935,6 +937,54 @@ TEST_CASE("reservation wait exits on query cancellation or executor stop",
   CHECK(space->get_total_reserved_memory() == reservation->size());
   reservation.reset();
   CHECK(space->make_reservation_or_null(kReservationBytes) != nullptr);
+}
+
+// A pin, a cached index or operator state holds a reservation no task will give back. With no task
+// running, a wait for that release would never end; the task asks for a spill and then runs with
+// what there is.
+TEST_CASE("a reservation wait does not wait for a holder outside the running tasks",
+          "[gpu_pipeline_executor][memory_room]")
+{
+  using namespace std::chrono_literals;
+  auto manager = initialize_memory_manager(1);
+  auto* space  = manager->get_memory_space(cucascade::memory::Tier::GPU, 0);
+  REQUIRE(space);
+  auto held = space->make_reservation_or_null(space->get_max_memory() - kReservationBytes / 2);
+  REQUIRE(held);
+  sirius::exec::query_lifecycle_registry lifecycle;
+  auto query = sirius::make_query_id(0);
+  lifecycle.open_query(query);
+  sirius::data::data_repository_manager_registry registry;
+  sirius::parallel::downgrade_executor downgrade(
+    lifecycle,
+    sirius::exec::downgrade_executor_config{
+      .thread_pool = {.num_threads = 1, .thread_name_prefix = "downgrade-gpu"}},
+    registry,
+    space->get_id(),
+    space,
+    *manager);
+  downgrade.start();
+  auto completion = std::make_shared<sirius::pipeline::completion_handler>();
+  auto global     = std::make_shared<test_gpu_pipeline_task_global_state>();
+  global->set_completion_handler(completion);
+  sirius::exec::channel<std::unique_ptr<sirius::pipeline::task_request>> requests;
+  sirius::pipeline::gpu_pipeline_executor executor(lifecycle,
+                                                   {1, "outside-holder"},
+                                                   space,
+                                                   requests.make_publisher(),
+                                                   &downgrade,
+                                                   sirius::test::make_test_telemetry_context());
+  executor.start();
+  REQUIRE(executor.schedule(std::make_unique<sirius_pipeline_task>(
+    1, std::make_unique<test_gpu_pipeline_task_local_state>(nullptr), global)));
+  auto const deadline = std::chrono::steady_clock::now() + 20s;
+  while (global->executed_count == 0 && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(1ms);
+  }
+  CHECK(global->executed_count == 1);
+  lifecycle.quiesce(query);
+  executor.stop();
+  downgrade.stop();
 }
 
 TEST_CASE("production preparation retains task and stream when error logging throws",
