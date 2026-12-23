@@ -6749,6 +6749,9 @@ TEST_CASE("a batch past the whole host pool comes back to the device when a read
 TEST_CASE("a threshold join's count in pair tasks is the pairs one task per probe chunk finds",
           "[vss][kmeans][approx][pair_tasks][isolated_context]")
 {
+  // Pair tasks search the corpus itself; lists the planner chose to build over it have none.
+  scoped_env access_path;
+  access_path.set("SIRIUS_VSS_ACCESS_PATH", "brute");
   sirius::test::scratch_dir scratch{"pair_tasks_count"};
   sirius::test::shared_test_env env(write_block_rows_yaml(scratch, 2000000000, 2000000000, ""));
   auto con = env.make_connection();
@@ -6860,6 +6863,9 @@ TEST_CASE(
   "a pair task retried after finding pairs loses none, doubles none and re-reads only its own",
   "[vss][kmeans][approx][pair_tasks][isolated_context]")
 {
+  // Pair tasks search the corpus itself; lists the planner chose to build over it have none.
+  scoped_env access_path;
+  access_path.set("SIRIUS_VSS_ACCESS_PATH", "brute");
   sirius::test::scratch_dir scratch{"pair_tasks_retry"};
   sirius::test::shared_test_env env(write_block_rows_yaml(scratch, 2000000000, 2000000000, ""));
   auto con = env.make_connection();
@@ -7019,6 +7025,9 @@ TEST_CASE("a threshold answer past the host and half the device finishes over a 
 TEST_CASE("cancelling a threshold join in pair tasks returns within a pair task",
           "[vss][kmeans][approx][pair_tasks][isolated_context]")
 {
+  // Pair tasks search the corpus itself; lists the planner chose to build over it have none.
+  scoped_env access_path;
+  access_path.set("SIRIUS_VSS_ACCESS_PATH", "brute");
   sirius::test::scratch_dir scratch{"pair_tasks_cancel"};
   sirius::test::shared_test_env env(write_block_rows_yaml(scratch, 2000000000, 2000000000, ""));
   auto con = env.make_connection();

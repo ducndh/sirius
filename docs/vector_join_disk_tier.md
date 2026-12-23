@@ -376,7 +376,7 @@ CPUs the process may use (its affinity mask and cgroup CPU quota), not the machi
 | `SIRIUS_VSS_BLOCK_OOM_CUT` | `1` | A probe block is admitted against its modeled peak: one that would need more than the device less what no reservation covers is cut in two before it reads a row (its first half runs, the rest becomes a new block). An attempt that runs out of device memory while holding less than all the device it could be given is retried by the engine with a larger reservation, up to its second failure at those rows; its third, or a failure holding all of it, cuts the block at once, after one identical retry only if memory outside any reservation grew while it ran. `0`, pair tasks, blocks over host-tier lists, and a block under 2,048 rows: no cut; such a block is retried as it is once, and its next failure fails the query with the block's size and asks for a smaller `SIRIUS_VSS_PROBE_BLOCK_ROWS`. An attempt that runs out of memory holding corpus chunks read ahead past the next is retried once without reading ahead; it counts as one of the failures at those rows. No rows are sent back as they are more than three times, at most one of them that retry. A block the model says cannot fit and that cannot be cut runs as it is, and fails the query only if it runs out of memory as above; a block too small to cut says the device cannot hold it. |
 | `SIRIUS_VSS_READ_AHEAD_ACROSS` | `1` | Over a scanned corpus, sweep 0's chunk read-ahead runs on into sweep 1's first chunks (same queue depth, same staging room check) while the task ends sweep 0 and sets up sweep 1; `0` stops it at the pass's end. Not across blocks: a block's first chunks depend on its own routing. |
 | `SIRIUS_VSS_MEM_AUDIT` | `0` | `1`: one `[vecjoin-mem]` line on stderr at each probe block's start, search end and out-of-memory failure, and after the materialize stage's setup: the device space's charged, reserved and outside-any-reservation bytes, the task's reservation and allocations, the pool's used and held bytes, and the driver's used bytes; at each phase of a block's search, what its task holds and its peak so far; and at its end, its modeled peak against the peak it reached. |
-| `SIRIUS_VSS_DEVICE_RATES` | measured | The planner's cost model uses the GPU's measured FP32/FP16/PCIe/HBM rates, measured once per GPU and cached in `~/.cache/sirius/device_rates` (`SIRIUS_VSS_DEVICE_RATES_FILE` to move it). `remeasure` measures again, `reference` uses the RTX A5000 constants the model was fitted on (needed for 4 unit tests on an A100). |
+| `SIRIUS_VSS_DEVICE_RATES` | measured | The planner's cost model uses the GPU's measured FP32/FP16/PCIe/HBM rates, measured once per GPU and cached in `~/.cache/sirius/device_rates` (`SIRIUS_VSS_DEVICE_RATES_FILE` to move it). `remeasure` measures again, `reference` uses the RTX A5000 constants the model was fitted on. |
 | `SIRIUS_VSS_JOIN_ACCOUNT` | `0` | `1`: one `[vecjoin-account]` line per block task and one per join, splitting each task's wall time into stages (probe load, routing, first bound, FP16 filter, corpus chunk wait and staging, re-score, merge, results). Stages that issue device work synchronize the stream at their end, and the filter kernels are also timed with CUDA events. |
 | `SIRIUS_VSS_BUILD_ACCOUNT` | `0` | `1`: `[build-account]` lines in the engine log, the build's pipeline times. |
 | `SIRIUS_VSS_HALF_TIMES` | `0` | `1`: a `half times:` line per block (contender log and settle times). |
@@ -522,17 +522,9 @@ memory records and a watchdog), `summarize.py` (the results table), `check_neigh
 
 ## Known issues
 
-- **Unit gate on a non-reference GPU.** 4 cases assume a planner path (brute force over host lists)
-  that the GPU's measured rates may not pick: "a threshold join's count in pair tasks is the pairs
-  one task per probe chunk finds", "a pair task retried after finding pairs loses none, doubles none
-  and re-reads one chunk", "cancelling a threshold join in pair tasks returns within a pair task"
-  (`test_gpu_execution_kmeans.cpp`) and "sirius_knn_join - build phase matches the pinned corpus"
-  (`test_gpu_execution_vector_join_exact_per_row.cpp`). A fifth, "probe blocks and the ranked sweep
-  0 over device lists answer as seeded chunks do", has one probe row whose two nearest centroids
-  differ by 2.5e-6 relative; it fails in some runs and passes in others. On an A100 40 GB at an
-  earlier commit, 2 cases failed: "build phase matches the pinned corpus", which passes with the
-  reference rates, and the near-tie case. Rerun with:
-  `SIRIUS_VSS_DEVICE_RATES=reference NVIDIA_TF32_OVERRIDE=0 pixi run build/release/test/cpp/sirius_unittest "[vss],[vector_join]"`.
+- **A test with a near tie.** "probe blocks and the ranked sweep 0 over device lists answer as seeded
+  chunks do" (`test_gpu_execution_kmeans.cpp`) has one probe row whose two nearest centroids differ
+  by 2.5e-6 relative; it fails in some runs and passes in others.
 - **Scan batch size and the build.** With `scan_task_batch_size` large enough for a scan batch to
   hold 3 DuckDB row groups (122,880 rows each, ~0.5 GB at 1,024-d FP32), the full-size build took
   377 s instead of 462 s on a GH200 (single runs), and 7% less at quarter scale on an A100 (x86).
