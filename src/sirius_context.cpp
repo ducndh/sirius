@@ -2892,12 +2892,14 @@ RebindQueryInfo SiriusContext::OnFinalizePrepare(ClientContext& context,
   }
   auto conn_state = get_sirius_connection_state(context);
 
-  // DuckDB has already built its CPU plan, from the logical plan the pre-optimize hook may have
+  // DuckDB has already built its CPU plan, from the logical plan the optimizer hooks may have
   // rewritten for the GPU. When Sirius then leaves such a query to DuckDB, have DuckDB plan the
   // statement once more: `replan_for_cpu` keeps both optimizer hooks out of that pass, and DuckDB
   // does not call this function again, so the query runs the plan DuckDB makes alone.
   auto const leave_to_duckdb = [&]() {
-    if (!conn_state || !conn_state->plan_rewritten()) { return RebindQueryInfo::DO_NOT_REBIND; }
+    if (!conn_state || !(conn_state->plan_rewritten() || conn_state->duckdb_plan_replaced())) {
+      return RebindQueryInfo::DO_NOT_REBIND;
+    }
     conn_state->replan_for_cpu();
     record_transparent_fallback_replan();
     SIRIUS_LOG_INFO("Transparent execution: planning again without the GPU rewrites");
@@ -3102,15 +3104,19 @@ RebindQueryInfo SiriusContext::OnFinalizePrepare(ClientContext& context,
     // PreparedStatementData. On a runtime GPU failure PhysicalSiriusExecution runs
     // it on a private Executor in the same transaction. It's collector-free here —
     // exactly what GetResultCollector expects at execute time.
-    // A plan with no CPU form stashes nothing, so a runtime failure surfaces as the GPU's error
-    // rather than as the join's CPU stub refusing to run.
+    // Where a vector join replaced part of the statement, that is the plan DuckDB had before. A
+    // vector join the statement calls itself has no CPU form and stashes nothing, so a runtime
+    // failure surfaces as the GPU's error rather than as the join's CPU stub refusing to run.
     shared_ptr<PreparedStatementData> cpu_fallback;
-    if (!no_cpu_form) {
+    auto duckdb_plan = conn_state ? conn_state->take_duckdb_plan() : nullptr;
+    if (duckdb_plan ? !sirius::vss::plan_has_vector_join(*duckdb_plan) : !no_cpu_form) {
       cpu_fallback                = make_shared_ptr<PreparedStatementData>(statement_type);
       cpu_fallback->types         = prepared.types;
       cpu_fallback->names         = prepared.names;
       cpu_fallback->properties    = prepared.properties;
-      cpu_fallback->physical_plan = std::move(prepared.physical_plan);
+      cpu_fallback->physical_plan = duckdb_plan
+                                      ? PhysicalPlanGenerator(context).Plan(std::move(duckdb_plan))
+                                      : std::move(prepared.physical_plan);
     }
 
     // Create a new DuckDB PhysicalPlan containing our custom operator.

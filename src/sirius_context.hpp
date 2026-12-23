@@ -130,6 +130,7 @@ class SiriusConnectionState : public ClientContextState {
     if (is_internal_query_active()) return;
     restore_delim_join_setting(context);
     captured_plan_.reset();
+    duckdb_plan_.reset();
     captured_original_views_.reset();
     staged_cte_reader_proofs_.reset();
     captured_cte_reader_proofs_.reset();
@@ -198,16 +199,28 @@ class SiriusConnectionState : public ClientContextState {
     captured_cte_reader_proofs_.reset();
     decline_reason_ = sirius::transparent::decline_reason::none;
     gpu_rewrite_    = gpu_rewrite::none;
+    duckdb_plan_.reset();
   }
 
   [[nodiscard]] uint64_t planning_generation() const noexcept { return planning_generation_; }
 
-  /// \brief A hook edited DuckDB's plan in this planning attempt, so the CPU plan DuckDB builds
-  /// from it is not the one DuckDB would have made alone, or cannot run at all (a vector join).
+  /// \brief The pre-optimize hook edited DuckDB's plan in this planning attempt, so the CPU plan
+  /// DuckDB builds from it is not the one DuckDB would have made alone.
   void mark_plan_rewritten() noexcept { gpu_rewrite_ = gpu_rewrite::applied; }
   [[nodiscard]] bool plan_rewritten() const noexcept
   {
     return gpu_rewrite_ == gpu_rewrite::applied;
+  }
+
+  /// \brief The post-optimize hook put a plan only the GPU can run (a vector join) in the place of
+  /// @p plan, DuckDB's own optimized plan of the statement. Kept for the CPU to run if the GPU
+  /// fails; until then it says that the CPU plan DuckDB is building cannot run.
+  void replaced_duckdb_plan(unique_ptr<LogicalOperator> plan) { duckdb_plan_ = std::move(plan); }
+  [[nodiscard]] bool duckdb_plan_replaced() const noexcept { return duckdb_plan_.has_value(); }
+  /// \brief The plan that was replaced, or null. It stays known as replaced.
+  unique_ptr<LogicalOperator> take_duckdb_plan() noexcept
+  {
+    return duckdb_plan_ ? std::move(*duckdb_plan_) : nullptr;
   }
 
   /// \brief Sirius leaves a rewritten query to DuckDB, which plans the statement once more in the
@@ -403,6 +416,7 @@ class SiriusConnectionState : public ClientContextState {
   uint64_t classified_generation_ = ~uint64_t{0};  ///< sentinel: no attempt classified yet
   /// Optimizer-hook capture for the current planning attempt of THIS connection.
   unique_ptr<LogicalOperator> captured_plan_;
+  std::optional<unique_ptr<LogicalOperator>> duckdb_plan_;
   std::optional<sirius::op::scan::logical_bound_read_view_capture> captured_original_views_;
   /// Delim-CTE reader proofs: staged by the pre-optimize hook, captured with the plan.
   std::shared_ptr<sirius::planner::delim_cte_proofs const> staged_cte_reader_proofs_;
@@ -410,7 +424,7 @@ class SiriusConnectionState : public ClientContextState {
   sirius::transparent::connection_provenance provenance_ =
     sirius::transparent::connection_provenance::unclassified;
   sirius::transparent::decline_reason decline_reason_ = sirius::transparent::decline_reason::none;
-  /// What the hooks' GPU rewrites did to DuckDB's plan in this planning attempt.
+  /// What the pre-optimize hook's GPU rewrites did to DuckDB's plan in this planning attempt.
   enum class gpu_rewrite : uint8_t {
     none,                ///< the plan is as DuckDB bound it
     applied,             ///< rewritten for the GPU, and DuckDB's CPU plan with it
@@ -445,6 +459,7 @@ class SiriusConnectionState::nested_planning {
       rewrite_(std::exchange(state.gpu_rewrite_, gpu_rewrite::none)),
       captured_generation_(state.captured_generation_),
       captured_plan_(std::move(state.captured_plan_)),
+      duckdb_plan_(std::exchange(state.duckdb_plan_, std::nullopt)),
       captured_original_views_(std::exchange(state.captured_original_views_, std::nullopt)),
       staged_cte_reader_proofs_(std::move(state.staged_cte_reader_proofs_)),
       captured_cte_reader_proofs_(std::move(state.captured_cte_reader_proofs_))
@@ -455,6 +470,7 @@ class SiriusConnectionState::nested_planning {
     state_.gpu_rewrite_                = rewrite_;
     state_.captured_generation_        = captured_generation_;
     state_.captured_plan_              = std::move(captured_plan_);
+    state_.duckdb_plan_                = std::move(duckdb_plan_);
     state_.captured_original_views_    = std::move(captured_original_views_);
     state_.staged_cte_reader_proofs_   = std::move(staged_cte_reader_proofs_);
     state_.captured_cte_reader_proofs_ = std::move(captured_cte_reader_proofs_);
@@ -467,6 +483,7 @@ class SiriusConnectionState::nested_planning {
   gpu_rewrite rewrite_;
   uint64_t captured_generation_;
   unique_ptr<LogicalOperator> captured_plan_;
+  std::optional<unique_ptr<LogicalOperator>> duckdb_plan_;
   std::optional<sirius::op::scan::logical_bound_read_view_capture> captured_original_views_;
   std::shared_ptr<sirius::planner::delim_cte_proofs const> staged_cte_reader_proofs_;
   std::shared_ptr<sirius::planner::delim_cte_proofs const> captured_cte_reader_proofs_;

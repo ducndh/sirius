@@ -3938,9 +3938,8 @@ static void SiriusPostOptimizeVectorJoin(OptimizerExtensionInput& input,
         sirius::planner::sirius_physical_plan_generator planner(input.context);
         (void)planner.create_plan(
           sirius::transparent::copy_logical_plan(*rewritten, input.context));
+        conn_state->replaced_duckdb_plan(std::move(statement));
         statement = std::move(rewritten);
-        // Should Sirius still leave the statement to DuckDB, it is planned again without this.
-        conn_state->mark_plan_rewritten();
       }
     } catch (std::exception const& e) {
       // A shape the GPU does not run is expected here.

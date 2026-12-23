@@ -34,6 +34,7 @@
 #include <catch.hpp>
 #include <duckdb.hpp>
 #include <utils/gpu_execution_fixture.hpp>
+#include <utils/isolated_checkpoint_test.hpp>
 #include <utils/log_test_utils.hpp>
 #include <utils/parquet_fixture_utils.hpp>
 #include <utils/scoped_sirius_setting.hpp>
@@ -44,6 +45,7 @@
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
@@ -2333,4 +2335,137 @@ TEST_CASE_METHOD(SqlRewriteFixture,
   CHECK(any_line_has(lines, "built lists"));
   CHECK(any_line_has(lines, "rewritten to sirius_knn_join_rel"));
   run_ok("SELECT * FROM unpin_table('sr_cancel');");
+}
+
+namespace {
+
+/// Plain SQL that becomes a vector join, one of each kind.
+constexpr std::array kVectorJoins{
+  "SELECT o.id, n.id FROM sr_probe o, LATERAL (SELECT c.id FROM sr_corpus c ORDER BY "
+  "array_distance(o.vec, c.vec) LIMIT 3) n",
+  "SELECT o.id, c.id FROM sr_probe o JOIN sr_corpus c ON array_distance(o.vec, c.vec) <= 0.9",
+  "SELECT count(*) FROM sr_probe o, sr_corpus c WHERE array_distance(o.vec, c.vec) <= 0.9",
+  "SELECT o.id, c.id FROM sr_probe o, sr_corpus c ORDER BY array_distance(o.vec, c.vec) LIMIT 5",
+  "SELECT c.id, array_distance(c.vec, (SELECT vec FROM sr_one)) FROM sr_corpus c"};
+
+/// Requires DuckDB's rows for @p sql as text and prepared, each time from a rewritten plan, and
+/// with @p replayed from DuckDB after the GPU failed.
+void require_duckdb_answers(SqlRewriteFixture& fx, std::string const& sql, bool replayed)
+{
+  INFO(sql);
+  auto& con = *fx.con;
+  fx.run_ok("SET gpu_execution = false;");
+  auto const expected = sorted_rows(con, sql);
+  fx.run_ok("SET gpu_execution = true;");
+  auto const run = [&](std::string const& statement) {
+    INFO(statement);
+    auto const before = sirius::test::get_transparent_execution_stats(con);
+    std::vector<std::vector<std::string>> got;
+    auto const lines = rewrite_log([&] { got = sorted_rows(con, statement); });
+    CHECK(any_line_has(lines, "rewritten "));
+    CHECK(rows_match(got, expected));
+    auto const after = sirius::test::get_transparent_execution_stats(con);
+    CHECK((after.runtime_fallbacks > before.runtime_fallbacks) == replayed);
+  };
+  run(sql);
+  fx.run_ok("PREPARE sr_replayed AS " + sql + ";");
+  run("EXECUTE sr_replayed;");
+  fx.run_ok("DEALLOCATE sr_replayed;");
+}
+
+}  // namespace
+
+TEST_CASE_METHOD(SqlRewriteFixture,
+                 "a rewritten vector join out of GPU retries runs on DuckDB",
+                 "[integration][gpu_execution][array][vss][vector_join][sql_rewrite]")
+{
+  SqlRewriteTables tables(*this);
+  sirius::test::scoped_sirius_setting const retries{
+    *con, "sirius_test_gpu_task_retry_limit", std::uint64_t{1}};
+  sirius::test::scoped_sirius_setting const no_wait{
+    *con, "sirius_test_gpu_task_retry_backoff_ms", std::uint64_t{0}};
+  sirius::test::scoped_sirius_setting const oom{
+    *con, "sirius_test_inject_gpu_task_oom", std::uint64_t{1000}};
+  for (std::string const sql : kVectorJoins) {
+    require_duckdb_answers(*this, sql, true);
+  }
+  // With the fallback off the GPU's error is the answer.
+  sirius::test::scoped_sirius_setting const no_fallback{*con, "enable_duckdb_fallback", false};
+  CHECK(query_error(std::string(kVectorJoins[0]) + ";").find("cannot run on the CPU") ==
+        std::string::npos);
+}
+
+TEST_CASE_METHOD(SqlRewriteFixture,
+                 "a rewritten vector join over rows not checkpointed runs on DuckDB",
+                 "[integration][gpu_execution][array][vss][vector_join][sql_rewrite]")
+{
+  SqlRewriteTables tables(*this);
+  bool const update = GENERATE(false, true);
+  INFO((update ? "updated" : "inserted"));
+  run_ok("CREATE TABLE sr_changed AS SELECT id, vec FROM sr_corpus;");
+  run_ok("CHECKPOINT;");
+  run_ok(update ? "UPDATE sr_changed SET vec = (SELECT vec FROM sr_one) WHERE id % 1000 = 1;"
+                : "INSERT INTO sr_changed SELECT id + 20000, vec FROM sr_probe;");
+  for (std::string sql : kVectorJoins) {
+    sql.replace(sql.find("sr_corpus"), 9, "sr_changed");
+    INFO(sql);
+    require_answer_matches_duckdb(*con, sql + ";");
+    run_ok("PREPARE sr_replayed AS " + sql + ";");
+    require_answer_matches_duckdb(*con, "EXECUTE sr_replayed;");
+    run_ok("DEALLOCATE sr_replayed;");
+  }
+  run_ok("DROP TABLE sr_changed;");
+}
+
+TEST_CASE_METHOD(SqlRewriteFixture,
+                 "a scalar subquery that gives no vector gives every row a NULL distance",
+                 "[integration][gpu_execution][array][vss][vector_join][sql_rewrite]")
+{
+  SqlRewriteTables tables(*this);
+  run_ok(
+    "CREATE TABLE sr_queries AS SELECT id, CASE WHEN id % 7 <> 3 THEN vec END AS vec FROM "
+    "sr_corpus;");
+  run_ok("CHECKPOINT;");
+  // No row, which DuckDB cannot tell from its statistics; a NULL; a vector from the same column.
+  auto const no_vector = GENERATE(
+    as<std::string>{}, "WHERE id % 7 = 3 AND (id + 4) % 7 = 1", "WHERE id = 17", "WHERE id = 18");
+  INFO(no_vector);
+  auto const distance = "array_distance(c.vec, (SELECT vec FROM sr_queries " + no_vector + "))";
+  for (auto const& sql : {
+         "SELECT c.id, " + distance + " AS d FROM sr_corpus c",
+         "SELECT count(*), count(d) FROM (SELECT " + distance + " AS d FROM sr_corpus c)",
+         "SELECT c.id FROM sr_corpus c WHERE " + distance + " <= 0.9",
+         "SELECT c.id, " + distance + " AS d FROM sr_corpus c ORDER BY d, c.id DESC LIMIT 5",
+       }) {
+    auto const lines = rewrite_log([&] { require_answer_matches_duckdb(*con, sql + ";"); });
+    CHECK(any_line_has(lines, "rewritten "));
+    run_ok("PREPARE sr_no_vector AS " + sql + ";");
+    require_answer_matches_duckdb(*con, "EXECUTE sr_no_vector;");
+    run_ok("DEALLOCATE sr_no_vector;");
+  }
+  run_ok("DROP TABLE sr_queries;");
+}
+
+TEST_CASE("a plain-SQL vector join runs on DuckDB once the runtime is unavailable",
+          "[integration][gpu_execution][array][vss][vector_join][sql_rewrite]")
+{
+  if (sirius::test::run_isolated()) { return; }
+  SqlRewriteFixture fx;
+  SqlRewriteTables tables(fx);
+  fx.run_ok("SET gpu_execution = false;");
+  std::vector<std::vector<std::vector<std::string>>> expected;
+  for (auto const* sql : kVectorJoins) {
+    expected.push_back(sorted_rows(*fx.con, sql));
+  }
+  fx.run_ok("SET gpu_execution = true;");
+  // The first statement loses the runtime while it runs, the others find it gone.
+  fx.run_ok("SET sirius_test_mark_runtime_unavailable_before_window = true;");
+  for (std::size_t i = 0; i < kVectorJoins.size(); ++i) {
+    std::string const sql = kVectorJoins[i];
+    INFO(sql);
+    CHECK(rows_match(sorted_rows(*fx.con, sql), expected[i]));
+    fx.run_ok("PREPARE sr_gone AS " + sql + ";");
+    CHECK(rows_match(sorted_rows(*fx.con, "EXECUTE sr_gone;"), expected[i]));
+    fx.run_ok("DEALLOCATE sr_gone;");
+  }
 }
