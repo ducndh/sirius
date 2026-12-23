@@ -128,7 +128,6 @@ class SiriusConnectionState : public ClientContextState {
   {
     if (is_internal_query_active()) return;
     restore_delim_join_setting(context);
-    keep_delim_joins_for_vector_statement(context);
     captured_plan_.reset();
     captured_original_views_.reset();
     staged_cte_reader_proofs_.reset();
@@ -385,6 +384,16 @@ class SiriusConnectionState : public ClientContextState {
   void set_internal_outer(weak_ptr<ClientContext> outer) { internal_outer_ = std::move(outer); }
   [[nodiscard]] shared_ptr<ClientContext> internal_outer() const { return internal_outer_.lock(); }
 
+  /// Plan the statement DuckDB has just bound to @p bound_plan with `delim_join_as_cte` off when it
+  /// holds a per-row vector top-k, which the vector join's SQL rewrite matches as a delim join and
+  /// not as the materialized CTE the setting (default true) turns it into. A value the user set,
+  /// for the session or the database, is left alone.
+  void choose_delim_join_setting(ClientContext& context, LogicalOperator& bound_plan);
+  /// Undo choose_delim_join_setting. DuckDB reads the setting between binding a statement and
+  /// optimizing it, so the pre-optimize hook calls this; the start and end of a query also do, for
+  /// a statement that fails in between or is not optimized.
+  void restore_delim_join_setting(ClientContext& context) noexcept;
+
  private:
   weak_ptr<ClientContext> internal_outer_;
   uint64_t planning_generation_   = 0;
@@ -425,14 +434,6 @@ class SiriusConnectionState : public ClientContextState {
   uint64_t connection_id_;
   uint64_t query_ordinal_ = 0;
 
-  /// The vector join's SQL rewrite matches a correlated subquery as DuckDB's delim join, not as
-  /// the materialized CTE that `delim_join_as_cte` (default true) turns it into. The setting is
-  /// read while the statement is bound, before any plan exists to inspect, so a statement whose
-  /// text names a vector distance is bound with it off, for that statement only. A value the user
-  /// set, for the session or the database, is left alone. A distance reached only through a view
-  /// is not seen and keeps DuckDB's plan.
-  void keep_delim_joins_for_vector_statement(ClientContext& context) noexcept;
-  void restore_delim_join_setting(ClientContext& context) noexcept;
   bool delim_join_setting_overridden_{false};
 };
 

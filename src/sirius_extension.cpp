@@ -50,6 +50,7 @@
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/qualified_name.hpp"
 #include "duckdb/planner/planner.hpp"
+#include "duckdb/planner/planner_extension.hpp"
 #include "duckdb/storage/object_cache.hpp"
 #include "duckdb/storage/single_file_block_manager.hpp"
 #include "duckdb/storage/storage_manager.hpp"
@@ -6208,6 +6209,10 @@ static void LoadInternal(ExtensionLoader& loader)
   opt_ext.pre_optimize_function = sirius::transparent::sirius_pre_optimizer_hook;
   opt_ext.optimize_function     = sirius::transparent::sirius_optimizer_hook;
   OptimizerExtension::Register(config, std::move(opt_ext));
+
+  PlannerExtension planner_ext;
+  planner_ext.post_bind_function = sirius::transparent::sirius_post_bind_hook;
+  PlannerExtension::Register(config, std::move(planner_ext));
 
   // Register SiriusContext on connections that were opened before the extension
   // was loaded (e.g. when loaded via LOAD in Python or the CLI).

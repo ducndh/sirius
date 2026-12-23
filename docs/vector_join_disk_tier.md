@@ -550,10 +550,10 @@ memory records and a watchdog), `summarize.py` (the results table), `check_neigh
   them into a new table first. The unit test "a scanned vector join leaves out the rows deleted
   from its table" is tagged `[!shouldfail]` for it: the gate counts it as failed as expected, and
   reports it the day it passes.
-- **A top-k beside a correlated subquery** that has no vector in it runs on DuckDB, not on the GPU:
-  the statement binds its subquery as a delim join, which Sirius does not run. The answer is
-  DuckDB's. The unit test "a top-k rewritten under a correlated subquery keeps DuckDB's answer" is
-  tagged `[!shouldfail]` for it.
+- **A per-row top-k (`LATERAL`) beside a correlated subquery** runs on DuckDB, not on the GPU: a
+  statement with a per-row top-k is planned with `delim_join_as_cte` off, so its other correlated
+  subqueries are delim joins too, which Sirius does not run. The answer is DuckDB's. One top-k for
+  the whole statement, or a threshold join, runs on the GPU beside any correlated subquery.
 - **A `WHERE` on the join's output** does not run. Write the answer out and filter the file.
 - **Parquet probe tables** fail; load the probe into a DuckDB table.
 - **Storage format and `HALF_FROM_TABLE`.** Only a vector column stored `Uncompressed` or `ALPRD`

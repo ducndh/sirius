@@ -332,9 +332,19 @@ void prepare_for_sirius(duckdb::OptimizerExtensionInput& input, duckdb::LogicalO
 
 }  // namespace
 
+void sirius_post_bind_hook(duckdb::PlannerExtensionInput& input, duckdb::BoundStatement& statement)
+{
+  auto conn_state = duckdb::get_sirius_connection_state(input.context);
+  if (!conn_state || !statement.plan) { return; }
+  conn_state->choose_delim_join_setting(input.context, *statement.plan);
+}
+
 void sirius_pre_optimizer_hook(duckdb::OptimizerExtensionInput& input,
                                duckdb::unique_ptr<duckdb::LogicalOperator>& plan)
 {
+  if (auto conn_state = duckdb::get_sirius_connection_state(input.context)) {
+    conn_state->restore_delim_join_setting(input.context);
+  }
   if (!plan) { return; }
   prepare_for_sirius(input, *plan);
   // DuckDB clears every delim CTE's filter_dependency before it calls a pre-optimize hook, because
