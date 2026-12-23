@@ -1083,11 +1083,22 @@ try {
     for (auto& space : settings._memory_space_configs) {
       auto* host = std::get_if<cucascade::memory::host_memory_space_config>(&space);
       if (!host) { continue; }
+      auto const* node = hw_topology.find_numa_node(host->numa_id);
+      // The pool's pages are bound to its node, so memory left on the others does not help: the
+      // kernel kills the process once the node is full. A fraction is of the node's own memory.
+      if (std::holds_alternative<std::uint64_t>(host_cfg.capacity) && node &&
+          !node->is_device_memory && node->memory_capacity > 0 &&
+          host->memory_capacity > node->memory_capacity) {
+        throw configuration_input_error(
+          "sirius.memory.host.capacity_bytes is " + std::to_string(host->memory_capacity) +
+          ", more than the " + std::to_string(node->memory_capacity) +
+          " bytes of memory of NUMA node " + std::to_string(host->numa_id) +
+          "; the setting is per NUMA node, not for the whole machine");
+      }
       if (host_cfg.initial_number_pools.has_value()) {
         host->initial_number_pools = *host_cfg.initial_number_pools;
         continue;
       }
-      auto const* node = hw_topology.find_numa_node(host->numa_id);
       if (!node || node->memory_capacity == 0 || node->is_device_memory) {
         throw configuration_input_error(
           "memory.host: default initial pool sizing requires host RAM capacity for NUMA node " +

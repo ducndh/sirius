@@ -120,6 +120,37 @@ TEST_CASE("Host initial pools resolve from NUMA RAM unless explicitly configured
     topology.numa_nodes.front().memory_capacity = 0;
     expected_pools                              = 3;
   }
+  SECTION("a budget above the node's RAM is refused, whatever the other node holds")
+  {
+    host_settings = "capacity_bytes: 100Gi, initial_number_pools: 3";
+    topology.numa_nodes.push_back(
+      {.id = numa_id + 1, .memory_capacity = 64ULL << 30, .has_cpus = true});
+    topology.num_numa_nodes = 2;
+    expected_error =
+      "sirius.memory.host.capacity_bytes is 107374182400, more than the 68719476736 bytes of "
+      "memory of NUMA node " +
+      std::to_string(numa_id) + "; the setting is per NUMA node";
+  }
+  SECTION("a budget of all the node's RAM is accepted")
+  {
+    host_settings     = "capacity_bytes: 64Gi";
+    expected_capacity = 64ULL << 30;
+  }
+  SECTION("a budget is not checked against a node of unknown size")
+  {
+    host_settings                               = "capacity_bytes: 100Gi, initial_number_pools: 3";
+    topology.numa_nodes.front().memory_capacity = 0;
+    expected_capacity                           = 100ULL << 30;
+    expected_pools                              = 3;
+  }
+  SECTION("a budget is not checked against a node of device memory")
+  {
+    host_settings                                = "capacity_bytes: 100Gi, initial_number_pools: 3";
+    topology.numa_nodes.front().has_cpus         = false;
+    topology.numa_nodes.front().is_device_memory = true;
+    expected_capacity                            = 100ULL << 30;
+    expected_pools                               = 3;
+  }
   SECTION("automatic count can round down to zero")
   {
     host_settings     = "capacity_bytes: 64Mi";
