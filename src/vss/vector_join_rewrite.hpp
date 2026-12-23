@@ -76,6 +76,11 @@ std::size_t rewrite_plain_sql_vector_joins(duckdb::ClientContext& context,
 /// Whether @p plan computes a vector distance anywhere: the only plans the rewrite can change.
 bool plan_has_vector_distance(duckdb::LogicalOperator& plan);
 
+/// Whether @p bound_plan, as DuckDB's binder leaves it, holds a per-row vector top-k: a dependent
+/// join (LATERAL) whose subquery orders and limits its rows and computes a vector distance on a
+/// correlated column. Looks in subqueries still held in expressions too.
+bool has_bound_perrow_topk(duckdb::LogicalOperator& bound_plan);
+
 /// `SELECT count(*)` directly over a threshold vector join: the join counts its pairs instead of
 /// producing them, and the aggregate sums the one count each probe batch returns, 0 when there is
 /// none. Returns how many joins were changed. For a plan Sirius is about to run, after the

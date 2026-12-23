@@ -40,6 +40,7 @@
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression/bound_operator_expression.hpp"
+#include "duckdb/planner/expression/bound_subquery_expression.hpp"
 #include "duckdb/planner/expression/bound_unnest_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/filter/conjunction_filter.hpp"
@@ -54,6 +55,7 @@
 #include "duckdb/planner/operator/logical_cte.hpp"
 #include "duckdb/planner/operator/logical_cteref.hpp"
 #include "duckdb/planner/operator/logical_delim_get.hpp"
+#include "duckdb/planner/operator/logical_dependent_join.hpp"
 #include "duckdb/planner/operator/logical_filter.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/operator/logical_join.hpp"
@@ -591,22 +593,92 @@ bool rewrite_enabled(duckdb::ClientContext& context)
   return true;
 }
 
+bool is_vector_distance(Expression const& e)
+{
+  if (e.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) { return false; }
+  auto const& name =
+    e.Cast<duckdb::BoundFunctionExpression>().Function().GetName().GetIdentifierName();
+  return name == "array_distance" || name == "array_cosine_similarity" ||
+         name == "array_cosine_distance" || name == "array_inner_product" ||
+         name == "array_dot_product" || name == "array_negative_inner_product" ||
+         name == "array_negative_dot_product";
+}
+
 bool expression_has_vector_distance(Expression const& e)
 {
-  if (e.GetExpressionClass() == duckdb::ExpressionClass::BOUND_FUNCTION) {
-    auto const& name =
-      e.Cast<duckdb::BoundFunctionExpression>().Function().GetName().GetIdentifierName();
-    if (name == "array_distance" || name == "array_cosine_similarity" ||
-        name == "array_cosine_distance" || name == "array_inner_product" ||
-        name == "array_dot_product" || name == "array_negative_inner_product" ||
-        name == "array_negative_dot_product") {
+  if (is_vector_distance(e)) { return true; }
+  bool found = false;
+  duckdb::ExpressionIterator::EnumerateChildren(
+    e, [&](Expression const& child) { found = found || expression_has_vector_distance(child); });
+  return found;
+}
+
+/// Whether @p e computes a vector distance that reads one of @p columns.
+bool computes_distance_on(Expression const& e, duckdb::column_binding_set_t const& columns)
+{
+  if (is_vector_distance(e)) {
+    duckdb::column_binding_set_t reads;
+    collect_bindings(e, reads);
+    if (std::any_of(reads.begin(), reads.end(), [&](auto const& b) { return columns.count(b); })) {
       return true;
     }
   }
   bool found = false;
   duckdb::ExpressionIterator::EnumerateChildren(
-    e, [&](Expression const& child) { found = found || expression_has_vector_distance(child); });
+    e, [&](Expression const& child) { found = found || computes_distance_on(child, columns); });
   return found;
+}
+
+/// Whether @p pred holds for an operator below @p op, or for @p op, asked in that order. Operators
+/// of the subqueries a bound plan still keeps in its expressions count as below.
+bool any_bound_operator(LogicalOperator& op, std::function<bool(LogicalOperator&)> const& pred)
+{
+  for (auto& child : op.children) {
+    if (any_bound_operator(*child, pred)) { return true; }
+  }
+  bool found                                   = false;
+  std::function<void(Expression&)> const visit = [&](Expression& e) {
+    if (e.GetExpressionClass() == ExpressionClass::BOUND_SUBQUERY) {
+      auto& subquery = e.Cast<duckdb::BoundSubqueryExpression>().SubqueryMutable().plan;
+      found          = found || (subquery && any_bound_operator(*subquery, pred));
+    }
+    duckdb::ExpressionIterator::EnumerateChildren(
+      e, [&](unique_ptr<Expression>& child) { visit(*child); });
+  };
+  duckdb::LogicalOperatorVisitor::EnumerateExpressions(
+    op, [&](unique_ptr<Expression>* e) { visit(**e); });
+  return found || pred(op);
+}
+
+/// Whether the subquery side @p subquery of a dependent join sorts and limits its rows, and
+/// computes a vector distance on one of the join's correlated columns @p columns.
+bool is_bound_perrow_topk(LogicalOperator& subquery, duckdb::CorrelatedColumns const& columns)
+{
+  duckdb::column_binding_set_t correlated;
+  for (auto const& c : columns) {
+    correlated.insert(c.binding);
+  }
+  bool top_k    = false;
+  bool distance = false;
+  return any_bound_operator(subquery, [&](LogicalOperator& op) {
+    top_k = top_k || (op.type == LogicalOperatorType::LOGICAL_LIMIT &&
+                      op.children[0]->type == LogicalOperatorType::LOGICAL_ORDER_BY);
+    duckdb::LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression>* e) {
+      distance = distance || computes_distance_on(**e, correlated);
+    });
+    // A projection may pass a correlated column up under another name.
+    if (op.type == LogicalOperatorType::LOGICAL_PROJECTION) {
+      auto const table = op.Cast<duckdb::LogicalProjection>().table_index;
+      for (std::size_t i = 0; i < op.expressions.size(); ++i) {
+        auto const& e = *op.expressions[i];
+        if (e.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
+            correlated.count(e.Cast<duckdb::BoundColumnRefExpression>().Binding())) {
+          correlated.insert(ColumnBinding(table, duckdb::ProjectionIndex(i)));
+        }
+      }
+    }
+    return top_k && distance;
+  });
 }
 
 /// How a join over a corpus runs: the codes, partitions and lists of a pinned corpus, built here
@@ -3475,6 +3547,15 @@ bool plan_has_vector_distance(LogicalOperator& plan)
     found = found || (child && plan_has_vector_distance(*child));
   }
   return found;
+}
+
+bool has_bound_perrow_topk(LogicalOperator& bound_plan)
+{
+  return any_bound_operator(bound_plan, [](LogicalOperator& op) {
+    return op.type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN &&
+           is_bound_perrow_topk(*op.children[1],
+                                op.Cast<duckdb::LogicalDependentJoin>().correlated_columns);
+  });
 }
 
 std::size_t rewrite_plain_sql_vector_joins(duckdb::ClientContext& context,

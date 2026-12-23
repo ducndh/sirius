@@ -62,6 +62,7 @@
 #include "util/scoped_process_affinity.hpp"
 #include "vss/cuvs_index_cache.hpp"
 #include "vss/vector_join_binding.hpp"
+#include "vss/vector_join_rewrite.hpp"
 
 #include <cudf/utilities/pinned_memory.hpp>
 
@@ -90,7 +91,6 @@
 #include <unistd.h>  // for isatty/fileno
 
 #include <algorithm>
-#include <array>
 #include <cctype>
 #include <chrono>
 #include <cstddef>
@@ -2018,39 +2018,36 @@ void SiriusConnectionState::QueryEnd(ClientContext& context, optional_ptr<ErrorD
   ClientContextState::QueryEnd(context, error);
 }
 
-void SiriusConnectionState::keep_delim_joins_for_vector_statement(ClientContext& context) noexcept
+void SiriusConnectionState::choose_delim_join_setting(ClientContext& context,
+                                                      LogicalOperator& bound_plan)
 {
-  try {
-    constexpr idx_t setting_index = DelimJoinAsCteSetting::SettingIndex;
-    auto& local                   = ClientConfig::GetConfig(context).user_settings;
-    if (local.IsSet(setting_index) ||
-        DBConfig::GetConfig(context).user_settings.IsSet(setting_index)) {
-      return;
-    }
-    Value gpu_execution;
-    if (!context.TryGetCurrentSetting("gpu_execution", gpu_execution) || gpu_execution.IsNull() ||
-        !gpu_execution.GetValue<bool>()) {
-      return;
-    }
-    auto const query = StringUtil::Lower(context.GetCurrentQuery());
-    static constexpr std::array<std::string_view, 8> markers{"array_distance",
-                                                             "array_cosine_",
-                                                             "array_inner_product",
-                                                             "array_dot_product",
-                                                             "array_negative_",
-                                                             "<->",
-                                                             "<=>",
-                                                             "<#>"};
-    bool const names_distance = std::any_of(markers.begin(), markers.end(), [&](auto marker) {
-      return query.find(marker) != std::string::npos;
-    });
-    if (!names_distance) { return; }
-    // Written directly rather than through SET, which would log the setting's deprecation
-    // warning on every such statement.
-    local.SetUserSetting(setting_index, Value::BOOLEAN(false));
-    delim_join_setting_overridden_ = true;
-  } catch (...) {  // the statement then keeps DuckDB's plan
+  // A PREPARE, or an EXECUTE that plans its statement again, holds the plan of that statement, and
+  // DuckDB reads the setting for it once more: keep what was chosen when that statement was bound.
+  auto const& root =
+    bound_plan.type == LogicalOperatorType::LOGICAL_EXPLAIN ? *bound_plan.children[0] : bound_plan;
+  if ((root.type == LogicalOperatorType::LOGICAL_PREPARE ||
+       root.type == LogicalOperatorType::LOGICAL_EXECUTE) &&
+      !root.children.empty()) {
+    return;
   }
+  restore_delim_join_setting(context);
+  if (replanning_for_cpu()) { return; }
+  constexpr idx_t setting_index = DelimJoinAsCteSetting::SettingIndex;
+  auto& local                   = ClientConfig::GetConfig(context).user_settings;
+  if (local.IsSet(setting_index) ||
+      DBConfig::GetConfig(context).user_settings.IsSet(setting_index)) {
+    return;
+  }
+  Value gpu_execution;
+  if (!context.TryGetCurrentSetting("gpu_execution", gpu_execution) || gpu_execution.IsNull() ||
+      !gpu_execution.GetValue<bool>()) {
+    return;
+  }
+  if (!sirius::vss::has_bound_perrow_topk(bound_plan)) { return; }
+  // Written directly rather than through SET, which would log the setting's deprecation warning
+  // on every such statement.
+  delim_join_setting_overridden_ = true;
+  local.SetUserSetting(setting_index, Value::BOOLEAN(false));
 }
 
 void SiriusConnectionState::restore_delim_join_setting(ClientContext& context) noexcept

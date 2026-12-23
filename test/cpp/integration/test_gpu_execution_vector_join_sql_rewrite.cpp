@@ -499,13 +499,9 @@ TEST_CASE_METHOD(SqlRewriteFixture,
   REQUIRE(got == expected);
 }
 
-// Known change, not fixed here: a statement that names a vector distance is bound with
-// delim_join_as_cte = false, so its correlated subquery without a vector is a delim join too.
-// Sirius no longer has a delim join operator, so this query runs on DuckDB.
-// [!shouldfail] flags the day it runs on the GPU again; the case after it checks the answer.
 TEST_CASE_METHOD(SqlRewriteFixture,
                  "a top-k rewritten under a correlated subquery keeps DuckDB's answer",
-                 "[integration][gpu_execution][array][vss][vector_join][sql_rewrite][!shouldfail]")
+                 "[integration][gpu_execution][array][vss][vector_join][sql_rewrite]")
 {
   SqlRewriteTables tables(*this);
   // Vec-H q2's shape, scaled down: the top-k joins beside a correlated subquery that repeats the

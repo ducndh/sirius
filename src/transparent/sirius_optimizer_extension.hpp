@@ -18,6 +18,7 @@
 
 #include <duckdb/optimizer/optimizer_extension.hpp>
 #include <duckdb/planner/logical_operator.hpp>
+#include <duckdb/planner/planner_extension.hpp>
 
 #include <concepts>
 #include <cstddef>
@@ -27,6 +28,12 @@
 #include <vector>
 
 namespace sirius::transparent {
+
+/// \brief Post-bind hook that keeps the delim join of a per-row vector top-k.
+///
+/// DuckDB calls it for every statement it binds, before it plans the statement's subqueries; see
+/// SiriusConnectionState::choose_delim_join_setting.
+void sirius_post_bind_hook(duckdb::PlannerExtensionInput& input, duckdb::BoundStatement& statement);
 
 /// \brief Pre-optimization hook that classifies the query before optimization can remove scans.
 ///
