@@ -528,7 +528,11 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   ~clustered_search();
   clustered_search(block_task const& task, block_state::search_run& own);
   void run();
+
+  // vector_join_clustered_plan.cpp
   void prepare_for_pairs();
+
+  // sirius_physical_vector_join_stream.cpp
   [[nodiscard]] std::optional<vss::pair_schedule::step> run_pair();
 
  private:
@@ -543,7 +547,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   void phase(const char* name);
   [[nodiscard]] std::chrono::steady_clock::time_point debug_mark();
 
-  // sirius_physical_vector_join_stream.cpp
+  // vector_join_clustered_plan.cpp
   template <typename Use>
   void for_each_host_piece(Use&& use);
   void block_rows_to_device();
@@ -565,6 +569,8 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   [[nodiscard]] float* code_limit_data();
   [[nodiscard]] float const* probe_filter_sq();
   [[nodiscard]] vss::code_bound_terms code_terms();
+
+  // sirius_physical_vector_join_stream.cpp
   void gap_trim();
   void rescore_from_host_rows();
   void flush();
@@ -682,7 +688,11 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   {
     return (static_cast<std::int64_t>(chunk) << 24) | static_cast<std::int64_t>(run);
   }
+
+  // vector_join_clustered_plan.cpp
   [[nodiscard]] bool first_met_rule(rmm::device_uvector<std::int32_t>& clusters);
+
+  // sirius_physical_vector_join_stream.cpp
   void bound_first_met(std::size_t j, float const* chunk_data, std::int64_t chunk_n);
   void rank_on_host_rows(chunk_cluster_run const& slice,
                          std::size_t j,
@@ -755,8 +765,12 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
                                           std::int64_t id_base,
                                           std::int64_t const* id_map,
                                           std::int64_t first_row);
+
+  // vector_join_clustered_plan.cpp
   [[nodiscard]] std::vector<chunk_cluster_run> const& runs_of(std::size_t j) const;
   double read_fp32_rows(std::vector<std::int64_t> const& ids, float* out);
+
+  // sirius_physical_vector_join_stream.cpp
   void test_block_out_of_memory() const;
   void run_stretches();
   [[nodiscard]] float half_radius_filter_bound() const;
