@@ -571,7 +571,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   [[nodiscard]] float const* probe_filter_sq();
   [[nodiscard]] vss::code_bound_terms code_terms();
 
-  // sirius_physical_vector_join_stream.cpp
+  // vector_join_candidate_flush.cpp
   void gap_trim();
   void rescore_from_host_rows();
   void flush();
@@ -596,6 +596,8 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     float const error = _op._half_row_error[static_cast<std::size_t>(w.log.ids[i])] + own;
     return interval_of(w.log.distances[i], error);
   }
+
+  // sirius_physical_vector_join_stream.cpp
   [[nodiscard]] std::size_t settle_piece_rows() const;
   [[nodiscard]] std::size_t settle_piece_pairs() const;
   void note_settle_growth(::cuda::stream_ref on);
@@ -637,6 +639,8 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
                            std::vector<row_yield>* yields = nullptr);
   void settle_crowded_tail(std::size_t from);
   void prune_half_log(std::size_t limit_pairs, bool force);
+
+  // vector_join_candidate_flush.cpp
   [[nodiscard]] bool joins_group(std::int64_t m, std::int64_t n);
   void launch_bounded(bounded_slice const& sl);
   void launch_bounded_untimed(bounded_slice const& sl);
