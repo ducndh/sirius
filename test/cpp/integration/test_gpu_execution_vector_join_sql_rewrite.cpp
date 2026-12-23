@@ -114,6 +114,19 @@ constexpr char const* kPerRowTopK =
   "SELECT o.id AS pid, n.id AS cid, n.d FROM sr_probe o, LATERAL (SELECT c.id, "
   "array_distance(o.vec, c.vec) AS d FROM sr_corpus c ORDER BY d LIMIT 3) n";
 
+/// @p sql answers as DuckDB does, wherever it runs, and the connection takes another query after
+/// it.
+void require_answer_matches_duckdb(duckdb::Connection& con, std::string const& sql)
+{
+  UNSCOPED_INFO("query: " << sql);
+  con.Query("SET gpu_execution = false;");
+  auto const expected = sorted_rows(con, sql);
+  con.Query("SET gpu_execution = true;");
+  auto const got = sorted_rows(con, sql);
+  CHECK(rows_match(got, expected));
+  CHECK(sorted_rows(con, "SELECT count(*) FROM sr_probe;")[0][0] == "30");
+}
+
 /// Whether delim_join_as_cte has a value of its own on the connection.
 bool delim_join_setting_is_set(duckdb::Connection& con)
 {
@@ -1996,5 +2009,72 @@ TEST_CASE_METHOD(SqlRewriteFixture,
     CHECK_FALSE(any_line_has(lines, "LATERAL best match"));
     CHECK(rows_match(got, expected));
     CHECK(expected.size() > 500u);
+  }
+}
+
+TEST_CASE_METHOD(SqlRewriteFixture,
+                 "a vector join inside a subquery, a CTE or a UNION answers as DuckDB does",
+                 "[integration][gpu_execution][array][vss][vector_join][sql_rewrite]")
+{
+  SqlRewriteTables tables(*this);
+  auto const [kind, join] = GENERATE(table<char const*, char const*>(
+    {{"per-row top-k",
+      "SELECT n.id AS v FROM sr_probe o, LATERAL (SELECT c.id FROM sr_corpus c "
+      "ORDER BY array_distance(o.vec, c.vec) LIMIT 3) n"},
+     {"global top-k",
+      "SELECT g.id AS v FROM (SELECT c.id FROM sr_probe o, sr_corpus c "
+      "ORDER BY array_distance(o.vec, c.vec) LIMIT 5) g"},
+     {"threshold",
+      "SELECT c.id AS v FROM sr_probe o JOIN sr_corpus c ON array_distance(o.vec, c.vec) <= "
+      "0.9"}}));
+  INFO(kind);
+  std::string const j = join;
+  require_gpu_matches_duckdb(
+    *con, "SELECT p.id FROM sr_probe p WHERE p.id < (SELECT avg(v) FROM (" + j + "));");
+  for (auto const& sql :
+       {"SELECT p.id, (SELECT max(v) FROM (" + j + ")) FROM sr_probe p;",
+        "SELECT p.id, (SELECT count(*) FROM (" + j + ") s WHERE s.v % 7 = p.id) FROM sr_probe p;",
+        "SELECT p.id FROM sr_probe p WHERE EXISTS (" + j + ");",
+        "SELECT p.id FROM sr_probe p WHERE EXISTS (SELECT 1 FROM (" + j +
+          ") s WHERE s.v % 7 = p.id);",
+        "SELECT p.id FROM sr_corpus p WHERE p.id IN (" + j + ");",
+        "SELECT count(*) FROM sr_corpus p WHERE p.id NOT IN (" + j + ");",
+        "WITH q AS (" + j + ") SELECT count(*) FROM q a JOIN q b ON a.v = b.v;",
+        "WITH q AS MATERIALIZED (" + j + ") SELECT v FROM q WHERE v >= (SELECT avg(v) FROM q);",
+        j + " UNION ALL SELECT id FROM sr_probe;",
+        j + " UNION " + j + ";"}) {
+    require_answer_matches_duckdb(*con, sql);
+  }
+}
+
+TEST_CASE_METHOD(SqlRewriteFixture,
+                 "two vector joins in one statement answer as DuckDB does",
+                 "[integration][gpu_execution][array][vss][vector_join][sql_rewrite]")
+{
+  SqlRewriteTables tables(*this);
+  std::string const top_k =
+    "sr_probe o, LATERAL (SELECT c.id FROM sr_corpus c ORDER BY array_distance(o.vec, c.vec) "
+    "LIMIT 3) n";
+  std::string const within = "sr_probe o JOIN sr_corpus c ON array_distance(o.vec, c.vec) <= 0.9";
+  auto const top_k_avg     = "(SELECT avg(n.id) FROM " + top_k + ")";
+  auto const within_avg    = "(SELECT avg(c.id) FROM " + within + ")";
+  for (auto const& sql : {"SELECT o.id, n.id FROM " + top_k + " WHERE n.id < " + top_k_avg + ";",
+                          "SELECT o.id, n.id FROM " + top_k + " WHERE n.id < " + within_avg + ";",
+                          "SELECT o.id, c.id FROM " + within + " WHERE c.id < " + top_k_avg + ";",
+                          "SELECT o.id, c.id FROM " + within + " WHERE c.id < " + within_avg + ";",
+                          "SELECT p.id FROM sr_probe p WHERE p.id < " + top_k_avg + " AND p.id < " +
+                            within_avg + ";"}) {
+    require_gpu_matches_duckdb(*con, sql);
+  }
+  for (auto const& sql :
+       {"SELECT count(*) FROM (SELECT n.id FROM " + top_k + ") x JOIN (SELECT c.id FROM " + within +
+          ") y ON x.id = y.id;",
+        std::string("SELECT o.id, n.id, m.id FROM sr_probe o, LATERAL (SELECT c.id, c.vec FROM "
+                    "sr_corpus c ORDER BY array_distance(o.vec, c.vec) LIMIT 2) n, LATERAL (SELECT "
+                    "c.id FROM sr_corpus c ORDER BY array_distance(n.vec, c.vec) LIMIT 2) m;"),
+        // The corpus vector is read beside its distance to one vector.
+        std::string("SELECT c.id, c.vec[1], array_distance(c.vec, (SELECT vec FROM sr_one)) FROM "
+                    "sr_corpus c;")}) {
+    require_answer_matches_duckdb(*con, sql);
   }
 }

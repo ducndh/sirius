@@ -1204,18 +1204,22 @@ class rewriter {
   {
   }
 
-  [[nodiscard]] bool inlined() const { return _inlined; }
+  /// Whether the plan was changed to expose a join, before any was rewritten.
+  [[nodiscard]] bool changed() const { return _changed; }
 
   std::size_t run()
   {
     std::size_t rewrites = 0;
     inline_vector_ctes(_root);
     lift_distance_residuals(_root);
+    // A pattern reads the types of the operator it replaces by position, and neither the optimizer
+    // nor a rewrite below an operator keeps them in step with its columns.
+    resolve_types_bottom_up(*_root);
     // One pattern per pass: a rewrite moves subtrees, so the search restarts from the root.
     while (rewrites < 16 && try_one(_root)) {
       ++rewrites;
+      resolve_types_bottom_up(*_root);
     }
-    if (rewrites > 0) { resolve_types_bottom_up(*_root); }
     return rewrites;
   }
 
@@ -1264,7 +1268,7 @@ class rewriter {
     filter->children[0]->ResolveOperatorTypes();
     filter->ResolveOperatorTypes();
     op       = std::move(filter);
-    _inlined = true;
+    _changed = true;
   }
 
   /// DuckDB turns a subplan that appears twice into a materialized CTE (COMMON_SUBPLAN), so a
@@ -1325,11 +1329,11 @@ class rewriter {
     fill(body);
     if (!copied_all) {
       cte.children[1] = std::move(body);  // the scans left are still served by the CTE
-      _inlined        = true;
+      _changed        = true;
       return;
     }
     op       = std::move(body);
-    _inlined = true;
+    _changed = true;
   }
 
   /// What a column of the replaced operator becomes: the score, a corpus column, or -- for a
@@ -1482,14 +1486,12 @@ class rewriter {
       if (!ok || !pair) { continue; }
       auto const corpus_vec = pair->a == probe_vec ? pair->b : pair->a;
       if (!has_binding(*cross.children[1 - pi], corpus_vec)) { continue; }
+      if (reads_vectors_raw_anywhere(slot.get(), corpus_vec, probe_vec)) { continue; }
       auto probe        = std::move(probe_slot);
       auto probe_vec_in = probe_vec;
       if (!unwrap_scalar_subquery(probe, probe_vec_in)) {
         probe_slot = std::move(probe);  // not a scalar subquery: an unbounded join, leave it
         continue;
-      }
-      if (reads_vectors_raw_anywhere(slot.get(), corpus_vec, probe_vec)) {
-        return false;  // the corpus vector is also read raw above; keep DuckDB's plan
       }
       duckdb::column_binding_set_t used;
       for_each_expression_outside(
@@ -1505,20 +1507,18 @@ class rewriter {
           cols.push_back({false, b, pair->kind});
         }
       }
-      if (!build_topk(slot,
-                      std::move(probe),
-                      std::move(corpus),
-                      probe_vec_in,
-                      corpus_vec,
-                      *pair,
-                      /*k=*/1,
-                      passthrough,
-                      cols,
-                      used,
-                      vector_join_mode::threshold,
-                      /*probe_scalar=*/true)) {
-        return false;
-      }
+      build_topk(slot,
+                 std::move(probe),
+                 std::move(corpus),
+                 probe_vec_in,
+                 corpus_vec,
+                 *pair,
+                 /*k=*/1,
+                 passthrough,
+                 cols,
+                 used,
+                 vector_join_mode::threshold,
+                 /*probe_scalar=*/true);
       return true;
     }
     return false;
@@ -2019,19 +2019,20 @@ class rewriter {
     auto corpus = std::move(corpus_slot);
     probe->ResolveOperatorTypes();
     corpus->ResolveOperatorTypes();
-    return build_topk(slot,
-                      std::move(probe),
-                      std::move(corpus),
-                      probe_vec,
-                      corpus_vec,
-                      *call,
-                      k,
-                      sub_bindings,
-                      sub_cols,
-                      used,
-                      best_match ? vector_join_mode::threshold : vector_join_mode::per_row_top_k,
-                      /*probe_scalar=*/false,
-                      best_match ? &*best_match : nullptr);
+    build_topk(slot,
+               std::move(probe),
+               std::move(corpus),
+               probe_vec,
+               corpus_vec,
+               *call,
+               k,
+               sub_bindings,
+               sub_cols,
+               used,
+               best_match ? vector_join_mode::threshold : vector_join_mode::per_row_top_k,
+               /*probe_scalar=*/false,
+               best_match ? &*best_match : nullptr);
+    return true;
   }
 
   /// A LATERAL top-1 whose subquery keeps only pairs `s.key < r.key` (or `<>`) and whose result
@@ -2322,24 +2323,29 @@ class rewriter {
       passthrough.push_back(b);
       cols.push_back({false, b, call->kind});
     }
-    if (!build_topk(cross_slot,
-                    std::move(probe),
-                    std::move(corpus),
-                    probe_vec_in,
-                    corpus_vec,
-                    *call,
-                    k,
-                    passthrough,
-                    cols,
-                    used,
-                    vector_join_mode::global_top_k,
-                    scalar)) {
-      return false;
-    }
+    build_topk(cross_slot,
+               std::move(probe),
+               std::move(corpus),
+               probe_vec_in,
+               corpus_vec,
+               *call,
+               k,
+               passthrough,
+               cols,
+               used,
+               vector_join_mode::global_top_k,
+               scalar);
     return true;
   }
 
-  bool build_topk(unique_ptr<LogicalOperator>& slot,
+  /// For a rewrite that finds out it cannot be built after it took the plan apart. The caller drops
+  /// that plan and keeps DuckDB's.
+  [[noreturn]] static void unbuildable(char const* why)
+  {
+    throw duckdb::InternalException("sirius vector-join rewrite: %s", why);
+  }
+
+  void build_topk(unique_ptr<LogicalOperator>& slot,
                   unique_ptr<LogicalOperator> probe,
                   unique_ptr<LogicalOperator> corpus,
                   const ColumnBinding& probe_vec,
@@ -2428,7 +2434,7 @@ class rewriter {
         returned_types.push_back(probe->types[i]);
         returned_names.push_back("left_" + name);
       }
-      if (req.left.column.empty()) { return false; }
+      if (req.left.column.empty()) { unbuildable("the probe vector is not an output of its side"); }
     }
 
     // Corpus columns the subquery emits and something above reads.
@@ -2527,11 +2533,15 @@ class rewriter {
         req.right.relation_columns.push_back(name);
         if (corpus_bindings[i] == corpus_vec) { req.right.column = name; }
       }
-      if (req.right.column.empty()) { return false; }
+      if (req.right.column.empty()) {
+        unbuildable("the corpus vector is not an output of its side");
+      }
       for (auto const& b : corpus_cols) {
         auto const i = static_cast<std::size_t>(
           std::find(corpus_bindings.begin(), corpus_bindings.end(), b) - corpus_bindings.begin());
-        if (i >= corpus_bindings.size()) { return false; }
+        if (i >= corpus_bindings.size()) {
+          unbuildable("a corpus column is not an output of its side");
+        }
         req.right.output_columns.push_back("c" + std::to_string(i));
         returned_types.push_back(corpus->types[i]);
         returned_names.push_back("right_c" + std::to_string(i));
@@ -2540,9 +2550,7 @@ class rewriter {
     }
     // match_best_match checked both sides read from the pin, which the keys need.
     if (best_match && (!probe_pinned || !pinned)) {
-      throw duckdb::InternalException(
-        "sirius vector-join rewrite: a best-match side that was checked pinned is not read from "
-        "its pin");
+      unbuildable("a best-match side that was checked pinned is not read from its pin");
     }
     auto const score_pos = returned_types.size();
     returned_types.push_back(duckdb::LogicalType::FLOAT);
@@ -2609,15 +2617,14 @@ class rewriter {
         });
         if (sub_cols[j].probe_col.table_index.IsValid()) {
           if (as_probe == probe_pos.end()) {
-            throw duckdb::InternalException(
-              "sirius vector-join rewrite: a correlated probe column is not an output of the join");
+            unbuildable("a correlated probe column is not an output of the join");
           }
           e = duckdb::make_uniq<duckdb::BoundColumnRefExpression>(
             returned_types[as_probe->second],
             ColumnBinding{table_index, duckdb::ProjectionIndex(as_probe->second)});
         } else if (sub_cols[j].is_score) {
           e = score_expression(_context, sub_cols[j].kind, call.kind, score);
-          if (!e) { return false; }
+          if (!e) { unbuildable("a distance has no form over the score"); }
         } else {
           auto const c = static_cast<std::size_t>(
             std::find(corpus_cols.begin(), corpus_cols.end(), sub_cols[j].corpus_col) -
@@ -2627,8 +2634,7 @@ class rewriter {
             returned_types[pos], ColumnBinding{table_index, duckdb::ProjectionIndex(pos)});
         }
       } else if (used.count(b)) {
-        throw duckdb::InternalException(
-          "sirius vector-join rewrite: a column read above is not an output of the join");
+        unbuildable("a column read above is not an output of the join");
       }
       exprs.push_back(std::move(e));
     }
@@ -2644,9 +2650,7 @@ class rewriter {
                                        call.kind,
                                        ColumnBinding{p.index, duckdb::ProjectionIndex(*score_at)});
       });
-      if (!ok) {
-        throw duckdb::InternalException("sirius vector-join rewrite: distance call left unmapped");
-      }
+      if (!ok) { unbuildable("distance call left unmapped"); }
     }
     remap_above(p);
     SIRIUS_LOG_INFO("[vector_join_rewrite] {} {} rewritten to sirius_knn_join_rel ({}, {})",
@@ -2659,7 +2663,6 @@ class rewriter {
                                                               : std::string("all-pairs distance"),
                     probe_pinned ? "pinned probe" : "probe relation",
                     pinned ? "pinned corpus" : "corpus relation");
-    return true;
   }
 
   /// Picks the threshold conjunct, if any, whose pair splits across @p probe_side / corpus.
@@ -2704,14 +2707,15 @@ class rewriter {
 
     auto probe  = std::move(join.children[pi]);
     auto corpus = std::move(join.children[1 - pi]);
-    return build(slot,
-                 std::move(probe),
-                 std::move(corpus),
-                 probe_vec,
-                 corpus_vec,
-                 pred,
-                 std::move(conjuncts),
-                 *idx);
+    build(slot,
+          std::move(probe),
+          std::move(corpus),
+          probe_vec,
+          corpus_vec,
+          pred,
+          std::move(conjuncts),
+          *idx);
+    return true;
   }
 
   bool try_filter(unique_ptr<LogicalOperator>& slot)
@@ -2785,14 +2789,15 @@ class rewriter {
     auto rest           = std::move(cross.children[1 - lifted->probe_child]);
     *lifted->cross_slot = std::move(rest);
     auto corpus         = std::move(filter.children[0]);
-    return build(slot,
-                 std::move(probe),
-                 std::move(corpus),
-                 probe_vec,
-                 corpus_vec,
-                 pred,
-                 std::move(conjuncts),
-                 *idx);
+    build(slot,
+          std::move(probe),
+          std::move(corpus),
+          probe_vec,
+          corpus_vec,
+          pred,
+          std::move(conjuncts),
+          *idx);
+    return true;
   }
 
   /// Nothing above the join, and no residual conjunct, may read the vectors other than through a
@@ -2884,12 +2889,12 @@ class rewriter {
     }
     if (!ok) {
       // validate_above ruled this out; a failure here means a shape it did not anticipate.
-      throw duckdb::InternalException("sirius vector-join rewrite: distance call left unmapped");
+      unbuildable("distance call left unmapped");
     }
     remap_above(p);
   }
 
-  bool build(unique_ptr<LogicalOperator>& slot,
+  void build(unique_ptr<LogicalOperator>& slot,
              unique_ptr<LogicalOperator> probe,
              unique_ptr<LogicalOperator> corpus,
              const ColumnBinding& probe_vec,
@@ -2903,7 +2908,7 @@ class rewriter {
     corpus->ResolveOperatorTypes();
     if (build_on_pinned_table(
           slot, probe, corpus, probe_vec, corpus_vec, pred, conjuncts, picked)) {
-      return true;
+      return;
     }
     auto const probe_bindings  = probe->GetColumnBindings();
     auto const corpus_bindings = corpus->GetColumnBindings();
@@ -2958,7 +2963,9 @@ class rewriter {
     };
     describe_side("p", *probe, probe_bindings, probe_vec, req.left, "left_");
     describe_side("c", *corpus, corpus_bindings, corpus_vec, req.right, "right_");
-    if (req.left.column.empty() || req.right.column.empty()) { return false; }
+    if (req.left.column.empty() || req.right.column.empty()) {
+      unbuildable("a joined vector is not an output of its side");
+    }
     auto const score_pos = returned_types.size();
     returned_types.push_back(duckdb::LogicalType::FLOAT);
     returned_names.push_back(cos ? "similarity" : "distance");
@@ -3047,7 +3054,6 @@ class rewriter {
       req_metric_name(pred),
       probe_rows,
       corpus_rows);
-    return true;
   }
 
   /// The slot holding the LogicalGet whose table_index is @p table_index, under @p slot.
@@ -3452,7 +3458,7 @@ class rewriter {
   }
 
   duckdb::ClientContext& _context;
-  bool _inlined{false};
+  bool _changed{false};
   duckdb::Binder& _binder;
   unique_ptr<LogicalOperator>& _root;
   /// The columns and types of the operator try_one last handed to a pattern.
@@ -3565,26 +3571,19 @@ bool has_bound_perrow_topk(LogicalOperator& bound_plan)
 std::size_t rewrite_plain_sql_vector_joins(duckdb::ClientContext& context,
                                            duckdb::Binder& binder,
                                            duckdb::unique_ptr<duckdb::LogicalOperator>& plan,
-                                           bool* inlined_ctes)
+                                           bool& changed)
 {
   if (!plan || !rewrite_enabled(context)) { return 0; }
-  try {
-    // A pin a DELETE, INSERT or UPDATE since (or a CHECKPOINT) left behind its table is not read:
-    // every pinned side is resolved through resolve_vector_join_side, which declines it, so the
-    // join scans the table instead. What the pin kept beside it goes now.
-    if (auto sirius_ctx = context.registered_state->Get<duckdb::SiriusContext>("sirius_state")) {
-      drop_kept_for_stale_pins(context, *sirius_ctx, *plan);
-    }
-    rewriter r(context, binder, plan);
-    auto const n = r.run();
-    if (inlined_ctes != nullptr) { *inlined_ctes = r.inlined(); }
-    return n;
-  } catch (duckdb::InternalException&) {
-    throw;
-  } catch (std::exception& e) {
-    SIRIUS_LOG_DEBUG("[vector_join_rewrite] declined: {}", e.what());
-    return 0;
+  // A pin a DELETE, INSERT or UPDATE since (or a CHECKPOINT) left behind its table is not read:
+  // every pinned side is resolved through resolve_vector_join_side, which declines it, so the
+  // join scans the table instead. What the pin kept beside it goes now.
+  if (auto sirius_ctx = context.registered_state->Get<duckdb::SiriusContext>("sirius_state")) {
+    drop_kept_for_stale_pins(context, *sirius_ctx, *plan);
   }
+  rewriter r(context, binder, plan);
+  auto const rewrites = r.run();
+  changed             = rewrites > 0 || r.changed();
+  return rewrites;
 }
 
 namespace {
