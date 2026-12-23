@@ -139,6 +139,7 @@ target_sources(
           vector_join_clustered_sweeps.cpp
           vector_join_clustered_chunks.cpp
           vector_join_candidate_flush.cpp
+          vector_join_exact_reads.cpp
           vector_join_chunk_sources.cpp
           vector_join_block_planner.cpp
           vector_join_candidate_buffer.cpp

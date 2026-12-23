@@ -597,7 +597,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
     return interval_of(w.log.distances[i], error);
   }
 
-  // sirius_physical_vector_join_stream.cpp
+  // vector_join_exact_reads.cpp
   [[nodiscard]] std::size_t settle_piece_rows() const;
   [[nodiscard]] std::size_t settle_piece_pairs() const;
   void note_settle_growth(::cuda::stream_ref on);
@@ -608,6 +608,8 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
                      vss::log_vectors log,
                      ::cuda::stream_ref on,
                      settle_buffers* pre);
+
+  // sirius_physical_vector_join_stream.cpp
   void read_crowded(std::vector<std::uint32_t>& crowded,
                     std::vector<std::uint32_t>& unread,
                     std::vector<std::uint32_t>& dropped);
