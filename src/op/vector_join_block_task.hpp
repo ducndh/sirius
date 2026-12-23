@@ -695,7 +695,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   // vector_join_clustered_plan.cpp
   [[nodiscard]] bool first_met_rule(rmm::device_uvector<std::int32_t>& clusters);
 
-  // sirius_physical_vector_join_stream.cpp
+  // vector_join_clustered_chunks.cpp
   void bound_first_met(std::size_t j, float const* chunk_data, std::int64_t chunk_n);
   void rank_on_host_rows(chunk_cluster_run const& slice,
                          std::size_t j,
