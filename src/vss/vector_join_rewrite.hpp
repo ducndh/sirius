@@ -21,6 +21,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <exception>
+#include <string_view>
 
 namespace duckdb {
 class Binder;
@@ -71,6 +73,12 @@ bool choose_corpus_lists(duckdb::ClientContext& context,
  */
 duckdb::unique_ptr<duckdb::LogicalOperator> rewrite_plain_sql_vector_joins(
   duckdb::ClientContext& context, duckdb::Binder& binder, duckdb::LogicalOperator const& plan);
+
+/// For a catch block that goes on without what failed, saying what is done @p instead. An interrupt
+/// or a fatal error is thrown on. An internal error or a lack of memory would otherwise show only
+/// as a slow query: it is logged as a warning, and the result is true. False for any other
+/// exception, which is the caller's to log. Call it only while @p e is being handled.
+bool rethrow_or_warn(std::exception const& e, std::string_view instead);
 
 /// Whether @p plan computes a vector distance anywhere: the only plans the rewrite can change.
 bool plan_has_vector_distance(duckdb::LogicalOperator& plan);

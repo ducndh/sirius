@@ -85,6 +85,7 @@
 #include <format>
 #include <functional>
 #include <limits>
+#include <new>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -285,7 +286,8 @@ bool vector_may_hold_nulls(duckdb::ClientContext& context,
     try {
       auto const stats = table->GetStatistics(context, ids[pos].GetPrimaryIndex());
       return stats && stats->CanHaveNull();
-    } catch (std::exception&) {
+    } catch (std::exception const& e) {
+      rethrow_or_warn(e, "no statistics for a vector column");
       return false;
     }
   }
@@ -1014,6 +1016,12 @@ class corpus_lists_chooser {
     return true;
   }
 
+  /// Neither the fit nor the build looks for a cancel, so it is looked for around them.
+  void stop_if_interrupted() const
+  {
+    if (_context.IsInterrupted()) { throw duckdb::InterruptException(); }
+  }
+
   /// The suffix that keeps one metric's in-query lists apart from another's: cosine lists hold
   /// unit rows, and inner-product lists are FLOAT16 where an l2 join's may be UINT8.
   static std::string lists_suffix(const std::string& metric)
@@ -1091,7 +1099,9 @@ class corpus_lists_chooser {
       fit.dim            = req.dim;
       fit.spec.n_clusters =
         std::clamp<std::int64_t>(n_clusters, 1, static_cast<std::int64_t>(rows));
+      stop_if_interrupted();
       run_kmeans_fit(ctx, fit);
+      stop_if_interrupted();
       kmeans_assign_request lists;
       lists.clustering     = name;
       lists.catalog        = catalog;
@@ -1108,9 +1118,12 @@ class corpus_lists_chooser {
         false,
         cosine,
         int8);
+      stop_if_interrupted();
     } catch (std::exception const& e) {
-      SIRIUS_LOG_INFO(
-        "[vector_join_rewrite] building lists for '{}' declined: {}", table, e.what());
+      if (!rethrow_or_warn(e, "searching '" + table + "' without lists")) {
+        SIRIUS_LOG_INFO(
+          "[vector_join_rewrite] building lists for '{}' declined: {}", table, e.what());
+      }
       return std::nullopt;
     }
     SIRIUS_LOG_INFO(
@@ -1300,7 +1313,8 @@ class rewriter {
           try {
             duckdb::LogicalOperatorDeepCopy deep_copy(_binder, nullptr);
             copy = deep_copy.DeepCopy(definition);
-          } catch (std::exception&) {
+          } catch (std::exception const& e) {
+            rethrow_or_warn(e, "a CTE is not put in place");
             copied_all = false;
             return;
           }
@@ -2512,8 +2526,10 @@ class rewriter {
               *name_of(corpus_vec),
               right_rows,
               static_cast<double>(probe->EstimateCardinality(_context)));
-          } catch (std::exception& e) {
-            SIRIUS_LOG_DEBUG("[vector_join_rewrite] top-k pinned corpus declined: {}", e.what());
+          } catch (std::exception const& e) {
+            if (!rethrow_or_warn(e, "top-k over a scan of the corpus")) {
+              SIRIUS_LOG_DEBUG("[vector_join_rewrite] top-k pinned corpus declined: {}", e.what());
+            }
           }
         }
       }
@@ -3132,8 +3148,10 @@ class rewriter {
                                types,
                                names,
                                rows);
-    } catch (std::exception& e) {
-      SIRIUS_LOG_DEBUG("[vector_join_rewrite] pinned probe declined: {}", e.what());
+    } catch (std::exception const& e) {
+      if (!rethrow_or_warn(e, "a scan of the probe side")) {
+        SIRIUS_LOG_DEBUG("[vector_join_rewrite] pinned probe declined: {}", e.what());
+      }
       return false;
     }
     // The resolver reads "no output columns" as "all of them".
@@ -3272,8 +3290,10 @@ class rewriter {
                                right_types,
                                right_names,
                                right_rows);
-    } catch (std::exception& e) {
-      SIRIUS_LOG_DEBUG("[vector_join_rewrite] vector-first declined: {}", e.what());
+    } catch (std::exception const& e) {
+      if (!rethrow_or_warn(e, "the corpus's own joins and filters first")) {
+        SIRIUS_LOG_DEBUG("[vector_join_rewrite] vector-first declined: {}", e.what());
+      }
       return false;
     }
     // The resolver reads "no output columns" as "all of them", the table function's default.
@@ -3555,6 +3575,17 @@ bool choose_corpus_lists(duckdb::ClientContext& context,
   }
   return chooser.use_lists(
     req, "", "", req.right.table, req.right.column, rows, probe_rows, nullptr, approximate);
+}
+
+bool rethrow_or_warn(std::exception const& e, std::string_view instead)
+{
+  auto const type = duckdb::ErrorData(e).Type();
+  if (type == duckdb::ExceptionType::INTERRUPT || type == duckdb::ExceptionType::FATAL) { throw; }
+  bool const out_of_memory = type == duckdb::ExceptionType::OUT_OF_MEMORY ||
+                             dynamic_cast<std::bad_alloc const*>(&e) != nullptr;
+  if (!out_of_memory && type != duckdb::ExceptionType::INTERNAL) { return false; }
+  SIRIUS_LOG_WARN("[vector_join_rewrite] {} after an error: {}", instead, e.what());
+  return true;
 }
 
 bool plan_has_vector_distance(LogicalOperator& plan)

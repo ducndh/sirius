@@ -3942,14 +3942,9 @@ static void SiriusPostOptimizeVectorJoin(OptimizerExtensionInput& input,
         // Should Sirius still leave the statement to DuckDB, it is planned again without this.
         conn_state->mark_plan_rewritten();
       }
-    } catch (InterruptException&) {
-      throw;
-    } catch (std::exception& e) {
-      // A shape the GPU does not run is expected here. An internal error is a bug that would
-      // otherwise show only as a slow query.
-      if (ErrorData(e).Type() == ExceptionType::INTERNAL) {
-        SIRIUS_LOG_WARN("[vector_join_rewrite] kept DuckDB's plan after an error: {}", e.what());
-      } else {
+    } catch (std::exception const& e) {
+      // A shape the GPU does not run is expected here.
+      if (!sirius::vss::rethrow_or_warn(e, "kept DuckDB's plan")) {
         SIRIUS_LOG_INFO("[vector_join_rewrite] kept DuckDB's plan: {}", e.what());
       }
     }

@@ -27,6 +27,9 @@
 #include "duckdb/optimizer/optimizer_extension.hpp"
 #include "sirius_context.hpp"
 #include "transparent/connection_provenance.hpp"
+#include "vss/vector_join_rewrite.hpp"
+
+#include <rmm/error.hpp>
 
 #include <catch.hpp>
 #include <duckdb.hpp>
@@ -35,6 +38,7 @@
 #include <utils/parquet_fixture_utils.hpp>
 #include <utils/scoped_sirius_setting.hpp>
 #include <utils/transparent_execution_test_utils.hpp>
+#include <utils/vector_join_test_utils.hpp>
 
 #include <algorithm>
 #include <array>
@@ -42,9 +46,13 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <set>
+#include <source_location>
 #include <string>
+#include <string_view>
 #include <vector>
 
 using SqlRewriteFixture = sirius::test::GpuExecutionFixture;
@@ -2225,4 +2233,89 @@ TEST_CASE_METHOD(SqlRewriteFixture,
   };
   as_vector_join(literal, "EXECUTE sr_prepared;");
   as_vector_join(sql, "EXECUTE sr_prepared(" + value + ");");
+}
+
+TEST_CASE("the vector-join rewrite goes on only from an error that is its own to handle",
+          "[vss][vector_join][sql_rewrite]")
+{
+  auto const handled = [](auto const& error) {
+    try {
+      throw error;
+    } catch (std::exception const& e) {
+      return sirius::vss::rethrow_or_warn(e, "nothing");
+    }
+  };
+  CHECK_THROWS_AS(handled(duckdb::InterruptException()), duckdb::InterruptException);
+  CHECK_THROWS_AS(handled(duckdb::FatalException("disk gone")), duckdb::FatalException);
+
+  sirius::test::scoped_recording_log_sink log{"warn"};
+  CHECK_FALSE(handled(duckdb::NotImplementedException("a shape the GPU does not run")));
+  CHECK(log.records().empty());
+  CHECK(handled(duckdb::InternalException("a bug")));
+  CHECK(handled(duckdb::OutOfMemoryException("host")));
+  CHECK(handled(rmm::out_of_memory("device")));
+  CHECK(log.records().size() == 3);
+}
+
+namespace {
+
+/// Cancels the query on @p con when a message holding @p at is logged, and keeps every message.
+class cancelling_log_sink final : public sirius::log::sink {
+ public:
+  cancelling_log_sink(duckdb::Connection& con, std::string at) : _con(con), _at(std::move(at)) {}
+  void set_level(sirius::log::level) override {}
+  bool should_log(sirius::log::level level) const override
+  {
+    return level >= sirius::log::level::info;
+  }
+  void log(sirius::log::level level, std::source_location const&, std::string_view text) override
+  {
+    if (!should_log(level)) { return; }
+    std::lock_guard lock(_mutex);
+    _lines.emplace_back(text);
+    if (text.find(_at) != std::string_view::npos) { _con.Interrupt(); }
+  }
+  bool flush() override { return true; }
+  std::vector<std::string> lines() const
+  {
+    std::lock_guard lock(_mutex);
+    return _lines;
+  }
+
+ private:
+  duckdb::Connection& _con;
+  std::string _at;
+  mutable std::mutex _mutex;
+  std::vector<std::string> _lines;
+};
+
+}  // namespace
+
+TEST_CASE_METHOD(SqlRewriteFixture,
+                 "a cancel while the vector-join rewrite builds lists ends the query there",
+                 "[integration][gpu_execution][array][vss][vector_join][sql_rewrite]")
+{
+  create_dedup_table(*this, "sr_cancel", "INTEGER");
+  run_ok("SELECT * FROM pin_table(name => 'sr_cancel', tier => 'gpu', format => 'duckdb');");
+  sirius::test::vector_join::scoped_env access_path;
+  access_path.set("SIRIUS_VSS_ACCESS_PATH", "lists");
+  run_ok("SET gpu_execution = true;");
+  std::string const topk =
+    "SELECT o.id, n.id FROM sr_cancel o, LATERAL (SELECT c.id FROM sr_cancel c ORDER BY "
+    "array_distance(o.vec, c.vec) LIMIT 3) n;";
+  {
+    sirius::test::scoped_recording_log_sink const restores_the_sink{"info"};
+    auto const sink = std::make_shared<cancelling_log_sink>(*con, "writing its codes");
+    sirius::log::set_sink(sink, sirius::log::level::info);
+    auto const error = query_error(topk);
+    auto const lines = sink->lines();
+    CHECK(error.find("Interrupted") != std::string::npos);
+    CHECK(any_line_has(lines, "writing its codes"));
+    CHECK_FALSE(any_line_has(lines, "built lists"));
+    CHECK_FALSE(any_line_has(lines, "rewritten to sirius_knn_join_rel"));
+  }
+  auto const lines = rewrite_log([&] { run_ok(topk); });
+  CHECK(any_line_has(lines, "built lists"));
+  CHECK(any_line_has(lines, "rewritten to sirius_knn_join_rel"));
+  run_ok("SELECT * FROM unpin_table('sr_cancel');");
 }
