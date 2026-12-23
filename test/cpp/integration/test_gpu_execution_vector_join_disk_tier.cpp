@@ -41,6 +41,7 @@
 #include <map>
 #include <memory>
 #include <numeric>
+#include <random>
 #include <string>
 #include <utility>
 #include <vector>
@@ -246,6 +247,32 @@ row_set crowded_rows(int n, std::uint32_t seed)
   return rows;
 }
 
+/// @p n rows of width 128 around 64 centres drawn from @p seed, component c of centre and row
+/// scaled by exp(-c / 16): the first few components carry most of each distance, and the last are
+/// thousandths of them. The rows themselves are drawn from @p row_seed.
+row_set decaying_rows(int n, std::uint32_t seed, std::uint32_t row_seed, long id_base = 0)
+{
+  constexpr std::size_t d = 128;
+  std::mt19937 centre_gen(seed), gen(row_seed);
+  std::normal_distribution<double> normal(0.0, 1.0);
+  std::uniform_int_distribution<std::size_t> pick(0, 63);
+  std::vector<double> centres(64 * d);
+  for (auto& v : centres) {
+    v = normal(centre_gen);
+  }
+  row_set out;
+  out.dim = static_cast<int>(d);
+  for (int i = 0; i < n; ++i) {
+    out.ids.push_back(id_base + i);
+    auto const centre = pick(gen);
+    for (std::size_t c = 0; c < d; ++c) {
+      auto const v = centres[centre * d + c] + 0.3 * normal(gen);
+      out.values.push_back(static_cast<float>(v * std::exp(-static_cast<double>(c) / 16.0)));
+    }
+  }
+  return out;
+}
+
 /// A session whose corpora come to a join in chunks of 256 KB and whose probe blocks hold 3,000
 /// rows; with @p disk each corpus chunk is written to disk before every staging of it
 /// (SIRIUS_VSS_TEST_CORPUS_TO_DISK), so that a join reads it back from its file.
@@ -377,6 +404,50 @@ TEST_CASE("an approximate top-k join over a scanned corpus finds the nearest row
               "half precision with rounding errors, FP32 rows read from the table");
         // DuckDB stores the integers as ALP, whose FP32 rows the join keeps beside the corpus.
         CHECK((answer.phase_total(" from the table in ") > 0) == (name == "crowded"));
+        auto const faults = check_answer(answer.rows, corpus, left, want, n, kTopKs[n], false);
+        CHECK(faults.rows_wrong == 0);
+        CHECK(faults.pairs_outside == 0);
+        CHECK(faults.scores_off == 0);
+      }
+    }
+  }
+}
+
+TEST_CASE("a top-k join over half rows of a decaying spectrum finds the nearest rows",
+          "[vss][kmeans][approx][disk_tier][isolated_context]")
+{
+  // The general mode with a block's rows on the host, as it plans them, and kept on the device.
+  small_chunk_session session("decaying_topk", false);
+  auto& con         = session.con();
+  auto const made   = decaying_rows(12000, 7041, 7042);
+  auto const cents  = spaced_rows(made, kClusters);
+  auto const corpus = clear_of_boundaries(made, cents, kNProbes, false);
+  auto const probe =
+    clear_of_boundaries(decaying_rows(9000, 7041, 7043, 1000000), cents, kNProbes, false);
+  REQUIRE(corpus.size() > made.size() * 3 / 4);
+  write_rows_table(con, session.scratch(), "decay_corpus", corpus);
+  write_rows_table(con, session.scratch(), "decay_probe", probe);
+  fit_clustering(con, session.scratch(), "decay", cents);
+  for (bool const self : {false, true}) {
+    auto const& left = self ? corpus : probe;
+    auto const want  = answer_on_host(score_kind::l2, corpus, left, cents, kNProbes, kTopKs);
+    for (bool const on_host : {true, false}) {
+      scoped_env rows;
+      rows.set("SIRIUS_VSS_BLOCK_ROWS_ON_HOST", on_host ? "1" : "0");
+      for (std::size_t n = 0; n < kTopKs.size(); ++n) {
+        INFO((self ? "self-join" : "two tables")
+             << ", block rows on the " << (on_host ? "host" : "device") << ", k = " << kTopKs[n]);
+        auto const answer =
+          session.run(top_k_sql(self ? "decay_corpus" : "decay_probe",
+                                "decay_corpus",
+                                kTopKs[n],
+                                "metric => 'l2', " + through_clusters("decay", kNProbes)),
+                      left.size());
+        CHECK(answer.tier() ==
+              "half precision with rounding errors, FP32 rows read from the table");
+        CHECK((answer.log.find("block rows to host") != std::string::npos) == on_host);
+        // A row's nearest in a self-join is itself, at distance 0, which leaves nothing open.
+        if (!self || kTopKs[n] > 1) { CHECK(answer.phase_total(" from the table in ") > 0); }
         auto const faults = check_answer(answer.rows, corpus, left, want, n, kTopKs[n], false);
         CHECK(faults.rows_wrong == 0);
         CHECK(faults.pairs_outside == 0);
