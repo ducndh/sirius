@@ -359,6 +359,8 @@ class sirius_physical_vector_join_stream::block_task {
              ::cuda::stream_ref task_stream);
   void account_with(block_account* account) { acct = account; }
   void bound_pairs_from_start(bool on) { bound_pairs = on; }
+
+  // vector_join_block_load.cpp
   void load_rows();
   template <typename Append>
   bool load_pieces_concurrently(std::size_t first_piece,
@@ -369,6 +371,8 @@ class sirius_physical_vector_join_stream::block_task {
                                 Append&& append);
   void room_for_rows_on_device();
   void record_load_peak();
+
+  // sirius_physical_vector_join_stream.cpp
   [[nodiscard]] std::unique_ptr<operator_data> empty_answer();
   [[nodiscard]] std::unique_ptr<operator_data> index_answer();
   void refuse_what_cannot_run();
