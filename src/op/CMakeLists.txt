@@ -131,6 +131,7 @@ target_sources(
           vector_join_setup.cpp
           vector_join_block_schedule.cpp
           vector_join_block_admission.cpp
+          vector_join_cluster_index.cpp
           vector_join_chunk_sources.cpp
           vector_join_block_planner.cpp
           vector_join_candidate_buffer.cpp

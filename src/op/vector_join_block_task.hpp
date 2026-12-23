@@ -74,6 +74,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -90,6 +91,12 @@ class screen_gate {
  private:
   int _misses_in_a_row{0};
 };
+
+void copy_earlier_keys(cudf::column_view const& keys,
+                       std::int64_t* out,
+                       std::string const& name,
+                       ::cuda::stream_ref stream,
+                       rmm::device_async_resource_ref mr);
 
 //===----------------------------------------------------------------------===//
 // A threshold join's pairs
