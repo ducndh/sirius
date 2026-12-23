@@ -21,12 +21,15 @@
  *        CPU -- and return what DuckDB returns for the same statement.
  */
 
+#include "duckdb/main/client_config.hpp"
 #include "duckdb/main/config.hpp"
+#include "duckdb/main/settings.hpp"
 
 #include <catch.hpp>
 #include <duckdb.hpp>
 #include <utils/gpu_execution_fixture.hpp>
 #include <utils/log_test_utils.hpp>
+#include <utils/scoped_sirius_setting.hpp>
 #include <utils/transparent_execution_test_utils.hpp>
 
 #include <algorithm>
@@ -90,6 +93,32 @@ void require_gpu_matches_duckdb(duckdb::Connection& con, const std::string& sql)
   REQUIRE(got.size() == expected.size());
   // Every query here leads with the row's ids, so both sides sort into the same order.
   REQUIRE(rows_match(got, expected));
+}
+
+/// The same with the CPU fallback off, so a plan the GPU does not run is an error.
+void require_gpu_alone_matches_duckdb(duckdb::Connection& con, const std::string& sql)
+{
+  sirius::test::scoped_sirius_setting const no_fallback{con, "enable_duckdb_fallback", false};
+  require_gpu_matches_duckdb(con, sql);
+}
+
+/// Correlated subqueries over sr_probe with no vector in them. DuckDB flattens the equality into
+/// an ordinary join; the other two keep a delim join when delim_join_as_cte is off.
+constexpr std::array<char const*, 3> kCorrelatedPredicates{
+  "o.id > (SELECT avg(i.id) FROM sr_probe i WHERE i.cat < o.cat)",
+  "o.id >= (SELECT avg(i.id) FROM sr_probe i WHERE i.cat = o.cat)",
+  "EXISTS (SELECT 1 FROM sr_probe i WHERE i.cat = o.cat AND i.id <> o.id)"};
+
+/// The three nearest corpus rows of each probe row, which DuckDB binds as a dependent join.
+constexpr char const* kPerRowTopK =
+  "SELECT o.id AS pid, n.id AS cid, n.d FROM sr_probe o, LATERAL (SELECT c.id, "
+  "array_distance(o.vec, c.vec) AS d FROM sr_corpus c ORDER BY d LIMIT 3) n";
+
+/// Whether delim_join_as_cte has a value of its own on the connection.
+bool delim_join_setting_is_set(duckdb::Connection& con)
+{
+  return duckdb::ClientConfig::GetConfig(*con.context)
+    .user_settings.IsSet(duckdb::DelimJoinAsCteSetting::SettingIndex);
 }
 
 }  // namespace
@@ -507,7 +536,7 @@ TEST_CASE_METHOD(SqlRewriteFixture,
   // Vec-H q2's shape, scaled down: the top-k joins beside a correlated subquery that repeats the
   // outer join, under a filter that prunes columns by position. The rewritten operator emits the
   // columns the top-k did, in the same positions, so nothing above it is re-laid out.
-  require_gpu_matches_duckdb(
+  require_gpu_alone_matches_duckdb(
     *con,
     "SELECT r.id, k.name, c.cat, r.d FROM sr_cats k, sr_corpus c, (SELECT id, array_distance(vec, "
     "(SELECT vec FROM sr_one)) AS d FROM sr_corpus ORDER BY d LIMIT 40) r WHERE k.cat = c.cat AND "
@@ -516,21 +545,210 @@ TEST_CASE_METHOD(SqlRewriteFixture,
 }
 
 TEST_CASE_METHOD(SqlRewriteFixture,
-                 "a top-k beside a correlated subquery gives DuckDB's answer",
+                 "a correlated subquery runs on the GPU whatever vector names its text holds",
                  "[integration][gpu_execution][array][vss][vector_join][sql_rewrite]")
 {
   SqlRewriteTables tables(*this);
-  auto const sql =
-    "SELECT r.id, k.name, c.cat, r.d FROM sr_cats k, sr_corpus c, (SELECT id, array_distance(vec, "
-    "(SELECT vec FROM sr_one)) AS d FROM sr_corpus ORDER BY d LIMIT 40) r WHERE k.cat = c.cat AND "
-    "c.id = r.id AND length(k.name) >= 2 AND c.id >= (SELECT min(c2.id) FROM sr_cats k2, sr_corpus "
-    "c2 WHERE k2.cat = c2.cat AND length(k2.name) >= 2 AND c2.cat = c.cat) ORDER BY r.d, r.id;";
-  con->Query("SET gpu_execution = false;");
-  auto const expected = sorted_rows(*con, sql);
-  con->Query("SET gpu_execution = true;");
-  auto const got = sorted_rows(*con, sql);
-  REQUIRE(got.size() == expected.size());
-  REQUIRE(rows_match(got, expected));
+  for (std::string const predicate : kCorrelatedPredicates) {
+    auto const from = " FROM sr_probe o WHERE " + predicate + ";";
+    require_gpu_alone_matches_duckdb(*con, "SELECT o.id" + from);
+    require_gpu_alone_matches_duckdb(*con, "SELECT o.id, '<->' AS op" + from);
+    require_gpu_alone_matches_duckdb(*con, "SELECT o.id /* array_distance */" + from);
+    require_gpu_alone_matches_duckdb(*con, "SELECT o.id AS array_distance_id" + from);
+  }
+}
+
+TEST_CASE_METHOD(SqlRewriteFixture,
+                 "a top-k or threshold join beside a correlated subquery runs on the GPU",
+                 "[integration][gpu_execution][array][vss][vector_join][sql_rewrite]")
+{
+  SqlRewriteTables tables(*this);
+  for (std::string const predicate : kCorrelatedPredicates) {
+    require_gpu_alone_matches_duckdb(
+      *con,
+      "SELECT o.id, r.id, r.d FROM sr_probe o, (SELECT id, array_distance(vec, (SELECT vec FROM "
+      "sr_one)) AS d FROM sr_corpus ORDER BY d LIMIT 5) r WHERE " +
+        predicate + ";");
+    require_gpu_alone_matches_duckdb(*con,
+                                     "SELECT o.id, c.id FROM sr_probe o, sr_corpus c WHERE "
+                                     "array_distance(o.vec, c.vec) <= 0.9 AND " +
+                                       predicate + ";");
+  }
+}
+
+TEST_CASE_METHOD(SqlRewriteFixture,
+                 "a correlated subquery that keeps the rows within a distance runs on the GPU",
+                 "[integration][gpu_execution][array][vss][vector_join][sql_rewrite]")
+{
+  SqlRewriteTables tables(*this);
+  require_gpu_alone_matches_duckdb(
+    *con,
+    "SELECT o.id, n.id FROM sr_probe o, LATERAL (SELECT c.id FROM sr_corpus c WHERE "
+    "array_distance(o.vec, c.vec) <= 0.9) n;");
+  require_gpu_alone_matches_duckdb(
+    *con,
+    "SELECT o.id FROM sr_probe o WHERE EXISTS (SELECT 1 FROM sr_corpus c WHERE "
+    "array_distance(o.vec, c.vec) <= 0.7);");
+}
+
+TEST_CASE_METHOD(SqlRewriteFixture,
+                 "a per-row top-k runs on the GPU however its subquery is written",
+                 "[integration][gpu_execution][array][vss][vector_join][sql_rewrite]")
+{
+  SqlRewriteTables tables(*this);
+  // The probe's vector under another name.
+  require_gpu_alone_matches_duckdb(
+    *con,
+    "SELECT o.id, n.id FROM sr_probe o, LATERAL (SELECT s.id FROM (SELECT c.id, c.vec AS cv, "
+    "o.vec AS pv FROM sr_corpus c) s ORDER BY array_distance(s.pv, s.cv) LIMIT 3) n;");
+  // The distance computed below the ORDER BY.
+  require_gpu_alone_matches_duckdb(
+    *con,
+    "SELECT o.id, n.id FROM sr_probe o, LATERAL (SELECT s.id FROM (SELECT c.id, "
+    "array_distance(o.vec, c.vec) AS d FROM sr_corpus c) s ORDER BY s.d LIMIT 3) n;");
+  require_gpu_alone_matches_duckdb(
+    *con,
+    "SELECT o.id, n.id FROM sr_probe o LEFT JOIN LATERAL (SELECT c.id FROM sr_corpus c ORDER BY "
+    "array_distance(o.vec, c.vec) LIMIT 3) n ON true;");
+  // Below a CTE that is read twice.
+  require_gpu_alone_matches_duckdb(
+    *con,
+    "WITH q AS MATERIALIZED (SELECT o.id AS pid, n.id AS cid FROM sr_probe o, LATERAL (SELECT "
+    "c.id FROM sr_corpus c ORDER BY array_distance(o.vec, c.vec) LIMIT 3) n) SELECT a.pid, b.cid "
+    "FROM q a, q b WHERE a.pid = b.pid;");
+}
+
+// One setting covers a whole statement. The per-row top-k needs its delim join, and the subquery
+// beside it is then a delim join too, which Sirius does not run.
+TEST_CASE_METHOD(SqlRewriteFixture,
+                 "a per-row top-k beside a correlated subquery is left to DuckDB",
+                 "[integration][gpu_execution][array][vss][vector_join][sql_rewrite]")
+{
+  SqlRewriteTables tables(*this);
+  for (std::string const predicate : kCorrelatedPredicates) {
+    auto const sql = std::string(kPerRowTopK) + " WHERE " + predicate + ";";
+    INFO(sql);
+    expect_plan_fallback_matches_cpu(sql);
+    sirius::test::scoped_sirius_setting const no_fallback{*con, "enable_duckdb_fallback", false};
+    CHECK(query_error(sql).find("delim join") != std::string::npos);
+  }
+}
+
+TEST_CASE_METHOD(SqlRewriteFixture,
+                 "a per-row top-k keeps its delim join by every way of running its statement",
+                 "[integration][gpu_execution][array][vss][vector_join][sql_rewrite]")
+{
+  SqlRewriteTables tables(*this);
+  std::string const topk = kPerRowTopK;
+  auto const want        = [&] {
+    sirius::test::scoped_sirius_setting const cpu{*con, "gpu_execution", false};
+    return sorted_rows(*con, topk + ";");
+  }();
+  run_ok("SET gpu_execution = true;");
+  sirius::test::scoped_sirius_setting const no_fallback{*con, "enable_duckdb_fallback", false};
+  // The GPU ran: a statement DuckDB runs instead leaves `executions` as it was.
+  auto const on_gpu = [&](auto const& run) {
+    auto const before = sirius::test::get_transparent_execution_stats(*con);
+    run();
+    auto const after = sirius::test::get_transparent_execution_stats(*con);
+    CHECK(after.executions == before.executions + 1);
+    CHECK(after.fallbacks == before.fallbacks);
+    CHECK(after.runtime_fallbacks == before.runtime_fallbacks);
+  };
+
+  SECTION("a view, whose text the statement does not repeat")
+  {
+    run_ok("CREATE VIEW sr_nearest AS " + topk + ";");
+    on_gpu([&] { CHECK(rows_match(sorted_rows(*con, "SELECT * FROM sr_nearest;"), want)); });
+    on_gpu([&] {
+      CHECK(rows_match(sorted_rows(*con, "SELECT count(*) FROM sr_nearest;"),
+                       {{std::to_string(want.size())}}));
+    });
+  }
+  SECTION("a prepared statement")
+  {
+    run_ok("PREPARE sr_plain AS " + topk + ";");
+    run_ok("PREPARE sr_from AS " + topk + " WHERE o.id >= $1;");
+    for (int run = 0; run < 2; ++run) {
+      on_gpu([&] { CHECK(rows_match(sorted_rows(*con, "EXECUTE sr_plain;"), want)); });
+      on_gpu([&] { CHECK(rows_match(sorted_rows(*con, "EXECUTE sr_from(0);"), want)); });
+    }
+    auto prepared = con->Prepare(topk + " WHERE o.id >= ?;");
+    REQUIRE_FALSE(prepared->HasError());
+    on_gpu([&] {
+      auto result = prepared->Execute(0);
+      REQUIRE_FALSE(result->HasError());
+      CHECK(rows_match(collect_rows(*result, /*sort=*/true), want));
+    });
+  }
+  // DuckDB runs these whole, so the plan is what shows that the top-k kept its delim join.
+  SECTION("CREATE TABLE AS, INSERT, COPY and EXPLAIN")
+  {
+    auto const file = temp_db_path + ".parquet";
+    auto const copy = "COPY (" + topk + ") TO '" + file + "' (FORMAT parquet)";
+    run_ok("CREATE TABLE sr_out AS " + topk + ";");
+    run_ok("INSERT INTO sr_out " + topk + ";");
+    run_ok(copy + ";");
+    run_ok("PREPARE sr_plain AS " + topk + ";");
+    for (std::string const statement : {topk,
+                                        "CREATE TABLE sr_other AS " + topk,
+                                        "INSERT INTO sr_out " + topk,
+                                        copy,
+                                        std::string("EXECUTE sr_plain")}) {
+      auto const plan = con->Query("EXPLAIN " + statement + ";");
+      REQUIRE_FALSE(plan->HasError());
+      INFO(plan->ToString());
+      CHECK(plan->ToString().find("Delim Index") != std::string::npos);
+    }
+    sirius::test::scoped_sirius_setting const cpu{*con, "gpu_execution", false};
+    CHECK(rows_match(sorted_rows(*con, "SELECT DISTINCT * FROM sr_out;"), want));
+    CHECK(sorted_rows(*con, "SELECT count(*) FROM sr_out;")[0][0] ==
+          std::to_string(2 * want.size()));
+    CHECK(rows_match(sorted_rows(*con, "SELECT * FROM read_parquet('" + file + "');"), want));
+    std::remove(file.c_str());
+  }
+}
+
+TEST_CASE_METHOD(SqlRewriteFixture,
+                 "delim_join_as_cte is changed only while a per-row top-k is planned",
+                 "[integration][gpu_execution][array][vss][vector_join][sql_rewrite]")
+{
+  SqlRewriteTables tables(*this);
+  std::string const topk = kPerRowTopK;
+  run_ok("SET gpu_execution = true;");
+
+  SECTION("no value is left on the connection")
+  {
+    run_ok(topk + ";");
+    CHECK_FALSE(delim_join_setting_is_set(*con));
+    REQUIRE(con->ExtractPlan(topk));
+    CHECK_FALSE(delim_join_setting_is_set(*con));
+    run_ok("PREPARE sr_from AS " + topk + " WHERE o.id >= $1;");
+    CHECK_FALSE(delim_join_setting_is_set(*con));
+    // Planned, and still open.
+    {
+      auto open = con->Submit(topk + ";");
+      REQUIRE_FALSE(open->HasError());
+      CHECK_FALSE(delim_join_setting_is_set(*con));
+    }
+    query_error("SELECT pid, error('stop') FROM (" + topk + ");");
+    CHECK_FALSE(delim_join_setting_is_set(*con));
+    query_error("SELECT no_such_column FROM (" + topk + ");");
+    CHECK_FALSE(delim_join_setting_is_set(*con));
+  }
+  SECTION("a value the user set wins")
+  {
+    {
+      sirius::test::scoped_sirius_setting const on{*con, "delim_join_as_cte", true};
+      expect_plan_fallback_matches_cpu(topk + ";");
+      CHECK(sorted_rows(*con, "SELECT current_setting('delim_join_as_cte');")[0][0] == "true");
+    }
+    {
+      sirius::test::scoped_sirius_setting const off{*con, "delim_join_as_cte", false};
+      require_gpu_alone_matches_duckdb(*con, topk + ";");
+      CHECK(sorted_rows(*con, "SELECT current_setting('delim_join_as_cte');")[0][0] == "false");
+    }
+  }
 }
 
 TEST_CASE_METHOD(SqlRewriteFixture,
