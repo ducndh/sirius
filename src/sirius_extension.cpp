@@ -3924,16 +3924,21 @@ static void SiriusPostOptimizeVectorJoin(OptimizerExtensionInput& input,
                         !conn_state->replanning_for_cpu() &&
                         sirius::transparent::should_use_duckdb(input.context, nullptr, nullptr) ==
                           sirius::transparent::decline_reason::none;
-  if (gpu_plan && sirius::vss::plan_has_vector_distance(*plan)) {
+  // PREPARE and EXECUTE hold the statement's plan as their only child; they are not plans to copy.
+  bool const prepared = (plan->type == LogicalOperatorType::LOGICAL_PREPARE ||
+                         plan->type == LogicalOperatorType::LOGICAL_EXECUTE) &&
+                        plan->children.size() == 1;
+  auto& statement = prepared ? plan->children[0] : plan;
+  if (gpu_plan && sirius::vss::plan_has_vector_distance(*statement)) {
     // A rewritten plan has no CPU form, so it replaces DuckDB's only if Sirius will plan the rest
     // of the query as well.
     try {
       if (auto rewritten = sirius::vss::rewrite_plain_sql_vector_joins(
-            input.context, input.optimizer.binder, *plan)) {
+            input.context, input.optimizer.binder, *statement)) {
         sirius::planner::sirius_physical_plan_generator planner(input.context);
         (void)planner.create_plan(
           sirius::transparent::copy_logical_plan(*rewritten, input.context));
-        plan = std::move(rewritten);
+        statement = std::move(rewritten);
         // Should Sirius still leave the statement to DuckDB, it is planned again without this.
         conn_state->mark_plan_rewritten();
       }
@@ -3950,7 +3955,7 @@ static void SiriusPostOptimizeVectorJoin(OptimizerExtensionInput& input,
     }
   }
   // After the rewrite, so that a plain-SQL count(*) over a threshold predicate is matched too.
-  if (gpu_plan) { sirius::vss::push_count_into_vector_joins(input.optimizer.binder, plan); }
+  if (gpu_plan) { sirius::vss::push_count_into_vector_joins(input.optimizer.binder, statement); }
   stamp_vector_join_cardinality(input.context, *plan);
 }
 

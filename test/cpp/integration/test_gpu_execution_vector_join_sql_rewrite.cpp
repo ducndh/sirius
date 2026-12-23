@@ -2183,3 +2183,46 @@ TEST_CASE_METHOD(SqlRewriteFixture,
   CHECK(rows_match(sorted_rows(*con, "SELECT * FROM sr_declined;"), expected));
   run_ok("DROP TABLE sr_declined;");
 }
+
+TEST_CASE_METHOD(SqlRewriteFixture,
+                 "a prepared statement runs as the vector join",
+                 "[integration][gpu_execution][array][vss][vector_join][sql_rewrite]")
+{
+  SqlRewriteTables tables(*this);
+  // $1 stands in a filter beside the join, then as the join's own bound.
+  auto const [sql, value] = GENERATE(table<std::string, std::string>(
+    {{"SELECT o.id, c.id FROM sr_probe o JOIN sr_corpus c ON array_distance(o.vec, c.vec) <= 0.9 "
+      "WHERE c.id >= $1",
+      "500"},
+     {"SELECT o.id, c.id FROM sr_probe o JOIN sr_corpus c ON array_distance(o.vec, c.vec) <= $1",
+      "0.9"},
+     {"SELECT o.id, n.id FROM sr_probe o, LATERAL (SELECT c.id FROM sr_corpus c ORDER BY "
+      "array_distance(o.vec, c.vec) LIMIT 3) n WHERE o.id >= $1",
+      "4"},
+     {"SELECT o.id, c.id FROM sr_probe o, sr_corpus c WHERE o.id >= $1 ORDER BY "
+      "array_distance(o.vec, c.vec) LIMIT 5",
+      "4"}}));
+  INFO(sql);
+  auto literal = sql;
+  literal.replace(literal.find("$1"), 2, value);
+  con->Query("SET gpu_execution = false;");
+  auto const expected = sorted_rows(*con, literal);
+  con->Query("SET gpu_execution = true;");
+
+  auto const as_vector_join = [&](std::string const& prepare, std::string const& execute) {
+    INFO(execute);
+    run_ok("PREPARE sr_prepared AS " + prepare + ";");
+    for (int run = 0; run < 2; ++run) {
+      auto const before = sirius::test::get_transparent_execution_stats(*con);
+      std::vector<std::vector<std::string>> got;
+      auto const lines = rewrite_log([&] { got = sorted_rows(*con, execute); });
+      sirius::test::require_transparent_execution_delta(
+        before, sirius::test::get_transparent_execution_stats(*con), 1, 0, 1);
+      CHECK(any_line_has(lines, "rewritten "));
+      CHECK(rows_match(got, expected));
+    }
+    run_ok("DEALLOCATE sr_prepared;");
+  };
+  as_vector_join(literal, "EXECUTE sr_prepared;");
+  as_vector_join(sql, "EXECUTE sr_prepared(" + value + ");");
+}
