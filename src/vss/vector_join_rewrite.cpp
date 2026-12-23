@@ -1494,6 +1494,7 @@ class rewriter {
       if (!ok || !pair) { continue; }
       auto const corpus_vec = pair->a == probe_vec ? pair->b : pair->a;
       if (!has_binding(*cross.children[1 - pi], corpus_vec)) { continue; }
+      if (vector_may_hold_nulls(_context, *cross.children[1 - pi], corpus_vec)) { continue; }
       if (reads_vectors_raw_anywhere(slot.get(), corpus_vec, probe_vec)) { continue; }
       auto probe        = std::move(probe_slot);
       auto probe_vec_in = probe_vec;

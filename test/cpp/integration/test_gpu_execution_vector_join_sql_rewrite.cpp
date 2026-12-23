@@ -538,6 +538,21 @@ TEST_CASE_METHOD(SqlRewriteFixture,
 }
 
 TEST_CASE_METHOD(SqlRewriteFixture,
+                 "a corpus with a NULL vector keeps its rows when one vector is compared with it",
+                 "[integration][gpu_execution][array][vss][vector_join][sql_rewrite]")
+{
+  SqlRewriteTables tables(*this);
+  run_ok(
+    "CREATE TABLE sr_gaps AS SELECT id, CASE WHEN id % 7 <> 3 THEN vec END AS vec FROM "
+    "sr_corpus;");
+  std::string const distance = "array_distance(c.vec, (SELECT vec FROM sr_probe WHERE id = 7))";
+  require_answer_matches_duckdb(*con, "SELECT c.id, " + distance + " FROM sr_gaps c;");
+  require_answer_matches_duckdb(
+    *con, "SELECT c.id FROM sr_gaps c ORDER BY " + distance + " NULLS LAST LIMIT 5;");
+  run_ok("DROP TABLE sr_gaps;");
+}
+
+TEST_CASE_METHOD(SqlRewriteFixture,
                  "a vector read above the join leaves the plan to DuckDB",
                  "[integration][gpu_execution][array][vss][vector_join][sql_rewrite]")
 {
