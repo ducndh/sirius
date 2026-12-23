@@ -25,6 +25,7 @@
 #include "cuda/vss/cudf_raft_interop.hpp"
 #include "downgrade/memory_room.hpp"
 #include "op/sirius_physical_operator.hpp"
+#include "op/vector_join_account.hpp"
 #include "op/vector_join_candidate_buffer.hpp"
 #include "op/vector_join_chunk_sources.hpp"
 #include "op/vector_join_chunk_walk.hpp"
@@ -89,8 +90,6 @@ class screen_gate {
  private:
   int _misses_in_a_row{0};
 };
-
-class block_account;
 
 //===----------------------------------------------------------------------===//
 // A threshold join's pairs
@@ -496,8 +495,12 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   static constexpr std::int64_t kBackPiecePairs = std::int64_t{1} << 23;
 
   [[nodiscard]] int in_sweep(int stage) const;
+
+  // vector_join_account.cpp
   void phase(const char* name);
   [[nodiscard]] std::chrono::steady_clock::time_point debug_mark();
+
+  // sirius_physical_vector_join_stream.cpp
   template <typename Use>
   void for_each_host_piece(Use&& use);
   void block_rows_to_device();
@@ -562,8 +565,12 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
 
   /// Empties the log, and keeps its storage for a later block (contender_log::grow()).
   void release_half_log() { w.log.release(_op._settle_spares, _op._half_host, half_log_spares()); }
+
+  // vector_join_account.cpp
   static bool half_times();
   static double since(std::chrono::steady_clock::time_point t);
+
+  // sirius_physical_vector_join_stream.cpp
   void keep_half_contenders(rmm::device_uvector<float> const& to_half);
   [[nodiscard]] std::size_t row_cap_multiple() const;
   [[nodiscard]] bool row_cap_on() const { return row_cap_multiple() > 0; }
@@ -731,10 +738,14 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   void start_settle_off_walk();
   void run_settle_off_walk();
   void finish_settle_off_walk();
+
+  // vector_join_account.cpp
   void report_row_cache() const;
   void report_host_pool(cucascade::memory::fixed_size_host_memory_resource const* pool) const;
   void report_settle_steps() const;
   void report_half_radius() const;
+
+  // sirius_physical_vector_join_stream.cpp
   void take_open_pairs();
   void settle_half_intervals();
   void settle_beside_next_walk();

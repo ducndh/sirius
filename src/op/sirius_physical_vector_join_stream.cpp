@@ -30,6 +30,7 @@
 #include "op/scan/sirius_gpu_scan_operator.hpp"
 #include "op/sirius_physical_partition_consumer_operator.hpp"
 #include "op/sirius_physical_passthrough_sink.hpp"
+#include "op/vector_join_account.hpp"
 #include "op/vector_join_block_task.hpp"
 #include "op/vector_join_candidate_buffer.hpp"
 #include "op/vector_join_chunk_sources.hpp"
@@ -43,7 +44,6 @@
 #include "scan_manager/sirius_scan_manager.hpp"
 #include "sirius_context.hpp"
 #include "telemetry/nvtx.hpp"
-#include "telemetry/nvtx_injection.hpp"
 #include "vss/access_path_cost.hpp"
 #include "vss/block_host_rows.hpp"
 #include "vss/bound_gemm.hpp"
@@ -60,7 +60,6 @@
 #include "vss/routed_edges.hpp"
 #include "vss/run_preset.hpp"
 #include "vss/size_limits.hpp"
-#include "vss/spilled_read.hpp"
 #include "vss/vector_clustering.hpp"
 
 #include <cudf/binaryop.hpp>
@@ -95,7 +94,6 @@
 #include <cucascade/memory/reservation_aware_resource_adaptor.hpp>
 
 #include <algorithm>
-#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -587,164 +585,6 @@ void ensure_device_headroom(duckdb::SiriusContext* ctx,
     .get();
 }
 
-}  // namespace
-
-/// A block task's vector_join_account as it runs: the stage the task thread is in, and the
-/// filter kernels' events until their stream has been synchronized past them.
-class block_account {
- public:
-  explicit block_account(::cuda::stream_ref stream) : _stream(stream)
-  {
-    auto const& read = vss::spilled_read_timers();
-    _file_ns0        = read.file_ns.load();
-    _copy_ns0        = read.copy_ns.load();
-    _bytes0          = read.bytes.load();
-    _start = _mark = std::chrono::steady_clock::now();
-  }
-  ~block_account()
-  {
-    for (auto const& t : _pending) {
-      cudaEventDestroy(t.from);
-      cudaEventDestroy(t.to);
-    }
-    for (auto const e : _free) {
-      cudaEventDestroy(e);
-    }
-  }
-  block_account(block_account const&)            = delete;
-  block_account& operator=(block_account const&) = delete;
-
-  /// Ends the current stage's time and starts @p s's; returns the stage left.
-  int enter(int s)
-  {
-    auto const now = std::chrono::steady_clock::now();
-    acc.seconds[static_cast<std::size_t>(_current)] +=
-      std::chrono::duration<double>(now - _mark).count();
-    _mark = now;
-    return std::exchange(_current, s);
-  }
-
-  /// Device time of the kernels @p launch issues on the task stream, into @p device_seconds.
-  template <typename Launch>
-  void timed(double& device_seconds, std::uint64_t& launches, Launch&& launch)
-  {
-    auto const from = event();
-    cudaEventRecord(from, _stream.get());
-    launch();
-    auto const to = event();
-    cudaEventRecord(to, _stream.get());
-    _pending.push_back({from, to, &device_seconds});
-    ++launches;
-  }
-
-  /// Call only once the task stream has been synchronized: every pending event is then complete.
-  void harvest()
-  {
-    for (auto const& t : _pending) {
-      float ms = 0;
-      if (cudaEventElapsedTime(&ms, t.from, t.to) == cudaSuccess) { *t.into += ms * 1e-3; }
-      _free.push_back(t.from);
-      _free.push_back(t.to);
-    }
-    _pending.clear();
-  }
-
-  /// Closes the account after the task stream's last synchronize.
-  vector_join_account const& close()
-  {
-    enter(vector_join_account::other);
-    harvest();
-    acc.wall         = std::chrono::duration<double>(_mark - _start).count();
-    auto const& read = vss::spilled_read_timers();
-    acc.file_s       = static_cast<double>(read.file_ns.load() - _file_ns0) * 1e-9;
-    acc.copy_wait_s  = static_cast<double>(read.copy_ns.load() - _copy_ns0) * 1e-9;
-    acc.file_bytes   = read.bytes.load() - _bytes0;
-    return acc;
-  }
-
-  [[nodiscard]] ::cuda::stream_ref stream() const { return _stream; }
-  [[nodiscard]] std::chrono::steady_clock::time_point start() const { return _start; }
-
-  vector_join_account acc;
-
- private:
-  struct timed_launch {
-    cudaEvent_t from;
-    cudaEvent_t to;
-    double* into;
-  };
-  cudaEvent_t event()
-  {
-    if (!_free.empty()) {
-      auto const e = _free.back();
-      _free.pop_back();
-      return e;
-    }
-    cudaEvent_t e = nullptr;
-    CUDF_CUDA_TRY(cudaEventCreate(&e));
-    return e;
-  }
-
-  ::cuda::stream_ref _stream;
-  int _current{vector_join_account::other};
-  std::chrono::steady_clock::time_point _start;
-  std::chrono::steady_clock::time_point _mark;
-  std::vector<timed_launch> _pending;
-  std::vector<cudaEvent_t> _free;
-  std::uint64_t _file_ns0{0};
-  std::uint64_t _copy_ns0{0};
-  std::uint64_t _bytes0{0};
-};
-
-namespace {
-
-/// The range a stage shows as in Quent's timeline (and nsys): "vj <stage>" in the Sirius domain.
-char const* stage_range_name(int s)
-{
-  static auto const names = [] {
-    std::array<std::string, vector_join_account::n_stages> out;
-    for (int i = 0; i < vector_join_account::n_stages; ++i) {
-      out[static_cast<std::size_t>(i)] = std::string{"vj "} + vector_join_account::name(i);
-    }
-    return out;
-  }();
-  return s >= 0 && s < vector_join_account::n_stages ? names[static_cast<std::size_t>(s)].c_str()
-                                                     : "vj ?";
-}
-
-/// The task thread in stage @p s for this scope's life, as an NVTX range and, with an account,
-/// in its times. With @p sync_at_end and an account the task stream is synchronized before the
-/// stage ends, so the device work the stage issued counts in it; not when the scope ends in an
-/// exception.
-class account_scope {
- public:
-  account_scope(block_account* account, int s, bool sync_at_end = false)
-    : _account(account), _sync(sync_at_end), _exceptions(std::uncaught_exceptions())
-  {
-    _range.emplace(stage_range_name(s));
-    if (_account != nullptr) { _previous = _account->enter(s); }
-  }
-  ~account_scope()
-  {
-    if (_account == nullptr) { return; }
-    if (_sync && std::uncaught_exceptions() == _exceptions &&
-        cudaStreamSynchronize(_account->stream().get()) == cudaSuccess) {
-      _account->harvest();
-    }
-    _range.reset();
-    _account->enter(_previous);
-  }
-  account_scope(account_scope const&)            = delete;
-  account_scope& operator=(account_scope const&) = delete;
-
- private:
-  block_account* _account;
-  bool _sync;
-  int _exceptions;
-  int _previous{vector_join_account::other};
-  std::optional<nvtx_scoped_range> _range;
-};
-
 using vss::raise_to;
 
 /// Host memory the page cache could hold now: /proc/meminfo's MemAvailable, which counts
@@ -808,88 +648,6 @@ bool topk_settle_overlap_enabled()
 }
 
 }  // namespace
-
-char const* vector_join_account::name(int s)
-{
-  static constexpr std::array<char const*, n_stages> names{"probe_load",
-                                                           "routing",
-                                                           "setup",
-                                                           "first_bound",
-                                                           "chunk_wait",
-                                                           "chunk_stage",
-                                                           "filter",
-                                                           "rescore_trim",
-                                                           "merge",
-                                                           "pairs_to_host",
-                                                           "rev_route",
-                                                           "rev_first",
-                                                           "rev_filter",
-                                                           "rev_merge",
-                                                           "finish",
-                                                           "results",
-                                                           "other"};
-  return s >= 0 && s < n_stages ? names[static_cast<std::size_t>(s)] : "?";
-}
-
-bool vector_join_account::enabled()
-{
-  static bool const on = [] {
-    auto const* v = std::getenv("SIRIUS_VSS_JOIN_ACCOUNT");
-    return v != nullptr && std::string_view{v} == "1";
-  }();
-  return on;
-}
-
-void vector_join_account::add(vector_join_account const& o)
-{
-  for (std::size_t i = 0; i < seconds.size(); ++i) {
-    seconds[i] += o.seconds[i];
-  }
-  wall += o.wall;
-  filter_gpu += o.filter_gpu;
-  rev_filter_gpu += o.rev_filter_gpu;
-  filter_launches += o.filter_launches;
-  rev_filter_launches += o.rev_filter_launches;
-  reader_busy += o.reader_busy;
-  reader_idle += o.reader_idle;
-  reader_reads += o.reader_reads;
-  file_s += o.file_s;
-  copy_wait_s += o.copy_wait_s;
-  file_bytes += o.file_bytes;
-  chunks += o.chunks;
-  stage_fallbacks += o.stage_fallbacks;
-}
-
-std::string vector_join_account::fields() const
-{
-  std::string out;
-  char buf[96];
-  auto put = [&](char const* key, double v) {
-    std::snprintf(buf, sizeof(buf), " %s=%.3f", key, v);
-    out += buf;
-  };
-  auto count = [&](char const* key, std::uint64_t v) {
-    std::snprintf(buf, sizeof(buf), " %s=%llu", key, static_cast<unsigned long long>(v));
-    out += buf;
-  };
-  put("wall", wall);
-  for (int s = 0; s < n_stages; ++s) {
-    put(name(s), seconds[static_cast<std::size_t>(s)]);
-  }
-  put("filter_gpu", filter_gpu);
-  count("filter_launches", filter_launches);
-  put("rev_filter_gpu", rev_filter_gpu);
-  count("rev_filter_launches", rev_filter_launches);
-  count("chunks", chunks);
-  count("stage_fallbacks", stage_fallbacks);
-  put("reader_busy", reader_busy);
-  put("reader_idle", reader_idle);
-  count("reader_reads", reader_reads);
-  put("file_s", file_s);
-  put("copy_wait_s", copy_wait_s);
-  put("read_gib", static_cast<double>(file_bytes) / 1073741824.0);
-  return out;
-}
 
 sirius_physical_vector_join_stream::sirius_physical_vector_join_stream(
   duckdb::vector<sirius::logical_type> types,
@@ -1781,48 +1539,6 @@ void host_pair_block_pool::release()
   }
   _pinned -= _free.size();
   _free.clear();
-}
-
-void sirius_physical_vector_join_stream::report_half_host_bytes()
-{
-  auto const spares_held = _settle_spares.clear();
-  auto& h                = _half_host;
-  if (h.log_largest == 0 && h.pinned_peak == 0 && h.ahead_peak == 0) { return; }
-  constexpr double mib    = 1048576.0;
-  std::size_t layout_held = 0, layout_cap = 0;
-  if (_half_table != nullptr) {
-    layout_held = _half_table->layout_bytes();
-    layout_cap  = _half_table->layout_cap();
-  }
-  auto const line = std::format(
-    "host memory outside the pools: contender log up to {:.1f} MiB a block; spare logs up to {} "
-    "({} at the end), {:.1f} MiB at most (SIRIUS_VSS_HALF_LOG_SPARES={}); crowded settle up to "
-    "{:.1f} MiB; pinned settle staging {} x {:.1f} MiB and read ahead {} x {:.1f} MiB at most; "
-    "table layout cache {:.1f} MiB of a {:.1f} MiB cap",
-    static_cast<double>(h.log_largest.load()) / mib,
-    h.spares_peak_count.load(),
-    spares_held,
-    static_cast<double>(h.spares_peak.load()) / mib,
-    vss::switch_value("SIRIUS_VSS_HALF_LOG_SPARES") != nullptr
-      ? vss::switch_value("SIRIUS_VSS_HALF_LOG_SPARES")
-      : "unset",
-    static_cast<double>(h.crowded_peak.load()) / mib,
-    h.pinned_peak.load(),
-    static_cast<double>(h.pinned_each.load()) / mib,
-    h.ahead_peak.load(),
-    static_cast<double>(h.ahead_each.load()) / mib,
-    static_cast<double>(layout_held) / mib,
-    static_cast<double>(layout_cap) / mib);
-  SIRIUS_LOG_INFO("[vector_join] {}", line);
-  if (std::getenv("SIRIUS_VECTOR_JOIN_PHASE_DEBUG") != nullptr) {
-    std::fprintf(stderr, "[vecjoin-host] %s\n", line.c_str());
-  }
-  h.log_largest       = 0;
-  h.spares_peak       = 0;
-  h.spares_peak_count = 0;
-  h.crowded_peak      = 0;
-  h.pinned_peak       = 0;
-  h.ahead_peak        = 0;
 }
 
 void sirius_physical_vector_join_stream::on_finalize_operator()
@@ -4097,34 +3813,6 @@ int sirius_physical_vector_join_stream::clustered_search::in_sweep(int stage) co
   return sweep == 0 ? static_cast<int>(vector_join_account::first_bound) : stage;
 }
 
-void sirius_physical_vector_join_stream::clustered_search::phase(const char* name)
-{
-  if (vss::device_accounting_audit_enabled()) {
-    stream.sync();
-    vss::audit_task_peak(
-      name, block != nullptr ? block - _op._blocks.data() : -1, *mem_space, stream);
-  }
-  if (!dbg) { return; }
-  stream.sync();
-  auto const now = std::chrono::steady_clock::now();
-  std::fprintf(
-    stderr,
-    "[vecjoin-phase] %-22s %8.3f s, device in use %.2f GiB\n",
-    name,
-    std::chrono::duration<double>(now - phase_t0).count(),
-    static_cast<double>(mem_space->get_max_memory() - mem_space->get_available_memory(stream)) /
-      1073741824.0);
-  phase_t0 = now;
-}
-
-std::chrono::steady_clock::time_point
-sirius_physical_vector_join_stream::clustered_search::debug_mark()
-{
-  if (!dbg) { return std::chrono::steady_clock::time_point{}; }
-  stream.sync();
-  return std::chrono::steady_clock::now();
-}
-
 // One piece of a block's host rows at a time on the device.
 template <typename Use>
 void sirius_physical_vector_join_stream::clustered_search::for_each_host_piece(Use&& use)
@@ -6117,26 +5805,6 @@ std::size_t sirius_physical_vector_join_stream::clustered_search::half_log_spare
 void sirius_physical_vector_join_stream::clustered_search::note_crowded_bytes(std::size_t bytes)
 {
   raise_to(_op._half_host.crowded_peak, bytes);
-}
-
-/// After a merge over half-rounded rows: the merged candidates that may still be among their
-/// row's k nearest -- the lower end of the interval within the row's bound -- go to the host
-/// log with their distances to the half rows (@p to_half, as the re-score left them). The test
-/// here uses the chunk's largest error and a wider margin, so it keeps a superset of them;
-/// settle_half_intervals() applies each row's own.
-bool sirius_physical_vector_join_stream::clustered_search::half_times()
-{
-  static bool const on = [] {
-    auto const* v = std::getenv("SIRIUS_VSS_HALF_TIMES");
-    return v != nullptr && std::string_view{v} == "1";
-  }();
-  return on;
-}
-
-double sirius_physical_vector_join_stream::clustered_search::since(
-  std::chrono::steady_clock::time_point t)
-{
-  return std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count();
 }
 
 /// Logs the merged candidates that may be among their row's k nearest: those the shared test
@@ -8865,135 +8533,6 @@ void sirius_physical_vector_join_stream::clustered_search::finish_settle_off_wal
   job.seconds = 0;
 }
 
-/// The block's settle_row_cache, where its settles made one (debug only).
-void sirius_physical_vector_join_stream::clustered_search::report_row_cache() const
-{
-  if (!dbg || !row_cache_rows) { return; }
-  std::fprintf(stderr,
-               "[vecjoin-phase] settle row cache: %zu rows kept in %.1f MiB of a %.1f MiB cap, "
-               "%lld rows taken from it, %lld probe rows read\n",
-               row_cache_rows->rows_held(),
-               static_cast<double>(row_cache_rows->bytes_held()) / 1048576.0,
-               static_cast<double>(row_cache_rows->cap_bytes()) / 1048576.0,
-               static_cast<long long>(w.reads.cached_rows),
-               static_cast<long long>(w.reads.probe_rows));
-}
-
-/// What fills the host pool when this block's settle row cache is made (debug only): the corpus
-/// batches there, the settle row caches, and the rest (the blocks' rows on the host, staging).
-void sirius_physical_vector_join_stream::clustered_search::report_host_pool(
-  cucascade::memory::fixed_size_host_memory_resource const* pool) const
-{
-  if (!dbg || pool == nullptr) { return; }
-  std::size_t corpus_host = 0, corpus_chunks = 0;
-  if (_op._build_side && _op._build_side->repo() != nullptr && _op._corpus != nullptr) {
-    auto const ids = _op._build_side->batch_ids();
-    for (std::size_t j = 0; j < ids.size() && j < _op._corpus->num_chunks(); ++j) {
-      auto batch = _op._build_side->repo()->get_data_batch_by_id(ids[j], 0);
-      if (batch == nullptr) { continue; }
-      auto ro = batch->to_read_only();
-      if (ro.get_current_tier() != cucascade::memory::Tier::HOST || ro.get_data() == nullptr) {
-        continue;
-      }
-      auto const& table =
-        *ro.get_data()->cast<cucascade::host_data_representation>().get_host_table();
-      if (table.allocation) {
-        corpus_host += table.allocation->get_blocks().size() * table.allocation->block_size();
-      }
-      ++corpus_chunks;
-    }
-  }
-  auto const used   = pool->get_total_allocated_bytes();
-  auto const caches = _op._settle_cache_live.load();
-  auto const gib    = [](std::size_t v) { return static_cast<double>(v) / 1073741824.0; };
-  std::fprintf(stderr,
-               "[vecjoin-phase] host pool at a settle row cache's start: %.1f GiB allocated, "
-               "%.1f GiB reserved, %.1f GiB free; corpus batches %.1f GiB (%zu chunks), settle "
-               "row caches %.1f GiB, the rest %.1f GiB; this cache planned %.1f GiB\n",
-               gib(used),
-               gib(pool->get_total_reserved_bytes()),
-               gib(pool->get_available_memory()),
-               gib(corpus_host),
-               corpus_chunks,
-               gib(caches),
-               gib(used > corpus_host + caches ? used - corpus_host - caches : 0),
-               gib(_op._settle_cache_bytes));
-}
-
-/// The settles' wall time by step (SIRIUS_VSS_HALF_TIMES=1).
-void sirius_physical_vector_join_stream::clustered_search::report_settle_steps() const
-{
-  if (!half_times()) { return; }
-  auto const& r = w.reads;
-  std::fprintf(stderr,
-               "[vecjoin-phase] settle steps: total %.3f s = lock %.3f + sort %.3f + first "
-               "probe rows (list %.3f, read %.3f, keep %.3f) + prepare %.3f + finish %.3f (read "
-               "wait %.3f) + keep %.3f + order %.3f + corpus copy %.3f + probe rows (host %.3f, "
-               "of it read %.3f; copy %.3f) + score %.3f; pair thread waited %.3f s for "
-               "settles off the walk\n",
-               r.total_seconds,
-               r.lock_seconds,
-               r.sort_seconds,
-               r.first_list_seconds,
-               r.first_read_seconds,
-               r.first_keep_seconds,
-               r.prepare_seconds,
-               r.finish_seconds,
-               r.wait_seconds,
-               r.keep_seconds,
-               r.order_seconds,
-               r.corpus_copy_seconds,
-               r.probe_host_seconds,
-               r.probe_read_seconds,
-               r.probe_copy_seconds,
-               r.kernel_seconds,
-               r.off_walk_wait_seconds);
-}
-
-/// What this task's radius join over half-rounded rows logged and settled (debug only).
-void sirius_physical_vector_join_stream::clustered_search::report_half_radius() const
-{
-  if (!dbg) { return; }
-  report_row_cache();
-  std::fprintf(
-    stderr,
-    "[vecjoin-phase] half radius: %lld candidates, %lld in, %lld open, %lld open "
-    "kept, %lld settles (%lld off the walk), %lld rows read (%lld from the table) in %.3f "
-    "s, settle "
-    "%.3f s over %lld pieces in %lld reads\n",
-    static_cast<long long>(w.half_radius_candidates),
-    static_cast<long long>(w.half_radius_in),
-    static_cast<long long>(w.log.logged),
-    static_cast<long long>(w.half_radius_kept),
-    static_cast<long long>(w.half_radius_settles),
-    static_cast<long long>(w.half_radius_off_walk),
-    static_cast<long long>(w.reads.rows),
-    static_cast<long long>(w.reads.table_rows),
-    w.reads.seconds,
-    w.half_radius_seconds,
-    static_cast<long long>(w.reads.pieces),
-    static_cast<long long>(w.reads.groups));
-  if (_op._half_table != nullptr) {
-    std::fprintf(
-      stderr, "[vecjoin-phase] table rows so far: %s\n", _op._half_table->stats().c_str());
-  }
-  if (half_times()) {
-    std::fprintf(stderr,
-                 "[vecjoin-phase] half radius settle times: sort %.3f s, corpus rows %.3f s "
-                 "(waited for %.3f s), order by probe row %.3f s, probe rows %.3f s, score %.3f s "
-                 "over %lld pieces in %lld reads\n",
-                 w.reads.sort_seconds,
-                 w.reads.seconds,
-                 w.reads.wait_seconds,
-                 w.reads.order_seconds,
-                 w.reads.probe_seconds,
-                 w.reads.kernel_seconds,
-                 static_cast<long long>(w.reads.pieces),
-                 static_cast<long long>(w.reads.groups));
-  }
-  report_settle_steps();
-}
-
 /// A pair task starts from the open pairs its block's earlier tasks logged and left unsettled.
 /// A copy: the block's log stays as it was for a retry of this task.
 void sirius_physical_vector_join_stream::clustered_search::take_open_pairs()
@@ -9405,64 +8944,6 @@ void sirius_physical_vector_join_stream::clustered_search::finish()
                                               _op._chunk_cluster_runs.size());
   }
 }
-
-/// SIRIUS_VSS_JOIN_ACCOUNT=1 over a clustered join: a task's account (block_account), printed as
-/// the task ends, however it ends, and added to the join's.
-class sirius_physical_vector_join_stream::task_account {
- public:
-  task_account(sirius_physical_vector_join_stream& op, ::cuda::stream_ref stream, long long block)
-    : _op(op), _block(block)
-  {
-    if ((vector_join_account::enabled() || telemetry::nvtx_capture_requested()) &&
-        op._centroids != nullptr) {
-      _account.emplace(stream);
-    }
-  }
-  ~task_account()
-  {
-    if (!_account) { return; }
-    bool const threw = std::uncaught_exceptions() > _exceptions;
-    cudaStreamSynchronize(_account->stream().get());
-    auto const& a  = _account->close();
-    auto const end = std::chrono::steady_clock::now();
-    try {
-      if (vector_join_account::enabled()) {
-        std::fprintf(stderr,
-                     "[vecjoin-account] block %lld rows %lld%s:%s\n",
-                     _block,
-                     rows,
-                     threw ? " threw" : "",
-                     a.fields().c_str());
-      }
-    } catch (...) {
-    }
-    std::lock_guard<std::mutex> const lock(_op._account.mutex);
-    auto& t = _op._account;
-    if (!t.any || _account->start() < t.first_start) { t.first_start = _account->start(); }
-    if (!t.any || end > t.last_end) { t.last_end = end; }
-    t.any = true;
-    t.sum.add(a);
-    ++t.tasks;
-    if (threw) {
-      ++t.threw;
-      t.threw_seconds += a.wall;
-    }
-  }
-  task_account(task_account const&)            = delete;
-  task_account& operator=(task_account const&) = delete;
-
-  /// Null when the account is off.
-  [[nodiscard]] block_account* get() { return _account ? &*_account : nullptr; }
-
-  /// The task's probe rows, once known.
-  long long rows{-1};
-
- private:
-  sirius_physical_vector_join_stream& _op;
-  std::optional<block_account> _account;
-  long long _block;
-  int _exceptions{std::uncaught_exceptions()};
-};
 
 std::unique_ptr<operator_data> sirius_physical_vector_join_stream::next_pair_step_locked()
 {
