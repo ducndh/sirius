@@ -1200,15 +1200,14 @@ TEST_CASE_METHOD(
   "the gap-checked re-score trims rows with a gap, keeps near ties, and changes no answer",
   "[integration][gpu_execution][array][vss][kmeans][lists][gap_rescore]")
 {
-  // 64 probe rows, k = 10. An even probe has 10 corpus rows within ~0.05 of it and 50 more at
-  // ~1.4: a gap far wider than the codes' error, so its check passes at m = 2 and the 50 are
-  // dropped unread. An odd probe has 60 corpus rows at distances 0.5, 0.5001, ..., 0.5059 (along
-  // +-30 axes): near ties, all within the codes' error of each other, so its check fails at m = 2
-  // and m = 4 and all 60 are re-scored. 2,000 far rows (components in [3, 4)) come first, so a
-  // seed's sample is loose and every probe row's own rows reach the re-score in its first stretch.
-  // No two of a row's distances tie exactly (an exact tie at the k-th distance may keep either
-  // pair, with or without the trim), so the answer must be the untrimmed one exactly, ids and
-  // distances: over one list and over four, per row and global, lists on device or host.
+  // 64 probe rows, k = 10. An even probe has 10 corpus rows within ~0.05 of it and 50 more at ~1.4:
+  // a gap far wider than the codes' error, so the 50 are dropped unread. An odd probe has 60 corpus
+  // rows at distances 0.5, 0.5001, ..., 0.5059 (along +-30 axes): near ties, all within the codes'
+  // error of each other, so all 60 are re-scored. 2,000 far rows (components in [3, 4)) come first,
+  // so a seed's sample is loose and every probe row's own rows reach the re-score in its first
+  // stretch. No two of a row's distances tie exactly (an exact tie at the k-th distance may keep
+  // either pair, with or without the trim), so the answer must be the untrimmed one exactly, ids
+  // and distances: over one list and over four, per row and global, lists on device or host.
   auto const storage  = GENERATE(std::string("float16"), std::string("int8"));
   auto const tier     = GENERATE(std::string("auto"), std::string("host"));
   auto const clusters = GENERATE(1, 4);
@@ -1236,6 +1235,13 @@ TEST_CASE_METHOD(
          "_corpus', tier => 'gpu', format => 'duckdb');");
   run_ok("SELECT * FROM pin_table(name => '" + prefix +
          "_probe', tier => 'gpu', format => 'duckdb');");
+  for (auto const* half : {"even", "odd"}) {
+    run_ok("CREATE TABLE " + prefix + "_" + half + " AS SELECT * FROM " + prefix +
+           "_probe WHERE id % 2 = " + (std::string(half) == "even" ? "0" : "1") + ";");
+    run_ok("CHECKPOINT;");
+    run_ok("SELECT * FROM pin_table(name => '" + prefix + "_" + half +
+           "', tier => 'gpu', format => 'duckdb');");
+  }
   run_ok("SELECT * FROM sirius_kmeans_fit('" + prefix + "_corpus','vec', name => '" + prefix +
          "_c', n_clusters => " + std::to_string(clusters) + ");");
   run_ok("SELECT * FROM sirius_kmeans_build_lists('" + prefix + "_corpus','vec','" + prefix +
@@ -1263,28 +1269,41 @@ TEST_CASE_METHOD(
       } else {
         ::setenv("SIRIUS_VSS_SEED", seed_mode.c_str(), 1);
       }
-      auto const join = "SELECT left_id, right_id, distance FROM sirius_knn_join('" + prefix +
-                        "_probe','vec','" + prefix +
-                        "_corpus','vec', metric => 'l2', k => 10, search_mode => 'approx', "
-                        "clustering => '" +
-                        prefix + "_c', n_probes => " + std::to_string(clusters) + mode + ");";
+      auto const join = [&](std::string const& probe) {
+        return "SELECT left_id, right_id, distance FROM sirius_knn_join('" + prefix + probe +
+               "','vec','" + prefix +
+               "_corpus','vec', metric => 'l2', k => 10, search_mode => 'approx', "
+               "clustering => '" +
+               prefix + "_c', n_probes => " + std::to_string(clusters) + mode + ");";
+      };
+      struct trim {
+        std::vector<std::vector<std::string>> rows;
+        long long rescored{0}, candidates{0};
+      };
+      auto const run_trimmed = [&](std::string const& probe) {
+        trim out;
+        std::string log;
+        ::setenv("SIRIUS_VECTOR_JOIN_PHASE_DEBUG", "1", 1);
+        {
+          stderr_to_string capture{log};
+          out.rows = ok_rows(*con, join(probe));
+        }
+        ::unsetenv("SIRIUS_VECTOR_JOIN_PHASE_DEBUG");
+        auto const line = log.find("gap re-score: ");
+        REQUIRE(line != std::string::npos);
+        REQUIRE(
+          std::sscanf(
+            log.c_str() + line, "gap re-score: %lld of %lld", &out.rescored, &out.candidates) == 2);
+        return out;
+      };
       ::setenv("SIRIUS_VSS_GAP_RESCORE", "0", 1);
-      auto const untrimmed = ok_rows(*con, join);
+      auto const untrimmed = ok_rows(*con, join("_probe"));
       ::unsetenv("SIRIUS_VSS_GAP_RESCORE");
-      ::setenv("SIRIUS_VECTOR_JOIN_PHASE_DEBUG", "1", 1);
-      std::string log;
-      auto const trimmed = [&] {
-        stderr_to_string capture{log};
-        return ok_rows(*con, join);
-      }();
-      ::unsetenv("SIRIUS_VECTOR_JOIN_PHASE_DEBUG");
-      auto const line = log.find("gap re-score: ");
-      REQUIRE(line != std::string::npos);
-      long long rescored = 0, candidates = 0;
-      REQUIRE(
-        std::sscanf(log.c_str() + line, "gap re-score: %lld of %lld", &rescored, &candidates) == 2);
+      auto const [trimmed, rescored, candidates] = run_trimmed("_probe");
+      auto const even = run_trimmed("_even"), odd = run_trimmed("_odd");
       INFO(prefix << mode << " seed '" << seed_mode << "': " << rescored << " of " << candidates
-                  << " re-scored");
+                  << " re-scored; even rows alone " << even.rescored << " of " << even.candidates
+                  << ", odd " << odd.rescored << " of " << odd.candidates);
       REQUIRE(untrimmed.size() == (std::string(mode).empty() ? 640u : 10u));
       CHECK(trimmed == untrimmed);
       // Each even probe's 50 rows at ~1.4 are dropped; each odd probe keeps its 60 near ties. Host
@@ -1293,9 +1312,14 @@ TEST_CASE_METHOD(
       // to trim there.
       if ((tier == "auto" && !(int8_unseeded && seed_mode.empty())) || clusters == 1) {
         CHECK(rescored < candidates);
+        CHECK(even.rescored < even.candidates);
       } else {
         CHECK(rescored == candidates);
       }
+      // One list is re-scored in one stretch, where an even row keeps fewer than 2k = 20
+      // candidates. An odd row never loses a near tie.
+      if (clusters == 1) { CHECK(even.rescored < 32 * 20); }
+      CHECK(odd.rescored >= 32 * 60);
     }
 }
 
