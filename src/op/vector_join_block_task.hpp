@@ -22,6 +22,7 @@
 // members, which sirius_physical_vector_join_stream.cpp calls in order; each group of declarations
 // names its file.
 
+#include "cuda/vss/brute_force_threshold.hpp"
 #include "cuda/vss/cudf_raft_interop.hpp"
 #include "downgrade/memory_room.hpp"
 #include "op/sirius_physical_operator.hpp"
@@ -74,11 +75,19 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
 
 namespace sirius::op {
+
+/// A pair task's threshold pairs found no room in the host pool, which takes them outside any
+/// reservation. Thrown in place of the pool's out-of-memory, which the engine would take for the
+/// device's and retry the same task at the same size.
+struct pair_host_shortfall : std::runtime_error {
+  using std::runtime_error::runtime_error;
+};
 
 /// Whether an exact search still takes the GEMM screen. Chunks differ, so one it could not decide
 /// says little (a dense cluster's slice beside sparse ones), but rows far from the origin defeat it
@@ -97,6 +106,18 @@ void copy_earlier_keys(cudf::column_view const& keys,
                        std::string const& name,
                        ::cuda::stream_ref stream,
                        rmm::device_async_resource_ref mr);
+
+bool search_can_shrink(std::exception const& thrown);
+
+vss::threshold_join_result threshold_search(raft::device_resources const& res,
+                                            vss::dataset_matrix_view dataset,
+                                            vss::dataset_matrix_view queries,
+                                            float eps,
+                                            cuvs::distance::DistanceType metric,
+                                            rmm::device_async_resource_ref mr,
+                                            std::int64_t min_gemm_rows = 0,
+                                            bool count_only            = false,
+                                            screen_gate* gate          = nullptr);
 
 //===----------------------------------------------------------------------===//
 // A threshold join's pairs
@@ -350,7 +371,7 @@ struct sirius_physical_vector_join_stream::block_state {
 /// allocator, and whatever must outlive it is in the state.
 class sirius_physical_vector_join_stream::block_task {
  public:
-  // sirius_physical_vector_join_stream.cpp
+  // vector_join_block_answer.cpp
   block_task(sirius_physical_vector_join_stream& op,
              block_state& state,
              found_pairs& pairs,
@@ -372,21 +393,30 @@ class sirius_physical_vector_join_stream::block_task {
   void room_for_rows_on_device();
   void record_load_peak();
 
-  // sirius_physical_vector_join_stream.cpp
+  // vector_join_block_answer.cpp
   [[nodiscard]] std::unique_ptr<operator_data> empty_answer();
   [[nodiscard]] std::unique_ptr<operator_data> index_answer();
   void refuse_what_cannot_run();
   void prepare_answer();
+
+  // vector_join_exhaustive_search.cpp
   void search_corpus();
+
+  // vector_join_block_answer.cpp
   [[nodiscard]] std::unique_ptr<operator_data> shape_answer();
+
+  // vector_join_exhaustive_search.cpp
   void prepare_rows_for_pairs();
   [[nodiscard]] std::optional<vss::pair_schedule::step> search_pair();
+
+  // vector_join_block_answer.cpp
   [[nodiscard]] std::unique_ptr<operator_data> pair_answer();
 
   /// A build task's output: nothing goes on to materialize.
   [[nodiscard]] std::unique_ptr<operator_data> no_answer() { return output({}); }
 
  protected:
+  // vector_join_exhaustive_search.cpp
   [[nodiscard]] vss::pair_schedule::step rest_of_chunk(std::size_t run,
                                                        std::int64_t row,
                                                        std::int64_t call_rows) const;
@@ -394,6 +424,8 @@ class sirius_physical_vector_join_stream::block_task {
   [[nodiscard]] std::int64_t rows_for_next_call(std::int64_t call_rows,
                                                 std::int64_t rows,
                                                 std::int64_t pairs) const;
+
+  // vector_join_block_answer.cpp
   [[nodiscard]] bool holds_enough_to_stop();
   [[nodiscard]] std::vector<std::unique_ptr<cudf::column>> closed_pairs();
   [[nodiscard]] std::vector<std::pair<std::size_t, std::unique_ptr<cudf::table>>>

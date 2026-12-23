@@ -133,6 +133,8 @@ target_sources(
           vector_join_block_admission.cpp
           vector_join_cluster_index.cpp
           vector_join_block_load.cpp
+          vector_join_exhaustive_search.cpp
+          vector_join_block_answer.cpp
           vector_join_chunk_sources.cpp
           vector_join_block_planner.cpp
           vector_join_candidate_buffer.cpp
