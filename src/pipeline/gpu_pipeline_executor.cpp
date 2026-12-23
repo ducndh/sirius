@@ -219,7 +219,7 @@ void gpu_pipeline_executor::process_task(
     // grant (its reservation limit). The history-based estimate can balloon far
     // past capacity — a small input that once drove a near-cap peak yields a
     // huge peak/estimate ratio that extrapolates to multi-GiB estimates on a
-    // GiB-budget GPU. make_reservation() then returns only a partial reservation
+    // GiB-budget GPU. wait_for_reservation() then returns only a partial reservation
     // and the downgrade predicate below (which must reserve the *full*
     // bytes_needs) can never succeed, so the task livelocks through the
     // OOM-reschedule loop until the retry cap trips and the query fails. Capping
@@ -249,7 +249,7 @@ void gpu_pipeline_executor::process_task(
       _memory_space->get_total_reserved_memory(),
       _memory_space->get_max_memory());
     // Try without blocking first, purely so the blocking case can be reported.
-    // make_reservation() parks until the memory frees up, and a listener told
+    // wait_for_reservation() waits until the memory frees up, and a listener told
     // only once it returns learns nothing it can act on -- by then the stall it
     // would have exploited is over.  A reservation that succeeds outright is the
     // common case and raises nothing.
