@@ -128,6 +128,7 @@ target_sources(
           sirius_physical_vector_join_stream.cpp
           vector_join_switches.cpp
           vector_join_account.cpp
+          vector_join_setup.cpp
           vector_join_chunk_sources.cpp
           vector_join_block_planner.cpp
           vector_join_candidate_buffer.cpp
