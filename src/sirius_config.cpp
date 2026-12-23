@@ -1089,11 +1089,12 @@ try {
       if (std::holds_alternative<std::uint64_t>(host_cfg.capacity) && node &&
           !node->is_device_memory && node->memory_capacity > 0 &&
           host->memory_capacity > node->memory_capacity) {
-        throw configuration_input_error(
-          "sirius.memory.host.capacity_bytes is " + std::to_string(host->memory_capacity) +
-          ", more than the " + std::to_string(node->memory_capacity) +
-          " bytes of memory of NUMA node " + std::to_string(host->numa_id) +
-          "; the setting is per NUMA node, not for the whole machine");
+        SIRIUS_LOG_WARN(
+          "sirius.memory.host.capacity_bytes is {}, more than the {} bytes of memory of NUMA node "
+          "{}; the setting is per NUMA node, not for the whole machine",
+          host->memory_capacity,
+          node->memory_capacity,
+          host->numa_id);
       }
       if (host_cfg.initial_number_pools.has_value()) {
         host->initial_number_pools = *host_cfg.initial_number_pools;
