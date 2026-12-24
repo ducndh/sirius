@@ -422,6 +422,9 @@ class sirius_physical_vector_join_stream::block_task {
 
   // vector_join_block_answer.cpp
   [[nodiscard]] std::unique_ptr<operator_data> pair_answer();
+  [[nodiscard]] std::unique_ptr<operator_data> count_answer();
+  [[nodiscard]] std::shared_ptr<cucascade::data_batch> batch_of(
+    std::vector<std::unique_ptr<cudf::column>>&& cols);
 
   /// A build task's output: nothing goes on to materialize.
   [[nodiscard]] std::unique_ptr<operator_data> no_answer() { return output({}); }

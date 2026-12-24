@@ -138,33 +138,45 @@ sirius_physical_vector_join_stream::block_task::block_task(sirius_physical_vecto
   if (pair_step != nullptr) { pair_at = *pair_step; }
 }
 
+namespace {
+
+/// An answer's columns: probe rows, corpus rows, distances.
+std::vector<std::unique_ptr<cudf::column>> columns_of(vss::shaped_join_result&& shaped)
+{
+  std::vector<std::unique_ptr<cudf::column>> cols;
+  cols.push_back(std::move(shaped.left_rows));
+  cols.push_back(std::move(shaped.neighbors));
+  cols.push_back(std::move(shaped.distances));
+  return cols;
+}
+
+std::vector<std::unique_ptr<cudf::column>> no_pairs()
+{
+  return columns_of({cudf::make_empty_column(cudf::data_type{cudf::type_id::INT32}),
+                     cudf::make_empty_column(cudf::data_type{cudf::type_id::INT64}),
+                     cudf::make_empty_column(cudf::data_type{cudf::type_id::FLOAT32})});
+}
+
+}  // namespace
+
+std::shared_ptr<cucascade::data_batch> sirius_physical_vector_join_stream::block_task::batch_of(
+  std::vector<std::unique_ptr<cudf::column>>&& cols)
+{
+  return sirius::make_data_batch(
+    std::make_unique<cudf::table>(std::move(cols)), *mem_space, stream, _op.batch_telemetry());
+}
+
 /// The answer of a probe batch with no rows.
 std::unique_ptr<operator_data> sirius_physical_vector_join_stream::block_task::empty_answer()
 {
-  std::vector<std::unique_ptr<cudf::column>> empty_cols;
-  empty_cols.push_back(cudf::make_empty_column(cudf::data_type{cudf::type_id::INT32}));
-  empty_cols.push_back(cudf::make_empty_column(cudf::data_type{cudf::type_id::INT64}));
-  empty_cols.push_back(cudf::make_empty_column(cudf::data_type{cudf::type_id::FLOAT32}));
-  std::vector<std::shared_ptr<cucascade::data_batch>> batches;
-  batches.push_back(sirius::make_data_batch(std::make_unique<cudf::table>(std::move(empty_cols)),
-                                            *mem_space,
-                                            stream,
-                                            _op.batch_telemetry()));
-  return output(std::move(batches));
+  return output({batch_of(no_pairs())});
 }
 
 /// search_mode => 'index': this task's probe rows through the index, shaped.
 std::unique_ptr<operator_data> sirius_physical_vector_join_stream::block_task::index_answer()
 {
-  auto shaped = _op.index_join_task(st.queries, left_idx, k_join, *mem_space, stream, mr);
-  std::vector<std::unique_ptr<cudf::column>> cols;
-  cols.push_back(std::move(shaped.left_rows));
-  cols.push_back(std::move(shaped.neighbors));
-  cols.push_back(std::move(shaped.distances));
-  std::vector<std::shared_ptr<cucascade::data_batch>> batches;
-  batches.push_back(sirius::make_data_batch(
-    std::make_unique<cudf::table>(std::move(cols)), *mem_space, stream, _op.batch_telemetry()));
-  return output(std::move(batches));
+  return output({batch_of(
+    columns_of(_op.index_join_task(st.queries, left_idx, k_join, *mem_space, stream, mr)))});
 }
 
 /// Refuses, once, what no out-of-memory retry could help.
@@ -306,23 +318,11 @@ std::unique_ptr<operator_data> sirius_physical_vector_join_stream::block_task::s
       "[sirius_physical_vector_join_stream] right table produced no rows to join against");
   }
 
-  if (count_only) {
-    // One row, the pairs this probe batch found; the aggregate above sums the batches.
-    cudf::numeric_scalar<std::int64_t> const count(found.total, true, stream);
-    std::vector<std::unique_ptr<cudf::column>> cols;
-    cols.push_back(cudf::make_column_from_scalar(count, 1, stream, mr));
-    auto batch = sirius::make_data_batch(
-      std::make_unique<cudf::table>(std::move(cols)), *mem_space, stream, _op.batch_telemetry());
-    std::vector<std::shared_ptr<::cucascade::data_batch>> batches;
-    batches.push_back(std::move(batch));
-    return output(std::move(batches));
-  }
+  if (count_only) { return count_answer(); }
 
-  vss::shaped_join_result shaped;
+  std::vector<std::unique_ptr<cudf::column>> cols;
   if (nothing_searched) {
-    shaped.left_rows = cudf::make_empty_column(cudf::data_type{cudf::type_id::INT32});
-    shaped.neighbors = cudf::make_empty_column(cudf::data_type{cudf::type_id::INT64});
-    shaped.distances = cudf::make_empty_column(cudf::data_type{cudf::type_id::FLOAT32});
+    cols = no_pairs();
   } else if (block != nullptr) {
     // One output per left batch the block touched, shaped from its rows of the accumulator, with
     // left rows counted from the start of that batch.
@@ -338,78 +338,46 @@ std::unique_ptr<operator_data> sirius_physical_vector_join_stream::block_task::s
         cudf::slice(st.acc_neighbors->view(), span, stream).front(), stream, mr);
       auto distances = std::make_unique<cudf::column>(
         cudf::slice(st.acc_distances->view(), span, stream).front(), stream, mr);
-      auto part      = _request.mode == vss::vector_join_mode::global_top_k
-                         ? vss::shape_global_top_k(
+      auto part = _request.mode == vss::vector_join_mode::global_top_k
+                    ? vss::shape_global_top_k(
                         neighbors->view(), distances->view(), rows, k_join, _request.k, stream, mr)
-                         : vss::shape_per_row_top_k(
+                    : vss::shape_per_row_top_k(
                         std::move(neighbors), std::move(distances), rows, k_join, stream, mr);
+
       part.left_rows = shift_rows(std::move(part.left_rows), piece.begin, stream, mr);
-      std::vector<std::unique_ptr<cudf::column>> cols;
-      cols.push_back(std::move(part.left_rows));
-      cols.push_back(std::move(part.neighbors));
-      cols.push_back(std::move(part.distances));
-      batches.push_back(sirius::make_data_batch(
-        std::make_unique<cudf::table>(std::move(cols)), *mem_space, stream, _op.batch_telemetry()));
+      batches.push_back(batch_of(columns_of(std::move(part))));
       partitions.push_back(piece.chunk);
       first += rows;
     }
     return std::make_unique<vector_join_stream_block_output>(
       std::move(batches), std::move(partitions), join_in->ticket());
   } else if (radius_join) {
-    // Concatenate the per-chunk edge lists. No merge and no truncation test: every edge the
-    // kernel emitted is inside eps and nothing later can displace it, so the answer is complete
-    // by construction rather than complete-if-k-was-big-enough.
-    auto const join_cols = [&](std::vector<std::unique_ptr<cudf::column>>& parts,
-                               cudf::type_id id) -> std::unique_ptr<cudf::column> {
-      if (parts.empty()) { return cudf::make_empty_column(cudf::data_type{id}); }
-      if (parts.size() == 1) { return std::move(parts.front()); }
-      std::vector<cudf::column_view> views;
-      views.reserve(parts.size());
-      for (auto const& c : parts) {
-        views.push_back(c->view());
-      }
-      return cudf::concatenate(views, stream, mr);
-    };
-    shaped.left_rows = join_cols(found.left, cudf::type_id::INT32);
-    shaped.neighbors = join_cols(found.neighbors, cudf::type_id::INT64);
-    shaped.distances = join_cols(found.distances, cudf::type_id::FLOAT32);
+    // No merge and no truncation test: every pair found is inside eps and nothing later can
+    // displace it, so the answer is complete by construction rather than
+    // complete-if-k-was-big-enough.
+    cols = closed_pairs();
+  } else if (_request.mode == vss::vector_join_mode::global_top_k) {
+    // The fold is mode-independent; only which of its candidates survive is not. Each left row is
+    // searched to depth k_join (k clamped to the corpus), but the batch keeps the requested k:
+    // with k beyond one row's candidates the answer spans several rows.
+    cols = columns_of(vss::shape_global_top_k(
+      st.acc_neighbors->view(), st.acc_distances->view(), n_left, k_join, _request.k, stream, mr));
   } else {
-    // The fold is mode-independent; only which of its candidates survive is not.
-    switch (_request.mode) {
-      case vss::vector_join_mode::global_top_k: {
-        // Each left row is searched to depth k_join (k clamped to the corpus), but the batch
-        // keeps the requested k: with k beyond one row's candidates the answer spans several
-        // rows.
-        shaped = vss::shape_global_top_k(st.acc_neighbors->view(),
-                                         st.acc_distances->view(),
-                                         n_left,
-                                         k_join,
-                                         _request.k,
-                                         stream,
-                                         mr);
-        break;
-      }
-      case vss::vector_join_mode::per_row_top_k:
-      default: {
-        shaped = vss::shape_per_row_top_k(
-          std::move(st.acc_neighbors), std::move(st.acc_distances), n_left, k_join, stream, mr);
-        break;
-      }
-    }
+    cols = columns_of(vss::shape_per_row_top_k(
+      std::move(st.acc_neighbors), std::move(st.acc_distances), n_left, k_join, stream, mr));
   }
-
-  std::vector<std::unique_ptr<cudf::column>> out_cols;
-  out_cols.reserve(3);
-  out_cols.push_back(std::move(shaped.left_rows));
-  out_cols.push_back(std::move(shaped.neighbors));
-  out_cols.push_back(std::move(shaped.distances));
-  auto out_table = std::make_unique<cudf::table>(std::move(out_cols));
-
-  auto batch =
-    sirius::make_data_batch(std::move(out_table), *mem_space, stream, _op.batch_telemetry());
   auto batches = std::move(found.offloaded);
-  batches.push_back(std::move(batch));
+  batches.push_back(batch_of(std::move(cols)));
   return output(std::move(batches));
+}
+
+/// One row, the pairs this task found; the aggregate above sums the tasks'.
+std::unique_ptr<operator_data> sirius_physical_vector_join_stream::block_task::count_answer()
+{
+  cudf::numeric_scalar<std::int64_t> const count(found.total, true, stream);
+  std::vector<std::unique_ptr<cudf::column>> cols;
+  cols.push_back(cudf::make_column_from_scalar(count, 1, stream, mr));
+  return output({batch_of(std::move(cols))});
 }
 
 std::unique_ptr<cudf::column> shift_rows(std::unique_ptr<cudf::column> rows,
@@ -429,16 +397,7 @@ std::unique_ptr<cudf::column> shift_rows(std::unique_ptr<cudf::column> rows,
 std::unique_ptr<operator_data> sirius_physical_vector_join_stream::block_task::pair_answer()
 {
   account_scope const in_stage{acct, vector_join_account::results, true};
-  if (count_only) {
-    cudf::numeric_scalar<std::int64_t> const count(found.total, true, stream);
-    std::vector<std::unique_ptr<cudf::column>> cols;
-    cols.push_back(cudf::make_column_from_scalar(count, 1, stream, mr));
-    auto batch = sirius::make_data_batch(
-      std::make_unique<cudf::table>(std::move(cols)), *mem_space, stream, _op.batch_telemetry());
-    std::vector<std::shared_ptr<::cucascade::data_batch>> batches;
-    batches.push_back(std::move(batch));
-    return output(std::move(batches));
-  }
+  if (count_only) { return count_answer(); }
   auto batches   = std::move(found.offloaded);
   auto chunks    = std::move(found.offloaded_chunks);
   bool on_device = false;
@@ -453,14 +412,7 @@ std::unique_ptr<operator_data> sirius_physical_vector_join_stream::block_task::p
   if (batches.empty()) { return output({}); }
   // Materialize takes its device from a piece on it.
   if (!on_device) {
-    std::vector<std::unique_ptr<cudf::column>> empty_cols;
-    empty_cols.push_back(cudf::make_empty_column(cudf::data_type{cudf::type_id::INT32}));
-    empty_cols.push_back(cudf::make_empty_column(cudf::data_type{cudf::type_id::INT64}));
-    empty_cols.push_back(cudf::make_empty_column(cudf::data_type{cudf::type_id::FLOAT32}));
-    batches.push_back(sirius::make_data_batch(std::make_unique<cudf::table>(std::move(empty_cols)),
-                                              *mem_space,
-                                              stream,
-                                              _op.batch_telemetry()));
+    batches.push_back(batch_of(no_pairs()));
     chunks.push_back(chunks.front());
   }
   return std::make_unique<vector_join_stream_block_output>(
@@ -488,6 +440,7 @@ bool sirius_physical_vector_join_stream::block_task::holds_enough_to_stop()
 std::vector<std::unique_ptr<cudf::column>>
 sirius_physical_vector_join_stream::block_task::closed_pairs()
 {
+  if (found.left.empty()) { return no_pairs(); }
   auto concat = [&](std::vector<std::unique_ptr<cudf::column>>& parts) {
     std::unique_ptr<cudf::column> out;
     if (parts.size() == 1) {
@@ -644,8 +597,7 @@ void sirius_physical_vector_join_stream::block_task::flush_radius()
     found.held = 0;
     return;
   }
-  auto piece = sirius::make_data_batch(
-    std::make_unique<cudf::table>(closed_pairs()), *mem_space, stream, _op.batch_telemetry());
+  auto piece = batch_of(closed_pairs());
   piece->to_mutable().convert_to<cucascade::host_data_representation>(
     sirius::converter_registry::get(), host_space, stream);
   found.offloaded.push_back(std::move(piece));

@@ -528,15 +528,10 @@ void sirius_physical_vector_join_stream::block_task::search_corpus()
                         stream);
   }
   emit_best();
-  if (exhaustive_cosine) {
-    if (radius_join) {
-      for (auto& part : found.distances) {
-        vss::scale_in_place(part->mutable_view().data<float>(), part->size(), 0.5f, stream);
-      }
-    } else {
-      vss::scale_in_place(
-        st.acc_distances->mutable_view().data<float>(), n_left * k_join, 0.5f, stream);
-    }
+  // A radius join's pairs are scaled as they are closed (closed_pairs()).
+  if (!radius_join && st.radius_scale != 1.0f) {
+    vss::scale_in_place(
+      st.acc_distances->mutable_view().data<float>(), n_left * k_join, st.radius_scale, stream);
   }
 }
 
