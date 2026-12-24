@@ -17,8 +17,9 @@ error, and the neighbours it returns are those of the FP32 rows, up to ties at t
 Which of several equally distant rows is kept can differ between builds and library versions.
 A pair whose FP32 rows the join reads back reports its FP32 distance. Any other pair reports a
 distance computed from half-precision copies: in a top-k join between the two rows' copies, in a
-threshold join from the FP32 probe row to the corpus row's copy (between the two copies with
-`SIRIUS_VSS_PRESET=general+routes`). In a top-k join, which pairs are read back depends on when
+threshold join from the FP32 probe row to the corpus row's copy (between the two copies in a
+self-join whose corpus is larger than the GPU memory limit). In a top-k join, which pairs are read
+back depends on when
 the join prunes its log of undecided pairs, which follows the order the corpus batches arrive in,
 so the same pair can report either distance from one run to the next. A reported distance can
 differ from the FP32 distance by up to the two rows' rounding errors |x - half(x)|: at most 3.5e-4 of the distance on generic (rotated) FP32 data

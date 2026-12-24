@@ -18,10 +18,16 @@ statement, the switches, sizing, and what has and has not been tested.
    plus an FP32 (or half, see below) re-score of the candidates, over the `n_probes` clusters
    nearest each probe row.
 3. **Self-join.** When probe and corpus are the same table and column, one scan feeds both sides,
-   so the table is materialized and spilled once.
+   so the table is materialized and spilled once. In the general mode (step 5) there are two forms.
+   When the corpus's FP32 bytes (live rows x d x 4) exceed the GPU memory limit, each row carries its
+   routing, ranked from its FP32 row as the scan labels it, and the probe blocks are the corpus's
+   half rows in cluster order, so a block reads only the corpus chunks near its rows. A smaller
+   corpus runs in one or a few blocks, which have little to skip; there the probe has its own scan,
+   as in step 4. `SIRIUS_VSS_HALF_ROUTES=1` or `0` picks the form whatever the size.
 4. **Two tables: the probe is read from its table.** When the probe side is a stored DuckDB table
    (`probe_source => 'scan'` over a table name, with a different table or column than the corpus,
-   or `SIRIUS_VSS_SELF_JOIN_SHARE=0`), its scan does not read and park the probe. Each of its
+   or a self-join in the general mode that does not carry its routing), its scan does not read and
+   park the probe. Each of its
    splits (a run of row groups) is handed to the join, which sizes its blocks from the splits' row
    counts, and each block task reads its splits from the table when it starts, through the scan's
    own decode, into the host pool. A block retried or cut reads its splits again and keeps its
@@ -46,7 +52,7 @@ statement, the switches, sizing, and what has and has not been tested.
    distance between the two rows' half copies, within the two rows' rounding errors of the FP32
    one. Which pairs are read depends on when the join prunes its log of open pairs, so a pair's
    reported distance can change between runs; `SIRIUS_VSS_HALF_EXACT_DISTANCES=1` reports the FP32
-   distance of every pair (see [vector_join.md](vector_join.md)). An L2 threshold join takes this mode at any probe count, one included: its pairs are those of the FP32 tier, a pair the half rows accept without reading the FP32 row is reported at its distance from the FP32 probe row to the corpus row's half copy (between the two half copies with `general+routes`), and `SIRIUS_VSS_HALF_EXACT_DISTANCES=1` reports the FP32 distance of every pair when the query reads the distance. Whether the data is exact in half precision is detected,
+   distance of every pair (see [vector_join.md](vector_join.md)). An L2 threshold join takes this mode at any probe count, one included: its pairs are those of the FP32 tier, a pair the half rows accept without reading the FP32 row is reported at its distance from the FP32 probe row to the corpus row's half copy (between the two half copies in a self-join that carries its routing), and `SIRIUS_VSS_HALF_EXACT_DISTANCES=1` reports the FP32 distance of every pair when the query reads the distance. Whether the data is exact in half precision is detected,
    not chosen: when every corpus row equals its half copy, the blocks search the half rows without
    rounding intervals, contender log or settle. Joins the general mode does not cover keep the
    corpus in FP32 by themselves (see Defaults and fallbacks).
@@ -261,8 +267,8 @@ filter the file.
 ## Presets
 
 No preset is the supported configuration: the code's defaults run the general mode. `fp32-tier` is
-the reference for answers. The other presets are measurements of optional pieces, kept so their
-trade-off can be checked on a new machine.
+the reference for answers. The other presets name the two forms of a self-join in that mode, so that
+they can be compared on a new machine.
 
 `SIRIUS_VSS_PRESET=<name>` sets a named group of the switches below, each only if the environment
 does not set it already (a switch set on its own wins). It is read once, when the extension loads;
@@ -273,16 +279,19 @@ statement prints one `[vecjoin-preset]` line on stderr
 | Preset | Switches it sets | What it is |
 |---|---|---|
 | `fp32-tier` | `TIER_HALF=0` | FP32 corpus on the tier. The reference for answers. |
-| `general` | `TIER_HALF=2 HALF_FROM_TABLE=1` | What no preset runs, with the general mode forced (`TIER_HALF=2`): the same for every join the default takes it for; a join the beside form does not take keeps its FP32 rows inside the half-precision corpus batches instead of staying FP32. The configuration of the measured runs below. |
-| `general+routes` | `general` + `SELF_JOIN_SHARE=1 HALF_ROUTES=1` | Self-join only: one shared scan; each row carries its routing (ranked from its FP32 row) and probe blocks hold half rows. |
+| `general` | `TIER_HALF=2 HALF_FROM_TABLE=1 HALF_ROUTES=0` | The general mode forced (`TIER_HALF=2`), a self-join's probe read by a scan of its own. The same as no preset for every join the default takes the general mode for, except a self-join whose corpus is larger than the GPU memory limit; a join the beside form does not take keeps its FP32 rows inside the half-precision corpus batches instead of staying FP32. The configuration of the measured runs below. |
+| `general+routes` | `general` + `SELF_JOIN_SHARE=1 HALF_ROUTES=1` | Self-join only, what no preset runs once the corpus's FP32 bytes exceed the GPU memory limit, with the general mode forced: one shared scan; each row carries its routing (ranked from its FP32 row) and probe blocks hold half rows. |
 
 All names are `SIRIUS_VSS_<name>`. In a two-table join (different tables, or
 `SIRIUS_VSS_SELF_JOIN_SHARE=0`) the routes preset runs as `general`.
 
-`general+routes` is an option for threshold self-joins over one scanned table. Each row is ranked
-to its clusters from its FP32 row as the corpus scan labels it, and each probe block reads the
-half rows of nearby clusters, so a block searches only part of the corpus. It pays off at small
-eps. On a GH200 with a GPU limit of 85 GB, 146M x 768 synthetic FP32 rows, 10,496 centroids fitted
+`general+routes` ranks each row to its clusters from its FP32 row as the corpus scan labels it, and
+each probe block reads the half rows of nearby clusters, so a block searches only part of the
+corpus. The settle then also reads the FP32 rows of the probe rows left open. On an A100 40 GB
+(GPU limit 34.7 GB, 768-d, n_probes 4 and 16) it was up to 28% slower than `general`
+on self-joins of 1M and 2M rows, which run in one block, and between 16% faster and 17% slower at 8M
+rows (24.6 GB of FP32 rows, 1 to 4 blocks), which is why the default needs a corpus larger than the
+limit. On a GH200 with a GPU limit of 85 GB, 146M x 768 synthetic FP32 rows, 10,496 centroids fitted
 on a 1% sample, n_probes 4, a count-only threshold L2 self-join with spill reads and probe-load
 reads at 8 (`SIRIUS_VSS_SPILL_READS=8 SIRIUS_VSS_PROBE_LOAD_READS=8`): at eps 0.2449 (host pool
 176 GB, 157M pairs) it took 432.6 to 438.8 s in three runs against 594.8 to 622.9 s (mean 611 s,
@@ -306,22 +315,22 @@ FP32 rows can stay beside the corpus. Everything else runs as with `SIRIUS_VSS_T
 
 | Join | What runs | `[vecjoin-tier]` |
 |---|---|---|
-| Top-k L2, self-join or two tables, stored table | general mode, FP32 rows read from the table | `half precision with rounding errors, FP32 rows read from the table` |
+| Top-k L2, self-join or two tables, stored table | general mode, FP32 rows read from the table | `half precision with rounding errors, FP32 rows read from the table`; a self-join larger than the GPU memory limit adds `; rows carry their routing` |
 | Same, table with deletes, updates or uncheckpointed appends | general mode, FP32 rows beside the corpus (side batches) | `... FP32 rows beside the corpus: the table has deletes, updates or appends since its checkpoint` |
 | Same, vector column neither `Uncompressed` nor `ALPRD` | general mode; the rows it cannot read keep side batches | `... FP32 rows read from the table` (the settle line shows `0 from the table`) |
 | Inner product, cosine, a best-match threshold join | FP32 tier | `FP32: not an L2 join`, `FP32: a best-match threshold join` |
 | One cluster probed in a top-k join, `earlier_by`, a width not a multiple of 16, `SIRIUS_VSS_BOUND_GEMM=0` or another switch that turns the bounded search off | FP32 tier | `FP32: the join does not run the bounded half-precision search` |
-| A self-join whose probe must read the corpus scan's batches (`SIRIUS_VSS_SELF_JOIN_SHARE=1`, a probe not readable from its table) | FP32 tier (with `HALF_ROUTES=1`: general mode with carried routing) | `FP32: the probe reads the corpus scan's batches` |
+| A self-join that does not carry its routing and whose probe must read the corpus scan's batches (`SIRIUS_VSS_SELF_JOIN_SHARE=1`, a probe not readable from its table) | FP32 tier | `FP32: the probe reads the corpus scan's batches` |
 | `SIRIUS_VSS_HALF_SIDE=0` | FP32 tier | `FP32: SIRIUS_VSS_...` |
 | A `cluster_column`, an exact (unclustered) join, a corpus that is a relation, pinned or host lists | unchanged: these never had a half tier | no line |
 
 `SIRIUS_VSS_TIER_HALF=2` forces the general mode where the beside form is not available (its FP32
 rows then travel inside the corpus batches, more bytes than FP32 alone).
 
-Why the optional pieces are off in `general` (measured at quarter scale, 28.4M rows, one run
-each, same build, unless noted):
+Optional pieces measured at quarter scale (28.4M rows, one run each, same build, unless noted):
 
-- Carried routing and half-row probe blocks: 444.5 s against 431.4 s alone.
+- Carried routing and half-row probe blocks, before centroids were put in nearness order: 444.5 s
+  against 431.4 s for `general`.
 - Probe-load reader: self-join 516 s against 436 s; two-table 422 s against 426 s.
 - A larger contender log (`SIRIUS_VSS_HALF_LOG_PAIRS=457700000`, 4k pairs a row at full size):
   join span 1,290 s against 1,310 s, one run each, but the distance sum moved by 0.06 against the
@@ -350,9 +359,9 @@ CPUs the process may use (its affinity mask and cgroup CPU quota), not the machi
 | `SIRIUS_VSS_ROW_READ_THREADS` / `_GAP` / `_SPAN` | `64` / `4` / `64` | Settle reads from parked side batches: threads, rows this close read as one span, longest span. |
 | `SIRIUS_VSS_PROBE_LOAD_READS` | threshold: one per 8 usable CPUs, 2 to 8; top-k: `1` | Probe splits a block reads from its table at once (up to 8), each only while the device has room for it. `1` reads them one by one. |
 | `SIRIUS_VSS_HALF_SIDE` | `1` | With `TIER_HALF=2`: `0` keeps the FP32 rows inside the corpus batches instead of side batches. Unset `TIER_HALF` and `0` here: the FP32 tier. |
-| `SIRIUS_VSS_HALF_ROUTES` | unset | In the general mode and a shared self-join (`SIRIUS_VSS_SELF_JOIN_SHARE=1`): `1` carries each row's routing and reads half rows for the probe blocks; `0` or unset never carries it. |
+| `SIRIUS_VSS_HALF_ROUTES` | unset (by size) | In the general mode and a self-join: `1` carries each row's routing and reads half rows for the probe blocks; `0` never carries it, and the probe has a scan of its own (`SIRIUS_VSS_SELF_JOIN_SHARE=1` with it: one scan, the corpus in FP32). Unset: `1` when the corpus's FP32 bytes (live rows x d x 4) exceed the GPU memory limit, else `0`. A threshold join with `vector_join_pair_tasks = false` never carries it. |
 | `SIRIUS_VSS_PROBE_DIRECT` | `1` | Two-table shape: read each probe block from the probe table when it starts instead of parking the whole probe on the tiers first (see step 4 above). `0`: park it. Read at plan time. |
-| `SIRIUS_VSS_SELF_JOIN_SHARE` | `1` | `0`: give each side of a self-join its own scan (the two-table shape; twice the tier bytes). |
+| `SIRIUS_VSS_SELF_JOIN_SHARE` | unset | `0`: give each side of a self-join its own scan (the two-table shape; twice the tier bytes). `1`: one scan for both; in the general mode the rows then carry their routing unless `SIRIUS_VSS_HALF_ROUTES=0`. Unset: one scan, except in the general mode when the rows do not carry their routing. |
 | `SIRIUS_VSS_FIRST_MET` | auto | First bound of each probe row from the first cluster run the chunk read meets, so a block reads the corpus once. Auto takes it when the first sweep would read more than half the chunks; `1`/`0` force it. Top-k only (not inner product), probe blocks held on host. |
 | `SIRIUS_VSS_READ_AHEAD` | `1` | `0`: read corpus chunks on the task thread. |
 | `SIRIUS_VSS_READ_AHEAD_DEPTH` | `3` | Chunk reads queued at once. |
@@ -367,8 +376,8 @@ CPUs the process may use (its affinity mask and cgroup CPU quota), not the machi
 
 ## Measured results (one machine, one dataset)
 
-In these runs `fp32-tier` is the FP32 tier and `general` is the `general` preset, the same as no
-preset for these joins.
+In these runs `fp32-tier` is the FP32 tier and `general` is the `general` preset (a self-join this
+large now runs as `general+routes` with no preset).
 
 Machine: GH200 (96 GB HBM, 480 GB host, aarch64, sm_90a); GPU limit 0.563 (54 GB), host pool
 80 GB, DuckDB `memory_limit` 30 GB, the process in a 166 GB cgroup; source table on one drive,
