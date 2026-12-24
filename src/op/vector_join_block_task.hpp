@@ -661,6 +661,10 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
 
   // vector_join_candidate_flush.cpp
   [[nodiscard]] bool joins_group(std::int64_t m, std::int64_t n);
+  [[nodiscard]] bounded_slice part_of(bounded_slice const& sl,
+                                      std::int64_t first,
+                                      std::int64_t n) const;
+  void add_to_group(bounded_slice const& sl, bool may_defer);
   void launch_bounded(bounded_slice const& sl);
   void launch_bounded_untimed(bounded_slice const& sl);
   [[nodiscard]] std::int64_t read_count();

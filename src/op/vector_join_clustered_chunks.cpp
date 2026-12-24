@@ -645,14 +645,7 @@ bool sirius_physical_vector_join_stream::clustered_search::search_bounded_slice(
       auto const from = std::max(i == 0 ? std::int64_t{0} : ends[i - 1], at);
       auto const to   = std::min(ends[i], at + slice_rows);
       if (from >= to) { continue; }
-      auto const o = from - at;
-      auto piece   = sl;
-      piece.x      = static_cast<std::byte const*>(sl.x) + o * dim * (plan.f16_bounded ? 2 : 1);
-      piece.x_sq   = static_cast<std::byte const*>(sl.x_sq) + o * 4;
-      piece.n      = to - from;
-      piece.id_base += o;
-      if (piece.id_map != nullptr) { piece.id_map += o; }
-      stretches[i].push_back(piece);
+      stretches[i].push_back(part_of(sl, from - at, to - from));
     }
     return true;
   }
@@ -670,33 +663,16 @@ bool sirius_physical_vector_join_stream::clustered_search::search_bounded_slice(
         }
       }
       auto const n = std::min(slice_rows - o, part);
-      auto piece   = sl;
-      piece.x      = static_cast<std::byte const*>(sl.x) + o * dim * (plan.f16_bounded ? 2 : 1);
-      piece.x_sq   = static_cast<std::byte const*>(sl.x_sq) + o * 4;
-      piece.n      = n;
-      piece.id_base += o;
-      if (piece.id_map != nullptr) { piece.id_map += o; }
-      launch_bounded(piece);
-      ++w.bounded_launches;
-      w.bounded_padded += ((n + 127) / 128) * ((m + 127) / 128);
-      group.push_back(piece);
+      add_to_group(part_of(sl, o, n), /*may_defer=*/false);
       o += n;
     }
     return !stopped_at;
   }
   if (plan.running_bound_rows > 0) {
     for (std::int64_t o = 0; o < slice_rows;) {
-      auto const n = std::min(slice_rows - o, w.running_piece - w.since_merge);
-      auto piece   = sl;
-      piece.x      = static_cast<std::byte const*>(sl.x) + o * dim * (plan.f16_bounded ? 2 : 1);
-      piece.x_sq   = static_cast<std::byte const*>(sl.x_sq) + o * 4;
-      piece.n      = n;
-      piece.id_base += o;
-      if (piece.id_map != nullptr) { piece.id_map += o; }
-      launch_bounded(piece);
-      ++w.bounded_launches;
-      w.bounded_padded += ((n + 127) / 128) * ((m + 127) / 128);
-      group.push_back(piece);
+      auto const n     = std::min(slice_rows - o, w.running_piece - w.since_merge);
+      auto const piece = part_of(sl, o, n);
+      add_to_group(piece, /*may_defer=*/false);
       o += n;
       w.since_merge += n;
       if (w.since_merge >= w.running_piece) {
@@ -716,14 +692,7 @@ bool sirius_physical_vector_join_stream::clustered_search::search_bounded_slice(
     }
     return true;
   }
-  if (joins_group(m, slice_rows)) {
-    deferred.push_back(sl);
-  } else {
-    launch_bounded(sl);
-  }
-  ++w.bounded_launches;
-  w.bounded_padded += ((slice_rows + 127) / 128) * ((m + 127) / 128);
-  group.push_back(sl);
+  add_to_group(sl, /*may_defer=*/true);
   if (group.size() >= plan.bounded_group) {
     check_group();
   } else {

@@ -705,14 +705,7 @@ void sirius_physical_vector_join_stream::clustered_search::run_stretches()
     auto const emitted_before = w.bounded_emitted;
     std::int64_t group_pairs  = 0;  // the group's pairs, were every one to pass
     for (auto const& piece : round) {
-      if (joins_group(piece.m, piece.n)) {
-        deferred.push_back(piece);
-      } else {
-        launch_bounded(piece);
-      }
-      ++w.bounded_launches;
-      w.bounded_padded += ((piece.n + 127) / 128) * ((piece.m + 127) / 128);
-      group.push_back(piece);
+      add_to_group(piece, /*may_defer=*/true);
       group_pairs += piece.m * piece.n;
       if (group.size() >= plan.bounded_group &&
           group_pairs > w.buffer.candidates->capacity() - w.buffer.pending) {

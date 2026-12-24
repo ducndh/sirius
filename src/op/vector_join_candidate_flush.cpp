@@ -738,6 +738,36 @@ void sirius_physical_vector_join_stream::clustered_search::make_room()
   }
 }
 
+/// Rows [@p first, @p first + @p n) of a slice, against the same probe rows.
+sirius_physical_vector_join_stream::clustered_search::bounded_slice
+sirius_physical_vector_join_stream::clustered_search::part_of(bounded_slice const& sl,
+                                                              std::int64_t first,
+                                                              std::int64_t n) const
+{
+  auto part = sl;
+  part.x    = static_cast<std::byte const*>(sl.x) + first * dim * (plan.f16_bounded ? 2 : 1);
+  part.x_sq = static_cast<std::byte const*>(sl.x_sq) + first * 4;
+  part.n    = n;
+  part.id_base += first;
+  if (part.id_map != nullptr) { part.id_map += first; }
+  return part;
+}
+
+/// Launches a slice as one of the group whose buffer fill is read back together, or leaves it for
+/// the group's shared launch when it is small and @p may_defer.
+void sirius_physical_vector_join_stream::clustered_search::add_to_group(bounded_slice const& sl,
+                                                                        bool may_defer)
+{
+  if (may_defer && joins_group(sl.m, sl.n)) {
+    deferred.push_back(sl);
+  } else {
+    launch_bounded(sl);
+  }
+  ++w.bounded_launches;
+  w.bounded_padded += ((sl.n + 127) / 128) * ((sl.m + 127) / 128);
+  group.push_back(sl);
+}
+
 // The slice is launched again after each change: the buffer's room, and the bound.
 void sirius_physical_vector_join_stream::clustered_search::replay_slice(bounded_slice const& sl)
 {
@@ -767,19 +797,10 @@ void sirius_physical_vector_join_stream::clustered_search::replay_slice(bounded_
     bool const cut_radius = radius_join && plan.half_intervals;
     if (sl.n > 1 && ((plan.cut_large_slices && plan.slice_cuts_forced) || !grows || cut_radius)) {
       ++w.slice_cuts;
-      auto lo = sl;
-      lo.n    = sl.n / 2;
-      auto hi = sl;
-      hi.x    = static_cast<std::byte const*>(sl.x) + static_cast<std::size_t>(lo.n) *
-                                                     static_cast<std::size_t>(dim) *
-                                                     (plan.f16_bounded ? 2 : 1);
-      hi.x_sq = static_cast<std::byte const*>(sl.x_sq) + static_cast<std::size_t>(lo.n) * 4;
-      hi.n    = sl.n - lo.n;
-      hi.id_base += lo.n;
-      if (hi.id_map != nullptr) { hi.id_map += lo.n; }
-      replay_slice(lo);
+      auto const half = sl.n / 2;
+      replay_slice(part_of(sl, 0, half));
       make_room();
-      replay_slice(hi);
+      replay_slice(part_of(sl, half, sl.n - half));
       return;
     }
     w.buffer.remake(want, stream, mr);
