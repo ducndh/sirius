@@ -285,7 +285,8 @@ struct device_pin_result {
 };
 
 /// Drive @p ingestible to completion, streaming each emitted batch to pinned host memory
-/// (peak GPU residency ~one batch), optionally compressing each batch with Simpatico first.
+/// (peak GPU residency at most three batches, one when no more fit), optionally compressing each
+/// batch with Simpatico first.
 ///
 /// \param pinned_column_types Pin-time DuckDB type of each batch column, in batch-column
 ///                            (column_ids) order — drives the per-chunk zone-map capture,

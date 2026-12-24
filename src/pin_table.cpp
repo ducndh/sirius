@@ -55,10 +55,13 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <deque>
 #include <functional>
+#include <future>
 #include <limits>
 #include <memory>
 #include <numeric>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string_view>
@@ -184,9 +187,9 @@ narrowed_pin_chunk narrow_pin_chunk(std::unique_ptr<cudf::table> table,
 /// @ref materialize_all_batches_compressed: walk the
 /// ingestible's metadata + batch coalescer to completion, materialize each emitted batch onto a
 /// selected GPU, and hand it to @p on_batch. GPU-tier placement is deterministic for column
-/// merges; host-tier callers supply a persistent placement selector. Peak GPU residency is
-/// bounded to ~one batch on the host tier, which frees each table in @p on_batch before
-/// the next is materialized.
+/// merges; host-tier callers supply a persistent placement selector. On the host tier, which frees
+/// each table in @p on_batch, GPU residency is bounded by the batches in flight: the one being
+/// finished and those decoded ahead of it, or one at a time when no more fit in free memory.
 /// @return the late-mat uniqueness verdicts, positional with the pinned columns
 ///         (empty when the probe was not asked for).
 std::vector<late_mat::unique_verdict> materialize_pin_batches(
@@ -283,14 +286,25 @@ std::vector<late_mat::unique_verdict> materialize_pin_batches(
 
   // Materialize one coalesced batch into a GPU-resident cudf::table and hand it to on_batch
   // together with its GPU placement and decode stream. There is no downstream scan operator, so the
-  // unfiltered table is delivered to the sink directly. The device guard stays in scope across
-  // the on_batch call, so the sink runs on the correct device.
-  auto handle_batch = [&](std::unique_ptr<op::scan::scan_info> batch) {
-    if (!batch) { return; }
-    int const gpu_id =
-      select_device
-        ? select_device()
-        : placement.get_next_gpu(/*pipeline_id=*/0, /*data=*/nullptr, /*hint=*/{}).value();
+  // unfiltered table is delivered to the sink directly. Split in two: the read and decode, which
+  // the next batch runs while this thread finishes the one before it, and the rest, which runs
+  // here in emission order. Each half holds the device guard, so the sink runs on the correct
+  // device.
+  struct decoded_batch {
+    sirius::memory::runtime_stream_pool::lease stream_lease;  // outlives the table it frees
+    std::unique_ptr<op::scan::scan_info> batch;
+    std::unique_ptr<cudf::table> tbl;  // null when the decode ran out of memory
+    cucascade::memory::memory_space* target;
+    int gpu_id;
+  };
+  auto decode_table = [&](op::scan::scan_info const& batch,
+                          cucascade::memory::memory_space& target,
+                          ::cuda::stream_ref stream) {
+    auto materialized = ingestible.materialize_metadata_to_table(
+      batch, target, stream, false, nullptr, options.expression_policy);
+    return materialized.table.release(stream, target.get_default_allocator());
+  };
+  auto decode_batch = [&](std::unique_ptr<op::scan::scan_info> batch, int const gpu_id) {
     auto* target = space_by_device.at(gpu_id);
     rmm::cuda_set_device_raii device_guard{rmm::cuda_device_id{gpu_id}};
     // Borrow a real (non-default) stream from the target's runtime stream pool: the
@@ -307,27 +321,41 @@ std::vector<late_mat::unique_verdict> materialize_pin_batches(
     // post_filter_and_project (which would only apply a row filter or re-project to a
     // query's output layout, neither of which a pin needs). `batch` is borrowed by const
     // ref and outlives the call.
-    // The optional uniqueness copies retained so far share this memory space, so if the decode runs
-    // out of memory they are given back and the decode runs once more. A decode stores nothing
-    // when it fails, so repeating it is safe; the proofs those copies were for stay UNKNOWN.
-    auto tbl = late_mat::retry_after_releasing_optional(
-      [&] {
-        auto materialized = ingestible.materialize_metadata_to_table(
-          *batch, *target, stream, false, nullptr, options.expression_policy);
-        return materialized.table.release(stream, target->get_default_allocator());
-      },
-      [&] {
-        if (exact_total_bytes == 0) { return false; }
-        SIRIUS_LOG_WARN(
-          "[late-mat] the pin ran out of memory decoding a batch; releasing the {} bytes retained "
-          "for the uniqueness check and retrying once",
-          exact_total_bytes);
-        // The copies were made on other streams; let that work finish before their memory is
-        // handed back.
-        CUDF_CUDA_TRY(cudaDeviceSynchronize());
-        abandon_exact("the required decode ran out of memory");
-        return true;
-      });
+    std::unique_ptr<cudf::table> tbl;
+    try {
+      tbl = decode_table(*batch, *target, stream);
+    } catch (std::bad_alloc const&) {
+      // The optional uniqueness copies belong to the thread finishing batches; it gives them back
+      // and decodes this batch again. A decode stores nothing when it fails.
+    }
+    return decoded_batch{std::move(stream_lease), std::move(batch), std::move(tbl), target, gpu_id};
+  };
+  auto finish_batch = [&](decoded_batch decoded) {
+    auto& batch       = decoded.batch;
+    auto& tbl         = decoded.tbl;
+    auto* target      = decoded.target;
+    auto const gpu_id = decoded.gpu_id;
+    auto stream       = decoded.stream_lease.get();
+    rmm::cuda_set_device_raii device_guard{rmm::cuda_device_id{gpu_id}};
+    if (!tbl) {
+      // The optional uniqueness copies retained so far share this memory space, so if the decode
+      // runs out of memory they are given back and the decode runs once more; the proofs those
+      // copies were for stay UNKNOWN.
+      tbl = late_mat::retry_after_releasing_optional(
+        [&] { return decode_table(*batch, *target, stream); },
+        [&] {
+          if (exact_total_bytes == 0) { return false; }
+          SIRIUS_LOG_WARN(
+            "[late-mat] the pin ran out of memory decoding a batch; releasing the {} bytes "
+            "retained for the uniqueness check and retrying once",
+            exact_total_bytes);
+          // The copies were made on other streams; let that work finish before their memory is
+          // handed back.
+          CUDF_CUDA_TRY(cudaDeviceSynchronize());
+          abandon_exact("the required decode ran out of memory");
+          return true;
+        });
+    }
     auto const chunk_rows = static_cast<std::size_t>(tbl->num_rows());
     validate_duckdb_pin_chunk(*batch, chunk_rows, rows_materialized);
     rows_materialized += chunk_rows;
@@ -501,6 +529,76 @@ std::vector<late_mat::unique_verdict> materialize_pin_batches(
     on_batch(std::move(tbl), target, stream, std::move(column_storage), std::move(chunk_stats));
   };
 
+  // Up to `depth` batches are read and decoded on workers while this thread finishes the oldest
+  // one, so file reads, both transfers and the decodes of neighbouring batches overlap. Batches are
+  // finished in emission order. A batch is read ahead only while the GPU has free memory for it
+  // beside the others.
+  std::size_t depth = 2;
+  std::deque<std::future<decoded_batch>> in_flight;
+  auto take_oldest = [&] {
+    auto decoded = in_flight.front().get();
+    in_flight.pop_front();
+    return decoded;
+  };
+  // Finishes the oldest batch. If its decode ran out of memory, the batches ahead of it may be what
+  // took that memory: their tables are dropped, and from here on each batch is decoded and finished
+  // alone.
+  auto finish_oldest = [&](decoded_batch oldest) {
+    std::vector<decoded_batch> ahead;
+    if (!oldest.tbl && depth != 0) {
+      SIRIUS_LOG_WARN(
+        "[pin_table] a decode ran out of memory with up to {} batches in flight; going on one "
+        "batch at a time",
+        depth);
+      while (!in_flight.empty()) {
+        ahead.push_back(take_oldest());
+        ahead.back().tbl.reset();
+      }
+      // A freed buffer is available to another stream only once the stream it was freed on is done.
+      oldest.stream_lease.get().sync();
+      for (auto& dropped : ahead) {
+        dropped.stream_lease.get().sync();
+      }
+      depth = 0;
+    }
+    finish_batch(std::move(oldest));
+    for (auto& dropped : ahead) {
+      finish_batch(std::move(dropped));
+    }
+  };
+  auto drain = [&] {
+    while (!in_flight.empty()) {
+      finish_oldest(take_oldest());
+    }
+  };
+  auto handle_batch = [&](std::unique_ptr<op::scan::scan_info> batch) {
+    if (!batch) { return; }
+    // Placement follows emission order, not the order the workers happen to run in.
+    int const gpu_id =
+      select_device
+        ? select_device()
+        : placement.get_next_gpu(/*pipeline_id=*/0, /*data=*/nullptr, /*hint=*/{}).value();
+    std::optional<decoded_batch> ready;
+    if (depth != 0 && in_flight.size() == depth) { ready = take_oldest(); }
+    // Room for what the batches in flight may still allocate, this one, and one more for the steps
+    // that finish a batch: those allocate too, and running out of memory there fails the pin. A
+    // batch holds its staging beside its table, about twice its decoded bytes. Asked for every
+    // batch, since a GPU-tier pin fills the GPU as it goes.
+    auto const batch_bytes = std::max<std::size_t>(1, 2 * batch->estimated_bytes());
+    auto const free_bytes  = space_by_device.at(gpu_id)->get_available_memory();
+    if (depth == 0 || (ready && !ready->tbl) || free_bytes / batch_bytes < in_flight.size() + 2) {
+      if (ready) { finish_oldest(std::move(*ready)); }
+      drain();
+      finish_batch(decode_batch(std::move(batch), gpu_id));
+      return;
+    }
+    in_flight.push_back(
+      std::async(std::launch::async, [&decode_batch, gpu_id, b = std::move(batch)]() mutable {
+        return decode_batch(std::move(b), gpu_id);
+      }));
+    if (ready) { finish_batch(std::move(*ready)); }
+  };
+
   while (!ingestible.has_processed_all_metadata()) {
     // A pin reads its fixed ingestible on the one ioctx it was given; route every file to it.
     auto task = ingestible.next_split_provider([io_ctx_sp](std::string_view) { return io_ctx_sp; });
@@ -514,6 +612,7 @@ std::vector<late_mat::unique_verdict> materialize_pin_batches(
   for (auto& b : coalescer->flush()) {
     handle_batch(std::move(b));
   }
+  drain();
 
   if (std::any_of(options.probe_unique_columns.begin(),
                   options.probe_unique_columns.end(),
