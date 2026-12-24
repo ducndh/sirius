@@ -2681,12 +2681,13 @@ bool needs_limit_rebind(LogicalOperator const& op)
 
 enum class plan_decline_stage { replan, validation };
 
-void apply_plan_decline_policy(std::exception_ptr error,
-                               plan_decline_stage stage,
-                               sirius::transparent::plan_source_policy const& source_policy,
-                               std::string const& sql,
-                               ClientContext& context,
-                               SiriusContext& sirius_context)
+/// \brief Goes on when DuckDB may run the statement instead, and returns why it does.
+std::string apply_plan_decline_policy(std::exception_ptr error,
+                                      plan_decline_stage stage,
+                                      sirius::transparent::plan_source_policy const& source_policy,
+                                      std::string const& sql,
+                                      ClientContext& context,
+                                      SiriusContext& sirius_context)
 {
   try {
     std::rethrow_exception(error);
@@ -2699,10 +2700,11 @@ void apply_plan_decline_policy(std::exception_ptr error,
       throw;
     }
     if (!duckdb_fallback_enabled(context)) { throw; }
-    sirius::transparent::require_non_s3_cpu_replay(source_policy, sirius::sanitized_message(e));
+    auto const message = sirius::sanitized_message(e);
+    sirius::transparent::require_non_s3_cpu_replay(source_policy, message);
     sirius_context.record_transparent_fallback();
-    SIRIUS_LOG_INFO("Transparent execution fallback (runtime unavailable): {}",
-                    sirius::sanitized_message(e));
+    SIRIUS_LOG_INFO("Transparent execution fallback (runtime unavailable): {}", message);
+    return message;
   } catch (NotImplementedException& e) {
     auto const message = sirius::sanitized_message(e);
     sirius::transparent::require_s3_cpu_replay(source_policy, sql, message);
@@ -2716,6 +2718,7 @@ void apply_plan_decline_policy(std::exception_ptr error,
     } else if (!message.starts_with("read-view mismatch:")) {
       SIRIUS_LOG_INFO("Transparent execution fallback (unsupported): {}", message);
     }
+    return message;
   } catch (std::exception& e) {
     auto const message = sirius::sanitized_message(e);
     sirius::transparent::require_s3_cpu_replay(source_policy, sql, message);
@@ -2729,6 +2732,7 @@ void apply_plan_decline_policy(std::exception_ptr error,
     } else {
       SIRIUS_LOG_INFO("Transparent execution fallback: {}", message);
     }
+    return message;
   }
 }
 
@@ -2896,9 +2900,15 @@ RebindQueryInfo SiriusContext::OnFinalizePrepare(ClientContext& context,
   // rewritten for the GPU. When Sirius then leaves such a query to DuckDB, have DuckDB plan the
   // statement once more: `replan_for_cpu` keeps both optimizer hooks out of that pass, and DuckDB
   // does not call this function again, so the query runs the plan DuckDB makes alone.
-  auto const leave_to_duckdb = [&]() {
+  auto const leave_to_duckdb = [&](std::string const& why) {
     if (!conn_state || !(conn_state->plan_rewritten() || conn_state->duckdb_plan_replaced())) {
       return RebindQueryInfo::DO_NOT_REBIND;
+    }
+    // The rewrite went ahead because Sirius could plan the join, so ending on DuckDB is not
+    // expected and can be slow. The relation API is: Sirius never runs its statements.
+    if (conn_state->duckdb_plan_replaced() &&
+        prepared.statement_type != StatementType::RELATION_STATEMENT) {
+      SIRIUS_LOG_WARN("[vector_join_rewrite] DuckDB runs the statement, not the GPU: {}", why);
     }
     conn_state->replan_for_cpu();
     record_transparent_fallback_replan();
@@ -2927,7 +2937,7 @@ RebindQueryInfo SiriusContext::OnFinalizePrepare(ClientContext& context,
     cte_reader_proofs      = conn_state->take_captured_cte_reader_proofs_if_current();
     if (sirius::transparent::should_use_duckdb(context, nullptr, &prepared.properties) !=
         sirius::transparent::decline_reason::none) {
-      return leave_to_duckdb();
+      return leave_to_duckdb("the connection or a catalog it reads is left to DuckDB");
     }
   }
   auto const candidate_source = logical_plan ? sirius::transparent::candidate_origin::copy
@@ -2946,7 +2956,7 @@ RebindQueryInfo SiriusContext::OnFinalizePrepare(ClientContext& context,
       return RebindQueryInfo::DO_NOT_REBIND;
     }
   }
-  if (!is_initialized_) { return leave_to_duckdb(); }
+  if (!is_initialized_) { return leave_to_duckdb("Sirius is not initialized"); }
 
   // In v2, SQL and C++ prepared executions both have an EXECUTE wrapper.
   auto statement_type = prepared.statement_type;
@@ -2973,7 +2983,8 @@ RebindQueryInfo SiriusContext::OnFinalizePrepare(ClientContext& context,
     bool const plain_explain = statement_type == StatementType::EXPLAIN_STATEMENT &&
                                !(prepared.physical_plan && prepared.physical_plan->Root().type ==
                                                              PhysicalOperatorType::EXPLAIN_ANALYZE);
-    return plain_explain ? RebindQueryInfo::DO_NOT_REBIND : leave_to_duckdb();
+    return plain_explain ? RebindQueryInfo::DO_NOT_REBIND
+                         : leave_to_duckdb("Sirius does not run this kind of statement");
   }
   // Try to capture the SQL string while the active query context is alive —
   // PreparedStatementData::unbound_statement isn't populated until *after*
@@ -2993,7 +3004,7 @@ RebindQueryInfo SiriusContext::OnFinalizePrepare(ClientContext& context,
                                               : sirius::transparent::plan_source_policy{{}, false};
 
   if (!logical_plan) {
-    if (current_query_sql.empty()) { return leave_to_duckdb(); }
+    if (current_query_sql.empty()) { return leave_to_duckdb("its plan and text are not known"); }
     try {
       InternalQueryGuard guard(context);  // suppress recursive optimizer hooks
       duckdb::Value churn_setting;
@@ -3015,29 +3026,30 @@ RebindQueryInfo SiriusContext::OnFinalizePrepare(ClientContext& context,
       }
       Parser parser(context);
       parser.ParseQuery(current_query_sql);
-      if (parser.statements.size() != 1) { return leave_to_duckdb(); }
+      if (parser.statements.size() != 1) {
+        return leave_to_duckdb("its text holds more than one statement");
+      }
       Planner planner(context);
       planner.CreatePlan(std::move(parser.statements[0]));
       if (!planner.plan) { throw ExecutorException("replan produced no logical plan"); }
       Optimizer optimizer(*planner.binder, context);
       logical_plan = optimizer.Optimize(std::move(planner.plan));
     } catch (std::exception&) {
-      apply_plan_decline_policy(std::current_exception(),
-                                plan_decline_stage::replan,
-                                source_policy,
-                                current_query_sql,
-                                context,
-                                *this);
-      return leave_to_duckdb();
+      return leave_to_duckdb(apply_plan_decline_policy(std::current_exception(),
+                                                       plan_decline_stage::replan,
+                                                       source_policy,
+                                                       current_query_sql,
+                                                       context,
+                                                       *this));
     }
-    if (!logical_plan) { return leave_to_duckdb(); }
+    if (!logical_plan) { return leave_to_duckdb("planning it again gave no plan"); }
   }
 
   if (sink_statement) {
     return splice_gpu_child_under_sink(
              context, prepared, std::move(logical_plan), candidate_source, source_policy)
              ? RebindQueryInfo::DO_NOT_REBIND
-             : leave_to_duckdb();
+             : leave_to_duckdb("the GPU does not run the query under its sink");
   }
 
   // In DuckDB v2, both SQL PREPARE and C++ Connection::Prepare use a PREPARE wrapper.
@@ -3045,12 +3057,11 @@ RebindQueryInfo SiriusContext::OnFinalizePrepare(ClientContext& context,
   // expression. OnRebindPreparedStatement requests a plan with bound values at EXECUTE.
   if (statement.statement_type == StatementType::PREPARE_STATEMENT && !prepared.value_map.empty() &&
       needs_limit_rebind(*logical_plan)) {
-    return leave_to_duckdb();
+    return leave_to_duckdb("its LIMIT is not known until EXECUTE");
   }
 
   bool const no_cpu_form = sirius::vss::plan_has_vector_join(*logical_plan);
   if (no_cpu_form) { logical_original_views.reset(); }
-  bool took_over = false;
   try {
     // Copy can rebind table functions, whose bind callbacks may acquire maintenance access.
     // Finish it before taking a planning permit so maintenance cannot wait on our own permit.
@@ -3142,20 +3153,18 @@ RebindQueryInfo SiriusContext::OnFinalizePrepare(ClientContext& context,
 
     // Replace the DuckDB CPU physical plan.
     prepared.physical_plan = std::move(new_physical_plan);
-    took_over              = true;
     record_transparent_rebind_success();
 
     SIRIUS_LOG_INFO("Transparent execution: physical plan replaced with GPU operator");
+    return RebindQueryInfo::DO_NOT_REBIND;
   } catch (std::exception&) {
-    apply_plan_decline_policy(std::current_exception(),
-                              plan_decline_stage::validation,
-                              source_policy,
-                              current_query_sql,
-                              context,
-                              *this);
+    return leave_to_duckdb(apply_plan_decline_policy(std::current_exception(),
+                                                     plan_decline_stage::validation,
+                                                     source_policy,
+                                                     current_query_sql,
+                                                     context,
+                                                     *this));
   }
-
-  return took_over ? RebindQueryInfo::DO_NOT_REBIND : leave_to_duckdb();
 }
 
 RebindQueryInfo SiriusContext::OnRebindPreparedStatement(ClientContext& context,

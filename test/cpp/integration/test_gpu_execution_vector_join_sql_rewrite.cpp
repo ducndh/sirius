@@ -2190,15 +2190,21 @@ TEST_CASE_METHOD(SqlRewriteFixture,
   std::vector<std::vector<std::string>> got;
   auto const lines = rewrite_log([&] { got = sorted_rows(*con, within); });
   CHECK(any_line_has(lines, "rewritten "));
+  CHECK(any_line_has(lines, "DuckDB runs the statement, not the GPU: "));
   CHECK(rows_match(got, expected));
 
   run_ok("BEGIN;");
   CHECK(rows_match(sorted_rows(*con, within), expected));
   run_ok("COMMIT;");
 
-  auto relation = con->RelationFromQuery(within)->Execute();
-  REQUIRE_FALSE(relation->HasError());
-  CHECK(rows_match(collect_rows(*relation, true), expected));
+  // Sirius never runs a relation, so its rewrite ends on DuckDB without a warning.
+  auto const relation_lines = rewrite_log([&] {
+    auto relation = con->RelationFromQuery(within)->Execute();
+    REQUIRE_FALSE(relation->HasError());
+    CHECK(rows_match(collect_rows(*relation, true), expected));
+  });
+  CHECK(any_line_has(relation_lines, "rewritten "));
+  CHECK_FALSE(any_line_has(relation_lines, "DuckDB runs the statement"));
 
   run_ok("PREPARE sr_declined AS " + within + ";");
   CHECK(rows_match(sorted_rows(*con, "EXECUTE sr_declined;"), expected));
