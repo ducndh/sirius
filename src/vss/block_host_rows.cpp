@@ -19,6 +19,7 @@
 #include "data/data_batch_utils.hpp"
 #include "data/sirius_converter_registry.hpp"
 #include "log/logging.hpp"
+#include "pipeline/batch_lock_utils.hpp"
 #include "sirius_context.hpp"
 
 #include <cudf/types.hpp>
@@ -247,7 +248,7 @@ void block_host_rows::with_part(std::size_t part, Read&& read)
       // Exclusive for the read alone. Only this task reads these rows, and a shared lock would
       // leave a gap after the restore in which the downgrade executor could take them straight
       // back.
-      auto lock = _parts.at(part)->to_mutable();
+      auto lock = pipeline::acquire_mutable_batch(_parts.at(part), {});
       if (lock.get_current_tier() != cucascade::memory::Tier::HOST) {
         try {
           lock.convert_to<cucascade::host_data_representation>(

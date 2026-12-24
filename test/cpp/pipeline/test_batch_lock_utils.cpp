@@ -31,6 +31,7 @@
 #include "data/data_batch_utils.hpp"
 #include "data/sirius_converter_registry.hpp"
 #include "data/spill_io_stats.hpp"
+#include "downgrade/memory_room.hpp"
 #include "memory/sirius_memory_reservation_manager.hpp"
 #include "op/scan/scan_output_operator_data.hpp"
 #include "op/scan/sirius_gpu_scan_operator_data.hpp"
@@ -38,6 +39,7 @@
 #include "pipeline/batch_lock_utils.hpp"
 #include "pipeline/gpu_pipeline_task.hpp"
 #include "pipeline/oom_reschedule_exception.hpp"
+#include "sirius/exception.hpp"
 #include "utils/sirius_test_env.hpp"
 #include "utils/utils.hpp"
 
@@ -59,6 +61,7 @@
 #include <cucascade/memory/memory_space.hpp>
 #include <cucascade/memory/reservation_manager_configurator.hpp>
 
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -991,4 +994,38 @@ TEST_CASE("an upgrade parked behind a retained reader ends when its query stops"
   CHECK(std::get<sirius::pipeline::lock_to_existing_batch>(*prepared).ro_lock.get_current_tier() ==
         cucascade::memory::Tier::GPU);
   stream.synchronize();
+}
+
+TEST_CASE("a batch lock without a stop token ends when its thread's query stops",
+          "[batch_lock_utils][memory_room]")
+{
+  using namespace std::chrono_literals;
+  batch_lock_utils_fixture f;
+  REQUIRE(f.setup(1));
+
+  rmm::cuda_stream stream;
+  auto batch = f.make_gpu_batch(kNumRows, *f.gpu0, stream);
+  {
+    auto mut = batch->to_mutable();
+    mut.convert_to<cucascade::host_data_representation>(
+      sirius::converter_registry::get(), f.host0, stream);
+  }
+  stream.synchronize();
+
+  std::optional<cucascade::read_only_data_batch> retained = batch->to_read_only();
+  std::atomic<bool> query_stopped{false};
+  rmm::cuda_stream upgrade_stream;
+  auto upgrade = std::async(std::launch::async, [&] {
+    sirius::parallel::memory_room::stop_scope const bound{[&] { return query_stopped.load(); }};
+    return sirius::pipeline::lock_and_prepare_batch(batch, f.gpu0, upgrade_stream);
+  });
+  CHECK(upgrade.wait_for(100ms) == std::future_status::timeout);
+  query_stopped     = true;
+  auto const status = upgrade.wait_for(5s);
+  // Unblock a regressed implementation before its thread leaves the fixture.
+  if (status != std::future_status::ready) { retained.reset(); }
+  REQUIRE(status == std::future_status::ready);
+  CHECK_THROWS_AS(upgrade.get(), sirius::wait_stopped);
+  REQUIRE(retained.has_value());
+  CHECK(retained->get_current_tier() == cucascade::memory::Tier::HOST);
 }

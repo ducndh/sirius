@@ -18,6 +18,7 @@
 
 #include "compression/simpatico_compressed_representation.hpp"
 #include "data/spill_io_stats.hpp"
+#include "downgrade/memory_room.hpp"
 #include "log/logging.hpp"
 #include "sirius/exception.hpp"
 
@@ -33,6 +34,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstddef>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -102,8 +104,10 @@ inline void try_rebind_stream(const std::shared_ptr<cucascade::data_batch>& batc
  *
  * data_batch::to_mutable() cannot be interrupted, and a reader whose GPU completion could not
  * be confirmed keeps its shared lock for as long as the runtime lives. A task parked behind it
- * would never return its work lease, so query retirement and shutdown would hang. With a stop
- * token the non-blocking form is retried until the query stops; without one the wait blocks.
+ * would never return its work lease, so query retirement and shutdown would hang. The
+ * non-blocking form is therefore retried until the query stops: until @p stop is requested, or,
+ * without a token, until what this thread's memory_room::stop_scope is bound to holds. A thread
+ * that has neither blocks.
  *
  * An uncontended batch is locked on the first attempt. Under contention the retries back off
  * from 50 microseconds to one millisecond: try_to_mutable() also fails while a reader's GPU
@@ -113,18 +117,24 @@ inline void try_rebind_stream(const std::shared_ptr<cucascade::data_batch>& batc
  *
  * The caller holds no lock on @p batch, so a stop leaves nothing to release.
  *
- * @throws sirius::wait_stopped if @p stop is requested before the lock is acquired.
+ * @throws sirius::wait_stopped if the query stops before the lock is acquired.
  */
 inline cucascade::mutable_data_batch acquire_mutable_batch(
   const std::shared_ptr<cucascade::data_batch>& batch, std::stop_token const& stop)
 {
-  if (!stop.stop_possible()) { return batch->to_mutable(); }
+  std::function<bool()> stopped;
+  if (stop.stop_possible()) {
+    stopped = [&stop] { return stop.stop_requested(); };
+  } else {
+    stopped = parallel::memory_room::stop_scope::bound();
+  }
+  if (!stopped) { return batch->to_mutable(); }
   auto wait = std::chrono::microseconds(50);
   for (;;) {
     if (std::optional<cucascade::mutable_data_batch> mut = batch->try_to_mutable()) {
       return std::move(*mut);
     }
-    if (stop.stop_requested()) {
+    if (stopped()) {
       throw sirius::wait_stopped(
         "lock_and_prepare_batch: the query stopped while another reader held the batch");
     }
@@ -161,11 +171,12 @@ inline cucascade::mutable_data_batch acquire_mutable_batch(
  *                                space.
  * @param stream                  Consumer CUDA stream, also used for data movement.
  * @param stop                    Ends the wait for the exclusive lock of an in-place conversion
- *                                (see acquire_mutable_batch). Default: wait without a bound.
+ *                                (see acquire_mutable_batch). Default: what this thread's
+ *                                stop_scope is bound to ends it.
  * @return A read_only_data_batch holding the shared lock (on the clone for cross-GPU inputs),
  *         or std::nullopt on failure.
  * @throws rmm::out_of_memory  If a GPU memory allocation fails during the conversion or clone.
- * @throws std::runtime_error  If @p stop is requested while waiting for the exclusive lock.
+ * @throws sirius::wait_stopped  If the query stops while waiting for the exclusive lock.
  */
 inline std::optional<lock_and_prepare_batch_result> lock_and_prepare_batch(
   const std::shared_ptr<cucascade::data_batch>& batch,
