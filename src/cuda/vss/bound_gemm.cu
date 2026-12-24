@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include "cuda/vss/kernel_grid.hpp"
 #include "vss/bound_gemm.hpp"
 #include "vss/bound_gemm_cutlass.hpp"
 
@@ -861,9 +862,8 @@ bool launch_small(T const* x,
                   ::cuda::stream_ref stream)
 {
   if (m > small_m_limit() || dim > kSmallMaxDim) { return false; }
-  auto const grid =
-    static_cast<unsigned>(std::clamp<int64_t>((n + kSmallThreads - 1) / kSmallThreads, 1, 65535));
-  auto go = [&](auto kernel) {
+  auto const grid = static_cast<unsigned>(grid_for(n, kSmallThreads));
+  auto go         = [&](auto kernel) {
     kernel<<<grid, kSmallThreads, 0, stream.get()>>>(
       x,
       x_sq,
@@ -1215,8 +1215,6 @@ __global__ void fill_kernel(float* d, int64_t n, float value)
     d[i] = value;
   }
 }
-
-int grid_for(int64_t n) { return static_cast<int>(std::clamp<int64_t>((n + 255) / 256, 1, 65535)); }
 
 }  // namespace
 
@@ -1610,11 +1608,9 @@ void exact_distances(float const* probe,
                                                   bits,
                                                   stream.get()));
   }
-  auto const warps_per_block = 8;
-  auto const grid            = static_cast<int>(
-    std::clamp<int64_t>((n_pairs + warps_per_block - 1) / warps_per_block, 1, 65535));
+  auto const grid = grid_for_warps(n_pairs);
   (inner_product ? exact_distances_kernel<true>
-                 : exact_distances_kernel<false>)<<<grid, warps_per_block * 32, 0, stream.get()>>>(
+                 : exact_distances_kernel<false>)<<<grid, 256, 0, stream.get()>>>(
     probe,
     rows,
     k,
@@ -1638,10 +1634,8 @@ void gather_exact_rows(exact_rows const& source,
                        ::cuda::stream_ref stream)
 {
   if (count <= 0) { return; }
-  auto const warps_per_block = 8;
-  auto const grid            = static_cast<int>(
-    std::clamp<int64_t>((count + warps_per_block - 1) / warps_per_block, 1, 65535));
-  gather_exact_rows_kernel<<<grid, warps_per_block * 32, 0, stream.get()>>>(
+  auto const grid = grid_for_warps(count);
+  gather_exact_rows_kernel<<<grid, 256, 0, stream.get()>>>(
     source, start, stride, count, static_cast<int>(dim), out);
   CUDF_CUDA_TRY(cudaGetLastError());
 }
@@ -2121,9 +2115,8 @@ void seed_bound_sorted(void const* x,
   rmm::device_buffer temp(temp_bytes, stream, mr);
   auto const words = F16 ? dim / 2 : dim / 4;
   for (int64_t b0 = 0; b0 < n; b0 += batch) {
-    auto const nb = std::min(batch, n - b0);
-    auto const grid =
-      static_cast<int>(std::clamp<int64_t>((nb + kSeedWarps - 1) / kSeedWarps, 1, 65535));
+    auto const nb   = std::min(batch, n - b0);
+    auto const grid = grid_for(nb, kSeedWarps);
     launch_seed_width(seed_width(words), [&](auto w) {
       seed_distances_kernel<decltype(w)::value, F16>
         <<<grid, kSeedWarps * 32, 0, stream.get()>>>(x,
@@ -2180,8 +2173,7 @@ void seed_bound_int8(int8_t const* x,
       x, x_sq, probe, probe_sq, first, count, order, n, dim, k, max_count, bound, stream, mr);
     return;
   }
-  auto const grid =
-    static_cast<int>(std::clamp<int64_t>((n + kSeedWarps - 1) / kSeedWarps, 1, 65535));
+  auto const grid = grid_for(n, kSeedWarps);
   launch_seed_width(seed_width(dim / 4), [&](auto w) {
     seed_bound_int8_kernel<decltype(w)::value><<<grid, kSeedWarps * 32, 0, stream.get()>>>(
       x, x_sq, probe, probe_sq, first, count, order, n, static_cast<int>(dim), k, bound);
@@ -2210,8 +2202,7 @@ void seed_bound_f16(uint16_t const* x,
       x, x_sq, probe, probe_sq, first, count, order, n, dim, k, max_count, bound, stream, mr);
     return;
   }
-  auto const grid =
-    static_cast<int>(std::clamp<int64_t>((n + kSeedWarps - 1) / kSeedWarps, 1, 65535));
+  auto const grid = grid_for(n, kSeedWarps);
   launch_seed_width(seed_width(dim / 2), [&](auto w) {
     seed_bound_f16_kernel<decltype(w)::value><<<grid, kSeedWarps * 32, 0, stream.get()>>>(
       x, x_sq, probe, probe_sq, first, count, order, n, static_cast<int>(dim), k, bound);
@@ -2234,7 +2225,7 @@ void normalize_rows(float const* x,
                     bool zero_rows_are_errors)
 {
   if (n == 0) { return; }
-  auto const grid = static_cast<int>(std::clamp<int64_t>((n + 7) / 8, 1, 65535));
+  auto const grid = grid_for_warps(n);
   if (!zero_rows_are_errors) {
     normalize_rows_kernel<<<grid, 256, 0, stream.get()>>>(x, n, dim, out, nullptr);
     CUDF_CUDA_TRY(cudaGetLastError());

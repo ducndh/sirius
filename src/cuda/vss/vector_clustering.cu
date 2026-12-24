@@ -17,6 +17,7 @@
 #include "cuda/vss/brute_force_search.hpp"
 #include "cuda/vss/cudf_raft_interop.hpp"
 #include "cuda/vss/direct_distance.cuh"
+#include "cuda/vss/kernel_grid.hpp"
 #include "vss/bound_gemm.hpp"
 #include "vss/cluster_fold.hpp"
 #include "vss/cluster_lists.hpp"
@@ -354,7 +355,7 @@ rmm::device_uvector<std::int32_t> settled_nearest_ids(raft::device_resources con
     cuvs::distance::DistanceType::L2Expanded,
     mr);
   constexpr std::int64_t block = 256;
-  auto const grid = static_cast<int>(std::clamp<std::int64_t>((m + block - 1) / block, 1, 65535));
+  auto const grid              = grid_for(m, block);
   zero_rows_take_first_kernel<<<grid, block, 0, stream.get()>>>(
     unit_rows.data(), m, d, k, out.data());
   CUDF_CHECK_CUDA(stream.get());
@@ -439,7 +440,7 @@ rmm::device_uvector<std::int32_t> nearest_centroid_ids(raft::device_resources co
   auto const knn = nearest_centroids(res, centers, queries, n_probes, metric, mr);
   rmm::device_uvector<std::int32_t> out(static_cast<std::size_t>(edges), stream, mr);
   constexpr std::int64_t block = 256;
-  auto const grid = static_cast<int>(std::max<std::int64_t>((edges + block - 1) / block, 1));
+  auto const grid              = blocks_for(edges, block);
   narrow_ids_kernel<<<grid, block, 0, stream.get()>>>(
     knn.neighbors->view().data<std::int64_t>(), edges, out.data());
   CUDF_CHECK_CUDA(stream.get());
@@ -703,17 +704,15 @@ cluster_assignment assign_to_centroids(raft::device_resources const& res,
     cudf::data_type{cudf::type_id::FLOAT32}, total, cudf::mask_state::UNALLOCATED, stream, mr);
   if (edges > 0) {
     constexpr std::int64_t block = 256;
-    edge_distance_kernel<<<static_cast<unsigned>((edges + block - 1) / block),
-                           block,
-                           0,
-                           stream.get()>>>(queries.data_handle(),
-                                           centers.data_handle(),
-                                           ids.data(),
-                                           depth,
-                                           dim,
-                                           metric,
-                                           edges,
-                                           distances->mutable_view().data<float>());
+    edge_distance_kernel<<<blocks_for(edges, block), block, 0, stream.get()>>>(
+      queries.data_handle(),
+      centers.data_handle(),
+      ids.data(),
+      depth,
+      dim,
+      metric,
+      edges,
+      distances->mutable_view().data<float>());
     CUDF_CHECK_CUDA(stream.get());
   }
   cudf::numeric_scalar<std::int32_t> const zero(0, true, stream);
@@ -804,11 +803,6 @@ constexpr std::int64_t kCandidatesPerRow = 4 * kSeedStride + 16;
 /// Below this the FP32 ranking over every centroid is cheaper: the filtered path ranks the seeds
 /// first, then adds the bound, the FP16 rows and the re-score.
 constexpr std::int64_t kMinFilteredCentroids = 1000;
-
-int label_grid(std::int64_t n)
-{
-  return static_cast<int>(std::clamp<std::int64_t>((n + kLabelBlock - 1) / kLabelBlock, 1, 65535));
-}
 
 // bound[r] = row r's FP32 distance to its seed centroid, raised by the sum's rounding so it is
 // at least the true distance of every centroid whose computed distance is no larger.
@@ -1255,7 +1249,7 @@ void centroid_labeler::label(cudf::column_view const& vectors, std::int32_t* lab
       x = unit_rows->data();
     }
     s.predict(x, m, s.seeds->data(), s.n_seeds, seed.data());
-    seed_bound_kernel<<<label_grid(m), kLabelBlock, 0, stream.get()>>>(
+    seed_bound_kernel<<<grid_for(m), kLabelBlock, 0, stream.get()>>>(
       x, m, dim, s.seeds->data(), seed.data(), 1.f + 2.f * gamma, bound.data());
     CUDF_CHECK_CUDA(stream.get());
     narrow_to_float16(x, m * dim, x_half.data(), stream);
@@ -1273,7 +1267,7 @@ void centroid_labeler::label(cudf::column_view const& vectors, std::int32_t* lab
     CUDF_CUDA_TRY(
       cudaMemsetAsync(candidates.count.data(), 0, sizeof(unsigned long long), stream.get()));
     CUDF_CUDA_TRY(cudaMemsetAsync(unusable.data(), 0, sizeof(unsigned long long), stream.get()));
-    reset_rows_kernel<<<label_grid(m), kLabelBlock, 0, stream.get()>>>(
+    reset_rows_kernel<<<grid_for(m), kLabelBlock, 0, stream.get()>>>(
       nearest_bits.data(), best.data(), m);
     bound_filter_f16(s.half->data(),
                      s.half_sq->data(),
@@ -1287,7 +1281,7 @@ void centroid_labeler::label(cudf::column_view const& vectors, std::int32_t* lab
                      limit.data(),
                      candidates,
                      stream);
-    auto const grid = label_grid(static_cast<std::int64_t>(capacity));
+    auto const grid = grid_for(static_cast<std::int64_t>(capacity));
     nearest_filtered_kernel<<<grid, kLabelBlock, 0, stream.get()>>>(candidates.rows.data(),
                                                                     candidates.distances.data(),
                                                                     candidates.count.data(),
@@ -1307,12 +1301,12 @@ void centroid_labeler::label(cudf::column_view const& vectors, std::int32_t* lab
                                                            limit.data(),
                                                            1.f + 4.f * gamma + 1e-6f,
                                                            best.data());
-    take_labels_kernel<<<label_grid(m), kLabelBlock, 0, stream.get()>>>(
+    take_labels_kernel<<<grid_for(m), kLabelBlock, 0, stream.get()>>>(
       best.data(), m, labels + at, unusable.data());
     // A zero row has no direction, and every centroid is equally far from it but for rounding. It
     // takes the first list, as cuVS's nearest does, which is the one a zero probe row reaches.
     if (unit_rows) {
-      zero_rows_to_first_kernel<<<label_grid(m), kLabelBlock, 0, stream.get()>>>(
+      zero_rows_to_first_kernel<<<blocks_for(m), kLabelBlock, 0, stream.get()>>>(
         x_sq.data(), m, labels + at);
     }
     CUDF_CHECK_CUDA(stream.get());
@@ -1327,7 +1321,7 @@ void centroid_labeler::label(cudf::column_view const& vectors, std::int32_t* lab
     if (passed > capacity || bad != 0) {
       s.nearest(x, m, labels + at, unit_rows.has_value());
       if (unit_rows) {
-        zero_rows_to_first_kernel<<<label_grid(m), kLabelBlock, 0, stream.get()>>>(
+        zero_rows_to_first_kernel<<<blocks_for(m), kLabelBlock, 0, stream.get()>>>(
           x_sq.data(), m, labels + at);
         CUDF_CHECK_CUDA(stream.get());
         stream.sync();
@@ -1464,7 +1458,7 @@ void centroid_labeler::route(cudf::column_view const& vectors, std::int64_t k, s
                           cuvs::distance::DistanceType::L2Expanded,
                           stream,
                           mr);
-    seeds_bound_kernel<<<label_grid(m), kLabelBlock, 0, stream.get()>>>(
+    seeds_bound_kernel<<<grid_for(m), kLabelBlock, 0, stream.get()>>>(
       x, m, dim, s.seeds->data(), seed.data(), k, 1.f + 2.f * gamma, bound.data());
     CUDF_CHECK_CUDA(stream.get());
     narrow_to_float16(x, m * dim, x_half.data(), stream);
@@ -1507,7 +1501,7 @@ void centroid_labeler::route(cudf::column_view const& vectors, std::int64_t k, s
       continue;
     }
     auto const n    = static_cast<std::int64_t>(passed);
-    auto const grid = label_grid(std::max<std::int64_t>(n, 1));
+    auto const grid = grid_for(std::max<std::int64_t>(n, 1));
     route_order_keys_kernel<<<grid, kLabelBlock, 0, stream.get()>>>(candidates.rows.data(),
                                                                     candidates.distances.data(),
                                                                     candidates.count.data(),
@@ -1543,7 +1537,7 @@ void centroid_labeler::route(cudf::column_view const& vectors, std::int64_t k, s
                                                               n,
                                                               keys.data(),
                                                               unusable.data());
-    route_take_kernel<<<label_grid(m * 32), kLabelBlock, 0, stream.get()>>>(
+    route_take_kernel<<<grid_for(m * 32), kLabelBlock, 0, stream.get()>>>(
       keys.data(), start.data(), end.data(), m, k, out, unusable.data());
     CUDF_CHECK_CUDA(stream.get());
     unsigned long long bad = 0;

@@ -17,6 +17,7 @@
 #include "cuda/vss/brute_force_search.hpp"
 #include "cuda/vss/brute_force_threshold.hpp"
 #include "cuda/vss/direct_distance.cuh"
+#include "cuda/vss/kernel_grid.hpp"
 #include "vss/bound_gemm.hpp"
 #include "vss/cluster_fold.hpp"
 #include "vss/exact_rows.hpp"
@@ -288,17 +289,6 @@ __global__ void threshold_bounds_kernel(
       bounds[r]       = eps2 - norms[r];  // s + |q|^2 <= eps^2
     }
   }
-}
-
-int grid_for_warps(int64_t rows)
-{
-  constexpr int64_t per_block = kBlock / kWarp;
-  return static_cast<int>(std::clamp<int64_t>((rows + per_block - 1) / per_block, 1, 65535));
-}
-
-int grid_for(int64_t n)
-{
-  return static_cast<int>(std::clamp<int64_t>((n + kBlock - 1) / kBlock, 1, 65535));
 }
 
 /// The prepared operands of a GEMM-ranked search and the tiled GEMM over them.
@@ -940,8 +930,7 @@ void launch_pair_keys(Pairs pairs,
                       unsigned long long* keys,
                       ::cuda::stream_ref stream)
 {
-  auto const blocks = static_cast<int>(
-    std::clamp<int64_t>((total + kKeyWarps * kWarp - 1) / (kKeyWarps * kWarp), 1, 65535));
+  auto const blocks = grid_for(total, kKeyWarps * kWarp);
   pair_keys_kernel<<<blocks, kKeyWarps * kWarp, 0, stream.get()>>>(pairs, total, q, x, d, ip, keys);
   CUDF_CHECK_CUDA(stream.get());
 }
@@ -2317,7 +2306,7 @@ void screened_topk_fold(raft::device_resources const& res,
           selected_cols.data(), t, K),
         /*select_min=*/true,
         /*sorted=*/true);
-      screen_select_kernel<<<grid_for(t), kBlock, 0, stream.get()>>>(
+      screen_select_kernel<<<blocks_for(t), kBlock, 0, stream.get()>>>(
         selected.data(),
         selected_cols.data(),
         t,
