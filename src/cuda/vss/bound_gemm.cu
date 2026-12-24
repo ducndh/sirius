@@ -1700,16 +1700,15 @@ std::size_t row_merge_sort_bytes(int64_t piece, int row_bits)
 
 }  // namespace
 
-void merge_bound_candidates(float* acc_distances,
-                            int64_t* acc_neighbors,
-                            int64_t n_rows,
-                            int64_t k,
-                            bound_candidates const& candidates,
-                            int64_t n_candidates,
-                            float* bound,
-                            ::cuda::stream_ref stream,
-                            rmm::device_async_resource_ref mr,
-                            int64_t piece_candidates)
+void merge_candidates(float* acc_distances,
+                      int64_t* acc_neighbors,
+                      int64_t n_rows,
+                      int64_t k,
+                      bound_candidates const& candidates,
+                      int64_t n_candidates,
+                      ::cuda::stream_ref stream,
+                      rmm::device_async_resource_ref mr,
+                      int64_t piece_candidates)
 {
   if (n_candidates == 0) { return; }
   // Pieces merged one after another rank as one merge does: each merge's result is in rank order
@@ -1742,6 +1741,29 @@ void merge_bound_candidates(float* acc_distances,
                                                              acc_neighbors);
     CUDF_CUDA_TRY(cudaGetLastError());
   }
+}
+
+void merge_bound_candidates(float* acc_distances,
+                            int64_t* acc_neighbors,
+                            int64_t n_rows,
+                            int64_t k,
+                            bound_candidates const& candidates,
+                            int64_t n_candidates,
+                            float* bound,
+                            ::cuda::stream_ref stream,
+                            rmm::device_async_resource_ref mr,
+                            int64_t piece_candidates)
+{
+  if (n_candidates == 0) { return; }
+  merge_candidates(acc_distances,
+                   acc_neighbors,
+                   n_rows,
+                   k,
+                   candidates,
+                   n_candidates,
+                   stream,
+                   mr,
+                   piece_candidates);
   settle_rows_kernel<<<grid_for(n_rows), 256, 0, stream.get()>>>(
     acc_distances, acc_neighbors, n_rows, k, bound);
   CUDF_CUDA_TRY(cudaGetLastError());
