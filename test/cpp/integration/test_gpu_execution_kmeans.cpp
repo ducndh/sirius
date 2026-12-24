@@ -4048,18 +4048,42 @@ TEST_CASE("lists stay off a device too small to also run a join over them",
   ok_rows(con, "SELECT * FROM unpin_table('lh_probe');");
 }
 
+namespace {
+
+/// Sorted @p rows (left_id, right_id, distance) of a top-k join with the neighbours at each probe
+/// row's k-th distance unnamed: of several rows tied there, the join may keep any.
+std::vector<std::vector<std::string>> without_kth_ids(std::vector<std::vector<std::string>> rows)
+{
+  std::map<std::string, float> kth;
+  for (auto const& r : rows) {
+    auto const d = std::stof(r.at(2));
+    auto const p = kth.emplace(r.at(0), d).first;
+    p->second    = std::max(p->second, d);
+  }
+  for (auto& r : rows) {
+    if (std::stof(r.at(2)) == kth.at(r.at(0))) { r.at(1) = "k-th"; }
+  }
+  std::sort(rows.begin(), rows.end());
+  return rows;
+}
+
+}  // namespace
+
 TEST_CASE_METHOD(KMeansFixture,
                  "the grouped nearest-cluster pass answers as one call per cluster does",
                  "[integration][gpu_execution][array][vss][kmeans][approx][lists]")
 {
   // Clusters of ~4,400 rows are too large to seed from a sample, so lossy lists search each probe
   // row's nearest cluster in full first: in one launch for every cluster, or one call per cluster.
+  // FLOAT16 lists do so only with the seed off.
   // 1 MiB scan batches cut the pin, and so the lists, into ~1,000-row chunks that clusters span.
   run_ok("SET scan_task_batch_size = 1048576;");
   create_lists_tables(*this, "kgs", "gpu");
   run_ok("CREATE TABLE kgs_many AS SELECT id, vec FROM kgs_corpus WHERE id % 7 = 0;");
   run_ok("CHECKPOINT;");
   run_ok("SELECT * FROM pin_table(name => 'kgs_many', tier => 'gpu', format => 'duckdb');");
+  scoped_env env;
+  env.set("SIRIUS_VSS_SEED", "0");
   for (auto const* storage : {"int8", "float16"}) {
     auto const name = std::string("kgs_") + storage;
     run_ok("SELECT * FROM sirius_kmeans_fit('kgs_corpus','vec', name => '" + name +
@@ -4072,9 +4096,9 @@ TEST_CASE_METHOD(KMeansFixture,
         "'vec', metric => 'l2', k => 10, search_mode => 'approx', clustering => '" +
         name + "', n_probes => " + std::to_string(probes) + ");";
       setenv("SIRIUS_VSS_GROUPED_SWEEP0", "0", 1);
-      auto const per_cluster = ok_rows(*con, sql);
+      auto const per_cluster = without_kth_ids(ok_rows(*con, sql));
       unsetenv("SIRIUS_VSS_GROUPED_SWEEP0");
-      auto const grouped = ok_rows(*con, sql);
+      auto const grouped = without_kth_ids(ok_rows(*con, sql));
       INFO("storage " << storage << ", n_probes " << probes);
       REQUIRE(grouped.size() == 10000 * 10);
       CHECK(grouped == per_cluster);
