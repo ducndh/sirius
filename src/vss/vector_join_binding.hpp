@@ -82,6 +82,9 @@ struct constant_comparison {
   duckdb::Value constant;
 };
 
+/// Whether the join can compare a column of @p type on the device without a cast of its own.
+[[nodiscard]] bool device_comparable(duckdb::LogicalType const& type);
+
 /// @p filter as conjuncts of constant comparisons, or nullopt when any part of it is something
 /// else.
 [[nodiscard]] std::optional<std::vector<constant_comparison>> constant_comparisons_of(

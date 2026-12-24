@@ -3819,14 +3819,7 @@ static void SiriusVectorJoinPushdownFilter(ClientContext&,
       ++it;
       continue;
     }
-    // The types the operator can compare on the device without a cast of its own.
-    auto const& col_type = get.returned_types[out];
-    bool const comparable =
-      (col_type.IsIntegral() && col_type.id() != LogicalTypeId::HUGEINT &&
-       col_type.id() != LogicalTypeId::UHUGEINT) ||
-      col_type.id() == LogicalTypeId::FLOAT || col_type.id() == LogicalTypeId::DOUBLE ||
-      col_type.id() == LogicalTypeId::BOOLEAN || col_type.id() == LogicalTypeId::VARCHAR;
-    if (!comparable) {
+    if (!sirius::vss::device_comparable(get.returned_types[out])) {
       ++it;
       continue;
     }

@@ -98,6 +98,15 @@ sirius::duckdb_table_identity pinned_table_identity(duckdb::ClientContext& conte
   return table_identity_of(entry.Cast<duckdb::TableCatalogEntry>());
 }
 
+bool device_comparable(duckdb::LogicalType const& type)
+{
+  auto const id = type.id();
+  return (type.IsIntegral() && id != duckdb::LogicalTypeId::HUGEINT &&
+          id != duckdb::LogicalTypeId::UHUGEINT) ||
+         id == duckdb::LogicalTypeId::FLOAT || id == duckdb::LogicalTypeId::DOUBLE ||
+         id == duckdb::LogicalTypeId::BOOLEAN || id == duckdb::LogicalTypeId::VARCHAR;
+}
+
 std::optional<std::vector<constant_comparison>> constant_comparisons_of(
   duckdb::TableFilter const& filter)
 {
