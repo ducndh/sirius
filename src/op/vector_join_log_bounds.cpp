@@ -240,8 +240,9 @@ void sirius_physical_vector_join_stream::clustered_search::keep_half_contenders(
                                   m * sizeof(float),
                                   cudaMemcpyDeviceToDevice,
                                   stream.get()));
-    auto open       = vss::take_verdict(*w.buffer.candidates,
-                                  static_cast<std::int64_t>(first),
+    auto open       = vss::take_verdict(w.buffer.candidates->rows.data() + first,
+                                  w.buffer.candidates->ids.data() + first,
+                                  w.buffer.candidates->distances.data() + first,
                                   static_cast<std::int64_t>(m),
                                   verdict.data(),
                                   static_cast<std::uint8_t>(vss::half_tier::verdict::open),

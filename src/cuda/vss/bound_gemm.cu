@@ -24,8 +24,6 @@
 #include <cub/device/device_radix_sort.cuh>
 #include <cub/device/device_scan.cuh>
 #include <cub/device/device_segmented_radix_sort.cuh>
-#include <cub/device/device_select.cuh>
-#include <thrust/iterator/counting_iterator.h>
 
 #include <cuda_fp16.h>
 #include <mma.h>
@@ -1218,32 +1216,6 @@ __global__ void fill_kernel(float* d, int64_t n, float value)
   }
 }
 
-struct within_distance {
-  float const* distances;
-  float max_distance;
-  __device__ bool operator()(int64_t i) const { return distances[i] <= max_distance; }
-};
-
-__global__ void take_kernel(int64_t const* picked,
-                            int64_t n,
-                            int32_t const* rows,
-                            int64_t const* ids,
-                            float const* distances,
-                            int64_t const* id_map,
-                            bool take_sqrt,
-                            int32_t* out_rows,
-                            int64_t* out_ids,
-                            float* out_d)
-{
-  for (int64_t i = blockIdx.x * static_cast<int64_t>(blockDim.x) + threadIdx.x; i < n;
-       i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
-    auto const src = picked[i];
-    out_rows[i]    = rows[src];
-    out_ids[i]     = id_map != nullptr ? id_map[ids[src]] : ids[src];
-    out_d[i]       = take_sqrt ? sqrtf(fmaxf(distances[src], 0.f)) : distances[src];
-  }
-}
-
 int grid_for(int64_t n) { return static_cast<int>(std::clamp<int64_t>((n + 255) / 256, 1, 65535)); }
 
 }  // namespace
@@ -2295,105 +2267,6 @@ void fill_bound(float* bound, int64_t n, float value, ::cuda::stream_ref stream)
   if (n == 0) { return; }
   fill_kernel<<<grid_for(n), 256, 0, stream.get()>>>(bound, n, value);
   CUDF_CUDA_TRY(cudaGetLastError());
-}
-
-namespace {
-
-struct has_verdict {
-  uint8_t const* verdict;
-  int64_t first;
-  uint8_t want;
-  __device__ bool operator()(int64_t i) const { return verdict[i - first] == want; }
-};
-
-template <typename Keep>
-radius_pairs take_if(bound_candidates const& candidates,
-                     int64_t first,
-                     int64_t n_candidates,
-                     Keep const& keep,
-                     int64_t const* id_map,
-                     bool take_sqrt,
-                     ::cuda::stream_ref stream,
-                     rmm::device_async_resource_ref mr)
-{
-  radius_pairs out{rmm::device_uvector<int32_t>(0, stream, mr),
-                   rmm::device_uvector<int64_t>(0, stream, mr),
-                   rmm::device_uvector<float>(0, stream, mr)};
-  if (n_candidates == 0) { return out; }
-  rmm::device_uvector<int64_t> picked(n_candidates, stream, mr);
-  rmm::device_uvector<int64_t> n_picked(1, stream, mr);
-  thrust::counting_iterator<int64_t> const all(first);
-  std::size_t temp_bytes = 0;
-  CUDF_CUDA_TRY(cub::DeviceSelect::If(
-    nullptr, temp_bytes, all, picked.data(), n_picked.data(), n_candidates, keep, stream.get()));
-  rmm::device_buffer temp(temp_bytes, stream, mr);
-  CUDF_CUDA_TRY(cub::DeviceSelect::If(temp.data(),
-                                      temp_bytes,
-                                      all,
-                                      picked.data(),
-                                      n_picked.data(),
-                                      n_candidates,
-                                      keep,
-                                      stream.get()));
-  int64_t n = 0;
-  CUDF_CUDA_TRY(
-    cudaMemcpyAsync(&n, n_picked.data(), sizeof(n), cudaMemcpyDeviceToHost, stream.get()));
-  stream.sync();
-  if (n == 0) { return out; }
-  out.rows.resize(n, stream);
-  out.ids.resize(n, stream);
-  out.distances.resize(n, stream);
-  take_kernel<<<grid_for(n), 256, 0, stream.get()>>>(picked.data(),
-                                                     n,
-                                                     candidates.rows.data(),
-                                                     candidates.ids.data(),
-                                                     candidates.distances.data(),
-                                                     id_map,
-                                                     take_sqrt,
-                                                     out.rows.data(),
-                                                     out.ids.data(),
-                                                     out.distances.data());
-  CUDF_CUDA_TRY(cudaGetLastError());
-  return out;
-}
-
-}  // namespace
-
-radius_pairs take_within(bound_candidates const& candidates,
-                         int64_t n_candidates,
-                         float max_distance,
-                         int64_t const* id_map,
-                         bool take_sqrt,
-                         ::cuda::stream_ref stream,
-                         rmm::device_async_resource_ref mr)
-{
-  return take_if(candidates,
-                 0,
-                 n_candidates,
-                 within_distance{candidates.distances.data(), max_distance},
-                 id_map,
-                 take_sqrt,
-                 stream,
-                 mr);
-}
-
-radius_pairs take_verdict(bound_candidates const& candidates,
-                          int64_t first,
-                          int64_t n_candidates,
-                          uint8_t const* verdict,
-                          uint8_t want,
-                          bool take_sqrt,
-                          ::cuda::stream_ref stream,
-                          rmm::device_async_resource_ref mr)
-{
-  return take_if(candidates,
-                 first,
-                 n_candidates,
-                 has_verdict{verdict, first, want},
-                 nullptr,
-                 take_sqrt,
-                 stream,
-                 mr);
 }
 
 }  // namespace sirius::vss

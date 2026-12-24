@@ -89,7 +89,7 @@ bool settle_reservation_short()
 }  // namespace
 
 void sirius_physical_vector_join_stream::clustered_search::append_radius_pairs(
-  vss::radius_pairs& kept)
+  vss::kept_pairs& kept)
 {
   if (kept.rows.size() == 0) { return; }
   auto const pairs = static_cast<std::int64_t>(kept.rows.size());
@@ -146,8 +146,9 @@ void sirius_physical_vector_join_stream::clustered_search::half_radius_flush()
                        verdict.data(),
                        count,
                        stream);
-    auto in = vss::take_verdict(*w.buffer.candidates,
-                                first,
+    auto in = vss::take_verdict(w.buffer.candidates->rows.data() + first,
+                                w.buffer.candidates->ids.data() + first,
+                                w.buffer.candidates->distances.data() + first,
                                 count,
                                 verdict.data(),
                                 static_cast<std::uint8_t>(vss::half_tier::verdict::in),
@@ -156,8 +157,9 @@ void sirius_physical_vector_join_stream::clustered_search::half_radius_flush()
                                 mr);
     w.half_radius_in += static_cast<std::int64_t>(in.rows.size());
     append_radius_pairs(in);
-    auto open    = vss::take_verdict(*w.buffer.candidates,
-                                  first,
+    auto open    = vss::take_verdict(w.buffer.candidates->rows.data() + first,
+                                  w.buffer.candidates->ids.data() + first,
+                                  w.buffer.candidates->distances.data() + first,
                                   count,
                                   verdict.data(),
                                   static_cast<std::uint8_t>(vss::half_tier::verdict::open),
@@ -256,9 +258,9 @@ void sirius_physical_vector_join_stream::clustered_search::append_settled(
   ++w.half_radius_settles;
   w.half_radius_kept += static_cast<std::int64_t>(rows.size());
   if (!rows.empty()) {
-    vss::radius_pairs kept{rmm::device_uvector<std::int32_t>(rows.size(), stream, mr),
-                           rmm::device_uvector<std::int64_t>(ids.size(), stream, mr),
-                           rmm::device_uvector<float>(dist.size(), stream, mr)};
+    vss::kept_pairs kept{rmm::device_uvector<std::int32_t>(rows.size(), stream, mr),
+                         rmm::device_uvector<std::int64_t>(ids.size(), stream, mr),
+                         rmm::device_uvector<float>(dist.size(), stream, mr)};
     CUDF_CUDA_TRY(cudaMemcpyAsync(kept.rows.data(),
                                   rows.data(),
                                   rows.size() * sizeof(std::int32_t),

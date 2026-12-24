@@ -432,15 +432,18 @@ void sirius_physical_vector_join_stream::clustered_search::flush()
     // FP16 survivors were re-scored above and are held to the radius again in FP32; int8
     // distances are already exact. Lists' ids stay layout rows until here; a scanned corpus
     // (stored in half precision, every row equal to its half copy) has corpus rows.
-    auto kept = vss::take_within(*w.buffer.candidates,
-                                 w.buffer.pending,
-                                 plan.radius_bound,
-                                 plan.rescore && _lists != nullptr
-                                   ? static_cast<std::int64_t const*>(_lists->row_ids->data())
-                                   : nullptr,
-                                 plan.sqrt_at_end,
-                                 stream,
-                                 mr);
+    auto kept = vss::take_pairs(c_rows,
+                                c_ids,
+                                c_dist,
+                                w.buffer.pending,
+                                {},
+                                plan.radius_bound,
+                                plan.rescore && _lists != nullptr
+                                  ? static_cast<std::int64_t const*>(_lists->row_ids->data())
+                                  : nullptr,
+                                plan.sqrt_at_end,
+                                stream,
+                                mr);
     if (kept.rows.size() > 0) {
       auto const pairs = static_cast<std::int64_t>(kept.rows.size());
       if (!count_only) {

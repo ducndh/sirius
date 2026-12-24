@@ -1024,21 +1024,35 @@ struct within_row_limit {
   __device__ bool operator()(int64_t i) const { return codes[i] <= limit[rows[i]]; }
 };
 
-__global__ void gap_take_kernel(int64_t const* picked,
-                                int64_t n,
-                                int32_t const* rows,
-                                int64_t const* ids,
-                                float const* codes,
-                                int32_t* out_rows,
-                                int64_t* out_ids,
-                                float* out_codes)
+struct pair_values {
+  int32_t row;
+  int64_t id;
+  float distance;
+};
+
+struct buffered_pair_at {
+  int32_t const* rows;
+  int64_t const* ids;
+  float const* distances;
+  __device__ pair_values operator()(int64_t i) const { return {rows[i], ids[i], distances[i]}; }
+};
+
+template <typename PairAt>
+__global__ void take_pairs_kernel(int64_t const* picked,
+                                  int64_t n,
+                                  PairAt const pair_at,
+                                  int64_t const* id_map,
+                                  bool take_sqrt,
+                                  int32_t* out_rows,
+                                  int64_t* out_ids,
+                                  float* out_distances)
 {
-  for (int64_t i = blockIdx.x * static_cast<int64_t>(blockDim.x) + threadIdx.x; i < n;
-       i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
-    auto const src = picked[i];
-    out_rows[i]    = rows[src];
-    out_ids[i]     = ids[src];
-    out_codes[i]   = codes[src];
+  for (int64_t p = blockIdx.x * static_cast<int64_t>(blockDim.x) + threadIdx.x; p < n;
+       p += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+    pair_values const pair = pair_at(picked[p]);
+    out_rows[p]            = pair.row;
+    out_ids[p]             = id_map != nullptr ? id_map[pair.id] : pair.id;
+    out_distances[p]       = take_sqrt ? sqrtf(fmaxf(pair.distance, 0.f)) : pair.distance;
   }
 }
 
@@ -2271,12 +2285,12 @@ int64_t keep_within_row_limit(int32_t* rows,
       out_ids.emplace(static_cast<std::size_t>(piece), stream, mr);
       out_codes.emplace(static_cast<std::size_t>(piece), stream, mr);
     }
-    gap_take_kernel<<<std::min(grid_for(kept_here), 65535), kBlock, 0, stream.get()>>>(
+    take_pairs_kernel<<<std::min(grid_for(kept_here), 65535), kBlock, 0, stream.get()>>>(
       picked.data(),
       kept_here,
-      rows,
-      ids,
-      codes,
+      buffered_pair_at{rows, ids, codes},
+      nullptr,
+      false,
       out_rows->data(),
       out_ids->data(),
       out_codes->data());
@@ -2699,6 +2713,12 @@ struct has_match {
   __device__ bool operator()(int64_t r) const { return ids[r] != kNoMatchId; }
 };
 
+struct has_verdict {
+  uint8_t const* verdict;
+  uint8_t want;
+  __device__ bool operator()(int64_t i) const { return verdict[i] == want; }
+};
+
 struct is_kept {
   int32_t const* rows;
   int64_t const* ids;
@@ -2711,67 +2731,61 @@ struct is_kept {
   }
 };
 
-__global__ void take_pairs_kernel(int64_t const* picked,
-                                  int64_t n,
-                                  int32_t const* rows,
-                                  int64_t const* ids,
-                                  float const* distances,
-                                  int64_t const* id_map,
-                                  bool take_sqrt,
-                                  int32_t* out_rows,
-                                  int64_t* out_ids,
-                                  float* out_distances)
-{
-  for (int64_t p = blockIdx.x * static_cast<int64_t>(blockDim.x) + threadIdx.x; p < n;
-       p += static_cast<int64_t>(gridDim.x) * blockDim.x) {
-    auto const i     = picked[p];
-    out_rows[p]      = rows[i];
-    out_ids[p]       = id_map != nullptr ? id_map[ids[i]] : ids[i];
-    out_distances[p] = take_sqrt ? sqrtf(fmaxf(distances[i], 0.f)) : distances[i];
+struct best_match_at {
+  unsigned int const* order;
+  int64_t const* ids;
+  __device__ pair_values operator()(int64_t r) const
+  {
+    return {static_cast<int32_t>(r), ids[r], from_ordered_bits(order[r])};
   }
-}
+};
 
-__global__ void best_match_emit_kernel(int64_t const* picked,
-                                       int64_t n,
-                                       unsigned int const* order,
-                                       int64_t const* ids,
-                                       int64_t const* id_map,
-                                       bool take_sqrt,
-                                       int32_t* out_rows,
-                                       int64_t* out_ids,
-                                       float* out_distances)
+/// The pairs @p pair_at gives for the positions in [0, @p n) that @p keep selects, in order, with
+/// ids mapped through @p id_map when it is given and distances square-rooted when @p take_sqrt.
+/// Blocks until the count is known.
+template <typename Keep, typename PairAt>
+kept_pairs take_if(int64_t n,
+                   Keep keep,
+                   PairAt pair_at,
+                   int64_t const* id_map,
+                   bool take_sqrt,
+                   ::cuda::stream_ref stream,
+                   rmm::device_async_resource_ref mr)
 {
-  for (int64_t p = blockIdx.x * static_cast<int64_t>(blockDim.x) + threadIdx.x; p < n;
-       p += static_cast<int64_t>(gridDim.x) * blockDim.x) {
-    auto const r     = picked[p];
-    auto const d     = from_ordered_bits(order[r]);
-    out_rows[p]      = static_cast<int32_t>(r);
-    out_ids[p]       = id_map != nullptr ? id_map[ids[r]] : ids[r];
-    out_distances[p] = take_sqrt ? sqrtf(fmaxf(d, 0.f)) : d;
-  }
-}
-
-// The indices in [0, n) that @p keep selects, in order, and how many (read back, so this blocks).
-template <typename Keep>
-int64_t select_indices(int64_t n,
-                       Keep keep,
-                       rmm::device_uvector<int64_t>& picked,
-                       ::cuda::stream_ref stream,
-                       rmm::device_async_resource_ref mr)
-{
-  rmm::device_uvector<int64_t> n_picked(1, stream, mr);
-  thrust::counting_iterator<int64_t> const all(0);
-  std::size_t temp_bytes = 0;
-  CUDF_CUDA_TRY(cub::DeviceSelect::If(
-    nullptr, temp_bytes, all, picked.data(), n_picked.data(), n, keep, stream.get()));
-  rmm::device_buffer temp(temp_bytes, stream, mr);
-  CUDF_CUDA_TRY(cub::DeviceSelect::If(
-    temp.data(), temp_bytes, all, picked.data(), n_picked.data(), n, keep, stream.get()));
+  kept_pairs out{rmm::device_uvector<int32_t>(0, stream, mr),
+                 rmm::device_uvector<int64_t>(0, stream, mr),
+                 rmm::device_uvector<float>(0, stream, mr)};
+  if (n == 0) { return out; }
+  rmm::device_uvector<int64_t> picked(n, stream, mr);
   int64_t count = 0;
-  CUDF_CUDA_TRY(
-    cudaMemcpyAsync(&count, n_picked.data(), sizeof(count), cudaMemcpyDeviceToHost, stream.get()));
-  stream.sync();
-  return count;
+  {
+    rmm::device_uvector<int64_t> n_picked(1, stream, mr);
+    thrust::counting_iterator<int64_t> const all(0);
+    std::size_t temp_bytes = 0;
+    CUDF_CUDA_TRY(cub::DeviceSelect::If(
+      nullptr, temp_bytes, all, picked.data(), n_picked.data(), n, keep, stream.get()));
+    rmm::device_buffer temp(temp_bytes, stream, mr);
+    CUDF_CUDA_TRY(cub::DeviceSelect::If(
+      temp.data(), temp_bytes, all, picked.data(), n_picked.data(), n, keep, stream.get()));
+    CUDF_CUDA_TRY(cudaMemcpyAsync(
+      &count, n_picked.data(), sizeof(count), cudaMemcpyDeviceToHost, stream.get()));
+    stream.sync();
+  }
+  if (count == 0) { return out; }
+  out.rows.resize(count, stream);
+  out.ids.resize(count, stream);
+  out.distances.resize(count, stream);
+  take_pairs_kernel<<<grid_for(count), kBlock, 0, stream.get()>>>(picked.data(),
+                                                                  count,
+                                                                  pair_at,
+                                                                  id_map,
+                                                                  take_sqrt,
+                                                                  out.rows.data(),
+                                                                  out.ids.data(),
+                                                                  out.distances.data());
+  CUDF_CHECK_CUDA(stream.get());
+  // `picked` is freed on return; the kernel that reads it is ordered before that on this stream.
+  return out;
 }
 
 }  // namespace
@@ -2866,32 +2880,15 @@ kept_pairs best_match_take(int32_t const* rows,
                            ::cuda::stream_ref stream,
                            rmm::device_async_resource_ref mr)
 {
-  kept_pairs out{rmm::device_uvector<int32_t>(0, stream, mr),
-                 rmm::device_uvector<int64_t>(0, stream, mr),
-                 rmm::device_uvector<float>(0, stream, mr)};
-  if (n == 0) { return out; }
-  rmm::device_uvector<int64_t> picked(n, stream, mr);
-  auto const count =
-    winners ? select_indices(n, is_winner{rows, winner}, picked, stream, mr)
-            : select_indices(
-                n, is_contender{rows, ids, distances, limit, keys, winner}, picked, stream, mr);
-  if (count == 0) { return out; }
-  out.rows.resize(count, stream);
-  out.ids.resize(count, stream);
-  out.distances.resize(count, stream);
-  take_pairs_kernel<<<grid_for(count), kBlock, 0, stream.get()>>>(picked.data(),
-                                                                  count,
-                                                                  rows,
-                                                                  ids,
-                                                                  distances,
-                                                                  nullptr,
-                                                                  false,
-                                                                  out.rows.data(),
-                                                                  out.ids.data(),
-                                                                  out.distances.data());
-  CUDF_CHECK_CUDA(stream.get());
-  // `picked` is freed on return; the gather that reads it is ordered before that on this stream.
-  return out;
+  buffered_pair_at const pair_at{rows, ids, distances};
+  return winners ? take_if(n, is_winner{rows, winner}, pair_at, nullptr, false, stream, mr)
+                 : take_if(n,
+                           is_contender{rows, ids, distances, limit, keys, winner},
+                           pair_at,
+                           nullptr,
+                           false,
+                           stream,
+                           mr);
 }
 
 kept_pairs take_pairs(int32_t const* rows,
@@ -2905,29 +2902,32 @@ kept_pairs take_pairs(int32_t const* rows,
                       ::cuda::stream_ref stream,
                       rmm::device_async_resource_ref mr)
 {
-  kept_pairs out{rmm::device_uvector<int32_t>(0, stream, mr),
-                 rmm::device_uvector<int64_t>(0, stream, mr),
-                 rmm::device_uvector<float>(0, stream, mr)};
-  if (n == 0) { return out; }
-  rmm::device_uvector<int64_t> picked(n, stream, mr);
-  auto const count =
-    select_indices(n, is_kept{rows, ids, distances, max_distance, keys}, picked, stream, mr);
-  if (count == 0) { return out; }
-  out.rows.resize(count, stream);
-  out.ids.resize(count, stream);
-  out.distances.resize(count, stream);
-  take_pairs_kernel<<<grid_for(count), kBlock, 0, stream.get()>>>(picked.data(),
-                                                                  count,
-                                                                  rows,
-                                                                  ids,
-                                                                  distances,
-                                                                  id_map,
-                                                                  take_sqrt,
-                                                                  out.rows.data(),
-                                                                  out.ids.data(),
-                                                                  out.distances.data());
-  CUDF_CHECK_CUDA(stream.get());
-  return out;
+  return take_if(n,
+                 is_kept{rows, ids, distances, max_distance, keys},
+                 buffered_pair_at{rows, ids, distances},
+                 id_map,
+                 take_sqrt,
+                 stream,
+                 mr);
+}
+
+kept_pairs take_verdict(int32_t const* rows,
+                        int64_t const* ids,
+                        float const* distances,
+                        int64_t n,
+                        uint8_t const* verdict,
+                        uint8_t want,
+                        bool take_sqrt,
+                        ::cuda::stream_ref stream,
+                        rmm::device_async_resource_ref mr)
+{
+  return take_if(n,
+                 has_verdict{verdict, want},
+                 buffered_pair_at{rows, ids, distances},
+                 nullptr,
+                 take_sqrt,
+                 stream,
+                 mr);
 }
 
 kept_pairs best_match_emit(uint32_t const* best_order,
@@ -2938,27 +2938,13 @@ kept_pairs best_match_emit(uint32_t const* best_order,
                            ::cuda::stream_ref stream,
                            rmm::device_async_resource_ref mr)
 {
-  kept_pairs out{rmm::device_uvector<int32_t>(0, stream, mr),
-                 rmm::device_uvector<int64_t>(0, stream, mr),
-                 rmm::device_uvector<float>(0, stream, mr)};
-  if (n_rows == 0) { return out; }
-  rmm::device_uvector<int64_t> picked(n_rows, stream, mr);
-  auto const count = select_indices(n_rows, has_match{best_ids}, picked, stream, mr);
-  if (count == 0) { return out; }
-  out.rows.resize(count, stream);
-  out.ids.resize(count, stream);
-  out.distances.resize(count, stream);
-  best_match_emit_kernel<<<grid_for(count), kBlock, 0, stream.get()>>>(picked.data(),
-                                                                       count,
-                                                                       best_order,
-                                                                       best_ids,
-                                                                       id_map,
-                                                                       take_sqrt,
-                                                                       out.rows.data(),
-                                                                       out.ids.data(),
-                                                                       out.distances.data());
-  CUDF_CHECK_CUDA(stream.get());
-  return out;
+  return take_if(n_rows,
+                 has_match{best_ids},
+                 best_match_at{best_order, best_ids},
+                 id_map,
+                 take_sqrt,
+                 stream,
+                 mr);
 }
 
 }  // namespace sirius::vss

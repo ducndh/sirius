@@ -788,7 +788,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   [[nodiscard]] float half_lists_filter_bound() const;
 
   // vector_join_settles.cpp
-  void append_radius_pairs(vss::radius_pairs& kept);
+  void append_radius_pairs(vss::kept_pairs& kept);
 
   /// Open pairs a radius join logs before it settles them (settle_half_radius()): 16 bytes each
   /// on the host, whatever share of the pairs straddles the radius.
