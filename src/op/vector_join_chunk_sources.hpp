@@ -82,10 +82,8 @@ namespace sirius::op {
 cucascade::host_data_representation const& uncompressed_host_chunk(
   cucascade::idata_representation const& chunk);
 
-/// Chunks whose reads may be queued at once (SIRIUS_VSS_READ_AHEAD_DEPTH; 1 = only the next), and
-/// whether a thread of the task's reads them (SIRIUS_VSS_READ_AHEAD).
+/// Chunks whose reads may be queued at once (SIRIUS_VSS_READ_AHEAD_DEPTH; 1 = only the next).
 std::size_t chunk_read_ahead_depth();
-bool chunk_read_ahead_on();
 
 /// HOST-tier pin: each chunk is copied device-side on demand through the same converter
 /// the scan path uses, and freed when the caller drops the returned owner. Peak device

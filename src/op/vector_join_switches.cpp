@@ -64,17 +64,6 @@ std::int64_t pair_call_rows(std::int64_t dim)
                               (static_cast<std::size_t>(dim + 4) * sizeof(float))));
 }
 
-/// Whether the GEMM-ranked kernels replace cuVS where they can; SIRIUS_VSS_GEMM_TOPK=0 is the
-/// A/B switch back to cuVS for both the top-k and the threshold searches.
-bool gemm_search_enabled()
-{
-  static bool const enabled = [] {
-    auto const* v = std::getenv("SIRIUS_VSS_GEMM_TOPK");
-    return v == nullptr || std::string_view{v} != "0";
-  }();
-  return enabled;
-}
-
 /// Whether a clustered top-k join over a scanned corpus (no cluster lists) codes each staged chunk
 /// to FLOAT16 and runs the bounded search over it. SIRIUS_VSS_SCAN_BOUNDED=0 keeps the FP32 ranked
 /// search for every slice.

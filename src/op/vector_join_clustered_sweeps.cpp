@@ -497,14 +497,11 @@ void sirius_physical_vector_join_stream::clustered_search::set_sweep(int which)
   // Sweep 0 over lossy rows only sets each probe row's bound, which sweep 1 re-searches past:
   // every cluster in one launch over the device lists (nearest_cluster_topk) instead of one
   // GEMM and top-k call per cluster, whose ~0.18 ms of host setup dwarfs its arithmetic once
-  // each cluster has only tens of probe rows. SIRIUS_VSS_GROUPED_SWEEP0=0 keeps the calls.
+  // each cluster has only tens of probe rows.
   grouped_sweep0 = sweep == 0 && plan.rescore && !plan.seed && !plan.ranked_sweep0 &&
                    !radius_join && !ip && st.earlier_cut == nullptr && k_join <= 64 &&
                    !plan.lists_on_host &&
-                   ((plan.int8_search && s.probe.i8) || (plan.f16_sweep0 && s.probe.f16)) && [] {
-                     auto const* v = std::getenv("SIRIUS_VSS_GROUPED_SWEEP0");
-                     return v == nullptr || std::string_view{v} != "0";
-                   }();
+                   ((plan.int8_search && s.probe.i8) || (plan.f16_sweep0 && s.probe.f16));
 }
 
 /// Sets up a pass over the corpus: which chunks it reads and how, and the bounds it starts from.
@@ -518,12 +515,8 @@ void sirius_physical_vector_join_stream::clustered_search::begin_sweep(int which
   stretches.clear();
   if (!building_for_pairs) { stage_first_of_pass(); }
   // Over a scanned corpus both sweeps stage the same chunks the same way, and sweep 1's are known
-  // now: sweep 0's read-ahead runs on into them. SIRIUS_VSS_READ_AHEAD_ACROSS=0 stops it at the
-  // pass's end.
-  auto const* across_env = std::getenv("SIRIUS_VSS_READ_AHEAD_ACROSS");
-  bool const across      = across_env == nullptr || std::string_view{across_env} != "0";
-  walk.set_following(which == 0 && plan.any_bounded && _lists == nullptr && !building_for_pairs &&
-                         across
+  // now: sweep 0's read-ahead runs on into them.
+  walk.set_following(which == 0 && plan.any_bounded && _lists == nullptr && !building_for_pairs
                        ? &s.needed_chunks
                        : nullptr);
   if (sweep == 0 && plan.seed) { start_seeded_sweep0(); }

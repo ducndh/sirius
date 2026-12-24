@@ -1049,6 +1049,107 @@ void create_lists_tables(KMeansFixture& fixture,
                  "_probe', tier => 'gpu', format => 'duckdb');");
 }
 
+/// By probe id, corpus ids and their distances, nearest first.
+using cpu_neighbours = std::map<std::string, std::vector<std::pair<std::string, double>>>;
+
+/// What a top-@p k join of the pinned @p probe with the pinned @p corpus (`id`, `vec` of width
+/// @p dim) through the @p n_probes clusters of @p clustering nearest each probe row has to choose
+/// from, for every @p stride-th probe id: DuckDB's FP64 distances on the CPU over the rows
+/// sirius_kmeans_assign() puts in those clusters, 32 rows past the k-th, so that rows tied with it
+/// are among them. @p n_probes 0 takes every corpus row. @p metric: l2 or cosine distance.
+cpu_neighbours cpu_routed_neighbours(duckdb::Connection& con,
+                                     std::string const& probe,
+                                     std::string const& corpus,
+                                     std::string const& clustering,
+                                     int dim,
+                                     int n_probes,
+                                     int k,
+                                     int stride                = 1,
+                                     std::string const& metric = "l2")
+{
+  auto const wide   = ".vec::DOUBLE[" + std::to_string(dim) + "]";
+  auto const assign = [&](std::string const& table, int probes) {
+    return "sirius_kmeans_assign('" + table + "','vec','" + clustering + "', n_probes => " +
+           std::to_string(probes) + ")";
+  };
+  // The sampled probe rows first, so the joins below are theirs alone.
+  auto const sampled = "WITH q AS MATERIALIZED (SELECT p.id, p" + wide + " AS vec" +
+                       (n_probes == 0 ? " FROM " + probe + " p"
+                                      : ", a.cluster_id FROM " + probe + " p JOIN " +
+                                          assign(probe, n_probes) + " a ON a.row_id = p.rowid") +
+                       " WHERE p.id % " + std::to_string(stride) + " = 0) ";
+  auto const from = n_probes == 0
+                      ? "q, " + corpus + " c"
+                      : "q JOIN " + assign(corpus, 1) + " b ON b.cluster_id = q.cluster_id JOIN " +
+                          corpus + " c ON c.rowid = b.row_id";
+  auto const sql =
+    sampled +
+    "SELECT left_id, right_id, distance FROM (SELECT q.id AS left_id, c.id AS right_id, " +
+    (metric == "cosine" ? "array_cosine_distance" : "array_distance") + "(q.vec, c" + wide +
+    ") AS distance FROM " + from +
+    ") QUALIFY row_number() OVER (PARTITION BY left_id ORDER BY distance, right_id) <= " +
+    std::to_string(k + 32) + ";";
+  cpu_neighbours out;
+  for (auto const& r : ok_rows(con, sql)) {
+    out[r.at(0)].emplace_back(r.at(1), std::stod(r.at(2)));
+  }
+  // ok_rows() orders its rows as text.
+  for (auto& [left, nearest] : out) {
+    std::ranges::stable_sort(nearest, {}, &std::pair<std::string, double>::second);
+  }
+  return out;
+}
+
+/// How many of the probe rows of @p want a top-@p k join's @p rows (left_id, right_id, distance)
+/// answer wrongly: too few or repeated neighbours, one farther than the k-th, or a distance other
+/// than DuckDB's. Distances within 4e-6 of each other are equal.
+std::size_t rows_off_reference(std::vector<std::vector<std::string>> const& rows,
+                               cpu_neighbours const& want,
+                               std::size_t k)
+{
+  constexpr double kEqual = 4e-6;
+  std::map<std::string, std::map<std::string, double>> got;
+  std::size_t repeated = 0;
+  for (auto const& r : rows) {
+    if (want.contains(r.at(0))) {
+      repeated += !got[r.at(0)].emplace(r.at(1), std::stod(r.at(2))).second;
+    }
+  }
+  REQUIRE(repeated == 0);
+  REQUIRE_FALSE(want.empty());
+  std::size_t wrong = 0, short_rows = 0, unknown = 0;
+  double past_kth = 0, distance_off = 0;
+  for (auto const& [left, nearest] : want) {
+    auto const& mine = got[left];
+    auto const n     = std::min(k, nearest.size());
+    auto const kth   = nearest.at(n - 1).second;
+    bool ok          = mine.size() == n;
+    short_rows += !ok;
+    std::map<std::string, double> const reference(nearest.begin(), nearest.end());
+    for (auto const& [right, reported] : mine) {
+      auto const at = reference.find(right);
+      if (at == reference.end()) {
+        ++unknown;
+        ok = false;
+        continue;
+      }
+      auto const past = at->second - kth;
+      auto const off  = std::abs(reported - at->second);
+      ok              = ok && past <= kEqual * kth && off <= kEqual * at->second;
+      past_kth        = std::max(past_kth, kth > 0 ? past / kth : past);
+      distance_off    = std::max(distance_off, at->second > 0 ? off / at->second : off);
+    }
+    wrong += !ok;
+  }
+  if (wrong != 0) {
+    WARN(wrong << " of " << want.size() << " probe rows: " << short_rows
+               << " with too few or many, " << unknown << " neighbours far past the k-th, "
+               << past_kth << " the farthest past it, " << distance_off
+               << " the most a distance is off");
+  }
+  return wrong;
+}
+
 }  // namespace
 
 TEST_CASE_METHOD(KMeansFixture,
@@ -1205,9 +1306,8 @@ TEST_CASE_METHOD(
   // rows at distances 0.5, 0.5001, ..., 0.5059 (along +-30 axes): near ties, all within the codes'
   // error of each other, so all 60 are re-scored. 2,000 far rows (components in [3, 4)) come first,
   // so a seed's sample is loose and every probe row's own rows reach the re-score in its first
-  // stretch. No two of a row's distances tie exactly (an exact tie at the k-th distance may keep
-  // either pair, with or without the trim), so the answer must be the untrimmed one exactly, ids
-  // and distances: over one list and over four, per row and global, lists on device or host.
+  // stretch. The answer must be DuckDB's: over one list and over four, per row and global, lists on
+  // device or host.
   auto const storage  = GENERATE(std::string("float16"), std::string("int8"));
   auto const tier     = GENERATE(std::string("auto"), std::string("host"));
   auto const clusters = GENERATE(1, 4);
@@ -1250,7 +1350,6 @@ TEST_CASE_METHOD(
   struct unset_on_exit {
     ~unset_on_exit()
     {
-      ::unsetenv("SIRIUS_VSS_GAP_RESCORE");
       ::unsetenv("SIRIUS_VECTOR_JOIN_PHASE_DEBUG");
       ::unsetenv("SIRIUS_VSS_SEED");
     }
@@ -1260,6 +1359,18 @@ TEST_CASE_METHOD(
   // as tight as host lists start from. On the device they also run seeded (SIRIUS_VSS_SEED=force),
   // so the trim is checked inside the seeded sweep's stretches for INT8 as well as FLOAT16.
   bool const int8_unseeded = storage == "int8" && clusters == 4;
+  // Every cluster is probed, so the answer is the exact join's.
+  auto const nearest =
+    cpu_routed_neighbours(*con, prefix + "_probe", prefix + "_corpus", "", 64, 0, 10);
+  // Over the whole join (join_mode => 'global'), the 10 nearest pairs.
+  std::vector<std::tuple<double, std::string, std::string>> nearest_pairs;
+  for (auto const& [left, of_row] : nearest) {
+    for (auto const& [right, distance] : of_row) {
+      nearest_pairs.emplace_back(distance, left, right);
+    }
+  }
+  std::sort(nearest_pairs.begin(), nearest_pairs.end());
+  nearest_pairs.resize(10);
   std::vector<std::string> seed_modes{""};
   if (int8_unseeded && tier == "auto") { seed_modes.push_back("force"); }
   for (auto const& seed_mode : seed_modes)
@@ -1296,16 +1407,25 @@ TEST_CASE_METHOD(
             log.c_str() + line, "gap re-score: %lld of %lld", &out.rescored, &out.candidates) == 2);
         return out;
       };
-      ::setenv("SIRIUS_VSS_GAP_RESCORE", "0", 1);
-      auto const untrimmed = ok_rows(*con, join("_probe"));
-      ::unsetenv("SIRIUS_VSS_GAP_RESCORE");
       auto const [trimmed, rescored, candidates] = run_trimmed("_probe");
       auto const even = run_trimmed("_even"), odd = run_trimmed("_odd");
       INFO(prefix << mode << " seed '" << seed_mode << "': " << rescored << " of " << candidates
                   << " re-scored; even rows alone " << even.rescored << " of " << even.candidates
                   << ", odd " << odd.rescored << " of " << odd.candidates);
-      REQUIRE(untrimmed.size() == (std::string(mode).empty() ? 640u : 10u));
-      CHECK(trimmed == untrimmed);
+      if (std::string(mode).empty()) {
+        REQUIRE(trimmed.size() == 640u);
+        CHECK(rows_off_reference(trimmed, nearest, 10) == 0);
+      } else {
+        REQUIRE(trimmed.size() == 10u);
+        std::size_t missing = 0;
+        for (auto const& [distance, left, right] : nearest_pairs) {
+          missing += std::none_of(trimmed.begin(), trimmed.end(), [&](auto const& r) {
+            return r.at(0) == left && r.at(1) == right &&
+                   std::abs(std::stod(r.at(2)) - distance) <= 4e-6 * distance;
+          });
+        }
+        CHECK(missing == 0);
+      }
       // Each even probe's 50 rows at ~1.4 are dropped; each odd probe keeps its 60 near ties. Host
       // lists over four partitions, and unseeded INT8 lists, start sweep 1 from each row's nearest
       // partition, a bound that already lets through only the rows' own 10 and 60: nothing is left
@@ -1329,8 +1449,7 @@ TEST_CASE_METHOD(KMeansFixture,
 {
   // 272 = 16 x 17 has no structured rotation; 3,072 rows are past the 512 words a tile holds whole.
   auto const dim    = GENERATE(272, 512, 768, 3072);
-  auto const rotate = GENERATE(std::string("1"), std::string("dense"), std::string("host"));
-  if (rotate == "host" && dim > 768) { return; }  // tens of seconds a build, and no new path
+  auto const rotate = GENERATE(std::string("1"), std::string("dense"));
   // Early components carry most of the energy, the shape a rotation exists to spread.
   auto const gen = [&](const std::string& seed) {
     return "list_transform(range(" + std::to_string(dim) + "), lambda d: ((hash(i * 10000 + d + " +
@@ -3284,11 +3403,12 @@ true_distances distances_of(std::vector<double> const& probes,
 /// Lists over `prefix`'s 16-d tables, of 8,000 rows and 500 probe rows, whose half rows are off by
 /// more than an FP32 search can tell apart: a join must answer as the FP32 rows do. Every cluster
 /// probed, top-k and radius, ids and distances; two clusters probed, the distances it reports.
+/// With @p past_half one more probe row, not checked, lies past half precision's range.
 void check_answers_from_fp32_rows(KMeansFixture& fixture,
                                   std::string const& prefix,
                                   std::string const& tier,
                                   std::string const& metric,
-                                  std::string const& list_args)
+                                  bool past_half = false)
 {
   auto const gen = [](std::string const& seed) {
     return "list_transform(range(16), lambda d: ((hash(i * 1000 + d + " + seed +
@@ -3300,6 +3420,14 @@ void check_answers_from_fp32_rows(KMeansFixture& fixture,
                  " AS vec FROM range(8000) t(i);");
   fixture.run_ok("CREATE TABLE " + probe + " AS SELECT i::INTEGER AS id, " + gen("100000000") +
                  " AS vec FROM range(500) t(i);");
+  auto const truth = distances_of(rows_as_stored(*fixture.con, probe, 500, 16),
+                                  rows_as_stored(*fixture.con, corpus, 8000, 16),
+                                  16,
+                                  metric == "cosine");
+  if (past_half) {
+    fixture.run_ok("INSERT INTO " + probe +
+                   " SELECT 500, list_transform(range(16), lambda d: 70000.0::FLOAT)::FLOAT[16];");
+  }
   fixture.run_ok("CHECKPOINT;");
   fixture.run_ok("SELECT * FROM pin_table(name => '" + corpus + "', tier => '" + tier +
                  "', format => 'duckdb');");
@@ -3309,19 +3437,16 @@ void check_answers_from_fp32_rows(KMeansFixture& fixture,
   fixture.run_ok("SELECT * FROM sirius_kmeans_fit('" + corpus + "','vec', name => '" + prefix +
                  "_c', n_clusters => 8);");
   fixture.run_ok("SELECT * FROM sirius_kmeans_build_lists('" + corpus + "','vec','" + prefix +
-                 "_c', storage => 'float16'" + list_args + ");");
+                 "_c', storage => 'float16');");
 
-  auto& con        = *fixture.con;
-  auto const truth = distances_of(rows_as_stored(con, probe, 500, 16),
-                                  rows_as_stored(con, corpus, 8000, 16),
-                                  16,
-                                  metric == "cosine");
   auto const fetch = [&](std::string const& args) {
-    return ok_rows(con,
-                   "SELECT left_id, right_id, distance FROM sirius_knn_join('" + probe +
-                     "','vec','" + corpus + "','vec', metric => '" + metric +
-                     "', output_type => 'distance', search_mode => 'approx', clustering => '" +
-                     prefix + "_c', " + args + ");");
+    auto rows = ok_rows(*fixture.con,
+                        "SELECT left_id, right_id, distance FROM sirius_knn_join('" + probe +
+                          "','vec','" + corpus + "','vec', metric => '" + metric +
+                          "', output_type => 'distance', search_mode => 'approx', clustering => '" +
+                          prefix + "_c', " + args + ");");
+    std::erase_if(rows, [](auto const& r) { return r.at(0) == "500"; });
+    return rows;
   };
   auto const tolerance      = [](double v) { return 2e-6 * std::max(std::fabs(v), 1.0); };
   auto const check_reported = [&](std::vector<std::vector<std::string>> const& rows) {
@@ -3397,22 +3522,15 @@ TEST_CASE_METHOD(KMeansFixture,
   // Lists built without metric => 'cosine' are not unit rows, so no coded search takes the join;
   // the FP32 search then has to read the kept FP32 rows, on both tiers.
   auto const tier = GENERATE(std::string("gpu"), std::string("host"));
-  check_answers_from_fp32_rows(*this, "kmcr_" + tier, tier, "cosine", "");
+  check_answers_from_fp32_rows(*this, "kmcr_" + tier, tier, "cosine");
 }
 
 TEST_CASE_METHOD(KMeansFixture,
-                 "FLOAT16 lists answer from the FP32 rows with the bounded search switched off",
+                 "FLOAT16 lists answer from the FP32 rows for a probe row past half's range",
                  "[integration][gpu_execution][array][vss][kmeans][approx][lists]")
 {
-  struct unset_on_exit {
-    ~unset_on_exit() { ::unsetenv("SIRIUS_VSS_BOUND_GEMM"); }
-  } unset_env;
-  ::setenv("SIRIUS_VSS_BOUND_GEMM", "0", 1);
-  SECTION("an l2 join") { check_answers_from_fp32_rows(*this, "kmcr_off_l2", "gpu", "l2", ""); }
-  SECTION("a cosine join over unit rows")
-  {
-    check_answers_from_fp32_rows(*this, "kmcr_off_u", "gpu", "cosine", ", metric => 'cosine'");
-  }
+  // The half filter cannot bound such a row, so the FP32 search takes the whole block.
+  check_answers_from_fp32_rows(*this, "kmcr_past", "gpu", "l2", true);
 }
 
 TEST_CASE_METHOD(KMeansFixture,
@@ -3459,13 +3577,13 @@ TEST_CASE_METHOD(KMeansFixture,
 }
 
 TEST_CASE_METHOD(KMeansFixture,
-                 "an FP16 nearest-cluster sweep on the tensor cores gives what the FP32 GEMM gives",
+                 "an FP16 nearest-cluster sweep on the tensor cores gives DuckDB's answer",
                  "[integration][gpu_execution][array][vss][kmeans][approx][lists]")
 {
   // Unseeded, sweep 0 over FLOAT16 lists ranks each row's nearest cluster from the stored half
-  // rows; SIRIUS_VSS_F16_GEMM=0 widens them and ranks with the FP32 GEMM. Sweep 0 only sets the
-  // bound, re-scored in FP32, so the answers -- re-scored too -- must be the same pairs at the same
-  // distances on both tiers, for L2 and cosine lists.
+  // rows. It only sets the bound, so the answers, re-scored in FP32, must be the nearest rows of
+  // the clusters probed at their FP32 rows' distances, on both tiers, for L2 and cosine lists. The
+  // cosine join is checked through every cluster, where its routing does not matter.
   auto const tier   = GENERATE(std::string("gpu"), std::string("host"));
   auto const metric = GENERATE(std::string("l2"), std::string("cosine"));
   auto const prefix = "kmf16_" + tier + "_" + metric;
@@ -3474,41 +3592,29 @@ TEST_CASE_METHOD(KMeansFixture,
          "_c', n_clusters => 16);");
   run_ok("SELECT * FROM sirius_kmeans_build_lists('" + prefix + "_corpus','vec','" + prefix +
          "_c', storage => 'float16', metric => '" + metric + "');");
-  auto const score = metric == "cosine" ? "similarity" : "distance";
-  auto const fetch = [&](const std::string& args) {
-    std::vector<std::tuple<std::string, std::string, double>> out;
-    for (auto const& r : ok_rows(
-           *con,
-           std::string("SELECT left_id, right_id, ") + score + " FROM sirius_knn_join('" + prefix +
-             "_probe','vec','" + prefix + "_corpus','vec', metric => '" + metric +
-             "', search_mode => 'approx', clustering => '" + prefix + "_c', " + args + ");")) {
-      out.emplace_back(r.at(0), r.at(1), std::stod(r.at(2)));
-    }
-    std::sort(out.begin(), out.end());
-    return out;
-  };
-  ::setenv("SIRIUS_VSS_SEED", "0", 1);
-  struct unset_on_exit {
-    ~unset_on_exit()
-    {
-      ::unsetenv("SIRIUS_VSS_SEED");
-      ::unsetenv("SIRIUS_VSS_F16_GEMM");
-    }
-  } unset_env;
-  for (auto const probes : {1, 4}) {
+  scoped_env env;
+  env.set("SIRIUS_VSS_SEED", "0");
+  auto const probe_counts = metric == "cosine" ? std::vector<int>{16} : std::vector<int>{1, 4, 16};
+  for (auto const probes : probe_counts) {
+    auto const nearest = cpu_routed_neighbours(*con,
+                                               prefix + "_probe",
+                                               prefix + "_corpus",
+                                               prefix + "_c",
+                                               256,
+                                               probes == 16 ? 0 : probes,
+                                               10,
+                                               1,
+                                               metric);
     for (auto const k : {2, 10}) {
-      auto const args = "n_probes => " + std::to_string(probes) + ", k => " + std::to_string(k);
-      auto const half = fetch(args);
-      ::setenv("SIRIUS_VSS_F16_GEMM", "0", 1);
-      auto const widened = fetch(args);
-      ::unsetenv("SIRIUS_VSS_F16_GEMM");
-      REQUIRE(half.size() == static_cast<std::size_t>(50 * k));
-      REQUIRE(half.size() == widened.size());
-      for (std::size_t i = 0; i < half.size(); ++i) {
-        CHECK(std::get<0>(half[i]) == std::get<0>(widened[i]));
-        CHECK(std::get<1>(half[i]) == std::get<1>(widened[i]));
-        CHECK(std::get<2>(half[i]) == std::get<2>(widened[i]));
-      }
+      auto const rows = ok_rows(
+        *con,
+        "SELECT left_id, right_id, distance FROM sirius_knn_join('" + prefix + "_probe','vec','" +
+          prefix + "_corpus','vec', metric => '" + metric +
+          "', output_type => 'distance', search_mode => 'approx', clustering => '" + prefix +
+          "_c', n_probes => " + std::to_string(probes) + ", k => " + std::to_string(k) + ");");
+      INFO("n_probes " << probes << ", k " << k);
+      REQUIRE(rows.size() == static_cast<std::size_t>(50 * k));
+      CHECK(rows_off_reference(rows, nearest, static_cast<std::size_t>(k)) == 0);
     }
   }
 }
@@ -3543,15 +3649,11 @@ TEST_CASE_METHOD(KMeansFixture,
     return out;
   };
   // Seeded, each ~4,400-row cluster is filtered in three stretches (1,024 sample rows, 1,024, the
-  // rest) with a merge between them; SIRIUS_VSS_SEED_TIGHTEN=0 filters it whole under the seed.
+  // rest) with a merge between them.
   // FLOAT16 lists are seeded by default; INT8 lists of partitions this small (under kSeedInt8Rows
   // rows) are not, so they are seeded with SIRIUS_VSS_SEED=force, and their default is the GEMM.
   struct unset_on_exit {
-    ~unset_on_exit()
-    {
-      ::unsetenv("SIRIUS_VSS_SEED");
-      ::unsetenv("SIRIUS_VSS_SEED_TIGHTEN");
-    }
+    ~unset_on_exit() { ::unsetenv("SIRIUS_VSS_SEED"); }
   } unset_env;
   auto const seed_on = [&] {
     if (storage == "int8") {
@@ -3565,22 +3667,16 @@ TEST_CASE_METHOD(KMeansFixture,
       auto const args = "n_probes => " + std::to_string(probes) + ", k => " + std::to_string(k);
       seed_on();
       auto const seeded = fetch(args);
-      ::setenv("SIRIUS_VSS_SEED_TIGHTEN", "0", 1);
-      auto const whole = fetch(args);
-      ::unsetenv("SIRIUS_VSS_SEED_TIGHTEN");
       ::setenv("SIRIUS_VSS_SEED", "0", 1);
       auto const gemm = fetch(args);
       ::unsetenv("SIRIUS_VSS_SEED");
       auto const by_default = fetch(args);
       REQUIRE(seeded.size() == gemm.size());
-      REQUIRE(whole.size() == gemm.size());
       REQUIRE(by_default.size() == gemm.size());
       REQUIRE(seeded.size() == static_cast<std::size_t>(50 * k));
       for (std::size_t i = 0; i < seeded.size(); ++i) {
         CHECK(seeded[i].first == gemm[i].first);
         CHECK(std::abs(seeded[i].second - gemm[i].second) <= 1e-5 * std::max(1.0, gemm[i].second));
-        CHECK(whole[i].first == gemm[i].first);
-        CHECK(std::abs(whole[i].second - gemm[i].second) <= 1e-5 * std::max(1.0, gemm[i].second));
         CHECK(by_default[i].first == gemm[i].first);
         CHECK(std::abs(by_default[i].second - gemm[i].second) <=
               1e-5 * std::max(1.0, gemm[i].second));
@@ -4048,34 +4144,13 @@ TEST_CASE("lists stay off a device too small to also run a join over them",
   ok_rows(con, "SELECT * FROM unpin_table('lh_probe');");
 }
 
-namespace {
-
-/// Sorted @p rows (left_id, right_id, distance) of a top-k join with the neighbours at each probe
-/// row's k-th distance unnamed: of several rows tied there, the join may keep any.
-std::vector<std::vector<std::string>> without_kth_ids(std::vector<std::vector<std::string>> rows)
-{
-  std::map<std::string, float> kth;
-  for (auto const& r : rows) {
-    auto const d = std::stof(r.at(2));
-    auto const p = kth.emplace(r.at(0), d).first;
-    p->second    = std::max(p->second, d);
-  }
-  for (auto& r : rows) {
-    if (std::stof(r.at(2)) == kth.at(r.at(0))) { r.at(1) = "k-th"; }
-  }
-  std::sort(rows.begin(), rows.end());
-  return rows;
-}
-
-}  // namespace
-
 TEST_CASE_METHOD(KMeansFixture,
-                 "the grouped nearest-cluster pass answers as one call per cluster does",
+                 "the grouped nearest-cluster pass gives DuckDB's answer",
                  "[integration][gpu_execution][array][vss][kmeans][approx][lists]")
 {
   // Clusters of ~4,400 rows are too large to seed from a sample, so lossy lists search each probe
-  // row's nearest cluster in full first: in one launch for every cluster, or one call per cluster.
-  // FLOAT16 lists do so only with the seed off.
+  // row's nearest cluster in full first, in one launch for every cluster. FLOAT16 lists do so only
+  // with the seed off. Every 50th of the 10,000 probe rows is checked.
   // 1 MiB scan batches cut the pin, and so the lists, into ~1,000-row chunks that clusters span.
   run_ok("SET scan_task_batch_size = 1048576;");
   create_lists_tables(*this, "kgs", "gpu");
@@ -4095,13 +4170,13 @@ TEST_CASE_METHOD(KMeansFixture,
         "SELECT left_id, right_id, distance FROM sirius_knn_join('kgs_many','vec','kgs_corpus',"
         "'vec', metric => 'l2', k => 10, search_mode => 'approx', clustering => '" +
         name + "', n_probes => " + std::to_string(probes) + ");";
-      setenv("SIRIUS_VSS_GROUPED_SWEEP0", "0", 1);
-      auto const per_cluster = without_kth_ids(ok_rows(*con, sql));
-      unsetenv("SIRIUS_VSS_GROUPED_SWEEP0");
-      auto const grouped = without_kth_ids(ok_rows(*con, sql));
+      auto const grouped = ok_rows(*con, sql);
       INFO("storage " << storage << ", n_probes " << probes);
       REQUIRE(grouped.size() == 10000 * 10);
-      CHECK(grouped == per_cluster);
+      auto const nearest = cpu_routed_neighbours(
+        *con, "kgs_many", "kgs_corpus", name, 256, probes == 16 ? 0 : probes, 10, 350);
+      REQUIRE(nearest.size() == 200);
+      CHECK(rows_off_reference(grouped, nearest, 10) == 0);
     }
   }
   run_ok("SELECT * FROM unpin_table('kgs_many');");
@@ -4133,7 +4208,6 @@ TEST_CASE_METHOD(KMeansFixture,
   struct unset_on_exit {
     ~unset_on_exit()
     {
-      ::unsetenv("SIRIUS_VSS_DEVICE_BLOCKS");
       ::unsetenv("SIRIUS_VSS_PROBE_BLOCK_ROWS");
       ::unsetenv("SIRIUS_VSS_SWEEP0");
     }
@@ -4149,23 +4223,18 @@ TEST_CASE_METHOD(KMeansFixture,
     return std::stoll(ok_rows(*con, sql).at(0).at(0));
   };
   struct mode {
-    char const* device_blocks;
     char const* block_rows;
     char const* sweep0;
   };
   // The first is one seeded task per probe chunk; the last is whatever the planner picks.
-  std::vector<mode> const modes{{"0", nullptr, "seed"},
-                                {"0", nullptr, "ranked"},
-                                {nullptr, "50000", "seed"},
-                                {nullptr, "50000", "ranked"},
-                                {nullptr, nullptr, nullptr}};
+  std::vector<mode> const modes{
+    {"0", "seed"}, {"0", "ranked"}, {"50000", "seed"}, {"50000", "ranked"}, {nullptr, nullptr}};
   for (auto const probes : {1, 4, 16}) {
     auto const join =
       "SELECT left_id, distance FROM sirius_knn_join('kdb_probe','vec','kdb_corpus','vec', "
       "metric => 'l2', k => 10, search_mode => 'approx', clustering => 'kdb_c', n_probes => " +
       std::to_string(probes) + ")";
     for (std::size_t m = 0; m < modes.size(); ++m) {
-      set_or_unset("SIRIUS_VSS_DEVICE_BLOCKS", modes[m].device_blocks);
       set_or_unset("SIRIUS_VSS_PROBE_BLOCK_ROWS", modes[m].block_rows);
       set_or_unset("SIRIUS_VSS_SWEEP0", modes[m].sweep0);
       run_ok("CREATE OR REPLACE TABLE kdb_" + std::to_string(m) + " AS " + join + ";");
@@ -4462,11 +4531,7 @@ TEST_CASE_METHOD(KMeansFixture,
   // or sit far from its FP32 distances: a bound from its k-th code that fell short of the true
   // k-th FP32 distance would drop true pairs. The second table is uniform in [0, 1).
   struct unset_on_exit {
-    ~unset_on_exit()
-    {
-      ::unsetenv("SIRIUS_VSS_SWEEP0");
-      ::unsetenv("SIRIUS_VSS_SWEEP0_CODE_BOUND");
-    }
+    ~unset_on_exit() { ::unsetenv("SIRIUS_VSS_SWEEP0"); }
   } unset_env;
   ::setenv("SIRIUS_VSS_SWEEP0", "ranked", 1);
   struct set_shape {
@@ -4498,14 +4563,8 @@ TEST_CASE_METHOD(KMeansFixture,
     auto const join = "SELECT left_id, distance FROM sirius_knn_join('" + p + "_probe','vec','" +
                       p + "_corpus','vec', metric => 'l2', k => 10, search_mode => 'approx', " +
                       "clustering => '" + p + "_c', n_probes => 4);";
-    auto const reference = cpu_exact_top_k(*con, p, 10, 1);
-    ::unsetenv("SIRIUS_VSS_SWEEP0_CODE_BOUND");
-    auto const from_codes = exact_distances(*con, join);
-    ::setenv("SIRIUS_VSS_SWEEP0_CODE_BOUND", "0", 1);
-    auto const read = exact_distances(*con, join);
     INFO("table " << p);
-    CHECK(relative_mismatches(from_codes, reference) == 0);
-    CHECK(relative_mismatches(read, reference) == 0);
+    CHECK(relative_mismatches(exact_distances(*con, join), cpu_exact_top_k(*con, p, 10, 1)) == 0);
     run_ok("SELECT * FROM unpin_table('" + p + "_probe');");
     run_ok("SELECT * FROM unpin_table('" + p + "_corpus');");
   }
@@ -4881,7 +4940,7 @@ TEST_CASE_METHOD(KMeansFixture,
   struct unset_on_exit {
     ~unset_on_exit()
     {
-      ::unsetenv("SIRIUS_VSS_INT8_NO_SEED");
+      ::unsetenv("SIRIUS_VSS_SEED");
       ::unsetenv("SIRIUS_VSS_PAIRS_TO_HOST");
       ::unsetenv("SIRIUS_VECTOR_JOIN_PHASE_DEBUG");
       ::unsetenv("SIRIUS_VSS_INT8_ROTATE");
@@ -4925,9 +4984,9 @@ TEST_CASE_METHOD(KMeansFixture,
     if (*cut != 0) { ::setenv("SIRIUS_VSS_PAIRS_TO_HOST", cut, 1); }
     CHECK(relative_mismatches(exact_distances(*con, join(p + "_one", 1)), reference) == 0);
     CHECK(relative_mismatches(exact_distances(*con, join(p + "_four", 4)), reference) == 0);
-    ::setenv("SIRIUS_VSS_INT8_NO_SEED", "0", 1);
+    ::setenv("SIRIUS_VSS_SEED", "force", 1);
     CHECK(relative_mismatches(exact_distances(*con, join(p + "_one", 1)), reference) == 0);
-    ::unsetenv("SIRIUS_VSS_INT8_NO_SEED");
+    ::unsetenv("SIRIUS_VSS_SEED");
     ::unsetenv("SIRIUS_VSS_PAIRS_TO_HOST");
   }
   auto const log_of = [&](std::string const& sql) {
@@ -4945,11 +5004,11 @@ TEST_CASE_METHOD(KMeansFixture,
   CHECK(no_seed.find("single list without a seed 1") != std::string::npos);
   // A seed's first piece is every row, 6M pairs at once: the slice has to be cut, not just asked to
   // be.
-  ::setenv("SIRIUS_VSS_INT8_NO_SEED", "0", 1);
+  ::setenv("SIRIUS_VSS_SEED", "force", 1);
   ::setenv("SIRIUS_VSS_PAIRS_TO_HOST", "force", 1);
   auto const log = log_of(join(p + "_one", 1));
   ::unsetenv("SIRIUS_VSS_PAIRS_TO_HOST");
-  ::unsetenv("SIRIUS_VSS_INT8_NO_SEED");
+  ::unsetenv("SIRIUS_VSS_SEED");
   INFO(log);
   CHECK(log.find("slice cuts") != std::string::npos);
 }
@@ -5476,13 +5535,12 @@ TEST_CASE("an attempt that runs out of memory holding chunks read ahead is retri
   }
 }
 
-TEST_CASE("reading ahead into the next sweep leaves a scanned join's answer as it was",
+TEST_CASE("a scanned join that reads ahead into the next sweep gives DuckDB's answer",
           "[vss][kmeans][approx][scan_bounded][isolated_context]")
 {
   RUN_IN_EACH_TIER();
-  // Sweep 0's read-ahead runs on into sweep 1's first chunks. The answer is the one each pass
-  // reading its own chunks gives: the same (row, distance) multiset, and the same neighbours
-  // short of each row's k-th distance (which of rows tied there a row keeps is not fixed).
+  // Sweep 0's read-ahead runs on into sweep 1's first chunks. The answer is the nearest rows of the
+  // clusters probed, checked for 100 probe rows.
   sirius::test::scratch_dir scratch{"read_across"};
   sirius::test::shared_test_env env(write_block_rows_yaml(scratch, 4000000000, 4000000000, ""));
   auto con = env.make_connection();
@@ -5494,62 +5552,34 @@ TEST_CASE("reading ahead into the next sweep leaves a scanned join's answer as i
     ~unset_on_exit()
     {
       ::unsetenv("SIRIUS_VSS_PROBE_BLOCK_ROWS");
-      ::unsetenv("SIRIUS_VSS_READ_AHEAD_ACROSS");
       ::unsetenv("SIRIUS_VSS_FIRST_MET");
     }
   } unset_env;
   ::setenv("SIRIUS_VSS_PROBE_BLOCK_ROWS", "150000", 1);
   // A nearest-cluster sweep before the full one, as the first-met rule picks for a large corpus.
   ::setenv("SIRIUS_VSS_FIRST_MET", "0", 1);
-  using answer   = std::vector<std::tuple<long long, double, long long>>;
-  auto const run = [&](std::string const& probe) {
-    answer out;
-    for (auto const& r :
-         ok_rows(con, scanned_join_sql("rac", probe, "left_id, distance, right_id"))) {
-      out.emplace_back(std::stoll(r.at(0)), std::stod(r.at(1)), std::stoll(r.at(2)));
-    }
-    std::sort(out.begin(), out.end());
-    return out;
-  };
-  for (auto const& [label, probe] :
-       {std::pair<std::string, std::string>{"self", "rac_corpus"},
-        std::pair<std::string, std::string>{"two-table", "rac_probe"}}) {
+  for (auto const& [label, probe, stride] :
+       {std::tuple<std::string, std::string, int>{"self", "rac_corpus", 6000},
+        std::tuple<std::string, std::string, int>{"two-table", "rac_probe", 3000}}) {
     DYNAMIC_SECTION(label)
     {
-      ::setenv("SIRIUS_VSS_READ_AHEAD_ACROSS", "0", 1);
-      auto const a     = sirius::test::get_vector_join_block_stats(con);
-      auto const apart = run(probe);
-      auto const b     = sirius::test::get_vector_join_block_stats(con);
-      ::unsetenv("SIRIUS_VSS_READ_AHEAD_ACROSS");
-      auto const across = run(probe);
-      auto const c      = sirius::test::get_vector_join_block_stats(con);
-      CHECK(b.chunks_read_across == a.chunks_read_across);
-      CHECK(c.chunks_read_across > b.chunks_read_across);
-      REQUIRE(apart.size() == across.size());
-      std::size_t distances = 0;
-      for (std::size_t i = 0; i < apart.size(); ++i) {
-        distances += std::get<0>(apart[i]) != std::get<0>(across[i]) ||
-                     std::get<1>(apart[i]) != std::get<1>(across[i]);
+      std::set<std::string> const tables{"rac_corpus", probe};
+      for (auto const& t : tables) {
+        ok_rows(con,
+                "SELECT * FROM pin_table(name => '" + t + "', tier => 'gpu', format => 'duckdb');");
       }
-      CHECK(distances == 0);
-      // Per row, the neighbours nearer than its k-th distance.
-      auto const inside = [](answer const& x) {
-        std::vector<std::pair<long long, long long>> out;
-        for (std::size_t i = 0; i < x.size();) {
-          auto e = i;
-          while (e < x.size() && std::get<0>(x[e]) == std::get<0>(x[i])) {
-            ++e;
-          }
-          auto const kth = std::get<1>(x[e - 1]);
-          for (auto r = i; r < e; ++r) {
-            if (std::get<1>(x[r]) < kth) { out.emplace_back(std::get<0>(x[r]), std::get<2>(x[r])); }
-          }
-          i = e;
-        }
-        std::sort(out.begin(), out.end());
-        return out;
-      };
-      CHECK(inside(apart) == inside(across));
+      auto const nearest =
+        cpu_routed_neighbours(con, probe, "rac_corpus", "rac_c", 128, 16, 10, stride);
+      for (auto const& t : tables) {
+        ok_rows(con, "SELECT * FROM unpin_table('" + t + "');");
+      }
+      REQUIRE(nearest.size() == 100);
+      auto const before = sirius::test::get_vector_join_block_stats(con);
+      auto const rows = ok_rows(con, scanned_join_sql("rac", probe, "left_id, right_id, distance"));
+      auto const after = sirius::test::get_vector_join_block_stats(con);
+      CHECK(after.chunks_read_across > before.chunks_read_across);
+      REQUIRE(rows.size() == (label == "self" ? 600000u : 300000u) * 10u);
+      CHECK(rows_off_reference(rows, nearest, 10) == 0);
     }
   }
 }
@@ -7235,19 +7265,6 @@ TEST_CASE("a threshold join's pair task reads a spilled corpus's chunks ahead of
        << "read-ahead thread: " << after.corpus_read_ahead - before.corpus_read_ahead);
   CHECK(pairs_differing(con, "pta_off", "pta_on", eps) == 0);
   CHECK(pairs_twice(con, "pta_on") == 0);
-
-  // With the reader switched off a read from disk runs on the task's own thread, still ahead of
-  // the chunk's search.
-  scoped_env vars;
-  vars.set("SIRIUS_VSS_READ_AHEAD", "0");
-  auto const before_off = sirius::test::get_vector_join_pair_stats(con);
-  ok_rows(con, "CREATE OR REPLACE TABLE pta_sync AS " + select + ";");
-  auto const after_off = sirius::test::get_vector_join_pair_stats(con);
-  CHECK(after_off.blocks_built > before_off.blocks_built);
-  CHECK(after_off.corpus_staged_ahead > before_off.corpus_staged_ahead);
-  CHECK(after_off.corpus_read_ahead == before_off.corpus_read_ahead);
-  CHECK(pairs_differing(con, "pta_off", "pta_sync", eps) == 0);
-  CHECK(pairs_twice(con, "pta_sync") == 0);
 }
 
 namespace {
@@ -8371,13 +8388,6 @@ TEST_CASE("with no switch a join the general mode does not take runs as with the
     CHECK(as_fp32(knn("gfb_corpus", "metric => 'l2', k => 10, n_probes => 1")).tier() ==
           "FP32: the join does not run the bounded half-precision search");
   }
-  SECTION("bounded search switched off")
-  {
-    scoped_env off;
-    off.set("SIRIUS_VSS_BOUND_GEMM", "0");
-    CHECK(as_fp32(knn("gfb_corpus", l2)).tier() ==
-          "FP32: the join does not run the bounded half-precision search");
-  }
   SECTION("deleted rows keep the FP32 rows beside the corpus")
   {
     // Both tiers join the deleted rows too (the GPU scan reads them); compared with each other.
@@ -8939,15 +8949,12 @@ TEST_CASE("a cluster-ordered self-join answers the same whatever the order of it
   // corpus batches by their labels; a row's label is its nearest centroid and the routes it
   // carries its n_probes nearest, ranked by the FP32 sum of squared differences in component
   // order, equal sums by id. So the same centroids in another row order give the same pairs, and
-  // in the fit's own order without the chain (SIRIUS_VSS_NEARNESS_ORDER=0) pairs differ only where
-  // the ids decide: a corpus row whose two nearest centroids, or a probe row whose 4th and 5th,
-  // are at exactly equal sums, and in top-k a pair at its row's k-th distance.
-  // The general+routes preset's switches, set here so they go with the test.
+  // the pairs differ from those the host picks by that rule, with the fit's ids, only where the ids
+  // decide: a corpus row whose two nearest centroids, or a probe row whose 4th and 5th, are at
+  // exactly equal sums; and where rounding does: a pair at the radius or, in top-k, at its row's
+  // k-th distance.
+  auto const routes = general_mode_env(true);
   scoped_env vars;
-  vars.set("SIRIUS_VSS_TIER_HALF", "2");
-  vars.set("SIRIUS_VSS_HALF_FROM_TABLE", "1");
-  vars.set("SIRIUS_VSS_SELF_JOIN_SHARE", "1");
-  vars.set("SIRIUS_VSS_HALF_ROUTES", "1");
   vars.set("SIRIUS_VSS_PROBE_BLOCK_ROWS", "8000");
   sirius::test::scratch_dir scratch{"chain_order"};
   sirius::test::shared_test_env env(write_block_rows_yaml(scratch, 4000000000, 4000000000, ""));
@@ -8991,22 +8998,34 @@ TEST_CASE("a cluster-ordered self-join answers the same whatever the order of it
   };
   auto const rows  = vectors("cho_corpus");
   auto const cents = vectors("cho_cents");
-  // Whether row @p id's centroids at ranks @p rank and @p rank + 1 (from 0) have equal sums of
-  // squared differences, summed as the device does: in FP32, in component order, one fused
-  // multiply-add a step.
-  auto const tied = [&](long long id, std::size_t rank) {
-    auto const& x = rows.at(id);
-    std::vector<float> d;
-    for (auto const& [c, y] : cents) {
-      float acc = 0.f;
-      for (std::size_t t = 0; t < x.size(); ++t) {
-        float const e = x[t] - y[t];
-        acc           = std::fmaf(e, e, acc);
-      }
-      d.push_back(acc);
+  // A row's 8 nearest centroids, ranked by the sum of squared differences as the device sums it, in
+  // FP32, in component order, one fused multiply-add a step, equal sums by id. DuckDB picks the 8,
+  // where its rounding cannot matter to the first 5.
+  std::map<long long, std::vector<std::pair<float, long long>>> ranked;
+  for (auto const& r : ok_rows(con,
+                               "SELECT id, unnest(near) FROM (SELECT r.id, arg_min(c.id, "
+                               "array_distance(r.vec, c.vec), 8) AS near FROM cho_corpus r, "
+                               "cho_cents c GROUP BY r.id);")) {
+    auto const id = std::stoll(r.at(0)), c = std::stoll(r.at(1));
+    auto const &x = rows.at(id), &y = cents.at(c);
+    float acc = 0.f;
+    for (std::size_t t = 0; t < x.size(); ++t) {
+      float const e = x[t] - y[t];
+      acc           = std::fmaf(e, e, acc);
     }
-    std::sort(d.begin(), d.end());
-    return d[rank] == d[rank + 1];
+    ranked[id].emplace_back(acc, c);
+  }
+  REQUIRE(ranked.size() == 40000u);
+  std::map<long long, std::vector<long long>> members;
+  for (auto& [id, near] : ranked) {
+    REQUIRE(near.size() == 8u);
+    std::sort(near.begin(), near.end());
+    members[near[0].second].push_back(id);
+  }
+  // Whether row @p id's centroids at ranks @p rank and @p rank + 1 (from 0) have equal sums.
+  auto const tied = [&](long long id, std::size_t rank) {
+    auto const& near = ranked.at(id);
+    return near[rank].first == near[rank + 1].first;
   };
   using answer     = std::map<std::pair<long long, long long>, double>;
   auto const pairs = [&](std::string const& clustering, std::string const& mode) {
@@ -9020,6 +9039,37 @@ TEST_CASE("a cluster-ordered self-join answers the same whatever the order of it
                                    "right_output_columns => ['id'], probe_source => 'scan', "
                                    "build_source => 'scan');")) {
       out.emplace(std::pair{std::stoll(r.at(0)), std::stoll(r.at(1))}, std::stod(r.at(2)));
+    }
+    return out;
+  };
+  auto const fp64_distance_of = [&](long long a, long long b) {
+    auto const &x = rows.at(a), &y = rows.at(b);
+    double sum = 0;
+    for (std::size_t t = 0; t < x.size(); ++t) {
+      double const e = static_cast<double>(x[t]) - static_cast<double>(y[t]);
+      sum += e * e;
+    }
+    return std::sqrt(sum);
+  };
+  // The join on the host: each row against the members of its 4 nearest clusters, in FP64, its 10
+  // nearest or those within @p radius.
+  auto const host_pairs = [&](bool top_k, double radius) {
+    answer out;
+    for (auto const& [id, near] : ranked) {
+      std::vector<std::pair<double, long long>> of_row;
+      for (std::size_t r = 0; r < 4; ++r) {
+        auto const cluster = members.find(near[r].second);
+        if (cluster == members.end()) { continue; }
+        for (auto const other : cluster->second) {
+          auto const d = fp64_distance_of(id, other);
+          if (top_k || d <= radius) { of_row.emplace_back(d, other); }
+        }
+      }
+      std::sort(of_row.begin(), of_row.end());
+      if (top_k && of_row.size() > 10) { of_row.resize(10); }
+      for (auto const& [d, other] : of_row) {
+        out.emplace(std::pair{id, other}, d);
+      }
     }
     return out;
   };
@@ -9051,15 +9101,11 @@ TEST_CASE("a cluster-ordered self-join answers the same whatever the order of it
       auto const chained = pairs("cho_cents_c", mode);
       REQUIRE(chained.size() >= 40000u);
       CHECK(ids(pairs("cho_cents_moved_c", mode)) == ids(chained));
-      scoped_env fit_order;
-      fit_order.set("SIRIUS_VSS_NEARNESS_ORDER", "0");
-      auto const fitted = pairs("cho_cents_c", mode);
+      auto const by_host = host_pairs(top_k, std::stod(std::to_string(radius)));
       std::map<long long, double> kth;
-      for (auto const* a : {&chained, &fitted}) {
-        for (auto const& [pair, d] : *a) {
-          auto& k = kth[pair.first];
-          k       = std::max(k, d);
-        }
+      for (auto const& [pair, d] : by_host) {
+        auto& k = kth[pair.first];
+        k       = std::max(k, d);
       }
       // A probe row whose list a tied corpus row enters or leaves has its other pairs past the
       // tie's distance pushed along in top-k, so those move with it.
@@ -9068,25 +9114,29 @@ TEST_CASE("a cluster-ordered self-join answers the same whatever the order of it
       };
       std::set<long long> shifted;
       std::size_t moved = 0, unexplained = 0;
-      for (auto const* a : {&chained, &fitted}) {
-        auto const* b = a == &chained ? &fitted : &chained;
+      for (auto const* a : {&chained, &by_host}) {
+        auto const* b = a == &chained ? &by_host : &chained;
         for (auto const& [pair, d] : *a) {
           if (top_k && !b->contains(pair) && explained(pair)) { shifted.insert(pair.first); }
         }
       }
-      for (auto const* a : {&chained, &fitted}) {
-        auto const* b = a == &chained ? &fitted : &chained;
-        for (auto const& [pair, d] : *a) {
+      for (auto const* a : {&chained, &by_host}) {
+        auto const* b = a == &chained ? &by_host : &chained;
+        for (auto const& [pair, reported] : *a) {
           if (b->contains(pair)) { continue; }
           ++moved;
-          bool const at_kth = top_k && (d >= kth.at(pair.first) || shifted.contains(pair.first));
-          if (!at_kth && !explained(pair)) {
+          // A reported distance may be that of the rows' half copies.
+          auto const d = fp64_distance_of(pair.first, pair.second);
+          bool const at_edge =
+            top_k ? std::abs(d - kth.at(pair.first)) <= 4e-6 * d || shifted.contains(pair.first)
+                  : std::abs(d - radius) <= 4e-6 * radius;
+          if (!at_edge && !explained(pair)) {
             ++unexplained;
             UNSCOPED_INFO("pair " << pair.first << ", " << pair.second << " at " << d);
           }
         }
       }
-      WARN(moved << " pairs differ between the chain's order and the fit's");
+      WARN(moved << " pairs differ between the join and the host");
       CHECK(moved * 1000 <= chained.size());
       CHECK(unexplained == 0);
     }
@@ -11250,7 +11300,8 @@ TEST_CASE("carried routing runs a join it does not serve as the general mode",
 {
   // Carried routing serves a threshold or top-k L2 self-join over one scanned table. A two-table
   // threshold join, a two-table top-k join, a cosine self-join and a self-join whose probe is a
-  // filtered relation run as without it: the same tier and the same answer as the general preset.
+  // filtered relation run as without it: the same tier and the same answer as the
+  // general mode.
   scoped_env vars;
   vars.set("SIRIUS_VECTOR_JOIN_PHASE_DEBUG", "1");
   sirius::test::scratch_dir scratch{"routes_unserved"};

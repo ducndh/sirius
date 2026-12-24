@@ -109,7 +109,7 @@ class block_host_rows {
   std::vector<bool> _held;
   bool _hold_parts{true};
   bool _spill_after_read{false};
-  std::size_t _gather_threads{8};
+  static constexpr std::size_t kGatherThreads{8};
   cucascade::memory::fixed_multiple_blocks_allocation _open;
   std::int64_t _open_capacity{0};
   std::int64_t _open_rows{0};

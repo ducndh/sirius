@@ -1529,11 +1529,8 @@ constexpr int64_t kScreenMinPairs     = 10'000'000;
 bool exact_screen_enabled()
 {
   static bool const enabled = [] {
-    auto const off = [](char const* name) {
-      auto const* v = std::getenv(name);
-      return v != nullptr && std::string_view{v} == "0";
-    };
-    return !off("SIRIUS_VSS_EXACT_SCREEN") && !off("SIRIUS_VSS_GEMM_TOPK");
+    auto const* v = std::getenv("SIRIUS_VSS_EXACT_SCREEN");
+    return v == nullptr || std::string_view{v} != "0";
   }();
   return enabled;
 }

@@ -85,21 +85,6 @@
 
 namespace sirius::op {
 
-namespace {
-
-/// SIRIUS_VSS_PAIR_HOST_BOUND=0 turns the bound off: the host pool's out-of-memory goes to the
-/// engine as it is.
-bool pair_host_bound_enabled()
-{
-  static bool const on = [] {
-    auto const* v = std::getenv("SIRIUS_VSS_PAIR_HOST_BOUND");
-    return v == nullptr || std::string_view{v} != "0";
-  }();
-  return on;
-}
-
-}  // namespace
-
 sirius_physical_vector_join_stream::block_task::block_task(sirius_physical_vector_join_stream& op,
                                                            block_state& state,
                                                            found_pairs& pairs,
@@ -188,12 +173,6 @@ void sirius_physical_vector_join_stream::block_task::refuse_what_cannot_run()
         std::format("{:.1f}", mem_space->get_max_memory() / 1073741824.0) +
         " GiB); ask for a smaller k or join fewer probe rows at a time");
     }
-  }
-
-  if (ip && !gemm_search_enabled()) {
-    throw std::runtime_error(
-      "[sirius_physical_vector_join_stream] an inner-product join runs only through the GEMM "
-      "search, which SIRIUS_VSS_GEMM_TOPK=0 turns off");
   }
 }
 
@@ -637,7 +616,6 @@ void sirius_physical_vector_join_stream::block_task::flush_radius()
         piece->to_mutable().convert_to<cucascade::host_data_representation>(
           sirius::converter_registry::get(), host_space, stream);
       } catch (std::bad_alloc const& e) {
-        if (!pair_host_bound_enabled()) { throw; }
         throw pair_host_shortfall(e.what());
       }
       found.offloaded.push_back(std::move(piece));

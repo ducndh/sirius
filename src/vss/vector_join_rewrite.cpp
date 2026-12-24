@@ -3207,11 +3207,11 @@ class rewriter {
       }
       return false;
     };
+    constexpr duckdb::idx_t kVectorFirstMaxProbes = 256;
+
     auto const probe_rows      = probe->EstimateCardinality(_context);
-    auto const* env            = std::getenv("SIRIUS_VSS_REWRITE_VECTOR_FIRST_PROBES");
-    auto const max_probes      = env != nullptr ? std::strtoull(env, nullptr, 10) : 256ULL;
     bool const corpus_is_table = get_slot == &corpus;
-    if (!corpus_is_table && probe_rows > max_probes) { return false; }
+    if (!corpus_is_table && probe_rows > kVectorFirstMaxProbes) { return false; }
 
     // The scan's output columns, by table column name.
     auto const& column_ids   = scan.GetColumnIds();

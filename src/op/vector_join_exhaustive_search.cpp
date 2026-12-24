@@ -252,7 +252,6 @@ vss::threshold_join_result threshold_search(raft::device_resources const& res,
              ? vss::copy_path_threshold(res, dataset, queries, eps, metric, mr, count_only)
              : vss::brute_force_threshold(res, dataset, queries, eps, metric, mr);
   };
-  if (!gemm_search_enabled()) { return plain(); }
   if (vss::gemm_search_supports(metric)) {
     return queries.extent(0) >= min_gemm_rows
              ? vss::gemm_threshold(res, dataset, queries, eps, metric, mr, count_only)
@@ -495,8 +494,7 @@ void sirius_physical_vector_join_stream::block_task::search_corpus()
                                                                sizeof(float));
     }
     auto const rows = searched_rows(dataset);
-    if (gemm_search_enabled() && screen.open() &&
-        vss::exact_screen_applies(exhaustive_metric, n_left, batch_rows)) {
+    if (screen.open() && vss::exact_screen_applies(exhaustive_metric, n_left, batch_rows)) {
       bool worthwhile = true;
       vss::screened_topk_fold(res,
                               rows,
@@ -519,8 +517,7 @@ void sirius_physical_vector_join_stream::block_task::search_corpus()
       st.exhaustive_rows_seen += batch_rows;
       continue;
     }
-    auto knn = gemm_search_enabled() && vss::gemm_search_supports(exhaustive_metric) &&
-                   n_left >= kGemmMinProbeRows
+    auto knn = vss::gemm_search_supports(exhaustive_metric) && n_left >= kGemmMinProbeRows
                  ? vss::gemm_topk(res, rows, fold_queries, k_eff, exhaustive_metric, mr)
                  : vss::brute_force_knn(res, rows, fold_queries, k_eff, exhaustive_metric, mr);
 

@@ -227,12 +227,8 @@ void sirius_physical_vector_join_stream::plan_probe_blocks_locked()
   // slice (a GEMM and a selection, or a seed and its stretches), so pin-chunk tasks spread a large
   // probe side thin, and fewer, larger tasks run faster. A probe side of more than one chunk is
   // cut into blocks there too, sized to the room beside the lists (below).
-  // SIRIUS_VSS_DEVICE_BLOCKS=0 keeps one task per probe chunk.
   bool const device_lists = _lists != nullptr && _lists->tier == cucascade::memory::Tier::GPU &&
-                            _lists->offsets.size() > 2 && _num_left > 1 && [] {
-                              auto const* v = std::getenv("SIRIUS_VSS_DEVICE_BLOCKS");
-                              return v == nullptr || std::string_view{v} != "0";
-                            }();
+                            _lists->offsets.size() > 2 && _num_left > 1;
   // A threshold join holds no [n x k] answer per block, so blocks go where pair tasks do: its pairs
   // then leave as each pair task ends, split by probe chunk, instead of being kept to the block's
   // end.
@@ -366,16 +362,8 @@ void sirius_physical_vector_join_stream::plan_probe_blocks_locked()
       auto const room = static_cast<double>(
         spills ? hosts.front()->get_max_memory()
                : std::min(hosts.front()->get_max_memory(), hosts.front()->get_available_memory()));
-      auto const share_from_env = [](char const* name, double fallback) {
-        auto const* v = std::getenv(name);
-        return v != nullptr ? std::clamp(std::atof(v), 0.0, 0.85) : fallback;
-      };
-      auto const rows_share =
-        share_from_env("SIRIUS_VSS_BLOCK_ROWS_HOST_SHARE",
-                       _route_column ? kCarriedBlockRowsHostShare : kBlockRowsHostShare);
-      auto const cache_share =
-        _route_column ? share_from_env("SIRIUS_VSS_SETTLE_CACHE_HOST_SHARE", kSettleCacheHostShare)
-                      : 0.0;
+      auto const rows_share  = _route_column ? kCarriedBlockRowsHostShare : kBlockRowsHostShare;
+      auto const cache_share = _route_column ? kSettleCacheHostShare : 0.0;
       // As many blocks hold their parts at once as walk, and one more that settles beside the next
       // walk.
       auto const live     = static_cast<double>(scanned_block_tasks() + 1);
@@ -692,11 +680,9 @@ std::size_t sirius_physical_vector_join_stream::host_pair_budget() const
 bool sirius_physical_vector_join_stream::scanned_search_reads_half(
   const vss::vector_join_request& request, std::int64_t n_clusters)
 {
-  auto const* bounded = std::getenv("SIRIUS_VSS_BOUND_GEMM");
   return (std::min<std::int64_t>(request.n_probes, n_clusters) > 1 ||
           request.mode == vss::vector_join_mode::threshold) &&
-         request.earlier_by.empty() && gemm_search_enabled() && scan_bounded_enabled() &&
-         (bounded == nullptr || std::strcmp(bounded, "0") != 0) &&
+         request.earlier_by.empty() && scan_bounded_enabled() &&
          vss::bound_filter_f16_supports(request.dim);
 }
 
@@ -720,10 +706,9 @@ block_planner sirius_physical_vector_join_stream::planner() const
   shape.probe_read_bytes = _probe_read_bytes;
   shape.planned_blocks   = _planned_blocks;
   shape.widest_block_rows = _widest_block_rows;
-  shape.gemm_search       = gemm_search_enabled();
   shape.scan_bounded      = scan_bounded_enabled();
   shape.settle_off_walk   = settle_off_walk_enabled();
-  shape.read_ahead_depth  = chunk_read_ahead_on() ? chunk_read_ahead_depth() : 0;
+  shape.read_ahead_depth  = chunk_read_ahead_depth();
   shape.block_tasks       = scanned_block_tasks();
   shape.pair_call_rows    = pair_call_rows(_request.dim);
   return block_planner{_request, shape};

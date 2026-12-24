@@ -89,12 +89,10 @@
 #include <cucascade/io/uri_parser.hpp>
 
 #include <algorithm>
-#include <charconv>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <cstring>
 #include <functional>
 #include <iterator>
 #include <map>
@@ -819,22 +817,8 @@ duckdb::unique_ptr<sirius::op::sirius_physical_operator> make_side_scan(
   return scan;
 }
 
-// SIRIUS_VSS_INGEST_SLICE_BYTES: the slice size ingest_scan_batch_bytes() aims for, in bytes; 0
-// keeps the session's scan batch size.
-std::uint64_t ingest_slice_bytes()
-{
-  constexpr std::uint64_t fallback = std::uint64_t{8} << 20;
-  auto const* v                    = std::getenv("SIRIUS_VSS_INGEST_SLICE_BYTES");
-  if (v == nullptr || *v == '\0') { return fallback; }
-  std::uint64_t parsed  = 0;
-  auto const* end       = v + std::strlen(v);
-  auto const [last, ec] = std::from_chars(v, end, parsed);
-  if (ec != std::errc{} || last != end) {
-    throw duckdb::InvalidInputException(
-      "SIRIUS_VSS_INGEST_SLICE_BYTES must be a whole number of bytes, got '%s'", v);
-  }
-  return parsed;
-}
+/// The slice size ingest_scan_batch_bytes() aims for.
+constexpr std::uint64_t kIngestSliceBytes = std::uint64_t{8} << 20;
 
 }  // namespace
 
@@ -1902,10 +1886,6 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
           req, static_cast<std::int64_t>(cents->size()))) {
       return "the join does not run the bounded half-precision search";
     }
-    if (auto const* beside = std::getenv("SIRIUS_VSS_HALF_SIDE");
-        beside != nullptr && std::string_view{beside} == "0") {
-      return "SIRIUS_VSS_HALF_SIDE=0";
-    }
     if (probe_shares_build) { return "the probe reads the corpus scan's batches"; }
     return {};
   };
@@ -2105,11 +2085,8 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
       // chunks are runs of that order: a block wants every chunk holding a cluster its rows probe.
       // Ids from a fit carry no nearness, so the plan labels by a copy of the centroids in
       // nearest-neighbour chain order. Those ids never leave the plan.
-      // SIRIUS_VSS_NEARNESS_ORDER=0 keeps the fit's order.
-      auto const* nearness = std::getenv("SIRIUS_VSS_NEARNESS_ORDER");
       if (statement_clustering == nullptr && req.build_from_scan && req.cluster_on_ingest &&
-          centroids->size() <= sirius::vss::nearness_chain_max_centroids &&
-          (nearness == nullptr || std::string_view{nearness} != "0")) {
+          centroids->size() <= sirius::vss::nearness_chain_max_centroids) {
         auto const from   = std::chrono::steady_clock::now();
         ordered_centroids = sirius::vss::nearness_ordered_centroids(
           centroids->view(), static_cast<std::int64_t>(req.dim), cudf::get_default_stream());
@@ -2251,8 +2228,7 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
           // where its own is (store_half_beside()), unless the probe reads the corpus scan's own
           // batches (a shared self-join) or the join will not run the search that reads half
           // rows (one probe, a width or a switch that rules it out): that one reads
-          // the FP32 rows as the corpus, from its batches. SIRIUS_VSS_HALF_SIDE=0 keeps them in
-          // the corpus batches.
+          // the FP32 rows as the corpus, from its batches.
           if (prune_stats != nullptr &&
               (general_half_beside(req.probe_shares_build) || carry_routes)) {
             tier_line = "half precision with rounding errors, FP32 rows " + fp32_rows_where +
@@ -2347,7 +2323,7 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
                                                         duckdb::Identifier(req.right.table)))
           .Cast<duckdb::DuckTableEntry>();
       corpus_scan.batch_bytes = sirius::planner::ingest_scan_batch_bytes(
-        ingest_slice_bytes(),
+        kIngestSliceBytes,
         n_ranges,
         row,
         static_cast<std::uint64_t>(corpus_table.GetStorage().GetRowGroupSize()),

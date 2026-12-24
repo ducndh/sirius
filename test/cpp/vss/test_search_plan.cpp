@@ -66,18 +66,16 @@ TEST_CASE("search_plan compares squared radii and gap-checks only top-k re-score
   plan.rescore       = true;
   plan.search_metric = cuvs::distance::DistanceType::L2SqrtExpanded;
   plan.search_radius = 0.5f;
-  sirius::op::plan_bound_checks(plan, false, nullptr);
+  sirius::op::plan_bound_checks(plan, false);
   CHECK(plan.sqrt_at_end);
   CHECK(plan.radius_bound == sirius::vss::half_tier::squared_radius_limit(0.5f));
   CHECK(plan.gap_rescore);
 
-  sirius::op::plan_bound_checks(plan, false, "0");
-  CHECK_FALSE(plan.gap_rescore);
-  sirius::op::plan_bound_checks(plan, /*radius_join=*/true, nullptr);
+  sirius::op::plan_bound_checks(plan, /*radius_join=*/true);
   CHECK_FALSE(plan.gap_rescore);
 
   plan.search_metric = cuvs::distance::DistanceType::L2Expanded;
-  sirius::op::plan_bound_checks(plan, true, nullptr);
+  sirius::op::plan_bound_checks(plan, true);
   CHECK_FALSE(plan.sqrt_at_end);
   CHECK(plan.radius_bound == 0.5f);
 }
@@ -112,13 +110,9 @@ TEST_CASE("search_plan groups the launches of scanned chunks and device lists",
   in.lists_on_device   = false;
   in.cutlass_tiles     = true;
   in.group_slice_bytes = 3 << 20;
-  in.m_max_setting     = "7";
-  in.work_max_setting  = "-5";
   sirius::op::plan_grouping(host_lists, in);
   CHECK(host_lists.group_launch);
   CHECK(host_lists.group_slice_rows == (3 << 20) / (128 * 2));
-  CHECK(host_lists.group_m_max == 7);
-  CHECK(host_lists.group_work_max == 0);
 }
 
 TEST_CASE("search_plan moves pairs to the host only on an FP16 sweep 1 from a code bound",
@@ -170,22 +164,20 @@ TEST_CASE("search_plan keeps chunks only for host lists of a lone small block",
   search_plan plan;
   plan.any_bounded = true;
   plan.seed        = true;
-  sirius::op::plan_chunks(plan, /*lists_in_host_memory=*/true, false, /*may_keep=*/true, nullptr);
+  sirius::op::plan_chunks(plan, /*lists_in_host_memory=*/true, false, /*may_keep=*/true);
   CHECK(plan.lists_on_host);
   CHECK(plan.keep_chunks);
   CHECK_FALSE(plan.stretch_sweep0);
-  sirius::op::plan_chunks(plan, true, /*radius_join=*/true, true, nullptr);
+  sirius::op::plan_chunks(plan, true, /*radius_join=*/true, true);
   CHECK_FALSE(plan.keep_chunks);
-  sirius::op::plan_chunks(plan, true, false, /*may_keep=*/false, nullptr);
+  sirius::op::plan_chunks(plan, true, false, /*may_keep=*/false);
   CHECK_FALSE(plan.keep_chunks);
 
-  sirius::op::plan_chunks(plan, false, false, true, nullptr);
+  sirius::op::plan_chunks(plan, false, false, true);
   CHECK_FALSE(plan.keep_chunks);
   CHECK(plan.stretch_sweep0);
-  sirius::op::plan_chunks(plan, false, false, true, "0");
-  CHECK_FALSE(plan.stretch_sweep0);
   plan.running_bound_rows = 64;
-  sirius::op::plan_chunks(plan, false, false, true, nullptr);
+  sirius::op::plan_chunks(plan, false, false, true);
   CHECK_FALSE(plan.stretch_sweep0);
 }
 
@@ -212,30 +204,27 @@ TEST_CASE("search_plan takes the INT8 search for byte and INT8 lists of an l2 jo
   using sirius::vss::list_encoding;
   search_plan plan;
   auto lists = byte_lists(list_encoding::uint8, 16);
-  sirius::op::plan_coded_search(plan, lists, 128, /*l2=*/true, false, true, true);
+  sirius::op::plan_coded_search(plan, lists, 128, /*l2=*/true, false);
   CHECK_FALSE(plan.codes_int8);
   CHECK(plan.int8_search);
-  sirius::op::plan_coded_search(plan, lists, 130, true, false, true, true);
+  sirius::op::plan_coded_search(plan, lists, 130, true, false);
   CHECK_FALSE(plan.int8_search);
   // A radius join over byte rows reads them exactly only up to 256 wide.
-  sirius::op::plan_coded_search(plan, lists, 512, true, /*radius_join=*/true, true, true);
+  sirius::op::plan_coded_search(plan, lists, 512, true, /*radius_join=*/true);
   CHECK_FALSE(plan.int8_search);
-  sirius::op::plan_coded_search(plan, lists, 256, true, true, true, true);
+  sirius::op::plan_coded_search(plan, lists, 256, true, true);
   CHECK(plan.int8_search);
-  sirius::op::plan_coded_search(plan, lists, 128, true, false, /*gemm_search=*/false, true);
-  CHECK_FALSE(plan.int8_search);
 
   auto codes = byte_lists(list_encoding::int8, 16);
-  sirius::op::plan_coded_search(plan, codes, 512, true, false, true, true);
+  sirius::op::plan_coded_search(plan, codes, 512, true, false);
   CHECK(plan.codes_int8);
   CHECK(plan.int8_search);
-  CHECK_THROWS_AS(sirius::op::plan_coded_search(plan, codes, 512, /*l2=*/false, false, true, true),
+  CHECK_THROWS_AS(sirius::op::plan_coded_search(plan, codes, 512, /*l2=*/false, false),
                   std::runtime_error);
   codes.exact_rows = false;
-  CHECK_THROWS_AS(sirius::op::plan_coded_search(plan, codes, 512, true, false, true, true),
-                  std::runtime_error);
+  CHECK_THROWS_AS(sirius::op::plan_coded_search(plan, codes, 512, true, false), std::runtime_error);
 
-  sirius::op::plan_coded_search(plan, sirius::op::lists_shape{}, 128, true, false, true, true);
+  sirius::op::plan_coded_search(plan, sirius::op::lists_shape{}, 128, true, false);
   CHECK_FALSE(plan.codes_int8);
   CHECK_FALSE(plan.int8_search);
 }
@@ -249,7 +238,6 @@ TEST_CASE("search_plan bounds the INT8 search and runs a single list without a s
   in.dim                    = 128;
   in.probe_rows             = 10'000;
   in.k                      = 10;
-  in.bound_gemm             = true;
   in.available_device_bytes = [&] {
     ++asked;
     return std::size_t{1} << 34;
@@ -285,17 +273,12 @@ TEST_CASE("search_plan bounds the INT8 search and runs a single list without a s
   CHECK(asked == 1);
   CHECK(codes.list_no_seed);
   CHECK(codes.running_bound_rows == 64);
-  in.int8_no_seed_setting = "0";
+  in.seed_setting = "force";
   CHECK(sirius::op::plan_int8_bound(codes, byte_lists(list_encoding::int8, 1), in));
   CHECK_FALSE(codes.list_no_seed);
   // Seeded on the device: a first piece cut so that about 2^24 pairs pass, within [64, 10,000].
   CHECK(codes.running_bound_rows ==
         std::clamp<std::int64_t>((std::int64_t{1} << 24) / 10'000 * 1'024 / 10, 64, 10'000));
-  in.int8_no_seed_setting  = nullptr;
-  in.running_bound_setting = "300";
-  CHECK(sirius::op::plan_int8_bound(codes, byte_lists(list_encoding::int8, 1), in));
-  CHECK_FALSE(codes.list_no_seed);
-  CHECK(codes.running_bound_rows == 300);
 }
 
 TEST_CASE("search_plan takes the FP16 bounded search over scanned chunks in half's range",
@@ -306,8 +289,6 @@ TEST_CASE("search_plan takes the FP16 bounded search over scanned chunks in half
   sirius::op::f16_bound_inputs in;
   in.dim          = 96;
   in.l2           = true;
-  in.gemm_search  = true;
-  in.bound_gemm   = true;
   in.scan_bounded = true;
   in.chunk_errors = errors;
   search_plan plan;
@@ -352,16 +333,16 @@ TEST_CASE("search_plan ranks sweep 0 once the seed's work a slice reaches the th
   std::vector<std::int64_t> offsets{0, 4'000, 4'000, 104'000};
   std::vector<std::int64_t> nearest{10, 5, 0};
   // Sampled: 1,000 rows of the first list (a quarter of it), none of the empty one.
-  auto const rule = sirius::op::rank_sweep0(offsets, nearest, 10, 128, nullptr, nullptr, 1e6);
+  auto const rule = sirius::op::rank_sweep0(offsets, nearest, 10, 128, nullptr, 1e6);
   CHECK(rule.slices == 2);
   CHECK(rule.seed_macs == 10.0 * 1'000 * 128 + 5.0 * 0 * 128);
   CHECK(rule.threshold == 1e6);
   CHECK(rule.ranked == (rule.seed_macs >= 2e6));
-  CHECK(sirius::op::rank_sweep0(offsets, nearest, 10, 128, nullptr, "1", 1e6).ranked);
-  CHECK_FALSE(sirius::op::rank_sweep0(offsets, nearest, 10, 128, "seed", "1", 1e6).ranked);
-  CHECK(sirius::op::rank_sweep0(offsets, nearest, 10, 128, "ranked", nullptr, 1e30).ranked);
+  CHECK(sirius::op::rank_sweep0(offsets, nearest, 10, 128, nullptr, 1.0).ranked);
+  CHECK_FALSE(sirius::op::rank_sweep0(offsets, nearest, 10, 128, "seed", 1.0).ranked);
+  CHECK(sirius::op::rank_sweep0(offsets, nearest, 10, 128, "ranked", 1e30).ranked);
   std::vector<std::int64_t> none{0, 0, 0};
-  CHECK_FALSE(sirius::op::rank_sweep0(offsets, none, 10, 128, nullptr, "0", 1e6).ranked);
+  CHECK_FALSE(sirius::op::rank_sweep0(offsets, none, 10, 128, nullptr, 0.0).ranked);
 }
 
 TEST_CASE("search_plan seeds sweep 0 or ranks it on the half tensor cores with a code bound",
@@ -383,12 +364,6 @@ TEST_CASE("search_plan seeds sweep 0 or ranks it on the half tensor cores with a
   CHECK_FALSE(plan.seed);
   CHECK(plan.f16_sweep0);
   CHECK(plan.sweep0_bound_from_codes);
-  in.code_bound_setting = "0";
-  sirius::op::plan_sweep0(plan, lists, in);
-  CHECK_FALSE(plan.sweep0_bound_from_codes);
-  in.f16_gemm_setting = "0";
-  sirius::op::plan_sweep0(plan, lists, in);
-  CHECK_FALSE(plan.f16_sweep0);
 
   search_plan host;
   host.f16_bounded = true;

@@ -118,9 +118,6 @@ block_host_rows::block_host_rows(cucascade::shared_data_repository& repository,
   // part's bytes from the host pool, so a part it may take is on disk at the next read.
   auto const* spill = std::getenv("SIRIUS_VSS_TEST_SPILL_AFTER_READ");
   _spill_after_read = spill != nullptr && std::string_view{spill} == "1";
-  if (auto const* threads = std::getenv("SIRIUS_VSS_GATHER_THREADS")) {
-    _gather_threads = std::max<std::size_t>(1, std::strtoull(threads, nullptr, 10));
-  }
 }
 
 block_host_rows::~block_host_rows()
@@ -359,7 +356,7 @@ void block_host_rows::gather_rows(Row const* rows, std::size_t n, float* out)
       // threads cost more than they copy.
       constexpr std::size_t kBytesPerThread = std::size_t{4} << 20;
       auto const threads                    = std::min(
-        _gather_threads, std::max<std::size_t>(1, (end - i) * _row_bytes / kBytesPerThread));
+        kGatherThreads, std::max<std::size_t>(1, (end - i) * _row_bytes / kBytesPerThread));
       if (threads < 2) {
         copy(i, end);
       } else {

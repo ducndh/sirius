@@ -183,11 +183,9 @@ bool block_planner::block_rows_on_host() const
 {
   auto const* off = std::getenv("SIRIUS_VSS_BLOCK_ROWS_ON_HOST");
   if (off != nullptr && std::string_view{off} == "0") { return false; }
-  auto const* bounded = std::getenv("SIRIUS_VSS_BOUND_GEMM");
   return !_shape.lists && _shape.clustered && _request.metric == "l2" &&
          _request.mode != vss::vector_join_mode::threshold && _request.earlier_by.empty() &&
-         _request.n_probes > 1 && _shape.gemm_search && _shape.scan_bounded &&
-         (bounded == nullptr || std::strcmp(bounded, "0") != 0) &&
+         _request.n_probes > 1 && _shape.scan_bounded &&
          vss::bound_filter_f16_supports(_request.dim);
 }
 
@@ -242,22 +240,19 @@ std::size_t block_planner::estimate_for_rows(std::size_t n_left,
   // the prepared probe chunk at once, and a threshold search its edge buffer (1M edges to start).
   // Left out, a task under a small pool reserves a fraction of what it uses, runs out mid-fold
   // and restarts from its first chunk, over and over.
-  std::size_t gemm_scratch = 0;
-  if (_shape.gemm_search) {
-    auto const row_bytes       = static_cast<std::size_t>(_request.dim + 4) * sizeof(float);
-    std::size_t max_chunk_rows = 0;
-    for (std::size_t i = 0; _shape.corpus && i < _shape.corpus->num_chunks(); ++i) {
-      max_chunk_rows = std::max(max_chunk_rows, _shape.corpus->chunk_rows(i));
-    }
-    // A clustered search over a scanned corpus prepares one slice's probes at a time, a small part
-    // of a block (1,024-d, k 10, p32: measured peak ~1.7 GB + 10 KB a probe row).
-    auto const prepared_probe_rows =
-      _shape.clustered && !_shape.lists ? std::min(n_left, max_chunk_rows) : n_left;
-    gemm_scratch =
-      vss::gemm_search_tile_bytes() + max_chunk_rows * row_bytes + prepared_probe_rows * row_bytes;
-    if (_request.mode == vss::vector_join_mode::threshold) {
-      gemm_scratch += (std::size_t{1} << 20) * (2 * sizeof(std::int64_t) + sizeof(float));
-    }
+  auto const row_bytes       = static_cast<std::size_t>(_request.dim + 4) * sizeof(float);
+  std::size_t max_chunk_rows = 0;
+  for (std::size_t i = 0; _shape.corpus && i < _shape.corpus->num_chunks(); ++i) {
+    max_chunk_rows = std::max(max_chunk_rows, _shape.corpus->chunk_rows(i));
+  }
+  // A clustered search over a scanned corpus prepares one slice's probes at a time, a small part
+  // of a block (1,024-d, k 10, p32: measured peak ~1.7 GB + 10 KB a probe row).
+  auto const prepared_probe_rows =
+    _shape.clustered && !_shape.lists ? std::min(n_left, max_chunk_rows) : n_left;
+  auto gemm_scratch =
+    vss::gemm_search_tile_bytes() + max_chunk_rows * row_bytes + prepared_probe_rows * row_bytes;
+  if (_request.mode == vss::vector_join_mode::threshold) {
+    gemm_scratch += (std::size_t{1} << 20) * (2 * sizeof(std::int64_t) + sizeof(float));
   }
 
   // Clustered search: each probe row's routing edges (~45 B an edge across assignment and the

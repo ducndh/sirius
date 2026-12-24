@@ -276,7 +276,7 @@ namespace {
 
 // One GEMM and one selection, like the join's own searches: cuVS brute force at so small a
 // depth runs a fused SIMT kernel instead, which took ~0.26 s to route 180k rows to 2 of 1024
-// centroids (SIRIUS_VSS_GEMM_TOPK=0 keeps cuVS, as for the join).
+// centroids.
 knn_result nearest_centroids(raft::device_resources const& res,
                              dataset_matrix_view centers,
                              dataset_matrix_view queries,
@@ -284,20 +284,14 @@ knn_result nearest_centroids(raft::device_resources const& res,
                              cuvs::distance::DistanceType metric,
                              rmm::device_async_resource_ref mr)
 {
-  auto const use_gemm = [&] {
-    auto const* v = std::getenv("SIRIUS_VSS_GEMM_TOPK");
-    return (v == nullptr || std::string_view{v} != "0") && gemm_search_supports(metric);
-  }();
-  return use_gemm ? gemm_topk(res, centers, queries, depth, metric, mr)
-                  : brute_force_knn(res, centers, queries, depth, metric, mr);
+  return gemm_search_supports(metric) ? gemm_topk(res, centers, queries, depth, metric, mr)
+                                      : brute_force_knn(res, centers, queries, depth, metric, mr);
 }
 
 /// Whether @ref settled_nearest_ids ranks @p metric: L2 and inner product by their direct
-/// distance, cosine as L2 between unit rows. SIRIUS_VSS_GEMM_TOPK=0 keeps cuVS's ranking.
+/// distance, cosine as L2 between unit rows.
 bool settles_nearest(cuvs::distance::DistanceType metric)
 {
-  auto const* v = std::getenv("SIRIUS_VSS_GEMM_TOPK");
-  if (v != nullptr && std::string_view{v} == "0") { return false; }
   return metric == cuvs::distance::DistanceType::L2Expanded ||
          metric == cuvs::distance::DistanceType::L2SqrtExpanded ||
          metric == cuvs::distance::DistanceType::InnerProduct ||
@@ -1142,10 +1136,9 @@ centroid_labeler::centroid_labeler(raft::device_resources const& res,
   s.centers          = centers.data_handle();
   if (s.n_centers == 0) { throw std::invalid_argument("centroid_labeler: no centroids"); }
   s.settled         = settles_nearest(metric);
-  auto const* off   = std::getenv("SIRIUS_VSS_BOUND_GEMM");
   bool const cosine = metric == cuvs::distance::DistanceType::CosineExpanded;
-  if ((off != nullptr && std::strcmp(off, "0") == 0) || !(is_l2(metric) || cosine) ||
-      !bound_filter_f16_supports(dim) || s.n_centers < kMinFilteredCentroids) {
+  if (!(is_l2(metric) || cosine) || !bound_filter_f16_supports(dim) ||
+      s.n_centers < kMinFilteredCentroids) {
     return;
   }
   auto const stream = raft::resource::get_cuda_stream(res);
@@ -1390,12 +1383,8 @@ void centroid_labeler::route(cudf::column_view const& vectors, std::int64_t k, s
       out, ids.data(), ids.size() * sizeof(std::int32_t), cudaMemcpyDeviceToDevice, stream.get()));
     stream.sync();
   };
-  static bool const filtered_on = [] {
-    auto const* v = std::getenv("SIRIUS_VSS_FILTERED_ROUTES");
-    return v == nullptr || std::string_view{v} != "0";
-  }();
-  bool const filtered = filtered_on && s.seeds && is_l2(s.metric) && !s.unit_centers && k >= 1 &&
-                        k <= s.n_seeds && k < s.n_centers;
+  bool const filtered =
+    s.seeds && is_l2(s.metric) && !s.unit_centers && k >= 1 && k <= s.n_seeds && k < s.n_centers;
   // Rows per launch, so the candidate buffer is the labeler's whatever k.
   auto const per_row = 4 * kSeedStride * k + 16;
   auto const batch =

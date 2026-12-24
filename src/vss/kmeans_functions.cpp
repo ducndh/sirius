@@ -951,8 +951,8 @@ cluster_lists_result build_lists(duckdb::SiriusContext& ctx,
   std::optional<rmm::device_uvector<unsigned int>> col_min, col_max;
   // INT8 rows are rotated before they are coded (cluster_lists::code_rotation): by the structured
   // rotation, or a dense matrix built on the device for a width it does not cover.
-  // SIRIUS_VSS_INT8_ROTATE=0 skips it, =dense and =host pick a dense matrix built on the device or
-  // the host. The range pass and the coding pass both see the rotated rows.
+  // SIRIUS_VSS_INT8_ROTATE=0 skips it, =dense picks the dense matrix. The range pass and the
+  // coding pass both see the rotated rows.
   std::unique_ptr<rmm::device_buffer> rotation;
   bool rotation_structured = false;
   auto const rotation_ref  = [&] {
@@ -980,16 +980,7 @@ cluster_lists_result build_lists(duckdb::SiriusContext& ctx,
     if (kind != "0") {
       auto const seed = 0x5151'7a7e'0000'0000ull + static_cast<std::uint64_t>(dim);
       timed(t_rotation, [&] {
-        if (kind == "host") {
-          auto const host = random_rotation(dim, seed);
-          rotation = std::make_unique<rmm::device_buffer>(host.size() * sizeof(float), stream, mr);
-          CUDF_CUDA_TRY(cudaMemcpyAsync(rotation->data(),
-                                        host.data(),
-                                        host.size() * sizeof(float),
-                                        cudaMemcpyHostToDevice,
-                                        stream.get()));
-          stream.sync();  // `host` goes out of scope
-        } else if (kind == "dense" || !structured_rotation_supports(dim)) {
+        if (kind == "dense" || !structured_rotation_supports(dim)) {
           auto const q = random_rotation_f64_device(dim, seed, stream, mr);
           rotation     = std::make_unique<rmm::device_buffer>(
             static_cast<std::size_t>(dim * dim) * sizeof(float), stream, mr);

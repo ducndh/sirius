@@ -169,7 +169,7 @@ void sirius_physical_vector_join_stream::clustered_search::bound_first_met(std::
         raft::make_device_matrix_view<const float, std::int64_t, raft::row_major>(
           routed_queries->data(), m, dim);
       auto const knn =
-        gemm_search_enabled() && vss::gemm_search_supports(plan.search_metric)
+        vss::gemm_search_supports(plan.search_metric)
           ? vss::gemm_topk(res, slice_view, queries_view, k_join, plan.search_metric, mr)
           : vss::brute_force_knn_untrimmed(
               res,
@@ -267,7 +267,7 @@ void sirius_physical_vector_join_stream::clustered_search::rank_on_host_rows(
       raft::make_device_matrix_view<const float, std::int64_t, raft::row_major>(
         routed_queries->data(), n, dim);
     auto const knn =
-      gemm_search_enabled() && vss::gemm_search_supports(ranked)
+      vss::gemm_search_supports(ranked)
         ? vss::gemm_topk(res, slice_view, queries_view, k_eff, ranked, mr)
         : vss::brute_force_knn_untrimmed(
             res, vss::brute_force_build(res, slice_view, ranked), queries_view, k_eff, mr);
@@ -823,7 +823,7 @@ void sirius_physical_vector_join_stream::clustered_search::search_ranked_slice(
   auto const& slice_view   = rs.slice_view;
   auto const& queries_view = rs.queries_view;
   if (!plan.rescore && !plan.int8_search && !plan.f16_sweep0) { ++w.plain_slices; }
-  if (!plan.rescore && !plan.int8_search && gemm_search_enabled() && w.slices_screen.open() &&
+  if (!plan.rescore && !plan.int8_search && w.slices_screen.open() &&
       vss::exact_screen_applies(plan.ranked_metric, m, slice_rows)) {
     bool worthwhile = true;
     vss::screened_topk_fold(res,
@@ -886,7 +886,7 @@ void sirius_physical_vector_join_stream::clustered_search::search_ranked_slice(
     }
     // A re-scored sweep 0 only sets each row's bound, so it keeps the GEMM.
     auto const ranked = plan.rescore ? plan.search_metric : plan.ranked_metric;
-    return gemm_search_enabled() && vss::gemm_search_supports(ranked)
+    return vss::gemm_search_supports(ranked)
              ? vss::gemm_topk(res, slice_view, queries_view, k_eff, ranked, mr)
              : vss::brute_force_knn_untrimmed(
                  res, vss::brute_force_build(res, slice_view, ranked), queries_view, k_eff, mr);

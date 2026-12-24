@@ -110,9 +110,8 @@ class chunk_walk {
   [[nodiscard]] ::cuda::stream_ref stage_on() const { return _stage_on; }
   /// Waits for the copies queued on the staging stream, when there is one.
   void synchronize_staging() const;
-  /// Whether reads may be left to the reader thread: read-ahead is on and chunks have a stream of
-  /// their own.
-  [[nodiscard]] bool reads_ahead() const { return _read_ahead_on && _staging_stream.has_value(); }
+  /// Whether reads may be left to the reader thread: chunks have a stream of their own.
+  [[nodiscard]] bool reads_ahead() const { return _staging_stream.has_value(); }
   /// Chunks whose reads may be queued at once (SIRIUS_VSS_READ_AHEAD_DEPTH; 1 = only the next).
   [[nodiscard]] std::size_t read_ahead_depth() const { return _read_ahead_depth; }
   /// Keeps @p reader's batch locked until the searches queued on the task's stream so far have run.
@@ -166,7 +165,6 @@ class chunk_walk {
   // destructor waits for a read still running.
   chunk_read_ahead _read_ahead;
   std::size_t const _read_ahead_depth = chunk_read_ahead_depth();
-  bool const _read_ahead_on           = chunk_read_ahead_on();
 };
 
 }  // namespace sirius::op

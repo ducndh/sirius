@@ -837,15 +837,8 @@ int group_walk(int64_t row_bytes, int blocks_per_sm)
   return major >= 8 && int64_t{blocks_per_sm} * sms * kTileM * row_bytes <= l2 ? 8 : 1;
 }
 
-/// Probe-row counts up to this go to bound_filter_small_kernel (SIRIUS_VSS_SMALL_M overrides).
-int small_m_limit()
-{
-  static int const limit = [] {
-    auto const* v = std::getenv("SIRIUS_VSS_SMALL_M");
-    return v == nullptr ? 16 : std::clamp(std::atoi(v), 0, 16);
-  }();
-  return limit;
-}
+/// Probe-row counts up to this go to bound_filter_small_kernel.
+constexpr int kSmallM = 16;
 
 template <class T>
 bool launch_small(T const* x,
@@ -862,7 +855,7 @@ bool launch_small(T const* x,
                   bound_candidates& out,
                   ::cuda::stream_ref stream)
 {
-  if (m > small_m_limit() || dim > kSmallMaxDim) { return false; }
+  if (m > kSmallM || dim > kSmallMaxDim) { return false; }
   auto const grid =
     static_cast<unsigned>(std::clamp<int64_t>((n + kSmallThreads - 1) / kSmallThreads, 1, 65535));
   auto go = [&](auto kernel) {
@@ -1335,7 +1328,7 @@ void bound_filter_group(std::vector<bound_slice> const& slices,
   for (auto const& sl : slices) {
     if (sl.n == 0 || sl.m == 0) { continue; }
     std::size_t c = 5;
-    if (small_ok && sl.m <= small_m_limit()) {
+    if (small_ok && sl.m <= kSmallM) {
       c = sl.m <= 1 ? 0 : sl.m <= 2 ? 1 : sl.m <= 4 ? 2 : sl.m <= 8 ? 3 : 4;
     }
     classes[c].push_back(sl);

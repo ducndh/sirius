@@ -654,11 +654,10 @@ class sirius_physical_vector_join_stream : public sirius_physical_partition_cons
 
   /// Whether, as far as the plan can tell, the bounded half-precision search answers an L2 join
   /// of @p request over a scanned corpus of @p n_clusters clusters: a threshold join, or a top-k
-  /// join probing more than one cluster; a width its filter takes, no earlier_by cut, and none of
-  /// the switches that turn it off (SIRIUS_VSS_GEMM_TOPK, SIRIUS_VSS_BOUND_GEMM,
-  /// SIRIUS_VSS_SCAN_BOUNDED). Only then may the corpus's FP32 rows be kept outside its batches
-  /// (half_corpus_side()): any other search reads them as the corpus. What the plan cannot tell is
-  /// a probe row outside half's range.
+  /// join probing more than one cluster; a width its filter takes, no earlier_by cut, and
+  /// SIRIUS_VSS_SCAN_BOUNDED not 0. Only then may the corpus's FP32 rows be kept outside its
+  /// batches (half_corpus_side()): any other search reads them as the corpus. What the plan cannot
+  /// tell is a probe row outside half's range.
   [[nodiscard]] static bool scanned_search_reads_half(
     const sirius::vss::vector_join_request& request, std::int64_t n_clusters);
 

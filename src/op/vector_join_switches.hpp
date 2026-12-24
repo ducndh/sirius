@@ -32,8 +32,6 @@ std::size_t scanned_block_tasks();
 
 std::int64_t pair_call_rows(std::int64_t dim);
 
-bool gemm_search_enabled();
-
 bool scan_bounded_enabled();
 
 void inject_test_oom(char const* var, char const* where);
