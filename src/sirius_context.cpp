@@ -3080,6 +3080,14 @@ RebindQueryInfo SiriusContext::OnFinalizePrepare(ClientContext& context,
       }
     }
 
+    // DuckDB's own plan, where a vector join replaced it. Planned here because that can throw,
+    // and validation may number a distributed query that a peer then waits for.
+    unique_ptr<PhysicalPlan> replaced_plan;
+    if (auto plan = conn_state ? conn_state->take_duckdb_plan() : nullptr;
+        plan && !sirius::vss::plan_has_vector_join(*plan)) {
+      replaced_plan = PhysicalPlanGenerator(context).Plan(std::move(plan));
+    }
+
     // Protect pin-registry reads and GPU plan validation against maintenance. Both SQL
     // replanning and logical-plan copying must finish before entering this window.
     // Keep acquisition inside this try so runtime-unavailable errors use the fallback below.
@@ -3119,15 +3127,13 @@ RebindQueryInfo SiriusContext::OnFinalizePrepare(ClientContext& context,
     // vector join the statement calls itself has no CPU form and stashes nothing, so a runtime
     // failure surfaces as the GPU's error rather than as the join's CPU stub refusing to run.
     shared_ptr<PreparedStatementData> cpu_fallback;
-    auto duckdb_plan = conn_state ? conn_state->take_duckdb_plan() : nullptr;
-    if (duckdb_plan ? !sirius::vss::plan_has_vector_join(*duckdb_plan) : !no_cpu_form) {
-      cpu_fallback                = make_shared_ptr<PreparedStatementData>(statement_type);
-      cpu_fallback->types         = prepared.types;
-      cpu_fallback->names         = prepared.names;
-      cpu_fallback->properties    = prepared.properties;
-      cpu_fallback->physical_plan = duckdb_plan
-                                      ? PhysicalPlanGenerator(context).Plan(std::move(duckdb_plan))
-                                      : std::move(prepared.physical_plan);
+    if (replaced_plan || !no_cpu_form) {
+      cpu_fallback             = make_shared_ptr<PreparedStatementData>(statement_type);
+      cpu_fallback->types      = prepared.types;
+      cpu_fallback->names      = prepared.names;
+      cpu_fallback->properties = prepared.properties;
+      cpu_fallback->physical_plan =
+        replaced_plan ? std::move(replaced_plan) : std::move(prepared.physical_plan);
     }
 
     // Create a new DuckDB PhysicalPlan containing our custom operator.
