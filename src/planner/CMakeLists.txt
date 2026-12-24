@@ -55,4 +55,5 @@ target_sources(
           sirius_plan_top_n.cpp
           sirius_plan_vector_threshold_join.cpp
           sirius_plan_vector_topk_join.cpp
-          sirius_plan_window.cpp)
+          sirius_plan_window.cpp
+          vector_join_ingest_sizes.cpp)
