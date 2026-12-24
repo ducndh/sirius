@@ -42,7 +42,7 @@ struct function_signature {
 
 constexpr std::size_t kVariadic = std::numeric_limits<std::size_t>::max();
 
-constexpr std::array<function_signature, 48> kSignatures = {{
+constexpr std::array<function_signature, 52> kSignatures = {{
   {"+", function_id::add, 2, 2},
   {"add", function_id::add, 2, 2},
   {"-", function_id::sub, 2, 2},
@@ -92,11 +92,15 @@ constexpr std::array<function_signature, 48> kSignatures = {{
   {"list_zip", function_id::list_zip, 1, kVariadic},
   {"list_transform", function_id::list_transform, 2, 2},
   {"array_extract", function_id::array_extract, 2, 2},
+  {"sqrt", function_id::sqrt, 1, 1},
+  {"floor", function_id::floor, 1, 1},
+  {"ceil", function_id::ceil, 1, 1},
+  {"ceiling", function_id::ceil, 1, 1},  // alias
 }};
 
 // Reverse table: Sirius function id -> canonical DuckDB function name.
 // Indexed directly by enum value; never searched.
-constexpr std::array<std::string_view, 39> kReverseTable = {"+",
+constexpr std::array<std::string_view, 42> kReverseTable = {"+",
                                                             "-",
                                                             "*",
                                                             "/",
@@ -134,11 +138,14 @@ constexpr std::array<std::string_view, 39> kReverseTable = {"+",
                                                             "list_aggr",
                                                             "list_zip",
                                                             "list_transform",
-                                                            "array_extract"};
+                                                            "array_extract",
+                                                            "sqrt",
+                                                            "floor",
+                                                            "ceil"};
 
-static_assert(static_cast<std::size_t>(function_id::array_extract) + 1 == 39,
+static_assert(static_cast<std::size_t>(function_id::ceil) + 1 == 42,
               "New function ids must be appended to preserve the existing ABI.");
-static_assert(kReverseTable.size() == 39,
+static_assert(kReverseTable.size() == 42,
               "kReverseTable must have one slot per function_id value.");
 
 // Each id has exactly one row named as in kReverseTable, and rows sharing a name have disjoint

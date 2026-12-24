@@ -689,6 +689,15 @@ DECIMAL and integer inputs and a column precision fall back to the CPU at plan t
 
 `abs(x)` on FLOAT, DOUBLE, DECIMAL and the integer types other than HUGEINT maps to `function_id::abs` and runs `cudf::unary_operation` with `ABS`. NaN and infinities are preserved and `abs(-0.0)` is `0.0`. The result has the input's type. The absolute value of the smallest value of a signed integer type wraps in cuDF, where DuckDB raises an overflow error, so the evaluator checks with `cudf::contains` whether the input holds that value and throws `sirius::invalid_input_exception`, as negation does; CPU Replay then raises DuckDB's error (see [SQL errors](#sql-errors)). Unsigned integers have no such value and are returned as they are. HUGEINT falls back at plan time.
 
+### Math functions
+
+`sqrt` on DOUBLE and `floor` and `ceil` on FLOAT and DOUBLE map to the function ids of the same
+names and run `cudf::unary_operation`. They are AST breakers and the results are bit identical to
+DuckDB's. `floor` and `ceil` of a DECIMAL fall back at plan time. `sqrt` of a negative number is
+NaN, as in DuckDB with `ieee_floating_point_ops` on, its default; with the setting off DuckDB raises
+an error instead, so a query that calls `sqrt` then falls back at plan time. Tests are tagged
+`[math]`.
+
 ### Logical AND/OR NULL semantics
 
 SQL `AND`/`OR` use Kleene three-valued logic (`TRUE OR NULL = TRUE`, `FALSE AND NULL = FALSE`), so SQL conjunctions map to cuDF's Kleene operators — `NULL_LOGICAL_AND`/`NULL_LOGICAL_OR` as AST operators and `cudf::binary_operator::NULL_LOGICAL_*` on the materialize path — rather than the strictly null-propagating `LOGICAL_*` variants.

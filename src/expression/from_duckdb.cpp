@@ -299,6 +299,13 @@ bool gpu_supports_round(duckdb::BoundFunctionExpression const& expr)
   return !value.IsNull() && value.type().id() == duckdb::LogicalTypeId::INTEGER;
 }
 
+// floor and ceil of FLOAT and DOUBLE. DuckDB's DECIMAL forms return another scale.
+bool gpu_supports_floor_or_ceil(duckdb::BoundFunctionExpression const& expr)
+{
+  auto const type = expr.GetChildren()[0]->GetReturnType().id();
+  return type == duckdb::LogicalTypeId::FLOAT || type == duckdb::LogicalTypeId::DOUBLE;
+}
+
 // The GPU evaluator takes the absolute value of numeric inputs.
 bool gpu_supports_abs(duckdb::BoundFunctionExpression const& expr)
 {
@@ -454,6 +461,10 @@ std::unique_ptr<node> translate_function(duckdb::BoundFunctionExpression const& 
   if (*func_id_opt == function_id::substring && !gpu_supports_substring(expr)) { return nullptr; }
   if (*func_id_opt == function_id::round && !gpu_supports_round(expr)) { return nullptr; }
   if (*func_id_opt == function_id::abs && !gpu_supports_abs(expr)) { return nullptr; }
+  if ((*func_id_opt == function_id::floor || *func_id_opt == function_id::ceil) &&
+      !gpu_supports_floor_or_ceil(expr)) {
+    return nullptr;
+  }
   if (*func_id_opt == function_id::regexp_replace) {
     // The GPU implementation supports constant patterns/replacements and DuckDB's default
     // options only.

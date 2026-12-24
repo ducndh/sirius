@@ -34,6 +34,8 @@
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
+#include "duckdb/planner/filter/expression_filter.hpp"
+#include "duckdb/planner/logical_operator_visitor.hpp"
 #include "duckdb/planner/operator/list.hpp"
 #include "duckdb/planner/operator/logical_extension_operator.hpp"
 #include "duckdb/planner/table_filter.hpp"
@@ -2842,6 +2844,50 @@ bool has_delim_join(duckdb::LogicalOperator const& op)
   return false;
 }
 
+/// Whether @p expression calls a function that raises an error for some inputs when
+/// `ieee_floating_point_ops` is off, where the GPU returns NaN or an infinity.
+bool calls_checked_math_function(duckdb::Expression const& expression)
+{
+  if (expression.GetExpressionClass() == duckdb::ExpressionClass::BOUND_FUNCTION) {
+    auto const& call = expression.Cast<duckdb::BoundFunctionExpression>();
+    auto const id = sirius::from_duckdb_function_name(call.Function().GetName().GetIdentifierName(),
+                                                      call.GetChildren().size());
+    if (id == function_id::sqrt) { return true; }
+  }
+  bool found = false;
+  duckdb::ExpressionIterator::EnumerateChildren(
+    expression, [&found](duckdb::Expression const& child) {
+      found = found || calls_checked_math_function(child);
+    });
+  return found;
+}
+
+/// calls_checked_math_function() for the expressions of @p op and of the operators below it.
+bool calls_checked_math_function(duckdb::LogicalOperator const& op)
+{
+  bool found       = false;
+  auto const visit = [&found](duckdb::Expression const& expression) {
+    found = found || calls_checked_math_function(expression);
+  };
+  duckdb::LogicalOperatorVisitor::EnumerateExpressions(
+    op, [&](duckdb::unique_ptr<duckdb::Expression> const* expression) { visit(**expression); });
+  if (op.type == duckdb::LogicalOperatorType::LOGICAL_GET) {
+    auto const& filters          = op.Cast<duckdb::LogicalGet>().table_filters;
+    auto const visit_pushed_down = [&](duckdb::TableFilter const& filter) {
+      visit(*duckdb::ExpressionFilter::GetExpressionFilter(filter, "GPU planning").expr);
+    };
+    for (auto const& entry : filters) {
+      visit_pushed_down(entry.Filter());
+    }
+    for (auto const& filter : filters.GetMultiColumnFilters()) {
+      visit_pushed_down(*filter);
+    }
+  }
+  return found || std::ranges::any_of(op.children, [](auto const& child) {
+           return calls_checked_math_function(*child);
+         });
+}
+
 }  // namespace
 
 duckdb::unique_ptr<sirius::op::sirius_physical_operator>
@@ -2858,6 +2904,11 @@ sirius_physical_plan_generator::create_plan(duckdb::unique_ptr<duckdb::LogicalOp
       "run the query on the GPU";
     SIRIUS_LOG_WARN("Not running the query on the GPU: {}", message);
     throw duckdb::NotImplementedException(message);
+  }
+  if (!duckdb::Settings::Get<duckdb::IeeeFloatingPointOpsSetting>(context) &&
+      calls_checked_math_function(*op)) {
+    throw duckdb::NotImplementedException(
+      "sqrt runs on the GPU only with ieee_floating_point_ops = true, DuckDB's default");
   }
 
   auto& profiler = duckdb::QueryProfiler::Get(context);
