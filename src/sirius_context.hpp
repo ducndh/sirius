@@ -148,6 +148,7 @@ class SiriusConnectionState : public ClientContextState {
     pinned_update_guard_.reset();
     execution_options.reset();
     gpu_rewrite_ = gpu_rewrite::none;
+    duckdb_plan_.reset();
   }
 
   // Access is serialized by the owning ClientContext. Workers only see execution_options.

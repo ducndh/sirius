@@ -2205,6 +2205,7 @@ TEST_CASE_METHOD(SqlRewriteFixture,
   });
   CHECK(any_line_has(relation_lines, "rewritten "));
   CHECK_FALSE(any_line_has(relation_lines, "DuckDB runs the statement"));
+  CHECK_FALSE(duckdb::get_sirius_connection_state(*con->context)->duckdb_plan_replaced());
 
   run_ok("PREPARE sr_declined AS " + within + ";");
   CHECK(rows_match(sorted_rows(*con, "EXECUTE sr_declined;"), expected));
