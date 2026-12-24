@@ -22,6 +22,7 @@
 #include "cuda/vss/brute_force_search.hpp"
 #include "cuda/vss/brute_force_threshold.hpp"
 #include "cuda/vss/cudf_raft_interop.hpp"
+#include "op/scan/field_id_mapping.hpp"
 #include "op/vector_join_block_task.hpp"
 #include "op/vector_join_chunk_sources.hpp"
 #include "op/vector_join_chunk_walk.hpp"
@@ -103,51 +104,6 @@ class sync_stream_on_exit {
   ::cuda::stream_ref _stream;
 };
 
-/// A pushed-down predicate's constant, as the cuDF scalar its column compares against.
-std::unique_ptr<cudf::scalar> predicate_scalar(duckdb::Value const& v,
-                                               cudf::data_type type,
-                                               ::cuda::stream_ref stream)
-{
-  switch (type.id()) {
-    case cudf::type_id::BOOL8:
-      return std::make_unique<cudf::numeric_scalar<bool>>(v.GetValue<bool>(), true, stream);
-    case cudf::type_id::INT8:
-      return std::make_unique<cudf::numeric_scalar<std::int8_t>>(
-        v.GetValue<std::int8_t>(), true, stream);
-    case cudf::type_id::INT16:
-      return std::make_unique<cudf::numeric_scalar<std::int16_t>>(
-        v.GetValue<std::int16_t>(), true, stream);
-    case cudf::type_id::INT32:
-      return std::make_unique<cudf::numeric_scalar<std::int32_t>>(
-        v.GetValue<std::int32_t>(), true, stream);
-    case cudf::type_id::INT64:
-      return std::make_unique<cudf::numeric_scalar<std::int64_t>>(
-        v.GetValue<std::int64_t>(), true, stream);
-    case cudf::type_id::UINT8:
-      return std::make_unique<cudf::numeric_scalar<std::uint8_t>>(
-        v.GetValue<std::uint8_t>(), true, stream);
-    case cudf::type_id::UINT16:
-      return std::make_unique<cudf::numeric_scalar<std::uint16_t>>(
-        v.GetValue<std::uint16_t>(), true, stream);
-    case cudf::type_id::UINT32:
-      return std::make_unique<cudf::numeric_scalar<std::uint32_t>>(
-        v.GetValue<std::uint32_t>(), true, stream);
-    case cudf::type_id::UINT64:
-      return std::make_unique<cudf::numeric_scalar<std::uint64_t>>(
-        v.GetValue<std::uint64_t>(), true, stream);
-    case cudf::type_id::FLOAT32:
-      return std::make_unique<cudf::numeric_scalar<float>>(v.GetValue<float>(), true, stream);
-    case cudf::type_id::FLOAT64:
-      return std::make_unique<cudf::numeric_scalar<double>>(v.GetValue<double>(), true, stream);
-    case cudf::type_id::STRING:
-      return std::make_unique<cudf::string_scalar>(v.ToString(), true, stream);
-    default:
-      throw std::runtime_error(
-        "[sirius_physical_vector_join_stream] a pushed-down corpus predicate compares a column "
-        "of an unsupported device type");
-  }
-}
-
 cudf::binary_operator predicate_operator(vss::corpus_predicate::op op)
 {
   using cmp = vss::corpus_predicate::op;
@@ -187,7 +143,7 @@ filtered_chunk filter_corpus_chunk(const scan_manager::pinned_entry& pin,
     columns.push_back(
       vss::stage_pinned_column_chunk(pin, p.column, j, space, stream, telemetry_info));
     auto const& col   = columns.back().view;
-    auto const scalar = predicate_scalar(p.value, col.type(), stream);
+    auto const scalar = scan::constant_scalar(p.value, col.type(), stream, mr);
     auto keep         = cudf::binary_operation(
       col, *scalar, predicate_operator(p.cmp), cudf::data_type{cudf::type_id::BOOL8}, stream, mr);
     mask = mask ? cudf::binary_operation(mask->view(),
