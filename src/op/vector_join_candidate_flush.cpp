@@ -318,18 +318,7 @@ void sirius_physical_vector_join_stream::clustered_search::flush()
                              stream,
                              mr);
     }
-    if (kept.rows.size() > 0) {
-      auto const pairs = static_cast<std::int64_t>(kept.rows.size());
-      if (!count_only) {
-        found.left.push_back(std::make_unique<cudf::column>(
-          std::move(kept.rows), cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED), 0));
-        found.neighbors.push_back(std::make_unique<cudf::column>(
-          std::move(kept.ids), cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED), 0));
-        found.distances.push_back(std::make_unique<cudf::column>(
-          std::move(kept.distances), cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED), 0));
-      }
-      note_radius_part(pairs);
-    }
+    keep_pairs(std::move(kept));
     done();
     return;
   }
@@ -444,18 +433,7 @@ void sirius_physical_vector_join_stream::clustered_search::flush()
                                 plan.sqrt_at_end,
                                 stream,
                                 mr);
-    if (kept.rows.size() > 0) {
-      auto const pairs = static_cast<std::int64_t>(kept.rows.size());
-      if (!count_only) {
-        found.left.push_back(std::make_unique<cudf::column>(
-          std::move(kept.rows), cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED), 0));
-        found.neighbors.push_back(std::make_unique<cudf::column>(
-          std::move(kept.ids), cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED), 0));
-        found.distances.push_back(std::make_unique<cudf::column>(
-          std::move(kept.distances), cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED), 0));
-      }
-      note_radius_part(pairs);
-    }
+    keep_pairs(std::move(kept));
     w.buffer.clear(stream);
     if (dbg) { w.take_seconds += std::chrono::duration<double>(debug_mark() - t1).count(); }
     return;

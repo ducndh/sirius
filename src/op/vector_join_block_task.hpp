@@ -436,6 +436,11 @@ class sirius_physical_vector_join_stream::block_task {
   [[nodiscard]] bool must_flush();
   void flush_radius();
   void note_radius_part(std::int64_t pairs, bool may_stop = false);
+  void keep_pairs(vss::kept_pairs&& pairs);
+  void keep_pairs(std::unique_ptr<cudf::column> left,
+                  std::unique_ptr<cudf::column> neighbors,
+                  std::unique_ptr<cudf::column> distances,
+                  bool may_stop = false);
   void fold_best(std::int32_t const* rows,
                  std::int64_t const* ids,
                  float const* distances,
@@ -788,8 +793,6 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   [[nodiscard]] float half_lists_filter_bound() const;
 
   // vector_join_settles.cpp
-  void append_radius_pairs(vss::kept_pairs& kept);
-
   /// Open pairs a radius join logs before it settles them (settle_half_radius()): 16 bytes each
   /// on the host, whatever share of the pairs straddles the radius.
   static constexpr std::size_t kHalfRadiusLogPairs = std::size_t{1} << 22;

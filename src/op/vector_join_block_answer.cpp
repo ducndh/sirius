@@ -680,6 +680,33 @@ void sirius_physical_vector_join_stream::block_task::note_radius_part(std::int64
   }
 }
 
+/// Adds finished pairs (block rows, corpus rows, the join's distances) to the answer, or only to
+/// its count.
+void sirius_physical_vector_join_stream::block_task::keep_pairs(
+  std::unique_ptr<cudf::column> left,
+  std::unique_ptr<cudf::column> neighbors,
+  std::unique_ptr<cudf::column> distances,
+  bool may_stop)
+{
+  auto const pairs = static_cast<std::int64_t>(neighbors->size());
+  if (pairs == 0) { return; }
+  if (!count_only) {
+    found.left.push_back(std::move(left));
+    found.neighbors.push_back(std::move(neighbors));
+    found.distances.push_back(std::move(distances));
+  }
+  note_radius_part(pairs, may_stop);
+}
+
+void sirius_physical_vector_join_stream::block_task::keep_pairs(vss::kept_pairs&& pairs)
+{
+  auto const column = [](auto&& values) {
+    return std::make_unique<cudf::column>(
+      std::move(values), cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED), 0);
+  };
+  keep_pairs(column(pairs.rows), column(pairs.ids), column(pairs.distances));
+}
+
 void sirius_physical_vector_join_stream::block_task::fold_best(std::int32_t const* rows,
                                                                std::int64_t const* ids,
                                                                float const* distances,
@@ -709,49 +736,29 @@ void sirius_physical_vector_join_stream::block_task::keep_keyed(std::int32_t con
                                                                 float const* distances,
                                                                 std::int64_t n)
 {
-  auto kept        = vss::take_pairs(rows,
-                              ids,
-                              distances,
-                              n,
-                              st.pin_keys,
-                              std::numeric_limits<float>::infinity(),
-                              nullptr,
-                              false,
-                              stream,
-                              mr);
-  auto const pairs = static_cast<std::int64_t>(kept.rows.size());
-  if (pairs == 0) { return; }
-  if (!count_only) {
-    found.left.push_back(std::make_unique<cudf::column>(
-      std::move(kept.rows), cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED), 0));
-    found.neighbors.push_back(std::make_unique<cudf::column>(
-      std::move(kept.ids), cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED), 0));
-    found.distances.push_back(std::make_unique<cudf::column>(
-      std::move(kept.distances), cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED), 0));
-  }
-  note_radius_part(pairs);
+  keep_pairs(vss::take_pairs(rows,
+                             ids,
+                             distances,
+                             n,
+                             st.pin_keys,
+                             std::numeric_limits<float>::infinity(),
+                             nullptr,
+                             false,
+                             stream,
+                             mr));
 }
 
 void sirius_physical_vector_join_stream::block_task::emit_best()
 {
   if (!best_only) { return; }
-  auto best = vss::best_match_emit(
+  keep_pairs(vss::best_match_emit(
     st.best_order->data(),
     st.best_ids->data(),
     n_left,
     st.best_ids_are_layout ? static_cast<std::int64_t const*>(_lists->row_ids->data()) : nullptr,
     st.best_take_sqrt,
     stream,
-    mr);
-  auto const pairs = static_cast<std::int64_t>(best.rows.size());
-  if (pairs == 0) { return; }
-  found.left.push_back(std::make_unique<cudf::column>(
-    std::move(best.rows), cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED), 0));
-  found.neighbors.push_back(std::make_unique<cudf::column>(
-    std::move(best.ids), cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED), 0));
-  found.distances.push_back(std::make_unique<cudf::column>(
-    std::move(best.distances), cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED), 0));
-  note_radius_part(pairs);
+    mr));
 }
 
 }  // namespace sirius::op

@@ -88,22 +88,6 @@ bool settle_reservation_short()
 
 }  // namespace
 
-void sirius_physical_vector_join_stream::clustered_search::append_radius_pairs(
-  vss::kept_pairs& kept)
-{
-  if (kept.rows.size() == 0) { return; }
-  auto const pairs = static_cast<std::int64_t>(kept.rows.size());
-  if (!count_only) {
-    found.left.push_back(std::make_unique<cudf::column>(
-      std::move(kept.rows), cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED), 0));
-    found.neighbors.push_back(std::make_unique<cudf::column>(
-      std::move(kept.ids), cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED), 0));
-    found.distances.push_back(std::make_unique<cudf::column>(
-      std::move(kept.distances), cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED), 0));
-  }
-  note_radius_part(pairs);
-}
-
 /// kHalfRadiusLogPairs, or SIRIUS_VSS_HALF_RADIUS_LOG_PAIRS (tests: a small log settles often).
 std::size_t sirius_physical_vector_join_stream::clustered_search::read_half_radius_log_pairs()
 {
@@ -156,7 +140,7 @@ void sirius_physical_vector_join_stream::clustered_search::half_radius_flush()
                                 stream,
                                 mr);
     w.half_radius_in += static_cast<std::int64_t>(in.rows.size());
-    append_radius_pairs(in);
+    keep_pairs(std::move(in));
     auto open    = vss::take_verdict(w.buffer.candidates->rows.data() + first,
                                   w.buffer.candidates->ids.data() + first,
                                   w.buffer.candidates->distances.data() + first,
@@ -277,7 +261,7 @@ void sirius_physical_vector_join_stream::clustered_search::append_settled(
                                   cudaMemcpyHostToDevice,
                                   stream.get()));
     stream.sync();
-    append_radius_pairs(kept);
+    keep_pairs(std::move(kept));
   }
 }
 
