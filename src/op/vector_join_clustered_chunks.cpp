@@ -35,6 +35,7 @@
 #include "vss/bound_gemm.hpp"
 #include "vss/cluster_fold.hpp"
 #include "vss/cluster_lists.hpp"
+#include "vss/device_copy.hpp"
 #include "vss/exact_rows.hpp"
 #include "vss/pinned_column.hpp"
 #include "vss/routed_edges.hpp"
@@ -101,11 +102,7 @@ void sirius_physical_vector_join_stream::clustered_search::send_host_rows(
   auto* const gathered =
     w.query_stage.next(std::max(floats, static_cast<std::size_t>(routed_queries->size())));
   st.host_rows->gather(host_rows, static_cast<std::size_t>(n), gathered);
-  CUDF_CUDA_TRY(cudaMemcpyAsync(routed_queries->data(),
-                                gathered,
-                                floats * sizeof(float),
-                                cudaMemcpyHostToDevice,
-                                stream.get()));
+  vss::copy_async(routed_queries->data(), gathered, floats, cudaMemcpyHostToDevice, stream);
   w.query_stage.sent(stream);
 }
 
@@ -185,11 +182,7 @@ void sirius_physical_vector_join_stream::clustered_search::bound_first_met(std::
   }
   rmm::device_uvector<float const*> device_bases(bases.size(), stream, mr);
   // From a pageable vector, so the copy has completed when the call returns.
-  CUDF_CUDA_TRY(cudaMemcpyAsync(device_bases.data(),
-                                bases.data(),
-                                bases.size() * sizeof(float const*),
-                                cudaMemcpyHostToDevice,
-                                stream.get()));
+  vss::copy_async(device_bases.data(), bases.data(), bases.size(), cudaMemcpyHostToDevice, stream);
   std::vector<std::int64_t> host_rows_c;
   for (std::size_t i = 0; i < met.size(); ++i) {
     auto const& slice     = runs[met[i]];
@@ -207,11 +200,8 @@ void sirius_physical_vector_join_stream::clustered_search::bound_first_met(std::
       auto const* rows_c = s.routed_rows + edge_begin[c] + at;
       if (st.probe_rows_on_host) {
         host_rows_c.resize(static_cast<std::size_t>(m));
-        CUDF_CUDA_TRY(cudaMemcpyAsync(host_rows_c.data(),
-                                      rows_c,
-                                      host_rows_c.size() * sizeof(std::int64_t),
-                                      cudaMemcpyDeviceToHost,
-                                      stream.get()));
+        vss::copy_async(
+          host_rows_c.data(), rows_c, host_rows_c.size(), cudaMemcpyDeviceToHost, stream);
         stream.sync();
         send_host_rows(host_rows_c.data(), m);
       } else {
@@ -262,12 +252,11 @@ void sirius_physical_vector_join_stream::clustered_search::rank_on_host_rows(
     w.nearest_rows.resize(static_cast<std::size_t>(w.nearest_at.back()));
     for (std::size_t c = 0; c < nearest_edges.size(); ++c) {
       if (nearest_edges[c] == 0) { continue; }
-      CUDF_CUDA_TRY(
-        cudaMemcpyAsync(w.nearest_rows.data() + w.nearest_at[c],
-                        s.routed_rows + edge_begin[c],
-                        static_cast<std::size_t>(nearest_edges[c]) * sizeof(std::int64_t),
-                        cudaMemcpyDeviceToHost,
-                        stream.get()));
+      vss::copy_async(w.nearest_rows.data() + w.nearest_at[c],
+                      s.routed_rows + edge_begin[c],
+                      static_cast<std::size_t>(nearest_edges[c]),
+                      cudaMemcpyDeviceToHost,
+                      stream);
     }
     stream.sync();
   }
@@ -522,11 +511,8 @@ void sirius_physical_vector_join_stream::clustered_search::code_scanned_chunk(
   }
   rows.scan_blocks.emplace(bases.size(), stream, mr);
   // From a pageable vector, so the copy has completed when the call returns.
-  CUDF_CUDA_TRY(cudaMemcpyAsync(rows.scan_blocks->data(),
-                                bases.data(),
-                                bases.size() * sizeof(float const*),
-                                cudaMemcpyHostToDevice,
-                                stream.get()));
+  vss::copy_async(
+    rows.scan_blocks->data(), bases.data(), bases.size(), cudaMemcpyHostToDevice, stream);
   if (sweep == 1) {
     // The chunk as the FLOAT16 lists would hold it: rounded rows, their norms, and the
     // largest rounding error and norm, which this chunk's filter limit allows for.
@@ -573,11 +559,11 @@ void sirius_physical_vector_join_stream::clustered_search::code_scanned_chunk(
       chunk_error.emplace(static_cast<std::size_t>(rows.n), stream, mr);
       chunk_error_base = rows.base;
       // From a pageable vector, so the copy has completed when the call returns.
-      CUDF_CUDA_TRY(cudaMemcpyAsync(chunk_error->data(),
-                                    _op._half_row_error.data() + rows.base,
-                                    static_cast<std::size_t>(rows.n) * sizeof(float),
-                                    cudaMemcpyHostToDevice,
-                                    stream.get()));
+      vss::copy_async(chunk_error->data(),
+                      _op._half_row_error.data() + rows.base,
+                      static_cast<std::size_t>(rows.n),
+                      cudaMemcpyHostToDevice,
+                      stream);
     }
     if (!(row_norm_max < 65504.f)) {
       throw std::runtime_error(

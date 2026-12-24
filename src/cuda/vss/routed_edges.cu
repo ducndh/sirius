@@ -15,6 +15,7 @@
  */
 
 #include "cuda/vss/kernel_grid.hpp"
+#include "vss/device_copy.hpp"
 #include "vss/routed_edges.hpp"
 
 #include <cudf/utilities/error.hpp>
@@ -160,11 +161,7 @@ void lead_with_first_in_order(rmm::device_uvector<int32_t>& clusters,
   if (n_rows == 0 || order.empty()) { return; }
   rmm::device_uvector<int32_t> device_order(order.size(), stream, mr);
   // From a pageable vector, so the copy has completed when the call returns.
-  CUDF_CUDA_TRY(cudaMemcpyAsync(device_order.data(),
-                                order.data(),
-                                order.size() * sizeof(int32_t),
-                                cudaMemcpyHostToDevice,
-                                stream.get()));
+  copy_async(device_order.data(), order.data(), order.size(), cudaMemcpyHostToDevice, stream);
   lead_with_first_kernel<<<blocks_for(n_rows), kBlock, 0, stream.get()>>>(
     clusters.data(), n_rows, n_probes, static_cast<int32_t>(order.size()), device_order.data());
   CUDF_CHECK_CUDA(stream.get());
@@ -198,11 +195,11 @@ keyed_edges key_routed_edges(rmm::device_uvector<int32_t> clusters,
   auto const none = std::numeric_limits<int32_t>::max();
   first_refused.set_element_async(0, none, stream);
   // From a pageable vector, so the copy has completed when the call returns.
-  CUDF_CUDA_TRY(cudaMemcpyAsync(device_cluster_rows.data(),
-                                cluster_rows.data(),
-                                cluster_rows.size() * sizeof(int64_t),
-                                cudaMemcpyHostToDevice,
-                                stream.get()));
+  copy_async(device_cluster_rows.data(),
+             cluster_rows.data(),
+             cluster_rows.size(),
+             cudaMemcpyHostToDevice,
+             stream);
   key_edges_kernel<<<blocks_for(n_rows), kBlock, 0, stream.get()>>>(clusters.data(),
                                                                     device_cluster_rows.data(),
                                                                     n_rows,
@@ -216,20 +213,20 @@ keyed_edges key_routed_edges(rmm::device_uvector<int32_t> clusters,
   int32_t refused = none;
   CUDF_CUDA_TRY(cudaMemcpyAsync(
     &refused, first_refused.data(), sizeof(refused), cudaMemcpyDeviceToHost, stream.get()));
-  CUDF_CUDA_TRY(cudaMemcpyAsync(out.nearest_cluster.data(),
-                                nearest.data(),
-                                out.nearest_cluster.size() * sizeof(int32_t),
-                                cudaMemcpyDeviceToHost,
-                                stream.get()));
+  copy_async(out.nearest_cluster.data(),
+             nearest.data(),
+             out.nearest_cluster.size(),
+             cudaMemcpyDeviceToHost,
+             stream);
   stream.sync();
   if (refused != none) {
     out.refused_row = refused;
     out.refused_clusters.resize(static_cast<std::size_t>(n_probes));
-    CUDF_CUDA_TRY(cudaMemcpyAsync(out.refused_clusters.data(),
-                                  clusters.data() + refused * n_probes,
-                                  out.refused_clusters.size() * sizeof(int32_t),
-                                  cudaMemcpyDeviceToHost,
-                                  stream.get()));
+    copy_async(out.refused_clusters.data(),
+               clusters.data() + refused * n_probes,
+               out.refused_clusters.size(),
+               cudaMemcpyDeviceToHost,
+               stream);
     stream.sync();
   }
   return out;
@@ -265,11 +262,7 @@ sorted_edges sort_routed_edges(keyed_edges edges,
   keys_to_rows_kernel<<<blocks_for(n_edges), kBlock, 0, stream.get()>>>(keys.Current(), n_edges);
   CUDF_CHECK_CUDA(stream.get());
   std::vector<int64_t> host_bounds(static_cast<std::size_t>(n_bounds));
-  CUDF_CUDA_TRY(cudaMemcpyAsync(host_bounds.data(),
-                                bounds.data(),
-                                host_bounds.size() * sizeof(int64_t),
-                                cudaMemcpyDeviceToHost,
-                                stream.get()));
+  copy_async(host_bounds.data(), bounds.data(), host_bounds.size(), cudaMemcpyDeviceToHost, stream);
   stream.sync();
 
   std::vector<int64_t> edge_begin(static_cast<std::size_t>(n_clusters) + 1);

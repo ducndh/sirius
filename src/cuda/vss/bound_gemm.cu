@@ -17,6 +17,7 @@
 #include "cuda/vss/kernel_grid.hpp"
 #include "vss/bound_gemm.hpp"
 #include "vss/bound_gemm_cutlass.hpp"
+#include "vss/device_copy.hpp"
 
 #include <cudf/utilities/error.hpp>
 
@@ -1332,11 +1333,7 @@ void bound_filter_group(std::vector<bound_slice> const& slices,
       reinterpret_cast<int64_t*>(static_cast<std::byte*>(table.data()) + table_bytes);
     CUDF_CUDA_TRY(
       cudaMemcpyAsync(table.data(), v.data(), table_bytes, cudaMemcpyHostToDevice, stream.get()));
-    CUDF_CUDA_TRY(cudaMemcpyAsync(device_prefix,
-                                  prefix.data(),
-                                  prefix.size() * sizeof(int64_t),
-                                  cudaMemcpyHostToDevice,
-                                  stream.get()));
+    copy_async(device_prefix, prefix.data(), prefix.size(), cudaMemcpyHostToDevice, stream);
     if (tile && cutlass) { ++n_cutlass_group; }
     go(static_cast<unsigned>(prefix.back()),
        group_view{static_cast<bound_slice const*>(table.data()),

@@ -30,6 +30,7 @@
 #include "vss/block_host_rows.hpp"
 #include "vss/bound_gemm.hpp"
 #include "vss/contender_log.hpp"
+#include "vss/device_copy.hpp"
 #include "vss/exact_rows.hpp"
 #include "vss/fp32_row_reader.hpp"
 #include "vss/host_lanes.hpp"
@@ -563,11 +564,8 @@ void sirius_physical_vector_join_stream::clustered_search::read_exact_on(
     auto& device_probe      = buffers.probe;
     float const* const base = buffers.corpus.data();
     // The group's rows' buffer is written again only after its last piece's on sync below.
-    CUDF_CUDA_TRY(cudaMemcpyAsync(buffers.corpus.data(),
-                                  group_rows.data(),
-                                  group_rows.size() * sizeof(float),
-                                  cudaMemcpyHostToDevice,
-                                  on.get()));
+    vss::copy_async(
+      buffers.corpus.data(), group_rows.data(), group_rows.size(), cudaMemcpyHostToDevice, on);
     CUDF_CUDA_TRY(
       cudaMemcpyAsync(buffers.base.data(), &base, sizeof(base), cudaMemcpyHostToDevice, on.get()));
     if (half_times()) {
@@ -637,11 +635,8 @@ void sirius_physical_vector_join_stream::clustered_search::read_exact_on(
             "buffer");
         }
         // The rows' buffers are written again only after the piece's on sync below.
-        CUDF_CUDA_TRY(cudaMemcpyAsync(device_probe.data(),
-                                      probe_rows.data(),
-                                      probe_rows.size() * sizeof(float),
-                                      cudaMemcpyHostToDevice,
-                                      on.get()));
+        vss::copy_async(
+          device_probe.data(), probe_rows.data(), probe_rows.size(), cudaMemcpyHostToDevice, on);
         if (half_times()) {
           on.sync();
           w.reads.probe_copy_seconds += since(h1);
@@ -666,16 +661,9 @@ void sirius_physical_vector_join_stream::clustered_search::read_exact_on(
       auto& device_rows  = buffers.rows;
       auto& device_ids   = buffers.ids;
       auto& device_exact = buffers.exact;
-      CUDF_CUDA_TRY(cudaMemcpyAsync(device_rows.data(),
-                                    probe_slot.data(),
-                                    n * sizeof(std::int32_t),
-                                    cudaMemcpyHostToDevice,
-                                    on.get()));
-      CUDF_CUDA_TRY(cudaMemcpyAsync(device_ids.data(),
-                                    group_slot.data() + (from - at),
-                                    n * sizeof(std::int64_t),
-                                    cudaMemcpyHostToDevice,
-                                    on.get()));
+      vss::copy_async(device_rows.data(), probe_slot.data(), n, cudaMemcpyHostToDevice, on);
+      vss::copy_async(
+        device_ids.data(), group_slot.data() + (from - at), n, cudaMemcpyHostToDevice, on);
       vss::exact_rows fetched;
       fetched.copy_blocks    = buffers.base.data();
       fetched.rows_per_block = std::numeric_limits<std::int64_t>::max();

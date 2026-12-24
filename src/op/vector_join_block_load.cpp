@@ -30,6 +30,7 @@
 #include "sirius_context.hpp"
 #include "vss/block_host_rows.hpp"
 #include "vss/device_accounting.hpp"
+#include "vss/device_copy.hpp"
 #include "vss/host_lanes.hpp"
 #include "vss/sirius_physical_vector_join_stream.hpp"
 #include "vss/vector_join.hpp"
@@ -178,11 +179,7 @@ void sirius_physical_vector_join_stream::block_task::load_rows()
     std::size_t at = 0;
     auto to_device = [&](float const* rows, std::int64_t n) {
       auto const values = static_cast<std::size_t>(n * dim);
-      CUDF_CUDA_TRY(cudaMemcpyAsync(st.block_probe->data() + at,
-                                    rows,
-                                    values * sizeof(float),
-                                    cudaMemcpyDeviceToDevice,
-                                    stream.get()));
+      vss::copy_async(st.block_probe->data() + at, rows, values, cudaMemcpyDeviceToDevice, stream);
       stream.sync();
       at += values;
       return true;

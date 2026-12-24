@@ -24,6 +24,7 @@
 #include "op/vector_join_chunk_sources.hpp"
 #include "scan_manager/sirius_scan_manager.hpp"
 #include "vss/cluster_lists.hpp"
+#include "vss/device_copy.hpp"
 #include "vss/pinned_column.hpp"
 #include "vss/sirius_physical_vector_join_stream.hpp"
 
@@ -82,11 +83,11 @@ void copy_earlier_keys(cudf::column_view const& keys,
     widened = cudf::cast(keys, cudf::data_type{cudf::type_id::INT64}, stream, mr);
     view    = widened->view();
   }
-  CUDF_CUDA_TRY(cudaMemcpyAsync(out,
-                                view.data<std::int64_t>(),
-                                static_cast<std::size_t>(view.size()) * sizeof(std::int64_t),
-                                cudaMemcpyDeviceToDevice,
-                                stream.get()));
+  vss::copy_async(out,
+                  view.data<std::int64_t>(),
+                  static_cast<std::size_t>(view.size()),
+                  cudaMemcpyDeviceToDevice,
+                  stream);
   // The caller drops the staged chunk, and this drops the widened copy, once it returns.
   stream.sync();
 }
@@ -260,11 +261,8 @@ void sirius_physical_vector_join_stream::ensure_cluster_index(
     if (rows == 0) { continue; }
 
     labels.resize(rows);
-    CUDF_CUDA_TRY(cudaMemcpyAsync(labels.data(),
-                                  labels_view.data<std::int32_t>(),
-                                  rows * sizeof(std::int32_t),
-                                  cudaMemcpyDeviceToHost,
-                                  stream.get()));
+    vss::copy_async(
+      labels.data(), labels_view.data<std::int32_t>(), rows, cudaMemcpyDeviceToHost, stream);
     stream.sync();
     row_base += static_cast<std::int64_t>(rows);
 
@@ -278,11 +276,11 @@ void sirius_physical_vector_join_stream::ensure_cluster_index(
       }
       auto const before = _half_row_error.size();
       _half_row_error.resize(before + rows);
-      CUDF_CUDA_TRY(cudaMemcpyAsync(_half_row_error.data() + before,
-                                    staged_errors.view.data<float>(),
-                                    rows * sizeof(float),
-                                    cudaMemcpyDeviceToHost,
-                                    stream.get()));
+      vss::copy_async(_half_row_error.data() + before,
+                      staged_errors.view.data<float>(),
+                      rows,
+                      cudaMemcpyDeviceToHost,
+                      stream);
       stream.sync();
       // An error that is not a number (a value outside half's range) is no bound: infinite.
       float largest = 0.f;
@@ -303,11 +301,11 @@ void sirius_physical_vector_join_stream::ensure_cluster_index(
       }
       auto const before = _half_row_source.size();
       _half_row_source.resize(before + rows);
-      CUDF_CUDA_TRY(cudaMemcpyAsync(_half_row_source.data() + before,
-                                    staged_positions.view.data<std::int64_t>(),
-                                    rows * sizeof(std::int64_t),
-                                    cudaMemcpyDeviceToHost,
-                                    stream.get()));
+      vss::copy_async(_half_row_source.data() + before,
+                      staged_positions.view.data<std::int64_t>(),
+                      rows,
+                      cudaMemcpyDeviceToHost,
+                      stream);
       stream.sync();
     }
     if (build_routes) {
@@ -318,11 +316,7 @@ void sirius_physical_vector_join_stream::ensure_cluster_index(
                                  std::to_string(j) + " does not carry its rows' routing");
       }
       std::vector<float> ids(rows * static_cast<std::size_t>(_route_probes));
-      CUDF_CUDA_TRY(cudaMemcpyAsync(ids.data(),
-                                    view.data_handle(),
-                                    ids.size() * sizeof(float),
-                                    cudaMemcpyDeviceToHost,
-                                    stream.get()));
+      vss::copy_async(ids.data(), view.data_handle(), ids.size(), cudaMemcpyDeviceToHost, stream);
       stream.sync();
       bool const narrow = _n_clusters <= 65536;
       for (auto const f : ids) {

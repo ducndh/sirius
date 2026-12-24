@@ -17,6 +17,7 @@
 #include "op/vector_join_probe_codes.hpp"
 
 #include "log/logging.hpp"
+#include "vss/device_copy.hpp"
 
 #include <cudf/utilities/error.hpp>
 
@@ -199,11 +200,7 @@ void probe_codes::use_recorded_errors(std::vector<std::int64_t> const& corpus_ro
     largest  = std::max(largest, error[r]);
   }
   // From a pageable vector, so the copy has completed when the call returns.
-  CUDF_CUDA_TRY(cudaMemcpyAsync(half_error->data(),
-                                error.data(),
-                                error.size() * sizeof(float),
-                                cudaMemcpyHostToDevice,
-                                stream.get()));
+  vss::copy_async(half_error->data(), error.data(), error.size(), cudaMemcpyHostToDevice, stream);
   half_error_max = largest;
   exact_in_half  = exact_in_half && largest == 0.f;
 }

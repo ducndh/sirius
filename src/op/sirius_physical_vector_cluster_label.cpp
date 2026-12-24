@@ -22,6 +22,7 @@
 #include "sirius_context.hpp"
 #include "telemetry/nvtx.hpp"
 #include "vss/cluster_lists.hpp"
+#include "vss/device_copy.hpp"
 #include "vss/raft_handles.hpp"
 #include "vss/statement_fit.hpp"
 #include "vss/vector_clustering.hpp"
@@ -268,11 +269,8 @@ std::unique_ptr<operator_data> sirius_physical_vector_cluster_label::execute(
           // A batch's row groups need not be one run of the table: each run of consecutive
           // positions has to lie in recorded row groups.
           std::vector<std::int64_t> host(rows);
-          CUDF_CUDA_TRY(cudaMemcpyAsync(host.data(),
-                                        rowids.data<std::int64_t>(),
-                                        rows * sizeof(std::int64_t),
-                                        cudaMemcpyDeviceToHost,
-                                        task_stream.get()));
+          vss::copy_async(
+            host.data(), rowids.data<std::int64_t>(), rows, cudaMemcpyDeviceToHost, task_stream);
           task_stream.sync();
           in_table = true;
           for (std::size_t first = 0; in_table && first < rows;) {

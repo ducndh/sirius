@@ -30,6 +30,7 @@
 #include "vss/bound_gemm.hpp"
 #include "vss/cluster_fold.hpp"
 #include "vss/cluster_lists.hpp"
+#include "vss/device_copy.hpp"
 #include "vss/sirius_physical_vector_join_stream.hpp"
 
 #include <cudf/column/column.hpp>
@@ -157,11 +158,8 @@ void sirius_physical_vector_join_stream::clustered_search::rescore_from_host_row
   auto const kRows                    = std::max<std::size_t>(1, kRescoreBytes / row_bytes);
   if (w.host_row_slot.empty()) { w.host_row_slot.assign(static_cast<std::size_t>(n_left), -1); }
   std::vector<std::int32_t> rows(static_cast<std::size_t>(w.buffer.pending));
-  CUDF_CUDA_TRY(cudaMemcpyAsync(rows.data(),
-                                w.buffer.candidates->rows.data(),
-                                rows.size() * sizeof(std::int32_t),
-                                cudaMemcpyDeviceToHost,
-                                stream.get()));
+  vss::copy_async(
+    rows.data(), w.buffer.candidates->rows.data(), rows.size(), cudaMemcpyDeviceToHost, stream);
   stream.sync();
   std::vector<std::int32_t> distinct;
   bool const from_half = (s.probe.exact_in_half || plan.half_probe) && s.probe.f16.has_value();
@@ -198,11 +196,8 @@ void sirius_physical_vector_join_stream::clustered_search::rescore_from_host_row
       rmm::device_uvector<std::int64_t> device_ids(wide_rows.size(), stream, mr);
       rmm::device_uvector<std::uint16_t> halves(staged_floats, stream, mr);
       // From a pageable vector, so the copy has completed when the call returns.
-      CUDF_CUDA_TRY(cudaMemcpyAsync(device_ids.data(),
-                                    wide_rows.data(),
-                                    wide_rows.size() * sizeof(std::int64_t),
-                                    cudaMemcpyHostToDevice,
-                                    stream.get()));
+      vss::copy_async(
+        device_ids.data(), wide_rows.data(), wide_rows.size(), cudaMemcpyHostToDevice, stream);
       vss::gather_bytes(s.probe.f16->data(),
                         dim * static_cast<std::int64_t>(sizeof(std::uint16_t)),
                         device_ids.data(),
@@ -216,18 +211,11 @@ void sirius_physical_vector_join_stream::clustered_search::rescore_from_host_row
     } else {
       // The rows' copy is still running when the call returns, and has landed by the sync
       // below, before the next slice gathers over them.
-      CUDF_CUDA_TRY(cudaMemcpyAsync(device_rows.data(),
-                                    staged,
-                                    staged_floats * sizeof(float),
-                                    cudaMemcpyHostToDevice,
-                                    stream.get()));
+      vss::copy_async(device_rows.data(), staged, staged_floats, cudaMemcpyHostToDevice, stream);
     }
     try {
-      CUDF_CUDA_TRY(cudaMemcpyAsync(slots.data(),
-                                    rows.data() + from,
-                                    slots.size() * sizeof(std::int32_t),
-                                    cudaMemcpyHostToDevice,
-                                    stream.get()));
+      vss::copy_async(
+        slots.data(), rows.data() + from, slots.size(), cudaMemcpyHostToDevice, stream);
       vss::exact_distances(device_rows.data(),
                            slots.data(),
                            0,
@@ -449,11 +437,11 @@ void sirius_physical_vector_join_stream::clustered_search::flush()
         "their chunk");
     }
     to_half.emplace(static_cast<std::size_t>(w.buffer.pending), stream, mr);
-    CUDF_CUDA_TRY(cudaMemcpyAsync(to_half->data(),
-                                  w.buffer.candidates->distances.data(),
-                                  static_cast<std::size_t>(w.buffer.pending) * sizeof(float),
-                                  cudaMemcpyDeviceToDevice,
-                                  stream.get()));
+    vss::copy_async(to_half->data(),
+                    w.buffer.candidates->distances.data(),
+                    static_cast<std::size_t>(w.buffer.pending),
+                    cudaMemcpyDeviceToDevice,
+                    stream);
     vss::half_interval_upper(w.buffer.candidates->distances.data(),
                              w.buffer.candidates->ids.data(),
                              chunk_error_base,
@@ -594,11 +582,11 @@ void sirius_physical_vector_join_stream::clustered_search::hold_trim()
                             code_terms(),
                             stream,
                             mr);
-  CUDF_CUDA_TRY(cudaMemcpyAsync(s.probe.bound->data(),
-                                w.buffer.gap_limit->data(),
-                                static_cast<std::size_t>(n_left) * sizeof(float),
-                                cudaMemcpyDeviceToDevice,
-                                stream.get()));
+  vss::copy_async(s.probe.bound->data(),
+                  w.buffer.gap_limit->data(),
+                  static_cast<std::size_t>(n_left),
+                  cudaMemcpyDeviceToDevice,
+                  stream);
   refresh_code_limit(s.probe.bound->data());
   w.buffer.keep_within(code_limit_data(), stream, mr);
   w.buffer.pairs_back = w.buffer.pending;

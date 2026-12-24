@@ -20,6 +20,7 @@
 #include "cuda/vss/kernel_grid.hpp"
 #include "vss/bound_gemm.hpp"
 #include "vss/cluster_fold.hpp"
+#include "vss/device_copy.hpp"
 #include "vss/exact_rows.hpp"
 #include "vss/half_tier.hpp"
 #include "vss/size_limits.hpp"
@@ -1105,21 +1106,9 @@ rmm::device_uvector<int32_t> gemm_nearest_ids(raft::device_resources const& res,
     auto const total = offsets.back();
     rmm::device_uvector<int64_t> rows_d(rows.size(), stream, mr), off_d(offsets.size(), stream, mr);
     rmm::device_uvector<float> lim_d(limits.size(), stream, mr);
-    CUDF_CUDA_TRY(cudaMemcpyAsync(rows_d.data(),
-                                  rows.data(),
-                                  rows.size() * sizeof(int64_t),
-                                  cudaMemcpyHostToDevice,
-                                  stream.get()));
-    CUDF_CUDA_TRY(cudaMemcpyAsync(off_d.data(),
-                                  offsets.data(),
-                                  offsets.size() * sizeof(int64_t),
-                                  cudaMemcpyHostToDevice,
-                                  stream.get()));
-    CUDF_CUDA_TRY(cudaMemcpyAsync(lim_d.data(),
-                                  limits.data(),
-                                  limits.size() * sizeof(float),
-                                  cudaMemcpyHostToDevice,
-                                  stream.get()));
+    copy_async(rows_d.data(), rows.data(), rows.size(), cudaMemcpyHostToDevice, stream);
+    copy_async(off_d.data(), offsets.data(), offsets.size(), cudaMemcpyHostToDevice, stream);
+    copy_async(lim_d.data(), limits.data(), limits.size(), cudaMemcpyHostToDevice, stream);
     rmm::device_uvector<int32_t> cand(static_cast<std::size_t>(total), stream, mr),
       owner(cand.size(), stream, mr);
     rmm::device_uvector<unsigned long long> keys(cand.size(), stream, mr);
@@ -1174,21 +1163,9 @@ rmm::device_uvector<int32_t> gemm_nearest_ids(raft::device_resources const& res,
     CUDF_CHECK_CUDA(stream.get());
     std::vector<int64_t> h_cnt(static_cast<std::size_t>(nr)), h_rows(h_cnt.size());
     std::vector<float> h_lim(h_cnt.size());
-    CUDF_CUDA_TRY(cudaMemcpyAsync(h_cnt.data(),
-                                  cnt.data(),
-                                  h_cnt.size() * sizeof(int64_t),
-                                  cudaMemcpyDeviceToHost,
-                                  stream.get()));
-    CUDF_CUDA_TRY(cudaMemcpyAsync(h_lim.data(),
-                                  lim.data(),
-                                  h_lim.size() * sizeof(float),
-                                  cudaMemcpyDeviceToHost,
-                                  stream.get()));
-    CUDF_CUDA_TRY(cudaMemcpyAsync(h_rows.data(),
-                                  retry.data(),
-                                  h_rows.size() * sizeof(int64_t),
-                                  cudaMemcpyDeviceToHost,
-                                  stream.get()));
+    copy_async(h_cnt.data(), cnt.data(), h_cnt.size(), cudaMemcpyDeviceToHost, stream);
+    copy_async(h_lim.data(), lim.data(), h_lim.size(), cudaMemcpyDeviceToHost, stream);
+    copy_async(h_rows.data(), retry.data(), h_rows.size(), cudaMemcpyDeviceToHost, stream);
     stream.sync();
     std::vector<int64_t> rows, offsets{0};
     std::vector<float> limits;
@@ -1221,11 +1198,11 @@ rmm::device_uvector<int32_t> gemm_nearest_ids(raft::device_resources const& res,
         } else {
           auto const at = full_rows.size();
           full_rows.resize(at + static_cast<std::size_t>(s));
-          CUDF_CUDA_TRY(cudaMemcpyAsync(full_rows.data() + at,
-                                        retry.data(),
-                                        static_cast<std::size_t>(s) * sizeof(int64_t),
-                                        cudaMemcpyDeviceToHost,
-                                        stream.get()));
+          copy_async(full_rows.data() + at,
+                     retry.data(),
+                     static_cast<std::size_t>(s),
+                     cudaMemcpyDeviceToHost,
+                     stream);
           stream.sync();
         }
         continue;
@@ -1287,11 +1264,7 @@ rmm::device_uvector<int32_t> gemm_nearest_ids(raft::device_resources const& res,
   // Rows with a non-finite score or bound are ranked over every centroid by the same distance.
   auto const total = static_cast<int64_t>(full_rows.size());
   rmm::device_uvector<int64_t> unsettled(full_rows.size(), stream, mr);
-  CUDF_CUDA_TRY(cudaMemcpyAsync(unsettled.data(),
-                                full_rows.data(),
-                                full_rows.size() * sizeof(int64_t),
-                                cudaMemcpyHostToDevice,
-                                stream.get()));
+  copy_async(unsettled.data(), full_rows.data(), full_rows.size(), cudaMemcpyHostToDevice, stream);
   auto const batch = std::clamp<int64_t>((int64_t{8} << 20) / n, 1, total);
   rmm::device_uvector<unsigned long long> keys(static_cast<std::size_t>(batch * n), stream, mr);
   rmm::device_uvector<unsigned long long> sorted(keys.size(), stream, mr);
@@ -2234,11 +2207,7 @@ void screened_topk_fold(raft::device_resources const& res,
         counters.data() + 1,
         static_cast<unsigned long long>(room - size));
       CUDF_CHECK_CUDA(stream.get());
-      CUDF_CUDA_TRY(cudaMemcpyAsync(seen,
-                                    counters.data(),
-                                    2 * sizeof(unsigned long long),
-                                    cudaMemcpyDeviceToHost,
-                                    stream.get()));
+      copy_async(seen, counters.data(), 2, cudaMemcpyDeviceToHost, stream);
       stream.sync();
       size += static_cast<int64_t>(seen[0]);
       if (2 * static_cast<int64_t>(seen[1]) > t) {

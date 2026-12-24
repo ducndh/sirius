@@ -21,6 +21,7 @@
 #include "vss/bound_gemm.hpp"
 #include "vss/cluster_fold.hpp"
 #include "vss/cluster_lists.hpp"
+#include "vss/device_copy.hpp"
 #include "vss/raft_handles.hpp"
 #include "vss/scoped_device_resource.hpp"
 #include "vss/size_limits.hpp"
@@ -257,11 +258,8 @@ std::unique_ptr<cudf::column> mean_centroid(std::vector<cudf::column_view> const
                                           cudf::mask_state::UNALLOCATED,
                                           stream,
                                           mr);
-  CUDF_CUDA_TRY(cudaMemcpyAsync(values->mutable_view().data<float>(),
-                                mean.data(),
-                                mean.size() * sizeof(float),
-                                cudaMemcpyHostToDevice,
-                                stream.get()));
+  copy_async(
+    values->mutable_view().data<float>(), mean.data(), mean.size(), cudaMemcpyHostToDevice, stream);
   cudf::numeric_scalar<std::int32_t> const zero(0, true, stream);
   cudf::numeric_scalar<std::int32_t> const width(static_cast<std::int32_t>(dim), true, stream);
   auto offsets = cudf::sequence(2, zero, width, stream, mr);
@@ -464,11 +462,7 @@ std::vector<std::int32_t> nearness_chain(cudf::column_view const& centroids,
   auto const width = static_cast<std::size_t>(dim);
   auto const view  = list_column_as_dataset_view(centroids, dim);
   std::vector<float> rows(static_cast<std::size_t>(n) * width);
-  CUDF_CUDA_TRY(cudaMemcpyAsync(rows.data(),
-                                view.data_handle(),
-                                rows.size() * sizeof(float),
-                                cudaMemcpyDeviceToHost,
-                                stream.get()));
+  copy_async(rows.data(), view.data_handle(), rows.size(), cudaMemcpyDeviceToHost, stream);
   // Each centroid's nearest few, itself among them.
   auto const few = std::min<std::int64_t>(n, 64);
   std::vector<std::int32_t> near(static_cast<std::size_t>(n * few));
@@ -482,11 +476,7 @@ std::vector<std::int32_t> nearness_chain(cudf::column_view const& centroids,
                                           cuvs::distance::DistanceType::L2Expanded,
                                           stream,
                                           cudf::get_current_device_resource_ref());
-    CUDF_CUDA_TRY(cudaMemcpyAsync(near.data(),
-                                  ids.data(),
-                                  near.size() * sizeof(std::int32_t),
-                                  cudaMemcpyDeviceToHost,
-                                  stream.get()));
+    copy_async(near.data(), ids.data(), near.size(), cudaMemcpyDeviceToHost, stream);
     stream.sync();
   }
   // Summed in eight lanes, which the compiler can keep in vector registers; one order for every
@@ -625,11 +615,11 @@ std::unique_ptr<cudf::column> nearness_ordered_centroids(cudf::column_view const
                                        static_cast<cudf::size_type>(order.size()),
                                        cudf::mask_state::UNALLOCATED,
                                        stream);
-  CUDF_CUDA_TRY(cudaMemcpyAsync(map->mutable_view().data<std::int32_t>(),
-                                order.data(),
-                                order.size() * sizeof(std::int32_t),
-                                cudaMemcpyHostToDevice,
-                                stream.get()));
+  copy_async(map->mutable_view().data<std::int32_t>(),
+             order.data(),
+             order.size(),
+             cudaMemcpyHostToDevice,
+             stream);
   auto gathered = cudf::gather(
     cudf::table_view{{centroids}}, map->view(), cudf::out_of_bounds_policy::DONT_CHECK, stream);
   stream.sync();
@@ -696,11 +686,11 @@ cluster_assignment assign_to_centroids(raft::device_resources const& res,
   auto const total = static_cast<cudf::size_type>(edges);
   auto cluster_ids = cudf::make_numeric_column(
     cudf::data_type{cudf::type_id::INT32}, total, cudf::mask_state::UNALLOCATED, stream, mr);
-  CUDF_CUDA_TRY(cudaMemcpyAsync(cluster_ids->mutable_view().data<std::int32_t>(),
-                                ids.data(),
-                                ids.size() * sizeof(std::int32_t),
-                                cudaMemcpyDeviceToDevice,
-                                stream.get()));
+  copy_async(cluster_ids->mutable_view().data<std::int32_t>(),
+             ids.data(),
+             ids.size(),
+             cudaMemcpyDeviceToDevice,
+             stream);
   auto distances = cudf::make_numeric_column(
     cudf::data_type{cudf::type_id::FLOAT32}, total, cudf::mask_state::UNALLOCATED, stream, mr);
   if (edges > 0) {
@@ -1095,11 +1085,8 @@ struct centroid_labeler::impl {
       std::vector<std::int64_t> numbers(static_cast<std::size_t>(rows));
       std::iota(numbers.begin(), numbers.end(), std::int64_t{0});
       s.identity.emplace(numbers.size(), stream, s.mr);
-      CUDF_CUDA_TRY(cudaMemcpyAsync(s.identity->data(),
-                                    numbers.data(),
-                                    numbers.size() * sizeof(std::int64_t),
-                                    cudaMemcpyHostToDevice,
-                                    stream.get()));
+      copy_async(
+        s.identity->data(), numbers.data(), numbers.size(), cudaMemcpyHostToDevice, stream);
       stream.sync();
     }
 
@@ -1182,11 +1169,7 @@ struct centroid_labeler::impl {
       unit ? cuvs::distance::DistanceType::L2Expanded : metric,
       stream,
       mr);
-    CUDF_CUDA_TRY(cudaMemcpyAsync(labels,
-                                  ids.data(),
-                                  static_cast<std::size_t>(m) * sizeof(std::int32_t),
-                                  cudaMemcpyDeviceToDevice,
-                                  stream.get()));
+    copy_async(labels, ids.data(), static_cast<std::size_t>(m), cudaMemcpyDeviceToDevice, stream);
     stream.sync();
   }
 };
@@ -1238,11 +1221,7 @@ centroid_labeler::centroid_labeler(raft::device_resources const& res,
     picked[static_cast<std::size_t>(i)] = i * kSeedStride;
   }
   rmm::device_uvector<std::int64_t> picked_d(picked.size(), stream, mr);
-  CUDF_CUDA_TRY(cudaMemcpyAsync(picked_d.data(),
-                                picked.data(),
-                                picked.size() * sizeof(std::int64_t),
-                                cudaMemcpyHostToDevice,
-                                stream.get()));
+  copy_async(picked_d.data(), picked.data(), picked.size(), cudaMemcpyHostToDevice, stream);
   rmm::device_uvector<float> seeds(static_cast<std::size_t>(s.n_seeds * dim), stream, mr);
   gather_rows(s.centers, dim, picked_d.data(), s.n_seeds, seeds.data(), stream);
   unsigned int bits[2] = {0, 0};

@@ -17,6 +17,7 @@
 #include "cuda/vss/kernel_grid.hpp"
 #include "vss/cluster_fold.hpp"
 #include "vss/cluster_lists.hpp"
+#include "vss/device_copy.hpp"
 #include "vss/half_tier.hpp"
 
 #include <cudf/utilities/error.hpp>
@@ -1492,11 +1493,8 @@ rmm::device_uvector<double> random_rotation_f64_device(int64_t d,
       CUDF_CUDA_TRY(cudaMemcpy(
         g.data(), host_g.data(), host_g.size() * sizeof(double), cudaMemcpyHostToDevice));
       launch_dgemm<false>(g.data(), b, b, panel, d, d, b, nullptr, 0, scratch.data(), d, stream);
-      CUDF_CUDA_TRY(cudaMemcpyAsync(panel,
-                                    scratch.data(),
-                                    static_cast<std::size_t>(b * d) * sizeof(double),
-                                    cudaMemcpyDeviceToDevice,
-                                    stream.get()));
+      copy_async(
+        panel, scratch.data(), static_cast<std::size_t>(b * d), cudaMemcpyDeviceToDevice, stream);
     }
   }
   stream.sync();
@@ -2206,11 +2204,8 @@ void code_topk_merge(int32_t const* rows,
   code_topk_merge_kernel<<<warp_grid, kBlock, 0, stream.get()>>>(
     by_row.data(), before.data(), code_acc, n_rows, k, terms, out.data(), bound);
   CUDF_CUDA_TRY(cudaGetLastError());
-  CUDF_CUDA_TRY(cudaMemcpyAsync(code_acc,
-                                out.data(),
-                                static_cast<std::size_t>(n_rows * k) * sizeof(float),
-                                cudaMemcpyDeviceToDevice,
-                                stream.get()));
+  copy_async(
+    code_acc, out.data(), static_cast<std::size_t>(n_rows * k), cudaMemcpyDeviceToDevice, stream);
   stream.sync();
 }
 
@@ -2280,21 +2275,9 @@ int64_t keep_within_row_limit(int32_t* rows,
       out_codes->data());
     CUDF_CUDA_TRY(cudaGetLastError());
     auto const count = static_cast<std::size_t>(kept_here);
-    CUDF_CUDA_TRY(cudaMemcpyAsync(rows + kept,
-                                  out_rows->data(),
-                                  count * sizeof(int32_t),
-                                  cudaMemcpyDeviceToDevice,
-                                  stream.get()));
-    CUDF_CUDA_TRY(cudaMemcpyAsync(ids + kept,
-                                  out_ids->data(),
-                                  count * sizeof(int64_t),
-                                  cudaMemcpyDeviceToDevice,
-                                  stream.get()));
-    CUDF_CUDA_TRY(cudaMemcpyAsync(codes + kept,
-                                  out_codes->data(),
-                                  count * sizeof(float),
-                                  cudaMemcpyDeviceToDevice,
-                                  stream.get()));
+    copy_async(rows + kept, out_rows->data(), count, cudaMemcpyDeviceToDevice, stream);
+    copy_async(ids + kept, out_ids->data(), count, cudaMemcpyDeviceToDevice, stream);
+    copy_async(codes + kept, out_codes->data(), count, cudaMemcpyDeviceToDevice, stream);
     kept += kept_here;
   }
   // The copies read out_*, which go back to the resource on return, where another stream may get
@@ -2800,11 +2783,8 @@ void best_match_fold(int32_t const* rows,
 {
   if (n == 0 || n_rows == 0) { return; }
   auto const grid = grid_for(n);
-  CUDF_CUDA_TRY(cudaMemcpyAsync(scratch,
-                                best_order,
-                                static_cast<std::size_t>(n_rows) * sizeof(uint32_t),
-                                cudaMemcpyDeviceToDevice,
-                                stream.get()));
+  copy_async(
+    scratch, best_order, static_cast<std::size_t>(n_rows), cudaMemcpyDeviceToDevice, stream);
   best_match_min_kernel<<<grid, kBlock, 0, stream.get()>>>(
     rows, ids, distances, n, max_distance, nullptr, keys, best_order);
   best_match_settle_kernel<<<grid_for(n_rows), kBlock, 0, stream.get()>>>(

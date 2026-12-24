@@ -16,6 +16,8 @@
 
 #include "op/vector_join_candidate_buffer.hpp"
 
+#include "vss/device_copy.hpp"
+
 #include <cudf/utilities/error.hpp>
 
 #include <cuda_runtime_api.h>
@@ -61,21 +63,15 @@ std::int64_t candidate_buffer::move_pending_to_host(::cuda::stream_ref stream)
     auto& block      = host_pairs.tail();
     auto const take  = std::min(pending - at, kHostBlockPairs - block.n);
     auto const count = static_cast<std::size_t>(take);
-    CUDF_CUDA_TRY(cudaMemcpyAsync(block.rows() + block.n,
-                                  candidates->rows.data() + at,
-                                  count * sizeof(std::int32_t),
-                                  cudaMemcpyDeviceToHost,
-                                  stream.get()));
-    CUDF_CUDA_TRY(cudaMemcpyAsync(block.ids() + block.n,
-                                  candidates->ids.data() + at,
-                                  count * sizeof(std::int64_t),
-                                  cudaMemcpyDeviceToHost,
-                                  stream.get()));
-    CUDF_CUDA_TRY(cudaMemcpyAsync(block.codes() + block.n,
-                                  candidates->distances.data() + at,
-                                  count * sizeof(float),
-                                  cudaMemcpyDeviceToHost,
-                                  stream.get()));
+    vss::copy_async(
+      block.rows() + block.n, candidates->rows.data() + at, count, cudaMemcpyDeviceToHost, stream);
+    vss::copy_async(
+      block.ids() + block.n, candidates->ids.data() + at, count, cudaMemcpyDeviceToHost, stream);
+    vss::copy_async(block.codes() + block.n,
+                    candidates->distances.data() + at,
+                    count,
+                    cudaMemcpyDeviceToHost,
+                    stream);
     block.n += take;
     at += take;
   }
@@ -93,21 +89,12 @@ void candidate_buffer::copy_from_host(host_pair_block const& block,
                                       ::cuda::stream_ref stream)
 {
   auto const count = static_cast<std::size_t>(n);
-  CUDF_CUDA_TRY(cudaMemcpyAsync(candidates->rows.data() + to,
-                                block.rows() + at,
-                                count * sizeof(std::int32_t),
-                                cudaMemcpyHostToDevice,
-                                stream.get()));
-  CUDF_CUDA_TRY(cudaMemcpyAsync(candidates->ids.data() + to,
-                                block.ids() + at,
-                                count * sizeof(std::int64_t),
-                                cudaMemcpyHostToDevice,
-                                stream.get()));
-  CUDF_CUDA_TRY(cudaMemcpyAsync(candidates->distances.data() + to,
-                                block.codes() + at,
-                                count * sizeof(float),
-                                cudaMemcpyHostToDevice,
-                                stream.get()));
+  vss::copy_async(
+    candidates->rows.data() + to, block.rows() + at, count, cudaMemcpyHostToDevice, stream);
+  vss::copy_async(
+    candidates->ids.data() + to, block.ids() + at, count, cudaMemcpyHostToDevice, stream);
+  vss::copy_async(
+    candidates->distances.data() + to, block.codes() + at, count, cudaMemcpyHostToDevice, stream);
   stream.sync();
 }
 

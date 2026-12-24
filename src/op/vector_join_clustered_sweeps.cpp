@@ -31,6 +31,7 @@
 #include "vss/cluster_fold.hpp"
 #include "vss/cluster_lists.hpp"
 #include "vss/device_accounting.hpp"
+#include "vss/device_copy.hpp"
 #include "vss/pinned_column.hpp"
 #include "vss/routed_edges.hpp"
 #include "vss/sirius_physical_vector_join_stream.hpp"
@@ -374,23 +375,11 @@ void sirius_physical_vector_join_stream::clustered_search::seed_bound()
     }
   }
   rmm::device_uvector<std::int64_t> order_d(order.size(), stream, mr);
-  CUDF_CUDA_TRY(cudaMemcpyAsync(order_d.data(),
-                                order.data(),
-                                order.size() * sizeof(std::int64_t),
-                                cudaMemcpyHostToDevice,
-                                stream.get()));
+  vss::copy_async(order_d.data(), order.data(), order.size(), cudaMemcpyHostToDevice, stream);
   rmm::device_uvector<std::int64_t> first_d(first.size(), stream, mr);
   rmm::device_uvector<std::int32_t> count_d(count.size(), stream, mr);
-  CUDF_CUDA_TRY(cudaMemcpyAsync(first_d.data(),
-                                first.data(),
-                                first.size() * sizeof(std::int64_t),
-                                cudaMemcpyHostToDevice,
-                                stream.get()));
-  CUDF_CUDA_TRY(cudaMemcpyAsync(count_d.data(),
-                                count.data(),
-                                count.size() * sizeof(std::int32_t),
-                                cudaMemcpyHostToDevice,
-                                stream.get()));
+  vss::copy_async(first_d.data(), first.data(), first.size(), cudaMemcpyHostToDevice, stream);
+  vss::copy_async(count_d.data(), count.data(), count.size(), cudaMemcpyHostToDevice, stream);
   if (plan.f16_bounded) {
     vss::seed_bound_f16(static_cast<std::uint16_t const*>(_lists->device_vectors->data()),
                         s.probe.ip_row_zero_sq
@@ -661,11 +650,7 @@ void sirius_physical_vector_join_stream::clustered_search::search_nearest_groupe
   }
   rmm::device_uvector<vss::nearest_task> device_tasks(tasks.size(), stream, mr);
   // From a pageable vector, so the copy has completed when the call returns.
-  CUDF_CUDA_TRY(cudaMemcpyAsync(device_tasks.data(),
-                                tasks.data(),
-                                tasks.size() * sizeof(vss::nearest_task),
-                                cudaMemcpyHostToDevice,
-                                stream.get()));
+  vss::copy_async(device_tasks.data(), tasks.data(), tasks.size(), cudaMemcpyHostToDevice, stream);
   bool const f16 = !plan.int8_search;
   vss::nearest_cluster_topk(
     device_tasks.data(),

@@ -32,6 +32,7 @@
 #include "vss/bound_gemm.hpp"
 #include "vss/cluster_fold.hpp"
 #include "vss/cluster_lists.hpp"
+#include "vss/device_copy.hpp"
 #include "vss/distance_metric.hpp"
 #include "vss/join_result_shaping.hpp"
 #include "vss/pinned_column.hpp"
@@ -292,11 +293,8 @@ void sirius_physical_vector_join_stream::block_task::prepare_answer()
     if (!_request.key_differs && !_op._layout_key_host.empty()) {
       if (!_request.key_is_rowid) {
         std::vector<std::int64_t> host(static_cast<std::size_t>(n_left));
-        CUDF_CUDA_TRY(cudaMemcpyAsync(host.data(),
-                                      st.probe_keys->data(),
-                                      host.size() * sizeof(std::int64_t),
-                                      cudaMemcpyDeviceToHost,
-                                      stream.get()));
+        vss::copy_async(
+          host.data(), st.probe_keys->data(), host.size(), cudaMemcpyDeviceToHost, stream);
         stream.sync();
         st.probe_key_max = *std::max_element(host.begin(), host.end());
       }
@@ -496,11 +494,11 @@ sirius_physical_vector_join_stream::block_task::pairs_by_probe_chunk()
                                           cudf::mask_state::UNALLOCATED,
                                           stream,
                                           mr);
-  CUDF_CUDA_TRY(cudaMemcpyAsync(firsts->mutable_view().data<std::int32_t>(),
-                                first_rows.data(),
-                                first_rows.size() * sizeof(std::int32_t),
-                                cudaMemcpyHostToDevice,
-                                stream.get()));
+  vss::copy_async(firsts->mutable_view().data<std::int32_t>(),
+                  first_rows.data(),
+                  first_rows.size(),
+                  cudaMemcpyHostToDevice,
+                  stream);
   stream.sync();
   auto const above = cudf::upper_bound(cudf::table_view{{firsts->view()}},
                                        cudf::table_view{{table->view().column(0)}},

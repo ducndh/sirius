@@ -16,6 +16,7 @@
 
 #include "cuda/vss/cagra_index.hpp"
 #include "cuda/vss/kernel_grid.hpp"
+#include "vss/device_copy.hpp"
 
 #include <cudf/utilities/error.hpp>
 
@@ -242,12 +243,11 @@ class cagra_index_impl final : public cagra_index {
     std::visit(
       [&](auto const& index) {
         auto const graph = index.graph();
-        CUDF_CUDA_TRY(
-          cudaMemcpyAsync(out,
-                          graph.data_handle(),
-                          static_cast<std::size_t>(graph.size()) * sizeof(std::uint32_t),
-                          cudaMemcpyDeviceToHost,
-                          stream.get()));
+        copy_async(out,
+                   graph.data_handle(),
+                   static_cast<std::size_t>(graph.size()),
+                   cudaMemcpyDeviceToHost,
+                   stream);
       },
       _index);
     stream.sync();
