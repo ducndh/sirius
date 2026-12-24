@@ -340,10 +340,11 @@ machine).
 >
 > On extension load, Sirius installs a signal handler
 > (`src/util/segfault_backtrace_handler.cpp`, called from
-> `sirius_extension.cpp` `LoadInternal`). On a crash it prints a backtrace to
-> **stderr** (and to `$SIRIUS_LOG_DIR/segfault_backtrace.txt` if
-> `SIRIUS_LOG_DIR` is set), then calls **`_exit(1)`** — which terminates the
-> process *without* producing a core file.
+> `sirius_extension.cpp` `LoadInternal`). On a crash it prints the
+> address that faulted and a backtrace to **stderr** (and to
+> `$SIRIUS_LOG_DIR/segfault_backtrace.txt` if `SIRIUS_LOG_DIR` is set), then
+> calls **`_exit(1)`** — which terminates the process *without* producing a
+> core file.
 >
 > So `ulimit -c unlimited` **alone will not give you a core for a Sirius
 > segfault.** You have two ways around it:
