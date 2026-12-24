@@ -22,6 +22,7 @@
 // members, which sirius_physical_vector_join_stream.cpp calls in order; each group of declarations
 // names its file.
 
+#include "cuda/vss/brute_force_search.hpp"
 #include "cuda/vss/brute_force_threshold.hpp"
 #include "cuda/vss/cudf_raft_interop.hpp"
 #include "downgrade/memory_room.hpp"
@@ -718,6 +719,15 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   [[nodiscard]] bool first_met_rule(rmm::device_uvector<std::int32_t>& clusters);
 
   // vector_join_clustered_chunks.cpp
+  void send_host_rows(std::int64_t const* host_rows, std::int64_t n);
+  [[nodiscard]] vss::knn_result rank_fp32(vss::dataset_matrix_view slice_view,
+                                          vss::dataset_matrix_view queries,
+                                          std::int64_t k,
+                                          cuvs::distance::DistanceType metric);
+  void make_exact(vss::knn_result const& knn,
+                  std::int64_t m,
+                  std::size_t j,
+                  vss::exact_rows const& source);
   void bound_first_met(std::size_t j, float const* chunk_data, std::int64_t chunk_n);
   void rank_on_host_rows(chunk_cluster_run const& slice,
                          std::size_t j,
