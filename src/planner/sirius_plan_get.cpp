@@ -1915,10 +1915,11 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
   // The general mode (SIRIUS_VSS_TIER_HALF=2, and the default) keeps the corpus's FP32 rows beside
   // its half-rounded batches only when the probe does not read those batches
   // (general_half_beside()). A shared probe does, so the FP32 rows would ride through the corpus's
-  // sort, partition and spill with it, three times the half rows' bytes. Unless set, a self-join in
-  // that mode gets its own probe scan when the join reads that probe's blocks from the table: then
-  // neither side moves the FP32 rows through the build. With SIRIUS_VSS_TIER_HALF unset, a corpus
-  // the beside form does not take stays in FP32.
+  // sort, partition and spill with it, three times the half rows' bytes. A self-join in that mode
+  // takes one of two forms that do not move the FP32 rows through the build: its rows carry their
+  // routing (carry_routes below) and the probe blocks need only the half rows, or it gets its own
+  // probe scan when the join reads that probe's blocks from the table. With SIRIUS_VSS_TIER_HALF
+  // unset, a corpus the beside form does not take stays in FP32.
   auto const tier_half = sirius::vss::tier_half();
   // The joins that allow for a corpus's rounding (the bounded half-precision search's intervals
   // and settle): a top-k L2 join, and an L2 radius join that keeps every pair within it.
@@ -1967,11 +1968,34 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
     !req.right.is_view && req.left.catalog == req.right.catalog &&
     req.left.schema == req.right.schema && req.left.table == req.right.table &&
     req.left.column == req.right.column;
+  // Carried routing lets a probe block skip the corpus chunks far from its rows, and makes the
+  // settle read the open probe rows' FP32 values as well. A corpus whose FP32 rows fit on the
+  // device is searched in so few blocks that there is little to skip, and those reads cost more.
+  // SIRIUS_VSS_HALF_ROUTES, or else SIRIUS_VSS_SELF_JOIN_SHARE, decides it when set. It needs the
+  // probe in blocks, which a threshold join has only in pair tasks.
+  bool const routes_wanted = [&] {
+    if (!one_table_self_join || !general_half_beside(false)) { return false; }
+    if (req.mode == sirius::vss::vector_join_mode::threshold && !req.pair_tasks) { return false; }
+    for (auto const* name : {"SIRIUS_VSS_HALF_ROUTES", "SIRIUS_VSS_SELF_JOIN_SHARE"}) {
+      if (auto const* v = sirius::vss::switch_value(name)) { return std::string_view{v} != "0"; }
+    }
+    auto& table =
+      duckdb::Catalog::GetEntry(context,
+                                duckdb::CatalogType::TABLE_ENTRY,
+                                duckdb::QualifiedName(duckdb::Identifier(req.right.catalog),
+                                                      duckdb::Identifier(req.right.schema),
+                                                      duckdb::Identifier(req.right.table)))
+        .Cast<duckdb::DuckTableEntry>();
+    auto ctx = context.registered_state->Get<duckdb::SiriusContext>("sirius_state");
+    return sirius::vss::fp32_rows_exceed_device(
+      *ctx, sirius::vss::live_table_rows(table), static_cast<std::int64_t>(req.dim));
+  }();
   bool share_scan = one_table_self_join;
   if (one_table_self_join) {
-    if (auto const* v = std::getenv("SIRIUS_VSS_SELF_JOIN_SHARE"); v != nullptr) {
+    if (auto const* v = sirius::vss::switch_value("SIRIUS_VSS_SELF_JOIN_SHARE"); v != nullptr) {
       share_scan = std::string_view{v} != "0";
-    } else if (sirius::op::sirius_physical_vector_join_stream::probe_direct_enabled() &&
+    } else if (!routes_wanted &&
+               sirius::op::sirius_physical_vector_join_stream::probe_direct_enabled() &&
                general_half_beside(false)) {
       // The join reads a probe from the table only through the duckdb-native scan; any other scan
       // of it would park the probe's rows, a pass over them that the shared scan saves.
@@ -1988,13 +2012,10 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
       }
     }
   }
-  // A shared self-join over such a corpus may still keep the FP32 rows beside it: each row then
-  // carries its routing, ranked from its FP32 row as it is labelled, and the join's probe blocks
-  // read the half rows only. Taken for SIRIUS_VSS_HALF_ROUTES=1.
-  bool const carry_routes = share_scan && general_half_beside(false) && [] {
-    auto const* routes = std::getenv("SIRIUS_VSS_HALF_ROUTES");
-    return routes != nullptr && std::string_view{routes} == "1";
-  }();
+  // A shared self-join over such a corpus still keeps the FP32 rows beside it: each row carries its
+  // routing, ranked from its FP32 row as it is labelled, and the join's probe blocks read the half
+  // rows only.
+  bool const carry_routes = share_scan && routes_wanted;
   if (share_scan) {
     req.probe_shares_build  = true;
     auto const& corpus_cols = req.right.output_columns;

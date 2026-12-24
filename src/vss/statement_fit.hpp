@@ -88,6 +88,12 @@ struct statement_placement {
                                                         std::int64_t rows,
                                                         std::int64_t dim);
 
+/// Whether @p rows FP32 rows of @p dim values take more bytes than the GPU memory limit
+/// (statement_placement::device_capacity); false without a GPU.
+[[nodiscard]] bool fp32_rows_exceed_device(duckdb::SiriusContext& ctx,
+                                           std::int64_t rows,
+                                           std::int64_t dim);
+
 /// A clustering a statement fits for itself. The statement's bind data holds it and hands it to
 /// the plan's label operator; holding it keeps its centroid column alive, so a plan may borrow the
 /// column after another statement registers the same name. Nothing outside a statement holds it.

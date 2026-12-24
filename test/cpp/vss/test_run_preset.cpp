@@ -63,7 +63,8 @@ TEST_CASE("run presets name their switches, and an unknown name is refused",
   CHECK_FALSE(preset_switches("default").has_value());
   auto const general = preset_switches("general");
   REQUIRE(general.has_value());
-  CHECK(general->size() == 2);
+  CHECK(general->size() == 3);
+  CHECK(general->back() == sirius::vss::switch_setting{"SIRIUS_VSS_HALF_ROUTES", "0"});
   CHECK_FALSE(preset_switches("general+reader").has_value());
   CHECK_FALSE(preset_switches("generic").has_value());
 

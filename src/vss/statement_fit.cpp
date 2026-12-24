@@ -319,6 +319,13 @@ statement_placement place_statement_lists(duckdb::SiriusContext& ctx,
   return out;
 }
 
+bool fp32_rows_exceed_device(duckdb::SiriusContext& ctx, std::int64_t rows, std::int64_t dim)
+{
+  auto const device = place_statement_lists(ctx, rows, dim).device_capacity;
+  return device > 0.0 &&
+         static_cast<double>(rows) * static_cast<double>(dim) * sizeof(float) > device;
+}
+
 /// What run_statement_fits needs to fit a statement clustering, and the cache entry that owns its
 /// centroid column.
 struct statement_clustering {

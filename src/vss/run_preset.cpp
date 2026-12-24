@@ -35,13 +35,15 @@ struct preset {
 constexpr std::string_view kFp32Name = "fp32-tier";
 
 // "general": the corpus on the tier in half precision with its rounding error, the FP32 rows read
-// back from the stored table for the pairs half precision leaves open. "general+routes" adds to
-// it. "fp32-tier": the corpus in FP32, the reference for answers.
+// back from the stored table for the pairs half precision leaves open, and a self-join's probe read
+// by a scan of its own. "general+routes": the same with one scan for both sides of a self-join, the
+// rows carrying their routing. "fp32-tier": the corpus in FP32, the reference for answers.
 std::vector<preset> const& presets()
 {
   static std::vector<preset> const all = [] {
     std::vector<switch_setting> const general{{"SIRIUS_VSS_TIER_HALF", "2"},
-                                              {"SIRIUS_VSS_HALF_FROM_TABLE", "1"}};
+                                              {"SIRIUS_VSS_HALF_FROM_TABLE", "1"},
+                                              {"SIRIUS_VSS_HALF_ROUTES", "0"}};
     auto with = [&](std::vector<switch_setting> more) {
       auto out = general;
       for (auto const& s : more) {

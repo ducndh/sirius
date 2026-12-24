@@ -5572,19 +5572,22 @@ TEST_CASE("a scanned probe block's device peak stays within its modeled peak",
   WARN("modeled / observed at most " << stats.model_over_observed_permille << "/1000");
 }
 
-TEST_CASE("a general half-tier self-join reads its probe from the table, answering as a shared one",
+TEST_CASE("a general half-tier self-join answers the same in each of its forms",
           "[vss][kmeans][approx][scan_bounded][isolated_context]")
 {
-  // SIRIUS_VSS_TIER_HALF=2 over rows half precision cannot hold. Unset, SIRIUS_VSS_SELF_JOIN_SHARE
-  // gives the self-join its own probe scan, read from the table, so the corpus keeps its FP32 rows
-  // beside it; =1 shares the corpus scan, its batches carrying the FP32 rows. The neighbours are
-  // the same pair by pair; the half-derived distances need not be.
+  // SIRIUS_VSS_TIER_HALF=2 over rows half precision cannot hold, the table far below the device's
+  // size. With no other switch, SIRIUS_VSS_HALF_ROUTES=0 or SIRIUS_VSS_SELF_JOIN_SHARE=0 the
+  // self-join has its own probe scan, read from the table. With either at 1 it shares the corpus
+  // scan and its rows carry their routing; SELF_JOIN_SHARE=1 with HALF_ROUTES=0 shares the scan,
+  // its batches carrying the FP32 rows. The neighbours are the same pair by pair; the half-derived
+  // distances need not be.
   struct unset_on_exit {
     ~unset_on_exit()
     {
       for (char const* v : {"SIRIUS_VSS_PROBE_BLOCK_ROWS",
                             "SIRIUS_VSS_TIER_HALF",
                             "SIRIUS_VSS_SELF_JOIN_SHARE",
+                            "SIRIUS_VSS_HALF_ROUTES",
                             "SIRIUS_VECTOR_JOIN_PHASE_DEBUG"}) {
         ::unsetenv(v);
       }
@@ -5599,31 +5602,125 @@ TEST_CASE("a general half-tier self-join reads its probe from the table, answeri
   ::setenv("SIRIUS_VSS_PROBE_BLOCK_ROWS", "100000", 1);
   ::setenv("SIRIUS_VSS_TIER_HALF", "2", 1);
   ::setenv("SIRIUS_VECTOR_JOIN_PHASE_DEBUG", "1", 1);
-  auto const run = [&](char const* share, bool& read_from_table) {
-    if (share == nullptr) {
-      ::unsetenv("SIRIUS_VSS_SELF_JOIN_SHARE");
+  auto const set = [](char const* name, char const* value) {
+    if (value == nullptr) {
+      ::unsetenv(name);
     } else {
-      ::setenv("SIRIUS_VSS_SELF_JOIN_SHARE", share, 1);
+      ::setenv(name, value, 1);
     }
-    std::string log;
+  };
+  struct outcome {
     std::vector<std::vector<std::string>> rows;
+    bool probe_scan, carries_routing;
+  };
+  auto const run = [&](char const* share, char const* routes) {
+    set("SIRIUS_VSS_SELF_JOIN_SHARE", share);
+    set("SIRIUS_VSS_HALF_ROUTES", routes);
+    std::string log;
+    outcome out;
     {
       stderr_to_string capture(log);
-      rows = ok_rows(con, scanned_join_sql("hsf", "hsf_corpus", "left_id, right_id"));
+      out.rows = ok_rows(con, scanned_join_sql("hsf", "hsf_corpus", "left_id, right_id"));
     }
-    read_from_table = log.find("probe read from its source") != std::string::npos;
-    return rows;
+    out.probe_scan      = log.find("probe read from its source") != std::string::npos;
+    out.carries_routing = log.find("rows carry their routing") != std::string::npos;
+    return out;
   };
-  bool shared_direct = true, default_direct = false, separate_direct = false;
-  auto const shared = run("1", shared_direct);
-  REQUIRE(shared.size() == 300000u * 10u);
-  CHECK_FALSE(shared_direct);
-  auto const by_default = run(nullptr, default_direct);
-  CHECK(default_direct);
-  CHECK(by_default == shared);
-  auto const separate = run("0", separate_direct);
-  CHECK(separate_direct);
-  CHECK(separate == shared);
+  auto const shared = run("1", "0");
+  REQUIRE(shared.rows.size() == 300000u * 10u);
+  CHECK_FALSE(shared.probe_scan);
+  CHECK_FALSE(shared.carries_routing);
+  struct form {
+    char const *share, *routes;
+    bool carries_routing;
+  };
+  for (auto const& f : {form{nullptr, nullptr, false},
+                        form{nullptr, "0", false},
+                        form{"0", nullptr, false},
+                        form{nullptr, "1", true},
+                        form{"1", nullptr, true}}) {
+    INFO("SELF_JOIN_SHARE " << (f.share ? f.share : "unset") << ", HALF_ROUTES "
+                            << (f.routes ? f.routes : "unset"));
+    auto const got = run(f.share, f.routes);
+    CHECK(got.probe_scan == !f.carries_routing);
+    CHECK(got.carries_routing == f.carries_routing);
+    CHECK(got.rows == shared.rows);
+  }
+}
+
+TEST_CASE("a self-join carries its routing once its FP32 rows outgrow the GPU memory limit",
+          "[vss][kmeans][approx][scan_bounded][isolated_context]")
+{
+  // 2,048 bytes a row under a limit of 800,000,000: 390,625 live rows fit exactly. A switch wins on
+  // both sides of it, and a join of two tables never carries routing.
+  scoped_env vars;
+  vars.set("SIRIUS_VECTOR_JOIN_PHASE_DEBUG", "1");
+  sirius::test::scratch_dir scratch{"routes_rule"};
+  sirius::test::shared_test_env env(write_block_rows_yaml(scratch, 800000000, 4000000000, ""));
+  auto con = env.make_connection();
+  // Small row groups and sort ranges, so that each scan and merge task fits so small a device.
+  ok_rows(con,
+          "ATTACH " + scratch.file_literal("routes_rule.db") + " AS rrl (ROW_GROUP_SIZE 8192);");
+  ok_rows(con, "USE rrl;");
+  ok_rows(con, "SET max_sort_partition_bytes = 60000000;");
+  auto const rows = [](std::string const& range) {
+    return "SELECT i::BIGINT AS id, list_transform(range(512), lambda d: ((hash((i % 64) * 1000 + "
+           "d) % 750) + (hash(i * 131 + d) % 250))::FLOAT / 1000.0)::FLOAT[512] AS vec FROM "
+           "range(" +
+           range + ") t(i)";
+  };
+  ok_rows(con, "CREATE TABLE rrl_corpus AS " + rows("389000") + ";");
+  ok_rows(con, "CREATE TABLE rrl_probe AS " + rows("1000") + ";");
+  ok_rows(con, "CREATE TABLE rrl_cents AS " + rows("64") + ";");
+  ok_rows(con, "CHECKPOINT;");
+  ok_rows(con, "SELECT * FROM pin_table(name => 'rrl_cents', tier => 'gpu', format => 'duckdb');");
+  ok_rows(con,
+          "SELECT * FROM sirius_kmeans_fit('rrl_cents','vec', name => 'rrl_c', "
+          "rows_are_centroids => true);");
+  ok_rows(con, "SELECT * FROM unpin_table('rrl_cents');");
+  auto const carries = [&](std::string const& probe, std::string const& how) {
+    auto const answer =
+      run_with_log(con,
+                   "SELECT count(*) FROM sirius_knn_join('" + probe +
+                     "','vec','rrl_corpus','vec', probe_source => 'scan', build_source => 'scan', "
+                     "search_mode => 'approx', metric => 'l2', clustering => 'rrl_c', n_probes => "
+                     "2, left_output_columns => ['id'], right_output_columns => ['id'], " +
+                     how + ");");
+    INFO("tier: " << answer.tier());
+    REQUIRE(answer.tier().find("half precision") == 0);
+    CHECK(std::stol(answer.rows.at(0).at(0)) >= (probe == "rrl_probe" ? 1000 : 388000));
+    return answer.tier().find("rows carry their routing") != std::string::npos;
+  };
+  std::string const top_k = "k => 2", threshold = "join_mode => 'threshold', eps => 0.001";
+  auto const check_at = [&](bool exceeds) {
+    INFO("the rows " << (exceeds ? "exceed" : "fit") << " the limit");
+    CHECK(carries("rrl_corpus", top_k) == exceeds);
+    CHECK(carries("rrl_corpus", threshold) == exceeds);
+    CHECK_FALSE(carries("rrl_probe", top_k));
+    for (auto const* name : {"SIRIUS_VSS_HALF_ROUTES", "SIRIUS_VSS_SELF_JOIN_SHARE"}) {
+      INFO(name << (exceeds ? "=0" : "=1"));
+      scoped_env own;
+      own.set(name, exceeds ? "0" : "1");
+      CHECK(carries("rrl_corpus", top_k) != exceeds);
+    }
+  };
+  check_at(false);
+  ok_rows(con, "INSERT INTO rrl_corpus " + rows("389000, 391000") + ";");
+  ok_rows(con, "CHECKPOINT;");
+  check_at(true);
+  // A threshold join without pair tasks has no probe blocks, which carried routing needs.
+  ok_rows(con, "SET vector_join_pair_tasks = false;");
+  CHECK_FALSE(carries("rrl_corpus", threshold));
+  CHECK(carries("rrl_corpus", top_k));
+  {
+    scoped_env own;
+    own.set("SIRIUS_VSS_HALF_ROUTES", "1");
+    CHECK_FALSE(carries("rrl_corpus", threshold));
+  }
+  ok_rows(con, "SET vector_join_pair_tasks = true;");
+  // Deleted rows do not count.
+  ok_rows(con, "DELETE FROM rrl_corpus WHERE id < 2000;");
+  CHECK_FALSE(carries("rrl_corpus", top_k));
 }
 
 TEST_CASE("a general half-tier self-join with a probe row outside half's range searches it in FP32",
@@ -8802,6 +8899,7 @@ TEST_CASE("a general half-tier self-join with and without carried routes answers
       REQUIRE(fp32.distances.size() == 120000u * 10u);
       vars.set("SIRIUS_VSS_TIER_HALF", "2");
       vars.set("SIRIUS_VSS_SELF_JOIN_SHARE", "1");
+      vars.set("SIRIUS_VSS_HALF_ROUTES", "0");
       auto const general = run(corpus);
       CHECK(general.distances == fp32.distances);
       CHECK(general.inside == fp32.inside);
