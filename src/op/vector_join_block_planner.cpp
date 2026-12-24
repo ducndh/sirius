@@ -20,11 +20,9 @@
 #include "vss/bound_gemm.hpp"
 #include "vss/cluster_lists.hpp"
 #include "vss/sirius_physical_vector_join_stream.hpp"
+#include "vss/test_hooks.hpp"
 
 #include <algorithm>
-#include <cstdlib>
-#include <cstring>
-#include <string_view>
 
 namespace sirius::op {
 
@@ -181,8 +179,7 @@ std::size_t block_planner::topk_settle_held(std::size_t rows, bool rows_on_devic
 
 bool block_planner::block_rows_on_host() const
 {
-  auto const* off = std::getenv("SIRIUS_VSS_BLOCK_ROWS_ON_HOST");
-  if (off != nullptr && std::string_view{off} == "0") { return false; }
+  if (vss::hooks::block_rows_on_host.is("0")) { return false; }
   return !_shape.lists && _shape.clustered && _request.metric == "l2" &&
          _request.mode != vss::vector_join_mode::threshold && _request.earlier_by.empty() &&
          _request.n_probes > 1 && _shape.scan_bounded &&

@@ -33,6 +33,7 @@
 #include "vss/cluster_lists.hpp"
 #include "vss/device_accounting.hpp"
 #include "vss/routed_edges.hpp"
+#include "vss/test_hooks.hpp"
 
 #include <cudf/column/column.hpp>
 
@@ -54,7 +55,6 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
-#include <string_view>
 #include <thread>
 #include <typeinfo>
 #include <utility>
@@ -68,7 +68,7 @@ sirius_physical_vector_join_stream::clustered_search::clustered_search(block_tas
     w(s.run),
     plan(s.plan),
     dbg(std::getenv("SIRIUS_VECTOR_JOIN_PHASE_DEBUG") != nullptr),
-    off_walk_switch(settle_off_walk_enabled()),
+    off_walk_switch(!vss::hooks::settle_off_walk.is("0")),
     log_pairs(read_half_radius_log_pairs()),
     phase_t0(std::chrono::steady_clock::now()),
     walk(stream),
@@ -94,7 +94,7 @@ sirius_physical_vector_join_stream::clustered_search::clustered_search(block_tas
     w(own),
     plan(s.plan),
     dbg(std::getenv("SIRIUS_VECTOR_JOIN_PHASE_DEBUG") != nullptr),
-    off_walk_switch(settle_off_walk_enabled()),
+    off_walk_switch(!vss::hooks::settle_off_walk.is("0")),
     log_pairs(bound_pairs && flush_pairs
                 ? std::min(read_half_radius_log_pairs(), static_cast<std::size_t>(*flush_pairs))
                 : read_half_radius_log_pairs()),
@@ -217,20 +217,16 @@ sirius_physical_vector_join_stream::clustered_search::run_pair()
   return stopped_at;
 }
 
-/// SIRIUS_VSS_TEST_BLOCK_OOM_ROWS=<rows> (tests only): every attempt at a probe block of more
-/// rows runs out of memory once its search is done, as one whose answer does not fit would.
-/// SIRIUS_VSS_TEST_BLOCK_OOM_PARTIAL=1 (tests only): a block's first attempt does, if it holds
-/// less than all the device it could be given.
+/// What the hooks block_oom_rows and block_oom_partial plant.
 void sirius_physical_vector_join_stream::clustered_search::test_block_out_of_memory() const
 {
-  auto const* v    = std::getenv("SIRIUS_VSS_TEST_BLOCK_OOM_ROWS");
+  auto const* v    = vss::hooks::block_oom_rows.value();
   auto const limit = v != nullptr ? std::atoll(v) : 0LL;
   if (limit > 0 && block != nullptr && block->rows > limit) {
     throw rmm::out_of_memory("probe block test: out of memory after the block's search");
   }
-  auto const* partial = std::getenv("SIRIUS_VSS_TEST_BLOCK_OOM_PARTIAL");
-  if (partial != nullptr && std::string_view{partial} == "1" && block != nullptr &&
-      !tl_block_whole_device && block->ooms == 0) {
+  if (vss::hooks::block_oom_partial.is("1") && block != nullptr && !tl_block_whole_device &&
+      block->ooms == 0) {
     throw rmm::out_of_memory("probe block test: out of memory short of the whole device");
   }
 }
@@ -496,10 +492,10 @@ std::unique_ptr<operator_data> sirius_physical_vector_join_stream::run_pair_step
 
 void sirius_physical_vector_join_stream::inject_pair_oom()
 {
-  if (auto const* slow = std::getenv("SIRIUS_VSS_PAIR_SLOW_MS"); slow != nullptr) {
+  if (auto const* slow = vss::hooks::pair_slow_ms.value(); slow != nullptr) {
     std::this_thread::sleep_for(std::chrono::milliseconds(std::atoi(slow)));
   }
-  auto const* v = std::getenv("SIRIUS_VSS_PAIR_OOM_ONE_IN");
+  auto const* v = vss::hooks::pair_oom_one_in.value();
   if (v == nullptr) { return; }
   auto const one_in = std::strtoull(v, nullptr, 10);
   if (one_in == 0) { return; }
@@ -513,7 +509,7 @@ void sirius_physical_vector_join_stream::inject_pair_oom()
 
 void sirius_physical_vector_join_stream::stop_if_query_ended() const
 {
-  if (auto const* slow = std::getenv("SIRIUS_VSS_CHUNK_SLOW_MS"); slow != nullptr) {
+  if (auto const* slow = vss::hooks::chunk_slow_ms.value(); slow != nullptr) {
     std::this_thread::sleep_for(std::chrono::milliseconds(std::atoi(slow)));
   }
   if (_sirius_ctx == nullptr) { return; }

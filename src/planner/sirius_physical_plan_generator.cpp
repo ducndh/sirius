@@ -114,6 +114,7 @@
 #include "sirius_context.hpp"
 #include "transparent/read_view_registry.hpp"
 #include "vss/sirius_physical_vector_join_stream.hpp"
+#include "vss/test_hooks.hpp"
 
 #include <cudf/cudf_utils.hpp>
 
@@ -2146,7 +2147,7 @@ void wrap_vector_join_child(sirius::op::sirius_physical_operator& join_op,
                             const sirius::operator_params& op_params,
                             duckdb::SiriusContext* compressed_materialization_observer)
 {
-  auto const* chain = std::getenv("SIRIUS_VSS_CORPUS_CHAIN");
+  auto const* chain = sirius::vss::hooks::corpus_chain.value();
   // A range sort's output is as much a finished run of batches as a scan's: the corpus a scan
   // labels and sorts by cluster goes to the port as it leaves the merge.
   auto const child_type = join_op.children[child_idx]->type;

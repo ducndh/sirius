@@ -27,6 +27,7 @@
 #include "sirius_context.hpp"
 #include "vss/device_accounting.hpp"
 #include "vss/sirius_physical_vector_join_stream.hpp"
+#include "vss/test_hooks.hpp"
 
 #include <rmm/error.hpp>
 
@@ -43,7 +44,6 @@
 #include <format>
 #include <mutex>
 #include <stdexcept>
-#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -102,15 +102,12 @@ sirius_physical_vector_join_stream::block_admission sirius_physical_vector_join_
   a.outside        = acct.outside;
   a.others         = acct.reserved > a.reservation ? acct.reserved - a.reservation : 0;
   auto const slack = whole_device_slack(acct.max);
-  // SIRIUS_VSS_TEST_BLOCK_NOT_WHOLE=1 (tests only): no attempt counts as holding the device.
-  auto const* not_whole = std::getenv("SIRIUS_VSS_TEST_BLOCK_NOT_WHOLE");
-  a.whole_device        = (not_whole == nullptr || std::string_view{not_whole} != "1") &&
-                   a.others <= slack && a.reservation + a.outside + slack >= acct.max;
+  a.whole_device   = !vss::hooks::block_not_whole.is("1") && a.others <= slack &&
+                   a.reservation + a.outside + slack >= acct.max;
   // The most the block could be given is the device less what no reservation covers; the engine
   // moved what it could before it gave up.
-  auto const most = acct.max > a.outside ? acct.max - a.outside : 0;
-  // SIRIUS_VSS_TEST_ADMIT_ROWS=<rows> (tests only): a block of more rows is taken not to fit.
-  auto const* test_rows = std::getenv("SIRIUS_VSS_TEST_ADMIT_ROWS");
+  auto const most       = acct.max > a.outside ? acct.max - a.outside : 0;
+  auto const* test_rows = vss::hooks::admit_rows.value();
   bool const too_many   = test_rows != nullptr && rows > std::atoll(test_rows);
   if (!too_many && a.need <= std::max(most, a.reservation)) { return a; }
   std::lock_guard<std::mutex> lg(_op_mutex);
@@ -144,12 +141,11 @@ sirius_physical_vector_join_stream::block_admission sirius_physical_vector_join_
 char const* sirius_physical_vector_join_stream::block_cut_refusal_locked(std::size_t b) const
 {
   constexpr std::int64_t kFewestRowsCut = std::int64_t{1} << 10;
-  auto const* v                         = std::getenv("SIRIUS_VSS_BLOCK_OOM_CUT");
   // Pair tasks plan per-block state over the blocks as first cut, and only an admission cap makes
   // a finished task ask for the next one.
-  char const* const why = v != nullptr && std::string_view{v} == "0" ? "SIRIUS_VSS_BLOCK_OOM_CUT=0"
-                          : _pair_schedule        ? "pair tasks' blocks cannot be cut"
-                          : !_admission->capped() ? "this join's blocks cannot be cut"
+  char const* const why = vss::hooks::block_oom_cut.is("0") ? "SIRIUS_VSS_BLOCK_OOM_CUT=0"
+                          : _pair_schedule                  ? "pair tasks' blocks cannot be cut"
+                          : !_admission->capped()           ? "this join's blocks cannot be cut"
                           : _blocks[b].rows < 2 * kFewestRowsCut ? kTooFewRowsToCut
                           : _blocks.size() == _blocks.capacity() ? kCutAsOftenAsItMay
                                                                  : nullptr;

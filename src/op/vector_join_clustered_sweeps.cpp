@@ -34,6 +34,7 @@
 #include "vss/pinned_column.hpp"
 #include "vss/routed_edges.hpp"
 #include "vss/sirius_physical_vector_join_stream.hpp"
+#include "vss/test_hooks.hpp"
 
 #include <cudf/column/column.hpp>
 #include <cudf/utilities/error.hpp>
@@ -53,13 +54,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
-#include <cstdlib>
 #include <limits>
 #include <memory>
 #include <numeric>
 #include <stdexcept>
 #include <string>
-#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -264,10 +263,7 @@ void sirius_physical_vector_join_stream::clustered_search::read_further(std::siz
     }
     note_staged_ahead(walk.queue(std::move(next), j, false));
   }
-  // SIRIUS_VSS_TEST_BLOCK_OOM_READ_AHEAD=1 (tests only): a probe block's attempt runs out of
-  // memory as soon as it holds a chunk read ahead past the next.
-  if (auto const* t = std::getenv("SIRIUS_VSS_TEST_BLOCK_OOM_READ_AHEAD");
-      t != nullptr && std::string_view{t} == "1" && block != nullptr && walk.queued() != 0) {
+  if (block != nullptr && walk.queued() != 0 && vss::hooks::block_oom_read_ahead.is("1")) {
     throw rmm::out_of_memory("injected probe block shortage holding chunks read ahead");
   }
   // Past this pass's last chunk the queue goes on into the next pass's, while the task ends this

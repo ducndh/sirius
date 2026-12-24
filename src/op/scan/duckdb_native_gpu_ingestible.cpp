@@ -21,6 +21,7 @@
 // sirius
 #include "io/path_utils.hpp"
 #include "op/scan/owning_table_view.hpp"
+#include "vss/test_hooks.hpp"
 
 #include <cucascade/cudf/datasource.hpp>
 #include <cucascade/io/io_context.hpp>
@@ -50,7 +51,6 @@
 // standard library
 #include <algorithm>
 #include <cstddef>
-#include <cstdlib>
 #include <memory>
 #include <numeric>
 #include <stdexcept>
@@ -435,10 +435,7 @@ duckdb_native_gpu_ingestible::next_split_provider(io::ioctx_resolver resolve)
   if (idx >= _num_ranges.load(std::memory_order_relaxed)) {
     return nullptr;  // lost the race for the final range
   }
-  // SIRIUS_TEST_NATIVE_RANGES_REVERSED=1 (tests only): ranges are walked last first, so the
-  // coalescer's carried-over row groups meet earlier ones in one split.
-  if (auto const* reversed = std::getenv("SIRIUS_TEST_NATIVE_RANGES_REVERSED");
-      reversed != nullptr && std::string_view{reversed} == "1") {
+  if (vss::hooks::native_ranges_reversed.is("1")) {
     idx = _num_ranges.load(std::memory_order_relaxed) - 1 - idx;
   }
 

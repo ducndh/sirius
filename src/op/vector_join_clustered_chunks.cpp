@@ -324,9 +324,6 @@ void sirius_physical_vector_join_stream::clustered_search::search_chunk(std::siz
   // one end first.
   sync_stream_on_throw const staged_in_use{stream};
   read_further(ci);
-  if (pair_step == nullptr && block != nullptr) {
-    inject_test_oom("SIRIUS_VSS_TEST_WALK_OOM_ONE_IN", "in a block's walk");
-  }
   // Only sweep 1's filter over a scanned corpus reads the rows as stored.
   if (staged.half && !(plan.scan_f16 && sweep == 1 && !plan.direct_cosine)) {
     staged.half->set_stream(stream);

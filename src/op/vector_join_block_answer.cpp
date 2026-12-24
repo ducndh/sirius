@@ -38,6 +38,7 @@
 #include "vss/raft_handles.hpp"
 #include "vss/sirius_physical_vector_join_stream.hpp"
 #include "vss/size_limits.hpp"
+#include "vss/test_hooks.hpp"
 #include "vss/vector_join.hpp"
 
 #include <cudf/binaryop.hpp>
@@ -79,7 +80,6 @@
 #include <new>
 #include <stdexcept>
 #include <string>
-#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -190,7 +190,7 @@ void sirius_physical_vector_join_stream::block_task::prepare_answer()
   // Pairs stay on the device while closing them (a concatenate, as much again) and the next
   // search still fit in what this task can allocate; past that they move to host. A fixed share
   // of the device would move answers that fit, which costs a copy each way.
-  if (auto const* env = std::getenv("SIRIUS_VSS_RADIUS_FLUSH_PAIRS")) {
+  if (auto const* env = vss::hooks::radius_flush_pairs.value()) {
     flush_pairs = std::max<std::int64_t>(1, std::atoll(env));
   } else if (bound_pairs && host_space != nullptr) {
     flush_is_bound = true;

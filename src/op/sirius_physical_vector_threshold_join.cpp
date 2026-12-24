@@ -26,6 +26,7 @@
 #include "pipeline/sirius_pipeline.hpp"
 #include "vss/bound_gemm.hpp"
 #include "vss/distance_metric.hpp"
+#include "vss/test_hooks.hpp"
 
 #include <cudf/binaryop.hpp>
 #include <cudf/column/column.hpp>
@@ -459,8 +460,7 @@ std::unique_ptr<operator_data> sirius_physical_vector_threshold_join::execute(
     // the cap keeps every call's edge columns representable.
     auto const edge_cap = static_cast<std::size_t>(std::numeric_limits<cudf::size_type>::max());
     auto query_tile     = std::max<std::size_t>(1, edge_cap / std::max<std::size_t>(1, n_dataset));
-    // Test hook
-    if (const char* env = std::getenv("SIRIUS_VSS_QUERY_TILE_ROWS")) {
+    if (auto const* env = vss::hooks::query_tile_rows.value()) {
       auto const forced = std::strtoull(env, nullptr, 10);
       if (forced > 0) { query_tile = std::min<std::size_t>(query_tile, forced); }
     }

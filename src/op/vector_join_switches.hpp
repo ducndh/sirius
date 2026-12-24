@@ -16,7 +16,7 @@
 
 #pragma once
 
-// Environment switches and test hooks of the vector join that more than one of its files reads,
+// Environment switches of the vector join that more than one of its files reads,
 // and the flags a task's thread leaves for the operator's execute() when its block runs short of
 // memory. The switches hold no state; the flags are per thread.
 
@@ -33,9 +33,5 @@ std::size_t scanned_block_tasks();
 std::int64_t pair_call_rows(std::int64_t dim);
 
 bool scan_bounded_enabled();
-
-void inject_test_oom(char const* var, char const* where);
-
-bool settle_off_walk_enabled();
 
 }  // namespace sirius::op

@@ -336,6 +336,10 @@ Environment variables, read at plan or run time. Defaults are what you get with 
 (or set to the empty string). Host threads of the join (log passes, settle, routing) follow the
 CPUs the process may use (its affinity mask and cgroup CPU quota), not the machine's count.
 
+Variables that force a choice, change a limit or inject a fault for the test suite are not listed:
+they do nothing unless the process runs with `SIRIUS_ENABLE_TEST_OPTIONS=1`, and the log warns of
+each one that is set without it. `src/vss/test_hooks.hpp` describes them.
+
 | Variable | Default | What it does, when to use it |
 |---|---|---|
 | `SIRIUS_VSS_TIER_HALF` | unset (general mode where it applies) | Unset: the general mode for the joins listed in Defaults and fallbacks, FP32 for the rest. `0`: the FP32 tier for every join (the reference). `2`: the general mode wherever the join is top-k L2, its FP32 rows inside the corpus batches where they cannot stay beside it. Whether the data is exact in half precision is detected, not chosen. |
@@ -343,26 +347,51 @@ CPUs the process may use (its affinity mask and cgroup CPU quota), not the machi
 | `SIRIUS_VSS_HALF_FROM_TABLE` | `1` | In the general mode, the FP32 rows the settle needs are read from the stored table by row position instead of parked as FP32 side batches (no FP32 copy on the tier: 245 GB peak at full size). Needs a checkpointed table without deletes and the vector column stored `Uncompressed` or `ALPRD`; other rows keep their copies. `0`: park side batches for every row. |
 | `SIRIUS_VSS_HALF_LOG_PAIRS` | max(4 Mi, 3 x k x block rows) | Pairs the host contender log holds before it prunes (17 bytes a pair, outside the host pool). Read per block. |
 | `SIRIUS_VSS_UNCLUSTERED_SECONDS` | `900` | Seconds, by the planner's brute-force rate for this GPU, past which a statement that asked for clusters (`vector_join_clusters`) and could not build its lists fails instead of searching every row (see [vector_join.md](vector_join.md#clusters-built-by-the-statement)). `SIRIUS_VSS_UNCLUSTERED_FALLBACK=1` searches anyway. An exact join whose single list of codes cannot be built runs by brute force at any size. |
-| `SIRIUS_VSS_HALF_ROW_CAP` | `16` | In the general mode: the merged pairs go to the contender log 4 Mi at a time, and a probe row then holding more than this many times k logged pairs is settled at once: the FP32 rows of the 2 k of its new pairs with the lowest interval lower ends are read, then those of every new pair whose lower end is under the k-th FP32 distance read (at most 4 k a row at append); the pairs that can only tie are dropped, and that distance caps the row, so the GPU keeps no later pair past it. The log's crowded-row settles read the same way instead of every pair. Bounds the log and the settle over rows with many exact duplicates (without it a group of g identical rows logs g^2 pairs). Unset, a row whose settle drops fewer pairs than it reads (rows whose rounding errors are large against their neighbours' distances) is settled again only when its log has doubled, and the log's crowded settles read its pairs whole, as with `0`; only rows whose settle paid are settled lowest first there. Set to a value, every row past it is settled whatever it drops, and every crowded settle runs lowest first. `0`: no settle at append. |
 | `SIRIUS_VSS_HALF_LOG_SPARES` | probe blocks at once (1), at most 4 | Finished blocks' contender logs kept, emptied, for later blocks (each keeps its capacity: up to the largest log). `0` frees each block's log at its end. |
 | `SIRIUS_VSS_CHECK_HALF_LOG` | `0` (`1` in debug builds) | `1`: at each prune and settle, check the log holds each (probe row, corpus row) pair at most once, which the settles rely on; a failure fails the query. Costs a sort of the log. |
 | `SIRIUS_VSS_TABLE_READ_THREADS` | `128` | Threads reading FP32 rows from the table at settle. |
-| `SIRIUS_VSS_TABLE_READ_GAP_KB` / `_SPAN_KB` | `16` / `1024` | Table row reads: rows whose bytes lie this close are read as one request, up to this long a request (`0` / `4`: about one request a row). For measurement. |
 | `SIRIUS_VSS_TABLE_LAYOUT_CACHE_MB` | sized to the table | Cap of the cache of ALPRD segment layouts used by table row reads (min 256 MiB, max 16 GiB; plain heap, logged). A miss costs two more file reads. |
 | `SIRIUS_VSS_ROW_READ_THREADS` | `64` | Threads reading FP32 rows from parked side batches at settle. |
 | `SIRIUS_VSS_PROBE_LOAD_READS` | threshold: one per 8 usable CPUs, 2 to 8; top-k: `1` | Probe splits a block reads from its table at once (up to 8), each only while the device has room for it. `1` reads them one by one. |
 | `SIRIUS_VSS_HALF_ROUTES` | unset (by size) | In the general mode and a self-join: `1` carries each row's routing and reads half rows for the probe blocks; `0` never carries it, and the probe has a scan of its own (`SIRIUS_VSS_SELF_JOIN_SHARE=1` with it: one scan, the corpus in FP32). Unset: `1` when the corpus's FP32 bytes (live rows x d x 4) exceed the GPU memory limit, else `0`. A threshold join with `vector_join_pair_tasks = false` never carries it. |
 | `SIRIUS_VSS_PROBE_DIRECT` | `1` | Two-table shape: read each probe block from the probe table when it starts instead of parking the whole probe on the tiers first (see step 4 above). `0`: park it. Read at plan time. |
 | `SIRIUS_VSS_SELF_JOIN_SHARE` | unset | `0`: give each side of a self-join its own scan (the two-table shape; twice the tier bytes). `1`: one scan for both; in the general mode the rows then carry their routing unless `SIRIUS_VSS_HALF_ROUTES=0`. Unset: one scan, except in the general mode when the rows do not carry their routing. |
-| `SIRIUS_VSS_FIRST_MET` | auto | First bound of each probe row from the first cluster run the chunk read meets, so a block reads the corpus once. Auto takes it when the first sweep would read more than half the chunks; `1`/`0` force it. Top-k only (not inner product), probe blocks held on host. |
 | `SIRIUS_VSS_READ_AHEAD_DEPTH` | `3` | Corpus chunk reads queued at once on the task's reader thread. Over a scanned corpus the first sweep's reads run on into the next sweep's first chunks. |
 | `SIRIUS_VSS_PROBE_BLOCK_ROWS` | planner | Force the probe block size. |
-| `SIRIUS_VSS_BLOCK_OOM_CUT` | `1` | A probe block is admitted against its modeled peak: one that would need more than the device less what no reservation covers is cut in two before it reads a row (its first half runs, the rest becomes a new block). An attempt that runs out of device memory while holding less than all the device it could be given is retried by the engine with a larger reservation, up to its second failure at those rows; its third, or a failure holding all of it, cuts the block at once, after one identical retry only if memory outside any reservation grew while it ran. `0`, pair tasks, blocks over host-tier lists, and a block under 2,048 rows: no cut; such a block is retried as it is once, and its next failure fails the query with the block's size and asks for a smaller `SIRIUS_VSS_PROBE_BLOCK_ROWS`. An attempt that runs out of memory holding corpus chunks read ahead past the next is retried once without reading ahead; it counts as one of the failures at those rows. No rows are sent back as they are more than three times, at most one of them that retry. A block the model says cannot fit and that cannot be cut runs as it is, and fails the query only if it runs out of memory as above; a block too small to cut says the device cannot hold it. |
 | `SIRIUS_VSS_MEM_AUDIT` | `0` | `1`: one `[vecjoin-mem]` line on stderr at each probe block's start, search end and out-of-memory failure, and after the materialize stage's setup: the device space's charged, reserved and outside-any-reservation bytes, the task's reservation and allocations, the pool's used and held bytes, and the driver's used bytes; at each phase of a block's search, what its task holds and its peak so far; and at its end, its modeled peak against the peak it reached. |
 | `SIRIUS_VSS_DEVICE_RATES` | measured | The planner's cost model uses the GPU's measured FP32/FP16/PCIe/HBM rates, measured once per GPU and cached in `~/.cache/sirius/device_rates` (`SIRIUS_VSS_DEVICE_RATES_FILE` to move it). `remeasure` measures again, `reference` uses the RTX A5000 constants the model was fitted on. |
 | `SIRIUS_VSS_JOIN_ACCOUNT` | `0` | `1`: one `[vecjoin-account]` line per block task and one per join, splitting each task's wall time into stages (probe load, routing, first bound, FP16 filter, corpus chunk wait and staging, re-score, merge, results). Stages that issue device work synchronize the stream at their end, and the filter kernels are also timed with CUDA events. |
 | `SIRIUS_VSS_HALF_TIMES` | `0` | `1`: a `half times:` line per block (contender log and settle times). |
 | `SIRIUS_VSS_BUILD_IN_QUERY` | unset | `0`: no clustering or code layout is built inside a statement. A join that asks for clusters it has none for (`SET vector_join_clusters`, `vector_join_probes`) then runs exactly, with a warning in the engine log; one that passes `n_clusters =>` fails at bind. A named `clustering =>` is not affected. |
+
+What the join decides by itself:
+
+- **A probe block that may not fit.** A block is admitted against its modeled peak: one that would
+  need more than the device less what no reservation covers is cut in two before it reads a row (its
+  first half runs, the rest becomes a new block). An attempt that runs out of device memory while
+  holding less than all the device it could be given is retried by the engine with a larger
+  reservation, up to its second failure at those rows; its third, or a failure holding all of it,
+  cuts the block at once, after one identical retry only if memory outside any reservation grew
+  while it ran. Pair tasks, blocks over host-tier lists, and a block under 2,048 rows are not cut:
+  such a block is retried as it is once, and its next failure fails the query with the block's size
+  and asks for a smaller `SIRIUS_VSS_PROBE_BLOCK_ROWS`. An attempt that runs out of memory holding
+  corpus chunks read ahead past the next is retried once without reading ahead; it counts as one of
+  the failures at those rows. No rows are sent back as they are more than three times, at most one
+  of them that retry. A block the model says cannot fit and that cannot be cut runs as it is, and
+  fails the query only if it runs out of memory as above; a block too small to cut says the device
+  cannot hold it.
+- **Rows with many near duplicates**, in the general mode. The merged pairs go to the contender log
+  4 Mi at a time, and a probe row then holding more than 16 k logged pairs is settled at once: the
+  FP32 rows of the 2 k of its new pairs with the lowest interval lower ends are read, then those of
+  every new pair whose lower end is under the k-th FP32 distance read (at most 4 k a row at append);
+  the pairs that can only tie are dropped, and that distance caps the row, so the GPU keeps no later
+  pair past it. This bounds the log and the settle over rows with many exact duplicates (a group of
+  g identical rows would log g^2 pairs). A row whose settle drops fewer pairs than it reads (rows
+  whose rounding errors are large against their neighbours' distances) is settled again only when
+  its log has doubled, and the log's crowded settles read its pairs whole.
+- **The first bound of a top-k join's probe rows** (L2, probe blocks held on host). When the first
+  sweep would read more than half the chunks, each probe row takes its bound from the first cluster
+  run the chunk read meets, so a block reads the corpus once.
 
 ## Measured results (one machine, one dataset)
 

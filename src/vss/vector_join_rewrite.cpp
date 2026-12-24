@@ -74,6 +74,7 @@
 #include "vss/device_rates.hpp"
 #include "vss/kmeans_functions.hpp"
 #include "vss/statement_fit.hpp"
+#include "vss/test_hooks.hpp"
 #include "vss/vector_join.hpp"
 #include "vss/vector_join_binding.hpp"
 
@@ -521,9 +522,8 @@ bool is_inequality_join(duckdb::ClientContext& context, LogicalOperator& op)
   }
   if (ranges <= 1) { return true; }
   if (ranges > 2) { return false; }
-  auto const* env = std::getenv("SIRIUS_VSS_BAND_VECTOR_FIRST");
-  if (env != nullptr && std::strcmp(env, "0") == 0) { return false; }
-  if (env != nullptr && std::strcmp(env, "1") == 0) { return true; }
+  if (hooks::band_vector_first.is("0")) { return false; }
+  if (hooks::band_vector_first.is("1")) { return true; }
   double const pairs = static_cast<double>(op.children[0]->EstimateCardinality(context)) *
                        static_cast<double>(op.children[1]->EstimateCardinality(context));
   auto const from_stats = band_selectivity(join);
@@ -945,7 +945,7 @@ class corpus_lists_chooser {
       // forces one.
       auto int8 = int8_codes::never;
       if (int8_ok) {
-        auto const* codes_env = std::getenv("SIRIUS_VSS_EXACT_CODES");
+        auto const* codes_env = hooks::exact_codes.value();
         std::string_view const asked{codes_env != nullptr ? codes_env : "cost"};
         shape.k                         = static_cast<double>(std::max<std::int64_t>(req.k, 1));
         access_path_shape float16_shape = shape, int8_shape = shape;

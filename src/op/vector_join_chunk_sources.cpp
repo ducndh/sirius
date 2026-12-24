@@ -58,6 +58,7 @@
 #include "vss/size_limits.hpp"
 #include "vss/spilled_read.hpp"
 #include "vss/staging_shortfall.hpp"
+#include "vss/test_hooks.hpp"
 #include "vss/tier_switches.hpp"
 #include "vss/vector_clustering.hpp"
 
@@ -119,7 +120,6 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
-#include <string_view>
 #include <thread>
 #include <typeinfo>
 #include <utility>
@@ -470,8 +470,7 @@ class materialized_chunk_source : public vector_chunk_source {
       auto spaces =
         _ctx->get_memory_manager().get_memory_spaces_for_tier(cucascade::memory::Tier::HOST);
       if (!spaces.empty()) { _host_space = spaces.front(); }
-      auto const* to_disk = std::getenv("SIRIUS_VSS_TEST_CORPUS_TO_DISK");
-      _to_disk_first      = to_disk != nullptr && std::string_view{to_disk} == "1";
+      _to_disk_first = vss::hooks::corpus_to_disk.is("1");
     }
     if (_repo == nullptr) {
       throw std::runtime_error(

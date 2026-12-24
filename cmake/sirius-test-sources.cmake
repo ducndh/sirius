@@ -547,6 +547,7 @@ set(TEST_SOURCES
     test/cpp/vss/test_contender_log.cpp
     test/cpp/vss/test_fp32_row_reader.cpp
     test/cpp/vss/test_table_rows_read.cpp
+    test/cpp/vss/test_test_hooks.cpp
     test/cpp/vss/test_host_lanes.cpp
     test/cpp/vss/test_ivf_flat_index.cpp
     test/cpp/vss/test_pair_schedule.cpp

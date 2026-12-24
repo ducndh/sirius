@@ -18,12 +18,11 @@
 
 #include "vss/host_lanes.hpp"
 #include "vss/settle_spares.hpp"
+#include "vss/test_hooks.hpp"
 
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <new>
-#include <string_view>
 #include <vector>
 
 namespace sirius::vss {
@@ -96,9 +95,7 @@ void contender_log::over_ranges(std::size_t items, std::size_t lanes, Body const
     body(0, items, 0);
     return;
   }
-  // SIRIUS_VSS_TEST_LANE_FAULT=1 (tests only): the last lane fails as an allocation would.
-  auto const* fault = std::getenv("SIRIUS_VSS_TEST_LANE_FAULT");
-  bool const fail   = fault != nullptr && std::string_view{fault} == "1";
+  bool const fail = hooks::lane_fault.is("1");
   run_lanes(lanes, [&](std::size_t t) {
     if (fail && t == lanes - 1) { throw std::bad_alloc(); }
     body(items * t / lanes, items * (t + 1) / lanes, t);

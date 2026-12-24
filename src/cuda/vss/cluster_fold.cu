@@ -17,6 +17,7 @@
 #include "vss/cluster_fold.hpp"
 #include "vss/cluster_lists.hpp"
 #include "vss/half_tier.hpp"
+#include "vss/test_hooks.hpp"
 
 #include <cudf/utilities/error.hpp>
 
@@ -34,7 +35,6 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <cstring>
 #include <optional>
 #include <random>
@@ -1003,15 +1003,12 @@ __global__ void gap_scatter_kernel(int32_t const* rows,
 
 /// Whether gap_rescore_bound() sorts each row's codes. Sorted, a row costs a segmented sort and
 /// min(k, n_r) terms; the selection takes up to min(k, n_r) passes over the row, so it is cheaper
-/// only for a small k. SIRIUS_VSS_GAP_SORT=0 always selects, =1 always sorts; unset or empty, k
-/// decides.
+/// only for a small k.
 bool gap_sorts_codes(int64_t k)
 {
   constexpr int64_t kSortFromK = 128;
-  auto const* sort_env         = std::getenv("SIRIUS_VSS_GAP_SORT");
-  int const sort_setting =
-    sort_env == nullptr || sort_env[0] == '\0' ? -1 : (sort_env[0] == '0' ? 0 : 1);
-  return sort_setting == 1 || (sort_setting == -1 && k >= kSortFromK);
+  if (hooks::gap_sort.is("0")) { return false; }
+  return hooks::gap_sort.is("1") || k >= kSortFromK;
 }
 
 /// Triples keep_within_row_limit() compacts at once.

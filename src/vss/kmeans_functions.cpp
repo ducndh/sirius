@@ -33,6 +33,7 @@
 #include "vss/distance_metric.hpp"
 #include "vss/pinned_column.hpp"
 #include "vss/sirius_physical_vector_join_stream.hpp"
+#include "vss/test_hooks.hpp"
 #include "vss/vector_join_binding.hpp"
 #include "vss/vector_search_internal.hpp"
 
@@ -78,7 +79,6 @@
 #include <numeric>
 #include <optional>
 #include <string>
-#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -212,22 +212,6 @@ const pinned_index_entry* find_clustering_entry(duckdb::SiriusContext& ctx, cons
 /// can drop them without the cache knowing the two are related.
 std::string lists_key(const std::string& clustering) { return clustering + "::lists"; }
 
-/// SIRIUS_VSS_EXACT_COPY=1: FLOAT16 and INT8 lists keep their own FP32 copy instead of reading the
-/// pin.
-bool exact_copy_asked()
-{
-  auto const* v = std::getenv("SIRIUS_VSS_EXACT_COPY");
-  return v != nullptr && std::string_view{v} == "1";
-}
-
-/// SIRIUS_VSS_ONE_LIST_FAST=0: one cluster is fitted by k-means and its list built the way many
-/// are (labels, a counting sort, a gather and a scatter per chunk), to compare against.
-bool one_list_fast()
-{
-  auto const* v = std::getenv("SIRIUS_VSS_ONE_LIST_FAST");
-  return v == nullptr || std::string_view{v} != "0";
-}
-
 /// Pinned host memory a kernel reads and writes in place, through the same pointer.
 rmm::device_async_resource_ref mapped_host_resource()
 {
@@ -339,10 +323,11 @@ kmeans_fit_result fit_centroids(duckdb::SiriusContext& ctx,
     // A host-tier pin gives up its sample in place: the device reads the strided rows through the
     // pin's mapping. They are a few percent of the column, which staging moved whole to take them.
     // One cluster's few hundred rows are read so on either tier, without a sync per chunk.
-    bool const one_mean = n_clusters == 1 && !req.spec.rows_are_centroids && one_list_fast();
-    auto const map      = c.tier() == cucascade::memory::Tier::HOST || one_mean
-                            ? c.map_rows(req.column, req.dim, stream, mr)
-                            : std::nullopt;
+    bool const one_mean =
+      n_clusters == 1 && !req.spec.rows_are_centroids && !hooks::one_list_fast.is("0");
+    auto const map = c.tier() == cucascade::memory::Tier::HOST || one_mean
+                       ? c.map_rows(req.column, req.dim, stream, mr)
+                       : std::nullopt;
     for (std::size_t i = 0; map && i < n_chunks; ++i) {
       auto const first = map->chunk_first_row[i];
       auto const rows  = map->chunk_first_row[i + 1] - first;
@@ -884,7 +869,7 @@ cluster_lists_result build_lists(duckdb::SiriusContext& ctx,
   // One list (the exact join's compact layout) holds every row in pin order: layout row r is pin
   // row r. It needs no labels, no sort, no index arrays and no gather or scatter, and pass 2 writes
   // each chunk's rows straight to their place.
-  bool const one_list = n_clusters == 1 && one_list_fast();
+  bool const one_list = n_clusters == 1 && !hooks::one_list_fast.is("0");
 
   telemetry::batch_telemetry_info const telemetry_info{};
   auto const n_chunks = c.n_chunks(req.column);
@@ -975,12 +960,10 @@ cluster_lists_result build_lists(duckdb::SiriusContext& ctx,
       col_min->data(), 0xff, static_cast<std::size_t>(dim) * sizeof(unsigned int), stream.get()));
     CUDF_CUDA_TRY(cudaMemsetAsync(
       col_max->data(), 0, static_cast<std::size_t>(dim) * sizeof(unsigned int), stream.get()));
-    auto const* env             = std::getenv("SIRIUS_VSS_INT8_ROTATE");
-    std::string_view const kind = env != nullptr ? env : "";
-    if (kind != "0") {
+    if (!hooks::int8_rotate.is("0")) {
       auto const seed = 0x5151'7a7e'0000'0000ull + static_cast<std::uint64_t>(dim);
       timed(t_rotation, [&] {
-        if (kind == "dense" || !structured_rotation_supports(dim)) {
+        if (hooks::int8_rotate.is("dense") || !structured_rotation_supports(dim)) {
           auto const q = random_rotation_f64_device(dim, seed, stream, mr);
           rotation     = std::make_unique<rmm::device_buffer>(
             static_cast<std::size_t>(dim * dim) * sizeof(float), stream, mr);
@@ -1153,7 +1136,7 @@ cluster_lists_result build_lists(duckdb::SiriusContext& ctx,
   if (storage == list_storage::automatic) {
     bool const bytes = check_uint8 && non_uint8_host == 0;
     bool f16         = !bytes && bound_filter_f16_supports(req.dim);
-    if (f16 && !unit_rows && !exact_copy_asked()) {
+    if (f16 && !unit_rows && !hooks::exact_copy.is("1")) {
       early_pin = c.map_rows(req.column, dim, persistent, c.space->get_default_allocator());
       if (early_pin && early_pin->n_rows() != n_rows) { early_pin.reset(); }
     }
@@ -1403,7 +1386,7 @@ cluster_lists_result build_lists(duckdb::SiriusContext& ctx,
   if (early_pin) {
     lists.exact_pin = std::move(early_pin);
   } else if ((encoding == list_encoding::float16 || encoding == list_encoding::int8) &&
-             !unit_rows && !exact_copy_asked()) {
+             !unit_rows && !hooks::exact_copy.is("1")) {
     lists.exact_pin = c.map_rows(req.column, dim, persistent, persistent_mr);
     if (lists.exact_pin && lists.exact_pin->n_rows() != n_rows) { lists.exact_pin.reset(); }
   }
@@ -2166,8 +2149,7 @@ statement_lists build_statement_lists(duckdb::SiriusContext& ctx,
   statement_lists out;
   auto const fitted = fit_centroids(ctx, fn, fit, c, /*erase_named=*/false, out.centroids);
   auto const build  = [&](list_storage as) {
-    if (auto const* v = std::getenv("SIRIUS_VSS_TEST_LISTS_DECLINE");
-        v != nullptr && std::string_view{v} == "float16" && as != list_storage::float32) {
+    if (hooks::lists_decline.is("float16") && as != list_storage::float32) {
       throw std::runtime_error("SIRIUS_VSS_TEST_LISTS_DECLINE=float16");
     }
     out.lists                  = std::make_unique<cluster_lists>();

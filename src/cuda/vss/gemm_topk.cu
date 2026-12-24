@@ -22,6 +22,7 @@
 #include "vss/exact_rows.hpp"
 #include "vss/half_tier.hpp"
 #include "vss/size_limits.hpp"
+#include "vss/test_hooks.hpp"
 
 #include <cudf/column/column.hpp>
 #include <cudf/column/column_factories.hpp>
@@ -475,7 +476,7 @@ __global__ void finish_f16_topk_kernel(
 std::size_t gemm_search_tile_bytes()
 {
   static std::size_t const bytes = [] {
-    auto const* v = std::getenv("SIRIUS_VSS_GEMM_TILE_MB");
+    auto const* v = hooks::gemm_tile_mb.value();
     return (v != nullptr ? std::strtoull(v, nullptr, 10) : 512ull) << 20;
   }();
   return bytes;

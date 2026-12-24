@@ -37,6 +37,7 @@
 #include "vss/pair_schedule.hpp"
 #include "vss/sirius_physical_vector_join_stream.hpp"
 #include "vss/size_limits.hpp"
+#include "vss/test_hooks.hpp"
 #include "vss/vector_join.hpp"
 #include "vss/vector_join_materialized_side.hpp"
 
@@ -159,19 +160,9 @@ std::size_t answer_columns_bytes(vss::materialized_side_buffer const& side,
 /// reclaimable cache as free, and within a cgroup v2 limit, the limit less what the cgroup holds
 /// other than its file cache (memory.current counts the cache, memory.stat's active_file and
 /// inactive_file are it; tmpfs pages are not among them). The largest value when neither can be
-/// read; SIRIUS_VSS_TEST_HOST_FREE_BYTES in its place for tests.
+/// read.
 std::size_t host_memory_available()
 {
-  if (auto const* v = std::getenv("SIRIUS_VSS_TEST_HOST_FREE_BYTES"); v != nullptr) {
-    // A count of bytes, in any form strtod takes (1e9 as well as 1000000000).
-    char* end      = nullptr;
-    double const b = std::strtod(v, &end);
-    if (end == v || *end != '\0' || !(b >= 0.0) || !(b < 1.8e19)) {
-      throw std::invalid_argument(std::string("SIRIUS_VSS_TEST_HOST_FREE_BYTES='") + v +
-                                  "' is not a count of bytes");
-    }
-    return static_cast<std::size_t>(b);
-  }
   std::size_t avail = std::numeric_limits<std::size_t>::max();
   auto const field  = [](char const* path, char const* format) -> std::optional<std::size_t> {
     std::FILE* f = std::fopen(path, "r");
@@ -199,12 +190,6 @@ std::size_t host_memory_available()
     avail           = std::min(avail, *limit > held ? *limit - held : 0);
   }
   return avail;
-}
-
-bool topk_settle_overlap_enabled()
-{
-  auto const* v = std::getenv("SIRIUS_VSS_TOPK_SETTLE_OVERLAP");
-  return v == nullptr || std::string_view{v} != "0";
 }
 
 }  // namespace
@@ -472,9 +457,7 @@ bool sirius_physical_vector_join_stream::pair_tasks_wanted() const
   // then costs more than the reads it saves: Deep10M over host lists with 1M probes took 0.67 s in
   // one task per probe chunk, 0.90 s in pair tasks. Lists the host cannot keep come back from disk,
   // which is what pair tasks are for. SIRIUS_VSS_LIST_PAIR_TASKS=1 or 0 decides either way.
-  if (auto const* v = std::getenv("SIRIUS_VSS_LIST_PAIR_TASKS")) {
-    return std::string_view{v} != "0";
-  }
+  if (auto const* v = vss::hooks::list_pair_tasks.value()) { return std::string_view{v} != "0"; }
   if (_sirius_ctx == nullptr) { return true; }
   auto const hosts =
     _sirius_ctx->get_memory_manager().get_memory_spaces_for_tier(cucascade::memory::Tier::HOST);
@@ -624,10 +607,10 @@ bool sirius_physical_vector_join_stream::topk_settle_overlap_planned() const
 
 bool sirius_physical_vector_join_stream::topk_settle_overlap_possible() const
 {
-  return topk_settle_overlap_enabled() && _request.mode != vss::vector_join_mode::threshold &&
-         _lists == nullptr && _centroids != nullptr && _build_side != nullptr &&
-         _half_error_column.has_value() && _half_position_column.has_value() &&
-         _request.earlier_by.empty() && !_request.probe_scalar;
+  return !vss::hooks::topk_settle_overlap.is("0") &&
+         _request.mode != vss::vector_join_mode::threshold && _lists == nullptr &&
+         _centroids != nullptr && _build_side != nullptr && _half_error_column.has_value() &&
+         _half_position_column.has_value() && _request.earlier_by.empty() && !_request.probe_scalar;
 }
 
 std::size_t sirius_physical_vector_join_stream::topk_settle_bytes(std::size_t rows,
@@ -659,7 +642,7 @@ std::size_t sirius_physical_vector_join_stream::per_left_batch_estimate(std::siz
 
 std::size_t sirius_physical_vector_join_stream::host_pair_budget() const
 {
-  if (auto const* v = std::getenv("SIRIUS_VSS_PAIRS_TO_HOST_BUDGET"); v != nullptr) {
+  if (auto const* v = vss::hooks::pairs_to_host_budget.value(); v != nullptr) {
     return static_cast<std::size_t>(std::strtoull(v, nullptr, 10));
   }
   if (_sirius_ctx == nullptr) { return 0; }
@@ -707,7 +690,7 @@ block_planner sirius_physical_vector_join_stream::planner() const
   shape.planned_blocks   = _planned_blocks;
   shape.widest_block_rows = _widest_block_rows;
   shape.scan_bounded      = scan_bounded_enabled();
-  shape.settle_off_walk   = settle_off_walk_enabled();
+  shape.settle_off_walk   = !vss::hooks::settle_off_walk.is("0");
   shape.read_ahead_depth  = chunk_read_ahead_depth();
   shape.block_tasks       = scanned_block_tasks();
   shape.pair_call_rows    = pair_call_rows(_request.dim);

@@ -16,6 +16,8 @@
 
 #include "vss/table_rows.hpp"
 
+#include "vss/test_hooks.hpp"
+
 #include <fcntl.h>
 #include <unistd.h>
 
@@ -62,10 +64,9 @@ std::size_t layout_cache_cap(std::size_t need)
   if (forced >= 0) { return static_cast<std::size_t>(std::max<long long>(1, forced)) << 20; }
   return std::clamp(need + need / 8, std::size_t{256} << 20, std::size_t{16} << 30);
 }
-long long env_number(char const* name, long long fallback)
+long long number_or(char const* value, long long fallback)
 {
-  auto const* v = std::getenv(name);
-  return v != nullptr && *v != '\0' ? std::strtoll(v, nullptr, 10) : fallback;
+  return value != nullptr && *value != '\0' ? std::strtoll(value, nullptr, 10) : fallback;
 }
 
 // Synchronous readers: 8 KiB random reads of an NVMe reached ~320k a second on 64 threads and
@@ -73,7 +74,7 @@ long long env_number(char const* name, long long fallback)
 std::size_t read_threads()
 {
   static std::size_t const n = static_cast<std::size_t>(
-    std::max<long long>(1, env_number("SIRIUS_VSS_TABLE_READ_THREADS", 128)));
+    std::max<long long>(1, number_or(std::getenv("SIRIUS_VSS_TABLE_READ_THREADS"), 128)));
   return n;
 }
 
@@ -81,21 +82,19 @@ std::size_t read_threads()
 // a request's time plus its bytes at the drive's rate, so a gap is cheaper to read than to skip
 // while it is under rate / requests a second: 15-35 KB on NVMe drives (8 KiB random reads at
 // 190k-300k a second against 4.4-6.6 GB/s streaming). Reads through the page cache use 0 (see
-// read()). SIRIUS_VSS_TABLE_READ_GAP_KB overrides both (0 merges only touching ranges), read at
-// each call.
+// read()).
 std::size_t read_gap_bytes()
 {
   return static_cast<std::size_t>(
-           std::max<long long>(0, env_number("SIRIUS_VSS_TABLE_READ_GAP_KB", 16)))
+           std::max<long long>(0, number_or(hooks::table_read_gap_kb.value(), 16)))
          << 10;
 }
 
 // The longest merged read: past about a MiB a read's own time dwarfs the request cost it saves.
-// SIRIUS_VSS_TABLE_READ_SPAN_KB overrides.
 std::size_t read_span_bytes()
 {
   return static_cast<std::size_t>(
-           std::max<long long>(4, env_number("SIRIUS_VSS_TABLE_READ_SPAN_KB", 1024)))
+           std::max<long long>(4, number_or(hooks::table_read_span_kb.value(), 1024)))
          << 10;
 }
 
@@ -114,12 +113,10 @@ inline std::size_t packed_bytes(std::uint64_t count, unsigned width)
   return static_cast<std::size_t>((count + 31) / 32 * 32 * width / 8);
 }
 
-/// For tests, before a read of @p rows rows. SIRIUS_VSS_TABLE_READ_SLOW="us,ns": the read waits
-/// us microseconds and ns nanoseconds a row, as from a disk the rows are not cached from.
-/// SIRIUS_VSS_TABLE_READ_FAIL_AT=n: once it takes a new value, the n-th read from then fails.
+/// Before a read of @p rows rows, what the hooks table_read_slow and table_read_fail_at plant.
 void planted_read_cost(std::size_t rows)
 {
-  if (auto const* v = std::getenv("SIRIUS_VSS_TABLE_READ_SLOW"); v != nullptr) {
+  if (auto const* v = hooks::table_read_slow.value(); v != nullptr) {
     char* end           = nullptr;
     auto const call_us  = std::strtod(v, &end);
     auto const row_ns   = end != nullptr && *end == ',' ? std::strtod(end + 1, nullptr) : 0.0;
@@ -131,7 +128,7 @@ void planted_read_cost(std::size_t rows)
   static std::mutex mutex;
   static std::string armed;
   static long long left = 0;
-  auto const* v         = std::getenv("SIRIUS_VSS_TABLE_READ_FAIL_AT");
+  auto const* v         = hooks::table_read_fail_at.value();
   std::lock_guard<std::mutex> const lock(mutex);
   if (v == nullptr) {
     armed.clear();
@@ -606,8 +603,7 @@ double table_rows::read(std::vector<std::int64_t> const& rowids, float* out) con
   // the gap and the read stays within the span (a piece longer than the span is a read alone).
   // Without direct reads (the page cache) a request costs little next to copying the bytes
   // between, on threads that share the memory's bandwidth: only touching ranges merge.
-  auto const gap =
-    buffered && std::getenv("SIRIUS_VSS_TABLE_READ_GAP_KB") == nullptr ? 0 : read_gap_bytes();
+  auto const gap  = buffered && hooks::table_read_gap_kb.value() == nullptr ? 0 : read_gap_bytes();
   auto const span = read_span_bytes();
   std::vector<std::size_t> read_begin{0};
   {

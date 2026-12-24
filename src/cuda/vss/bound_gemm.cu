@@ -16,6 +16,7 @@
 
 #include "vss/bound_gemm.hpp"
 #include "vss/bound_gemm_cutlass.hpp"
+#include "vss/test_hooks.hpp"
 
 #include <cudf/utilities/error.hpp>
 
@@ -42,7 +43,6 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
-#include <string_view>
 #include <type_traits>
 
 namespace sirius::vss {
@@ -1470,19 +1470,17 @@ f16_filter_launches f16_filter_launch_counts()
 
 bool bound_filter_f16_uses_cutlass(int64_t dim)
 {
-  static std::string_view const impl = [] {
-    auto const* v = std::getenv("SIRIUS_VSS_BOUND_IMPL");
-    return v == nullptr ? std::string_view{} : std::string_view{v};
-  }();
+  static bool const fused   = hooks::bound_impl.is("fused");
+  static bool const cutlass = hooks::bound_impl.is("cutlass");
   // CUTLASS's mainloop steps 32 components and leaves what an access past the row would load
   // stale (its kNone clear option): a tail of 16 would be multiplied in as garbage.
-  if (impl == "fused" || dim % 32 != 0) { return false; }
+  if (fused || dim % 32 != 0) { return false; }
   int device = 0, major = 0;
   CUDF_CUDA_TRY(cudaGetDevice(&device));
   CUDF_CUDA_TRY(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device));
   // By default only compute capability 8: kCutlassMinDim and the launch policy come from an sm_86
   // part, and no newer generation has run this kernel.
-  return impl == "cutlass" ? major >= 8 : major == 8 && dim >= kCutlassMinDim;
+  return cutlass ? major >= 8 : major == 8 && dim >= kCutlassMinDim;
 }
 
 void bound_filter_f16(std::uint16_t const* x,

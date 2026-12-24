@@ -36,6 +36,7 @@
 #include "vss/routed_edges.hpp"
 #include "vss/sirius_physical_vector_join_stream.hpp"
 #include "vss/size_limits.hpp"
+#include "vss/test_hooks.hpp"
 #include "vss/vector_clustering.hpp"
 
 #include <cudf/column/column.hpp>
@@ -61,7 +62,6 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <cstring>
 #include <format>
 #include <limits>
 #include <optional>
@@ -508,11 +508,7 @@ void sirius_physical_vector_join_stream::clustered_search::plan_search()
 
   // Bounded search (plan_int8_bound()). SIRIUS_VSS_SEED=0 turns the seed of sweep 0 off,
   // =force seeds INT8 lists on the device past the partition-size test.
-  std::string_view const seed_switch = [] {
-    auto const* v = std::getenv("SIRIUS_VSS_SEED");
-    return v == nullptr ? std::string_view{} : std::string_view{v};
-  }();
-  bool const seed_enabled = seed_switch != "0";
+  bool const seed_enabled = !vss::hooks::seed.is("0");
   int8_bound_inputs int8_bound;
   int8_bound.dim                    = dim;
   int8_bound.probe_rows             = n_left;
@@ -520,7 +516,7 @@ void sirius_physical_vector_join_stream::clustered_search::plan_search()
   int8_bound.radius_join            = radius_join;
   int8_bound.inner_product          = ip;
   int8_bound.cut_by_earlier         = st.earlier_cut != nullptr;
-  int8_bound.seed_setting           = std::getenv("SIRIUS_VSS_SEED");
+  int8_bound.seed_setting           = vss::hooks::seed.value();
   int8_bound.f16_no_seed_setting    = std::getenv("SIRIUS_VSS_F16_NO_SEED");
   int8_bound.available_device_bytes = [&] { return mem_space->get_available_memory(stream); };
   bool const seedable               = plan_int8_bound(s.plan, lists, int8_bound);
@@ -650,7 +646,7 @@ void sirius_physical_vector_join_stream::clustered_search::plan_search()
   if (plan.f16_bounded && _lists != nullptr && _lists->tier == cucascade::memory::Tier::GPU &&
       _lists->offsets.size() > 2 && plan.running_bound_rows == 0 && !radius_join && !ip &&
       seed_enabled && s.probe.f16) {
-    auto const* sw = std::getenv("SIRIUS_VSS_SWEEP0");
+    auto const* sw = vss::hooks::sweep0.value();
     auto const rule =
       rank_sweep0(_lists->offsets, nearest_edges, k_join, dim, sw, kSweep0RankedSliceMacs);
     s.plan.ranked_sweep0 = rule.ranked;
@@ -704,7 +700,7 @@ void sirius_physical_vector_join_stream::clustered_search::plan_search()
   grouping.dim = dim;
   plan_grouping(s.plan, grouping);
   plan_host_pairs(
-    s.plan, keyed, best_only, st.earlier_cut != nullptr, std::getenv("SIRIUS_VSS_PAIRS_TO_HOST"));
+    s.plan, keyed, best_only, st.earlier_cut != nullptr, vss::hooks::pairs_to_host.value());
   s.plan.pair_budget = plan.pairs_to_host ? _op.host_pair_budget() : 0;
   if (dbg) {
     std::fprintf(stderr,
@@ -906,7 +902,7 @@ vss::code_bound_terms sirius_physical_vector_join_stream::clustered_search::code
 bool sirius_physical_vector_join_stream::clustered_search::first_met_rule(
   rmm::device_uvector<std::int32_t>& clusters)
 {
-  auto const* forced = std::getenv("SIRIUS_VSS_FIRST_MET");
+  auto const* forced = vss::hooks::first_met.value();
   if (forced != nullptr && std::string_view{forced} == "0") { return false; }
   if (!_op.block_rows_on_host() || radius_join || pair_step != nullptr || building_for_pairs ||
       st.earlier_cut != nullptr || ip || _op._chunk_cluster_runs.empty()) {
