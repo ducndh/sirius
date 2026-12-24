@@ -154,7 +154,9 @@ struct pin_materialization_options {
   /// (see @c late_mat::exact_uniqueness_byte_cap).
   std::uint64_t unique_exact_max_bytes = 0;
   /// Bytes the batches read and decoded ahead of the one being finished may hold, staging plus
-  /// decoded table; 0 keeps two batches ahead. SIRIUS_PIN_OVERLAP overrides the depth.
+  /// decoded table, though never fewer than two batches; 0 keeps two batches ahead.
+  /// SIRIUS_PIN_OVERLAP overrides the depth. A batch the GPU has no free memory for is not read
+  /// ahead whatever the depth.
   std::size_t in_flight_budget_bytes = 0;
 };
 

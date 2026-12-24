@@ -191,9 +191,9 @@ narrowed_pin_chunk narrow_pin_chunk(std::unique_ptr<cudf::table> table,
 /// @ref materialize_all_batches_compressed: walk the
 /// ingestible's metadata + batch coalescer to completion, materialize each emitted batch onto a
 /// selected GPU, and hand it to @p on_batch. GPU-tier placement is deterministic for column
-/// merges; host-tier callers supply a persistent placement selector. Peak GPU residency is
-/// bounded to ~one batch on the host tier, which frees each table in @p on_batch before
-/// the next is materialized.
+/// merges; host-tier callers supply a persistent placement selector. On the host tier, which frees
+/// each table in @p on_batch, GPU residency is bounded by the batches in flight: the one being
+/// finished and those decoded ahead of it, or one at a time when no more fit in free memory.
 /// @return the late-mat uniqueness verdicts, positional with the pinned columns
 ///         (empty when the probe was not asked for).
 std::vector<late_mat::unique_verdict> materialize_pin_batches(
@@ -555,7 +555,8 @@ std::vector<late_mat::unique_verdict> materialize_pin_batches(
   // A5000 took 13.8 / 9.4 / 7.9 / 7.3 s at 0 / 1 / 2 / 3); 0 does each batch start to finish.
   // Without it the depth fits the caller's budget, between 2 and 16: the reads only spread over
   // the ioctx's reactors when enough batches are in flight (Deep10M on the GPU, 4 reactors: 2
-  // batches 0.47 s, 16 batches 0.23 s).
+  // batches 0.47 s, 16 batches 0.23 s). Whatever the depth, a batch is read ahead only while the
+  // GPU has free memory for it beside the others.
   auto const since = [](auto t0) {
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   };
@@ -581,11 +582,41 @@ std::vector<late_mat::unique_verdict> materialize_pin_batches(
     wait_s += since(t0);
     return decoded;
   };
+  // Finishes the oldest batch. If its decode ran out of memory, the batches ahead of it may be what
+  // took that memory: they are dropped, and from here on each batch is decoded and finished alone.
+  auto const finish_oldest = [&](decoded_batch oldest) {
+    std::vector<decoded_batch> ahead;
+    if (!oldest.tbl && depth != 0) {
+      SIRIUS_LOG_WARN(
+        "[pin_table] a decode ran out of memory with up to {} batches in flight; going on one "
+        "batch at a time",
+        depth);
+      while (!in_flight.empty()) {
+        ahead.push_back(take_oldest());
+        ahead.back().tbl.reset();
+      }
+      // A freed buffer is available to another stream only once the stream it was freed on is done.
+      oldest.stream_lease.get().sync();
+      for (auto& dropped : ahead) {
+        dropped.stream_lease.get().sync();
+      }
+      depth = 0;
+    }
+    timed_finish(std::move(oldest));
+    for (auto& dropped : ahead) {
+      timed_finish(std::move(dropped));
+    }
+  };
+  auto drain = [&] {
+    while (!in_flight.empty()) {
+      finish_oldest(take_oldest());
+    }
+  };
   auto handle_batch = [&](std::unique_ptr<op::scan::scan_info> batch) {
     if (!batch) { return; }
+    auto const per_batch = std::max<std::size_t>(1, 2 * batch->estimated_bytes());
     if (!depth_sized) {
-      depth_sized          = true;
-      auto const per_batch = std::max<std::size_t>(1, 2 * batch->estimated_bytes());
+      depth_sized = true;
       depth = std::clamp<std::size_t>(options.in_flight_budget_bytes / per_batch, 2, 16);
     }
     // Placement follows emission order, not the order the workers happen to run in.
@@ -593,22 +624,23 @@ std::vector<late_mat::unique_verdict> materialize_pin_batches(
       select_device
         ? select_device()
         : placement.get_next_gpu(/*pipeline_id=*/0, /*data=*/nullptr, /*hint=*/{}).value();
-    if (depth == 0) {
+    std::optional<decoded_batch> ready;
+    if (depth != 0 && in_flight.size() == depth) { ready = take_oldest(); }
+    // Room for what the batches in flight may still allocate, this one, and one more for the steps
+    // that finish a batch: those allocate too, and running out of memory there fails the pin.
+    // Asked for every batch, since a GPU-tier pin fills the GPU as it goes.
+    auto const free_bytes = space_by_device.at(gpu_id)->get_available_memory();
+    if (depth == 0 || (ready && !ready->tbl) || free_bytes / per_batch < in_flight.size() + 2) {
+      if (ready) { finish_oldest(std::move(*ready)); }
+      drain();
       timed_finish(timed_decode(std::move(batch), gpu_id));
       return;
     }
-    std::optional<decoded_batch> ready;
-    if (in_flight.size() == depth) { ready = take_oldest(); }
     in_flight.push_back(
       std::async(std::launch::async, [&timed_decode, gpu_id, b = std::move(batch)]() mutable {
         return timed_decode(std::move(b), gpu_id);
       }));
     if (ready) { timed_finish(std::move(*ready)); }
-  };
-  auto drain = [&] {
-    while (!in_flight.empty()) {
-      timed_finish(take_oldest());
-    }
   };
 
   while (!ingestible.has_processed_all_metadata()) {

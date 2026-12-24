@@ -1546,8 +1546,8 @@ void SiriusRegistration::PinTableFunction(ClientContext& context,
     if (data.args.tier == "host") {
       // Stream each batch GPU->host: materialize one batch on its round-robin GPU, convert it
       // to a pinned host representation (compressed when it qualifies) on that GPU's NUMA-local
-      // host space, then free the GPU table before materializing the next. Peak GPU residency
-      // stays at ~one batch, so the whole table never needs to fit in GPU memory. On multi-GPU
+      // host space, then free the GPU table. Only the batches in flight are on the GPU, one at a
+      // time when no more fit, so the whole table never needs to fit in GPU memory. On multi-GPU
       // the chunks land round-robin across NUMA nodes; the cached-serve path then reads each
       // chunk back on a NUMA-local GPU.
       auto host_result = sirius::materialize_pin_to_host(
