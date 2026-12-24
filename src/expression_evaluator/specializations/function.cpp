@@ -1138,6 +1138,16 @@ evaluate_result expression_evaluator::evaluate_function_kernel(
     }
     return evaluate_result(cudf::unary_operation(column, cudf::unary_operator::ABS, _stream, _mr));
   }
+  // DuckDB binds sqrt on DOUBLE; planning admits FLOAT and DOUBLE for floor and ceil. Each returns
+  // its argument's type.
+  auto execute_unary_math = [&](cudf::unary_operator op) {
+    D_ASSERT(args.size() == 1);
+    auto input = evaluate_as_column(*args[0]);
+    return evaluate_result(cudf::unary_operation(input.get_column_view(), op, _stream, _mr));
+  };
+  if (resolved_id == function_id::sqrt) { return execute_unary_math(cudf::unary_operator::SQRT); }
+  if (resolved_id == function_id::floor) { return execute_unary_math(cudf::unary_operator::FLOOR); }
+  if (resolved_id == function_id::ceil) { return execute_unary_math(cudf::unary_operator::CEIL); }
   if (resolved_id == function_id::strlen) {
     D_ASSERT(args.size() == 1);
     auto input = evaluate_as_column(*args[0]);

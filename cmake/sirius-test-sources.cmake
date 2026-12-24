@@ -224,6 +224,7 @@ set(TEST_SOURCES
     test/cpp/integration/test_gpu_execution_nvrtc_in_list.cpp
     test/cpp/integration/test_gpu_execution_sql_errors.cpp
     test/cpp/integration/test_gpu_execution_round.cpp
+    test/cpp/integration/test_gpu_execution_math.cpp
     test/cpp/integration/test_gpu_execution_substring.cpp
     test/cpp/integration/test_gpu_execution_table_function.cpp
     test/cpp/integration/test_parquet_bloom_filter_pushdown.cpp

@@ -94,6 +94,11 @@ enum class function_id : uint16_t {
   list_zip,
   list_transform,
   array_extract,
+
+  // Math functions
+  sqrt,
+  floor,
+  ceil,
 };
 
 /**
