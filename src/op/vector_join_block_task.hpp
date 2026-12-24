@@ -413,6 +413,10 @@ class sirius_physical_vector_join_stream::block_task {
 
   // vector_join_exhaustive_search.cpp
   void prepare_rows_for_pairs();
+  void keep_corpus_edges(vss::threshold_join_result&& edges,
+                         std::int64_t first_row,
+                         std::int64_t base,
+                         cudf::column const* row_ids = nullptr);
   [[nodiscard]] std::optional<vss::pair_schedule::step> search_pair();
 
   // vector_join_block_answer.cpp
@@ -447,6 +451,7 @@ class sirius_physical_vector_join_stream::block_task {
                   std::unique_ptr<cudf::column> neighbors,
                   std::unique_ptr<cudf::column> distances,
                   bool may_stop = false);
+  void keep_edges(std::unique_ptr<cudf::column> left, vss::threshold_join_result&& edges);
   void fold_best(std::int32_t const* rows,
                  std::int64_t const* ids,
                  float const* distances,
@@ -777,6 +782,10 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   void gather_routed_probe(std::int64_t m, std::int64_t const* rows_c);
   [[nodiscard]] bool search_bounded_slice(chunk_rows const& rows, routed_slice const& rs);
   void search_radius_slice(routed_slice const& rs);
+  void keep_slice_edges(vss::threshold_join_result&& edges,
+                        std::int64_t const* rows_c,
+                        std::int64_t id_base,
+                        std::int64_t const* id_map);
   void search_ranked_slice(chunk_rows const& rows, routed_slice const& rs);
   [[nodiscard]] bool search_slice_of_pair(std::size_t run,
                                           vss::dataset_matrix_view slice_view,

@@ -757,8 +757,7 @@ void sirius_physical_vector_join_stream::clustered_search::search_radius_slice(
   auto const& queries_view = rs.queries_view;
   ++w.plain_slices;
   // Same construction as the exhaustive radius path: a slice's in-range pairs are
-  // final when produced, so they are appended, never folded, and there is no k. The
-  // kernel numbers query rows within the gathered matrix; rows_c maps them back.
+  // final when produced, so they are appended, never folded, and there is no k.
   auto edges = threshold_search(res,
                                 slice_view,
                                 queries_view,
@@ -768,44 +767,36 @@ void sirius_physical_vector_join_stream::clustered_search::search_radius_slice(
                                 0,
                                 count_only && !keyed,
                                 &w.slices_screen);
+  keep_slice_edges(std::move(edges), rows_c, id_base, id_map);
+}
+
+/// Keeps a slice search's pairs. The kernel numbers query rows within the gathered matrix, whose
+/// block rows are @p rows_c, and neighbors within the slice.
+void sirius_physical_vector_join_stream::clustered_search::keep_slice_edges(
+  vss::threshold_join_result&& edges,
+  std::int64_t const* rows_c,
+  std::int64_t id_base,
+  std::int64_t const* id_map)
+{
   if (count_only && !keyed) {
     note_radius_part(edges.n_edges);
-  } else if (edges.n_edges > 0) {
-    auto left = cudf::make_numeric_column(cudf::data_type{cudf::type_id::INT32},
-                                          vss::column_size(edges.n_edges, "vector join threshold"),
-                                          cudf::mask_state::UNALLOCATED,
-                                          stream,
-                                          mr);
-    vss::remap_radius_edges(edges.query_rows->view().data<std::int64_t>(),
-                            rows_c,
-                            left->mutable_view().data<std::int32_t>(),
-                            edges.neighbors->mutable_view().data<std::int64_t>(),
-                            edges.n_edges,
-                            id_base,
-                            stream,
-                            id_map);
-    if (best_only) {
-      fold_best(left->view().data<std::int32_t>(),
-                edges.neighbors->view().data<std::int64_t>(),
-                edges.distances->view().data<float>(),
-                edges.n_edges,
-                std::numeric_limits<float>::infinity(),
-                st.pin_keys,
-                nullptr);
-      return;
-    }
-    if (keyed) {
-      keep_keyed(left->view().data<std::int32_t>(),
-                 edges.neighbors->view().data<std::int64_t>(),
-                 edges.distances->view().data<float>(),
-                 edges.n_edges);
-      return;
-    }
-    found.left.push_back(std::move(left));
-    found.neighbors.push_back(std::move(edges.neighbors));
-    found.distances.push_back(std::move(edges.distances));
-    note_radius_part(edges.n_edges);
+    return;
   }
+  if (edges.n_edges == 0) { return; }
+  auto left = cudf::make_numeric_column(cudf::data_type{cudf::type_id::INT32},
+                                        vss::column_size(edges.n_edges, "vector join threshold"),
+                                        cudf::mask_state::UNALLOCATED,
+                                        stream,
+                                        mr);
+  vss::remap_radius_edges(edges.query_rows->view().data<std::int64_t>(),
+                          rows_c,
+                          left->mutable_view().data<std::int32_t>(),
+                          edges.neighbors->mutable_view().data<std::int64_t>(),
+                          edges.n_edges,
+                          id_base,
+                          stream,
+                          id_map);
+  keep_edges(std::move(left), std::move(edges));
 }
 
 /// The ranked search of a slice, folded into each row's top k: screened, or the GEMM over FP32,
@@ -975,29 +966,7 @@ bool sirius_physical_vector_join_stream::clustered_search::search_slice_of_pair(
       continue;
     }
     call_rows = rows_for_next_call(call_rows, rows, edges->n_edges);
-    if (count_only) {
-      note_radius_part(edges->n_edges);
-    } else if (edges->n_edges > 0) {
-      auto left =
-        cudf::make_numeric_column(cudf::data_type{cudf::type_id::INT32},
-                                  vss::column_size(edges->n_edges, "vector join threshold"),
-                                  cudf::mask_state::UNALLOCATED,
-                                  stream,
-                                  mr);
-      vss::remap_radius_edges(edges->query_rows->view().data<std::int64_t>(),
-                              rows_c + at,
-                              left->mutable_view().data<std::int32_t>(),
-                              edges->neighbors->mutable_view().data<std::int64_t>(),
-                              edges->n_edges,
-                              id_base,
-                              stream,
-                              id_map);
-      auto const pairs = edges->n_edges;
-      found.left.push_back(std::move(left));
-      found.neighbors.push_back(std::move(edges->neighbors));
-      found.distances.push_back(std::move(edges->distances));
-      note_radius_part(pairs, /*may_stop=*/true);
-    }
+    keep_slice_edges(std::move(*edges), rows_c + at, id_base, id_map);
     at += rows;
     if (at < m && holds_enough_to_stop()) {
       stopped_at = rest_of_chunk(run, at, call_rows);

@@ -705,6 +705,33 @@ void sirius_physical_vector_join_stream::block_task::keep_pairs(vss::kept_pairs&
   keep_pairs(column(pairs.rows), column(pairs.ids), column(pairs.distances));
 }
 
+/// Keeps what a radius search found, its rows (@p left) and neighbors already those of the block
+/// and the corpus: each row's best match, the pairs the key column allows, or every pair.
+void sirius_physical_vector_join_stream::block_task::keep_edges(std::unique_ptr<cudf::column> left,
+                                                                vss::threshold_join_result&& edges)
+{
+  auto const* rows      = left->view().data<std::int32_t>();
+  auto const* ids       = edges.neighbors->view().data<std::int64_t>();
+  auto const* distances = edges.distances->view().data<float>();
+  if (best_only) {
+    fold_best(rows,
+              ids,
+              distances,
+              edges.n_edges,
+              std::numeric_limits<float>::infinity(),
+              st.pin_keys,
+              nullptr);
+  } else if (keyed) {
+    keep_keyed(rows, ids, distances, edges.n_edges);
+  } else {
+    // A pair task can end after any of its searches.
+    keep_pairs(std::move(left),
+               std::move(edges.neighbors),
+               std::move(edges.distances),
+               /*may_stop=*/pair_step != nullptr);
+  }
+}
+
 void sirius_physical_vector_join_stream::block_task::fold_best(std::int32_t const* rows,
                                                                std::int64_t const* ids,
                                                                float const* distances,
