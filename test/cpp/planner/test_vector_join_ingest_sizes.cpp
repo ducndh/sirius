@@ -71,6 +71,43 @@ TEST_CASE("a range of a vector join's build fits the list columns it is stored i
   }
 }
 
+TEST_CASE("the sizes of a vector join's build for rows without routing",
+          "[planner][vss][ingest_sizes]")
+{
+  std::uint64_t const gib = std::uint64_t{1} << 30;
+  // 60M rows: ranges of 2 GiB unless configured, and never past 4 GiB.
+  CHECK(ingest_ranges(60000000, ingest_row{768, 2}, 0, 7746) == 87);
+  CHECK(ingest_ranges(60000000, ingest_row{768, 2}, 4000000000, 7746) == 47);
+  CHECK(ingest_ranges(60000000, ingest_row{768, 2}, 64 * gib, 7746) == 44);
+  CHECK(ingest_ranges(60000000, ingest_row{32, 2}, 0, 7746) == 5);
+
+  struct expected_batch {
+    std::uint64_t stored_value_bytes, n_ranges, device_bytes, bytes;
+  };
+  // Row groups of 379,453,440 bytes, each batch half a group above a whole number of them. On the
+  // smaller device its sixth holds three groups in half precision and two with FP32 rows; on the
+  // other the slices or the cap of three groups decide.
+  for (auto const& want : {expected_batch{2, 20, 14200000000, 0},
+                           expected_batch{2, 47, 14200000000, 948633600},
+                           expected_batch{2, 150, 14200000000, 1328087040},
+                           expected_batch{2, 150, 34681860915, 1328087040},
+                           expected_batch{4, 47, 14200000000, 0},
+                           expected_batch{4, 150, 14200000000, 948633600},
+                           expected_batch{4, 150, 34681860915, 1328087040},
+                           expected_batch{6, 150, 34681860915, 948633600},
+                           expected_batch{6, 250, 14200000000, 948633600},
+                           expected_batch{6, 250, 34681860915, 1328087040}}) {
+    INFO("stored value bytes " << want.stored_value_bytes << ", ranges " << want.n_ranges
+                               << ", device " << want.device_bytes);
+    CHECK(ingest_scan_batch_bytes(kSliceBytes,
+                                  want.n_ranges,
+                                  ingest_row{768, want.stored_value_bytes},
+                                  kGroupRows,
+                                  100000000,
+                                  want.device_bytes) == want.bytes);
+  }
+}
+
 TEST_CASE("a scan batch of a vector join's build leaves room for the routing its rows carry",
           "[planner][vss][ingest_sizes]")
 {
@@ -85,6 +122,13 @@ TEST_CASE("a scan batch of a vector join's build leaves room for the routing its
     CHECK(groups_of(routed, session, 32) == 1);
     // A slice size of 0 keeps the session's batch size.
     CHECK(ingest_scan_batch_bytes(0, 32, ingest_row{32, 2, 128}, kGroupRows, session, device) == 0);
+  }
+  {
+    // Past a sixth of the device a batch may still peak where the session's five groups do without
+    // routing: at 177 MB, two groups.
+    std::uint64_t const session = 100000000, device = 600000000;
+    CHECK(ingest_scan_batch_bytes(
+            kSliceBytes, 1, ingest_row{32, 2, 32}, kGroupRows, session, device) == 44236800);
   }
   {
     // One batch's routing alone would pass a list column's values: 8 groups x 2,048.
