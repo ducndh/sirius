@@ -276,18 +276,11 @@ sirius_physical_vector_join_materialize::build_side_output_columns(
       throw std::runtime_error(
         "[sirius_physical_vector_join_materialize] build-side batch has no data representation");
     }
-    auto data_rep       = data->cast<cucascade::host_data_representation>().slice(out_cols);
-    auto const batch_id = sirius::get_next_batch_id();
-    auto staged         = cucascade::data_batch::make(
-      batch_id,
-      std::move(data_rep),
-      telemetry::quent_data_batch_probe::create(batch_telemetry(), batch_id));
-    {
-      auto mut = staged->to_mutable();
-      mut.convert_to<cucascade::gpu_table_representation>(
-        sirius::converter_registry::get(), &space, stream);
-      mut.rebind_stream(stream);
-    }
+    auto const staged =
+      vss::device_copy_of(data->cast<cucascade::host_data_representation>().slice(out_cols),
+                          space,
+                          stream,
+                          batch_telemetry());
     auto const table = sirius::get_cudf_table_view(*staged);
     for (std::size_t c = 0; c < num_output_columns; ++c) {
       parts[c].push_back(
@@ -378,18 +371,11 @@ sirius_physical_vector_join_materialize::probe_chunk_output_columns(
       throw std::runtime_error(
         "[sirius_physical_vector_join_materialize] probe-side batch has no data representation");
     }
-    auto data_rep       = data->cast<cucascade::host_data_representation>().slice(out_cols);
-    auto const batch_id = sirius::get_next_batch_id();
-    out.staged          = cucascade::data_batch::make(
-      batch_id,
-      std::move(data_rep),
-      telemetry::quent_data_batch_probe::create(batch_telemetry(), batch_id));
-    {
-      auto mut = out.staged->to_mutable();
-      mut.convert_to<cucascade::gpu_table_representation>(
-        sirius::converter_registry::get(), &space, stream);
-      mut.rebind_stream(stream);
-    }
+    out.staged =
+      vss::device_copy_of(data->cast<cucascade::host_data_representation>().slice(out_cols),
+                          space,
+                          stream,
+                          batch_telemetry());
     auto const table = sirius::get_cudf_table_view(*out.staged);
     for (std::size_t c = 0; c < num_output_columns; ++c) {
       out.views.push_back(table.column(static_cast<cudf::size_type>(c)));
