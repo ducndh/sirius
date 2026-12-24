@@ -216,7 +216,8 @@ Deletes and committed inserts on pinned DuckDB tables are reconciled per query. 
 `MERGE ... UPDATE`, and `INSERT ... ON CONFLICT DO UPDATE` are rejected while the target table is
 pinned; run `CALL unpin_table(...)` before updating it. An explicit `CHECKPOINT` while a pin is
 live makes that pin ineligible to serve: subsequent queries fall back or error until the table is
-unpinned and pinned again.
+unpinned and pinned again. A vector join written in plain SQL then runs on DuckDB, with a warning in
+the log.
 
 ### Compression with Simpatico
 
