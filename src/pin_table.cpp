@@ -617,7 +617,7 @@ std::vector<late_mat::unique_verdict> materialize_pin_batches(
     auto const per_batch = std::max<std::size_t>(1, 2 * batch->estimated_bytes());
     if (!depth_sized) {
       depth_sized = true;
-      depth = std::clamp<std::size_t>(options.in_flight_budget_bytes / per_batch, 2, 16);
+      depth       = std::clamp<std::size_t>(options.in_flight_budget_bytes / per_batch, 2, 16);
     }
     // Placement follows emission order, not the order the workers happen to run in.
     int const gpu_id =
