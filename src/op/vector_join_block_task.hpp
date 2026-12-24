@@ -831,6 +831,7 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
 
   [[nodiscard]] static std::size_t read_half_radius_log_pairs();
   void half_radius_flush();
+  void append_to_log(vss::kept_pairs const& open);
   void settle_half_radius(bool last);
   void select_settled(vss::log_vectors log,
                       std::vector<std::int32_t>& rows,

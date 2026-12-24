@@ -77,6 +77,24 @@ TEST_CASE("contender_log keeps the marked pairs in their order",
   }
 }
 
+TEST_CASE("contender_log keeps the marked pairs of a tail and all before it",
+          "[vss][vector_join][contender_log]")
+{
+  auto const whole = log_of(20);
+  auto log         = log_of(20);
+  log.compact({0, 1, 0, 0, 1}, 15);
+  std::vector<std::size_t> const kept{16, 19};
+  REQUIRE(log.rows.size() == 17);
+  REQUIRE(log.exact.size() == 17);
+  for (std::size_t i = 0; i < log.rows.size(); ++i) {
+    auto const from = i < 15 ? i : kept[i - 15];
+    CHECK(log.rows[i] == whole.rows[from]);
+    CHECK(log.ids[i] == whole.ids[from]);
+    CHECK(log.distances[i] == whole.distances[from]);
+    CHECK(log.exact[i] == whole.exact[from]);
+  }
+}
+
 TEST_CASE("contender_log counts each probe row's pairs and finds a pair logged twice",
           "[vss][vector_join][contender_log]")
 {

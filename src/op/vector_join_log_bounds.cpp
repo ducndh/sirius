@@ -268,27 +268,7 @@ void sirius_physical_vector_join_stream::clustered_search::keep_half_contenders(
     }
     auto const h2 = std::chrono::steady_clock::now();
     w.log.grow(held + take, limit_pairs, _op._settle_spares);
-    w.log.rows.resize(held + take);
-    w.log.ids.resize(held + take);
-    w.log.distances.resize(held + take);
-    w.log.exact.resize(held + take, 0);
-    w.log.logged += static_cast<std::int64_t>(take);
-    CUDF_CUDA_TRY(cudaMemcpyAsync(w.log.rows.data() + held,
-                                  open.rows.data(),
-                                  take * sizeof(std::int32_t),
-                                  cudaMemcpyDeviceToHost,
-                                  stream.get()));
-    CUDF_CUDA_TRY(cudaMemcpyAsync(w.log.ids.data() + held,
-                                  open.ids.data(),
-                                  take * sizeof(std::int64_t),
-                                  cudaMemcpyDeviceToHost,
-                                  stream.get()));
-    CUDF_CUDA_TRY(cudaMemcpyAsync(w.log.distances.data() + held,
-                                  open.distances.data(),
-                                  take * sizeof(float),
-                                  cudaMemcpyDeviceToHost,
-                                  stream.get()));
-    stream.sync();
+    append_to_log(open);
     if (half_times()) { w.ht_log_copy += since(h2); }
     settle_crowded_tail(held);
     prune_half_log(limit_pairs, false);
@@ -533,19 +513,7 @@ void sirius_physical_vector_join_stream::clustered_search::settle_crowded_tail(s
       keep[i - from] = 0;
       --w.log.held[static_cast<std::size_t>(w.log.rows[i])];
     }
-    auto to = from;
-    for (auto i = from; i < total; ++i) {
-      if (keep[i - from] == 0) { continue; }
-      w.log.rows[to]      = w.log.rows[i];
-      w.log.ids[to]       = w.log.ids[i];
-      w.log.distances[to] = w.log.distances[i];
-      w.log.exact[to]     = w.log.exact[i];
-      ++to;
-    }
-    w.log.rows.resize(to);
-    w.log.ids.resize(to);
-    w.log.distances.resize(to);
-    w.log.exact.resize(to);
+    w.log.compact(keep, from);
     w.log.cap_dropped += static_cast<std::int64_t>(dropped.size());
   }
   if (row_cap_adapts()) {
