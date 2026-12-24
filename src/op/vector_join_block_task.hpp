@@ -107,6 +107,12 @@ void copy_earlier_keys(cudf::column_view const& keys,
                        ::cuda::stream_ref stream,
                        rmm::device_async_resource_ref mr);
 
+/// @p rows with @p by added to each.
+std::unique_ptr<cudf::column> shift_rows(std::unique_ptr<cudf::column> rows,
+                                         std::int64_t by,
+                                         ::cuda::stream_ref stream,
+                                         rmm::device_async_resource_ref mr);
+
 bool search_can_shrink(std::exception const& thrown);
 
 vss::threshold_join_result threshold_search(raft::device_resources const& res,

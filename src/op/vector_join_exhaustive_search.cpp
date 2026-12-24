@@ -441,16 +441,10 @@ void sirius_physical_vector_join_stream::block_task::search_corpus()
                                      stream,
                                      mr);
           edges.neighbors = std::move(mapped->release().front());
-        } else if (chunk_base != 0) {
+        } else {
           // Local dataset-batch rows -> right-table row space, the same shift the top-k path
           // applies to its neighbour ids.
-          cudf::numeric_scalar<std::int64_t> const off_scalar(chunk_base, true, stream);
-          edges.neighbors = cudf::binary_operation(edges.neighbors->view(),
-                                                   off_scalar,
-                                                   cudf::binary_operator::ADD,
-                                                   cudf::data_type{cudf::type_id::INT64},
-                                                   stream,
-                                                   mr);
+          edges.neighbors = shift_rows(std::move(edges.neighbors), chunk_base, stream, mr);
         }
         // shaped_join_result carries left_rows as INT32; the kernel emits INT64.
         auto const pairs = static_cast<std::int64_t>(edges.neighbors->size());
@@ -636,27 +630,10 @@ sirius_physical_vector_join_stream::block_task::search_pair()
     if (count_only) {
       note_radius_part(edges->n_edges);
     } else if (edges->n_edges > 0) {
-      if (base != 0) {
-        cudf::numeric_scalar<std::int64_t> const shift(base, true, stream);
-        edges->neighbors = cudf::binary_operation(edges->neighbors->view(),
-                                                  shift,
-                                                  cudf::binary_operator::ADD,
-                                                  cudf::data_type{cudf::type_id::INT64},
-                                                  stream,
-                                                  mr);
-      }
+      edges->neighbors = shift_rows(std::move(edges->neighbors), base, stream, mr);
       auto left =
         cudf::cast(edges->query_rows->view(), cudf::data_type{cudf::type_id::INT32}, stream, mr);
-      if (row != 0) {
-        cudf::numeric_scalar<std::int32_t> const shift(
-          static_cast<std::int32_t>(row), true, stream);
-        left = cudf::binary_operation(left->view(),
-                                      shift,
-                                      cudf::binary_operator::ADD,
-                                      cudf::data_type{cudf::type_id::INT32},
-                                      stream,
-                                      mr);
-      }
+      left             = shift_rows(std::move(left), row, stream, mr);
       auto const pairs = edges->n_edges;
       found.left.push_back(std::move(left));
       found.neighbors.push_back(std::move(edges->neighbors));

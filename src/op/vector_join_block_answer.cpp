@@ -49,6 +49,7 @@
 #include <cudf/null_mask.hpp>
 #include <cudf/partitioning.hpp>
 #include <cudf/scalar/scalar.hpp>
+#include <cudf/scalar/scalar_factories.hpp>
 #include <cudf/search.hpp>
 #include <cudf/table/table.hpp>
 #include <cudf/table/table_view.hpp>
@@ -337,21 +338,12 @@ std::unique_ptr<operator_data> sirius_physical_vector_join_stream::block_task::s
         cudf::slice(st.acc_neighbors->view(), span, stream).front(), stream, mr);
       auto distances = std::make_unique<cudf::column>(
         cudf::slice(st.acc_distances->view(), span, stream).front(), stream, mr);
-      auto part = _request.mode == vss::vector_join_mode::global_top_k
-                    ? vss::shape_global_top_k(
+      auto part      = _request.mode == vss::vector_join_mode::global_top_k
+                         ? vss::shape_global_top_k(
                         neighbors->view(), distances->view(), rows, k_join, _request.k, stream, mr)
-                    : vss::shape_per_row_top_k(
+                         : vss::shape_per_row_top_k(
                         std::move(neighbors), std::move(distances), rows, k_join, stream, mr);
-      if (piece.begin > 0) {
-        cudf::numeric_scalar<std::int32_t> const shift(
-          static_cast<std::int32_t>(piece.begin), true, stream);
-        part.left_rows = cudf::binary_operation(part.left_rows->view(),
-                                                shift,
-                                                cudf::binary_operator::ADD,
-                                                cudf::data_type{cudf::type_id::INT32},
-                                                stream,
-                                                mr);
-      }
+      part.left_rows = shift_rows(std::move(part.left_rows), piece.begin, stream, mr);
       std::vector<std::unique_ptr<cudf::column>> cols;
       cols.push_back(std::move(part.left_rows));
       cols.push_back(std::move(part.neighbors));
@@ -418,6 +410,19 @@ std::unique_ptr<operator_data> sirius_physical_vector_join_stream::block_task::s
   auto batches = std::move(found.offloaded);
   batches.push_back(std::move(batch));
   return output(std::move(batches));
+}
+
+std::unique_ptr<cudf::column> shift_rows(std::unique_ptr<cudf::column> rows,
+                                         std::int64_t by,
+                                         ::cuda::stream_ref stream,
+                                         rmm::device_async_resource_ref mr)
+{
+  if (by == 0) { return rows; }
+  auto const type  = rows->type();
+  auto const shift = type.id() == cudf::type_id::INT32
+                       ? cudf::make_fixed_width_scalar(static_cast<std::int32_t>(by), stream)
+                       : cudf::make_fixed_width_scalar(by, stream);
+  return cudf::binary_operation(rows->view(), *shift, cudf::binary_operator::ADD, type, stream, mr);
 }
 
 /// What a pair task found, as its output: one batch per probe chunk with pairs in it.
@@ -517,15 +522,8 @@ sirius_physical_vector_join_stream::block_task::pairs_by_probe_chunk()
   auto table = std::make_unique<cudf::table>(closed_pairs());
   std::vector<std::pair<std::size_t, std::unique_ptr<cudf::table>>> out;
   auto const shifted = [&](std::unique_ptr<cudf::table> part, std::int64_t by) {
-    if (by == 0) { return part; }
-    cudf::numeric_scalar<std::int32_t> const shift(static_cast<std::int32_t>(by), true, stream);
     auto cols = part->release();
-    cols[0]   = cudf::binary_operation(cols[0]->view(),
-                                     shift,
-                                     cudf::binary_operator::ADD,
-                                     cudf::data_type{cudf::type_id::INT32},
-                                     stream,
-                                     mr);
+    cols[0]   = shift_rows(std::move(cols[0]), by, stream, mr);
     return std::make_unique<cudf::table>(std::move(cols));
   };
   auto const& pieces = block->pieces;
