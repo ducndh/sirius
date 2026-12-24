@@ -391,12 +391,11 @@ class sirius_physical_vector_join_stream::block_task {
   // vector_join_block_load.cpp
   void load_rows();
   template <typename Append>
-  bool load_pieces_concurrently(std::size_t first_piece,
-                                std::size_t reads,
-                                std::size_t& reading,
-                                double& read_s,
-                                double& append_s,
-                                Append&& append);
+  bool load_pieces(
+    std::size_t reads, std::size_t& reading, double& read_s, double& append_s, Append&& append);
+  template <typename Append>
+  bool load_pieces_concurrently(
+    std::size_t reads, std::size_t& reading, double& read_s, double& append_s, Append&& append);
   void room_for_rows_on_device();
   void record_load_peak();
 
