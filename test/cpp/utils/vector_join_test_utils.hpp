@@ -28,7 +28,7 @@
 #include <utils/gpu_execution_fixture.hpp>
 #include <utils/parquet_fixture_utils.hpp>
 #include <vss/cluster_lists.hpp>
-#include <vss/run_preset.hpp>
+#include <vss/tier_switches.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -538,15 +538,16 @@ inline std::size_t distances_past_rounding(std::vector<std::vector<std::string>>
   return off;
 }
 
-/// The switches of preset @p name, set while the returned object lives.
-inline std::unique_ptr<scoped_env> preset_env(std::string const& name)
+/// The general mode forced for a scanned corpus, set while the returned object lives: a self-join's
+/// probe read by a scan of its own, or with @p routes one scan for both sides, the rows carrying
+/// their routing.
+inline std::unique_ptr<scoped_env> general_mode_env(bool routes)
 {
-  auto env          = std::make_unique<scoped_env>();
-  auto const preset = sirius::vss::preset_switches(name);
-  REQUIRE(preset.has_value());
-  for (auto const& [switch_name, value] : *preset) {
-    env->set(switch_name.data(), std::string(value));
-  }
+  auto env = std::make_unique<scoped_env>();
+  env->set("SIRIUS_VSS_TIER_HALF", "2");
+  env->set("SIRIUS_VSS_HALF_FROM_TABLE", "1");
+  env->set("SIRIUS_VSS_HALF_ROUTES", routes ? "1" : "0");
+  if (routes) { env->set("SIRIUS_VSS_SELF_JOIN_SHARE", "1"); }
   return env;
 }
 

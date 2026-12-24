@@ -25,8 +25,8 @@
 #include "op/vector_join_block_task.hpp"
 #include "op/vector_join_pair_settler.hpp"
 #include "vss/device_accounting.hpp"
-#include "vss/run_preset.hpp"
 #include "vss/sirius_physical_vector_join_stream.hpp"
+#include "vss/tier_switches.hpp"
 
 #include <cucascade/cudf/host_data_representation.hpp>
 #include <cucascade/data/data_batch.hpp>

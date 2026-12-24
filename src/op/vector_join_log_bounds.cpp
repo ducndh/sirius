@@ -28,9 +28,9 @@
 #include "vss/bound_gemm.hpp"
 #include "vss/contender_log.hpp"
 #include "vss/half_tier.hpp"
-#include "vss/run_preset.hpp"
 #include "vss/settle_spares.hpp"
 #include "vss/sirius_physical_vector_join_stream.hpp"
+#include "vss/tier_switches.hpp"
 
 #include <cudf/utilities/error.hpp>
 

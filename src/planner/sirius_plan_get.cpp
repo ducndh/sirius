@@ -75,11 +75,11 @@
 #include "transparent/read_view_registry.hpp"
 #include "vss/distance_metric.hpp"
 #include "vss/kmeans_functions.hpp"
-#include "vss/run_preset.hpp"
 #include "vss/sirius_physical_vector_join_materialize.hpp"
 #include "vss/sirius_physical_vector_join_stream.hpp"
 #include "vss/statement_fit.hpp"
 #include "vss/table_rows.hpp"
+#include "vss/tier_switches.hpp"
 #include "vss/vector_clustering.hpp"
 #include "vss/vector_join.hpp"
 #include "vss/vector_join_binding.hpp"
@@ -89,7 +89,6 @@
 #include <cucascade/io/uri_parser.hpp>
 
 #include <algorithm>
-#include <atomic>
 #include <charconv>
 #include <chrono>
 #include <cstdint>
@@ -1680,14 +1679,6 @@ sirius_physical_plan_generator::make_view_side(const sirius::vss::vector_join_si
 duckdb::unique_ptr<sirius::op::sirius_physical_operator>
 sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
 {
-  // A statement can be planned more than once; its preset line is printed at the first.
-  static std::atomic<duckdb::idx_t> preset_printed_for{duckdb::DConstants::INVALID_INDEX};
-  if (auto const preset = sirius::vss::preset_summary();
-      !preset.empty() && preset_printed_for.exchange(context.transaction.GetActiveQuery()) !=
-                           context.transaction.GetActiveQuery()) {
-    SIRIUS_LOG_INFO("[sirius_knn_join] {}", preset);
-    std::fprintf(stderr, "[vecjoin-preset] %s\n", preset.c_str());
-  }
   auto const& bind_data_probe = op.bind_data->Cast<sirius::vss::SiriusVectorJoinBindData>();
   if (!op.children.empty() && !bind_data_probe.probe_is_relation) {
     throw duckdb::NotImplementedException("sirius_knn_join does not take table inputs");
@@ -2314,8 +2305,7 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
       }
       if (first_plan) {
         SIRIUS_LOG_INFO("[sirius_knn_join] corpus on the tiers: {}", tier_line);
-        if (std::getenv("SIRIUS_VECTOR_JOIN_PHASE_DEBUG") != nullptr ||
-            sirius::vss::switch_value("SIRIUS_VSS_PRESET") != nullptr) {
+        if (std::getenv("SIRIUS_VECTOR_JOIN_PHASE_DEBUG") != nullptr) {
           std::fprintf(stderr, "[vecjoin-tier] %s\n", tier_line.c_str());
         }
       }

@@ -136,7 +136,6 @@
 #include "vss/distance_metric.hpp"
 #include "vss/kmeans_functions.hpp"
 #include "vss/pinned_column.hpp"
-#include "vss/run_preset.hpp"
 #include "vss/vector_join_binding.hpp"
 #include "vss/vector_join_rewrite.hpp"
 #include "vss/vector_search.hpp"
@@ -6224,11 +6223,6 @@ static void LoadInternal(ExtensionLoader& loader)
 {
   logging_load_transaction logging_transaction;
   sirius::util::install_segfault_backtrace_handler();
-  try {
-    sirius::vss::apply_preset_from_env();
-  } catch (std::invalid_argument const& e) {
-    throw InvalidInputException(e.what());
-  }
 
   auto& db     = loader.GetDatabaseInstance();
   auto& config = DBConfig::GetConfig(db);

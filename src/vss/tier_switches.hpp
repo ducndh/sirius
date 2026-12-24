@@ -16,32 +16,7 @@
 
 #pragma once
 
-#include <optional>
-#include <string>
-#include <string_view>
-#include <utility>
-#include <vector>
-
 namespace sirius::vss {
-
-using switch_setting = std::pair<std::string_view, std::string_view>;
-
-/// The switches a named run configuration of the vector join sets (SIRIUS_VSS_PRESET=<name>), in
-/// order; std::nullopt for a name that is not a preset.
-std::optional<std::vector<switch_setting>> preset_switches(std::string_view name);
-
-/// The names preset_switches() knows, comma-separated.
-std::string preset_names();
-
-/// Sets each switch of the preset SIRIUS_VSS_PRESET names that the environment does not set
-/// already; a switch set on its own keeps its value. Call once per process, before any query
-/// reads a switch: setenv is not safe beside getenv on other threads. Throws
-/// std::invalid_argument for an unknown name.
-void apply_preset_from_env();
-
-/// One line for the log: the preset, the switches it set, those the environment set first, and
-/// every SIRIUS_VSS_ variable in effect. Empty when SIRIUS_VSS_PRESET is unset.
-std::string preset_summary();
 
 /// A switch's value, or nullptr when it is unset or set to the empty string.
 char const* switch_value(char const* name);

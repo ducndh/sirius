@@ -14,7 +14,7 @@ target_sources(
           vector_join_rewrite.cpp
           pinned_column.cpp
           raft_handles.cpp
-          run_preset.cpp
+          tier_switches.cpp
           statement_fit.cpp
           contender_log.cpp
           fp32_row_reader.cpp

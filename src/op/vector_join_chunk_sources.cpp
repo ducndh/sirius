@@ -54,11 +54,11 @@
 #include "vss/join_result_shaping.hpp"
 #include "vss/pinned_column.hpp"
 #include "vss/routed_edges.hpp"
-#include "vss/run_preset.hpp"
 #include "vss/sirius_physical_vector_join_stream.hpp"
 #include "vss/size_limits.hpp"
 #include "vss/spilled_read.hpp"
 #include "vss/staging_shortfall.hpp"
+#include "vss/tier_switches.hpp"
 #include "vss/vector_clustering.hpp"
 
 #include <cudf/binaryop.hpp>

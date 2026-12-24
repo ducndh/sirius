@@ -51,11 +51,11 @@
 #include <vss/cluster_lists.hpp>
 #include <vss/half_tier.hpp>
 #include <vss/pinned_column.hpp>
-#include <vss/run_preset.hpp>
 #include <vss/sirius_physical_vector_join_materialize.hpp>
 #include <vss/sirius_physical_vector_join_stream.hpp>
 #include <vss/spilled_read.hpp>
 #include <vss/statement_fit.hpp>
+#include <vss/tier_switches.hpp>
 #include <vss/vector_clustering.hpp>
 
 #include <algorithm>
@@ -8705,12 +8705,8 @@ TEST_CASE("a routed threshold self-join whose pair task finds the host pool shor
   // pool's out-of-memory must not come back as the device's, for which the engine would run the
   // same task again at the same size until it gave up: the task runs again with its pairs bounded
   // and answers as the join in blocks small enough for the pool.
+  auto const routes = general_mode_env(true);
   scoped_env vars;
-  auto const preset = sirius::vss::preset_switches("general+routes");
-  REQUIRE(preset.has_value());
-  for (auto const& [name, value] : *preset) {
-    vars.set(name.data(), std::string(value));
-  }
   vars.set("SIRIUS_VECTOR_JOIN_PHASE_DEBUG", "1");
   sirius::test::scratch_dir scratch{"pair_host_short"};
   auto const disk = scratch.path() / "disk";
@@ -8768,12 +8764,8 @@ TEST_CASE("a routed threshold self-join's pair task flushes its pairs while thei
   // device's rule. Each is split by probe chunk on the device before it goes, which takes twice
   // what the pairs hold; a task with the whole device that flushes past what its split can take
   // runs out of memory at the same pairs on every retry.
+  auto const routes = general_mode_env(true);
   scoped_env vars;
-  auto const preset = sirius::vss::preset_switches("general+routes");
-  REQUIRE(preset.has_value());
-  for (auto const& [name, value] : *preset) {
-    vars.set(name.data(), std::string(value));
-  }
   vars.set("SIRIUS_VECTOR_JOIN_PHASE_DEBUG", "1");
   sirius::test::scratch_dir scratch{"pair_split_room"};
   auto const disk = scratch.path() / "disk";
@@ -9105,8 +9097,9 @@ TEST_CASE("a clustered scanned join over a corpus with no rows answers as DuckDB
           "[vss][kmeans][approx][scan_bounded][isolated_context]")
 {
   // An empty corpus, one whose every row was deleted, and a plain-SQL corpus filter that keeps no
-  // row: no pairs and a count of 0, top-k and threshold, two-table and self-join, with no preset
-  // and with the general preset; a LEFT top-k keeps every probe row once, with NULL right columns.
+  // row: no pairs and a count of 0, top-k and threshold, two-table and self-join, with the
+  // defaults and with the general mode forced; a LEFT top-k keeps every probe row once, with NULL
+  // right columns.
   scoped_env vars;
   sirius::test::scratch_dir scratch{"empty_corpus"};
   sirius::test::shared_test_env env(write_block_rows_yaml(scratch, 4000000000, 4000000000, ""));
@@ -9135,20 +9128,13 @@ TEST_CASE("a clustered scanned join over a corpus with no rows answers as DuckDB
            (threshold ? ", join_mode => 'threshold', eps => 1.0" : ", k => 10") +
            ", left_output_columns => ['id'], right_output_columns => ['id'])";
   };
-  for (auto const* preset : {"", "general"}) {
-    scoped_env switches;
-    if (*preset != '\0') {
-      auto const named = sirius::vss::preset_switches(preset);
-      REQUIRE(named.has_value());
-      for (auto const& [name, value] : *named) {
-        switches.set(name.data(), std::string(value));
-      }
-    }
+  for (bool const forced : {false, true}) {
+    auto const switches = forced ? general_mode_env(false) : nullptr;
     for (auto const* corpus : {"ecp_none", "ecp_deleted"}) {
       for (bool const threshold : {false, true}) {
         for (auto const* left : {"ecp_probe", corpus}) {
-          INFO("preset '" << preset << "', corpus " << corpus << ", probe " << left
-                          << (threshold ? ", threshold" : ", top-k"));
+          INFO("general mode forced " << forced << ", corpus " << corpus << ", probe " << left
+                                      << (threshold ? ", threshold" : ", top-k"));
           auto const pairs = try_with_log(
             con, "SELECT left_id, right_id FROM " + join(left, corpus, threshold) + ";");
           INFO("error: " << pairs.error);
@@ -10409,20 +10395,15 @@ void check_half_radius_data_sets(duckdb::Connection& con, sirius::test::scratch_
       if (!finite) { return; }
       // A k-NN self-join over probe blocks of the corpus scan's half copies, carrying their
       // routing, through every cluster, with the corpus kept in half precision whatever its rows
-      // (the general+routes preset): a block with a row past half's range searches the rows' FP32
+      // (the general mode forced): a block with a row past half's range searches the rows' FP32
       // copies, and each row gets its k nearest.
-      scoped_env routes;
-      auto const preset = sirius::vss::preset_switches("general+routes");
-      REQUIRE(preset.has_value());
-      for (auto const& [name, value] : *preset) {
-        routes.set(name.data(), std::string(value));
-      }
-      auto const knn = run_with_log(
+      auto const routes = general_mode_env(true);
+      auto const knn    = run_with_log(
         con,
         "SELECT left_id, right_id FROM sirius_knn_join('" + p + "_corpus','vec','" + p +
           "_corpus','vec', probe_source => 'scan', build_source => 'scan', k => 10, "
-          "left_output_columns => ['id'], right_output_columns => ['id'], metric => 'l2', "
-          "search_mode => 'approx', clustering => '" +
+             "left_output_columns => ['id'], right_output_columns => ['id'], metric => 'l2', "
+             "search_mode => 'approx', clustering => '" +
           p + "_c', n_probes => 16);");
       CHECK(knn.tier().find("rows carry their routing") != std::string::npos);
       CHECK(rows_not_nearest(knn.rows, corpus, corpus, reference_kth(corpus, corpus, 10), 10) == 0);
@@ -10705,15 +10686,16 @@ row_set straddling_pairs(int n, int dim, std::uint32_t seed)
 TEST_CASE("a routed threshold self-join keeps the pairs the rule keeps",
           "[vss][kmeans][approx][scan_bounded][isolated_context]")
 {
-  // The general+routes preset's threshold self-join, whose probe blocks are the corpus scan's half
-  // copies with each row's routing ranked from its FP32 row, against every pair rule_pair_ids()
-  // keeps over all rows: through every cluster all of them, through fewer a subset, and a count of
-  // what it returns. A reported distance is that of the two rows' half copies, or of the rows for a
-  // pair settled from the table, and the FP32 distance with SIRIUS_VSS_HALF_EXACT_DISTANCES=1.
-  // Rows with duplicates (pairs at distance 0), far from the origin (pairs the rounding leaves
-  // open, settled from the table), integers with squared distances on the radius, a corpus with
-  // rows past half's range (searched in FP32), and pairs whose half distance exceeds theirs by both
-  // rows' whole rounding errors; one of them with the corpus spilled to disk.
+  // The forced general mode's threshold self-join with one shared scan, whose probe blocks are the
+  // corpus scan's half copies with each row's routing ranked from its FP32 row, against every pair
+  // rule_pair_ids() keeps over all rows: through every cluster all of them, through fewer a subset,
+  // and a count of what it returns. A reported distance is that of the two rows' half copies, or of
+  // the rows for a pair settled from the table, and the FP32 distance with
+  // SIRIUS_VSS_HALF_EXACT_DISTANCES=1. Rows with duplicates (pairs at distance 0), far from the
+  // origin (pairs the rounding leaves open, settled from the table), integers with squared
+  // distances on the radius, a corpus with rows past half's range (searched in FP32), and pairs
+  // whose half distance exceeds theirs by both rows' whole rounding errors; one of them with the
+  // corpus spilled to disk.
   constexpr int dim = 64, clusters = 16;
   struct data_set {
     std::string p;
@@ -10784,7 +10766,7 @@ TEST_CASE("a routed threshold self-join keeps the pairs the rule keeps",
   ok_rows(con, "USE rtr;");
   auto const disk_before = sirius::vss::spilled_read_timers().bytes.load();
   auto const before      = sirius::test::get_vector_join_pair_stats(con);
-  auto const routes      = preset_env("general+routes");
+  auto const routes      = general_mode_env(true);
   for (auto const& s : sets) {
     INFO("data set " << s.p);
     write_rows_table(con, scratch, s.p + "_corpus", s.rows);
@@ -10864,10 +10846,11 @@ TEST_CASE("a routed threshold self-join keeps the pairs the rule keeps",
 TEST_CASE("a task whose cuBLAS handles cannot be made runs again and the join keeps its pairs",
           "[vss][kmeans][approx][scan_bounded][isolated_context]")
 {
-  // The general+routes preset's threshold self-join through every cluster: the corpus scan's
-  // labelling, which ranks with cuBLAS, and the join's tasks take their library handles as each
-  // task starts. When the first two starts of each find them gone and cannot make them, as on a
-  // full device, those tasks run again, and the join still gives every pair the rule keeps.
+  // The forced general mode's threshold self-join with one shared scan through every cluster: the
+  // corpus scan's labelling, which ranks with cuBLAS, and the join's tasks take their library
+  // handles as each task starts. When the first two starts of each find them gone and cannot make
+  // them, as on a full device, those tasks run again, and the join still gives every pair the rule
+  // keeps.
   constexpr int dim = 64, clusters = 16;
   auto const rows = with_duplicates(rotated_rows(3000, dim, 631));
   std::vector<double> kths;
@@ -10889,7 +10872,7 @@ TEST_CASE("a task whose cuBLAS handles cannot be made runs again and the join ke
   fit_clustering(con, scratch, "hdr", spaced_rows(rows, clusters));
   auto const want = rule_pair_ids(rows, rows, eps);
   REQUIRE(want.size() > rows.size());
-  auto const routes = preset_env("general+routes");
+  auto const routes = general_mode_env(true);
   auto const sql    = "SELECT left_id, right_id, distance FROM " +
                    threshold_scan_join("hdr_corpus",
                                        "hdr_corpus",
@@ -11004,7 +10987,7 @@ TEST_CASE(
   auto con          = env.make_connection();
   auto const join   = make_routed_settle_join(con, scratch, "stp", 3000, 641);
   auto const want   = rule_pair_ids(join.rows, join.rows, join.eps);
-  auto const routes = preset_env("general+routes");
+  auto const routes = general_mode_env(true);
   struct shape {
     char const* name;
     std::vector<std::pair<char const*, char const*>> vars;
@@ -11063,7 +11046,7 @@ TEST_CASE("cancelling a routed threshold join while its settle reads ahead retur
   sirius::test::shared_test_env env(write_block_rows_yaml(scratch, 4000000000, 4000000000, ""));
   auto con          = env.make_connection();
   auto const join   = make_routed_settle_join(con, scratch, "sac", 12000, 545);
-  auto const routes = preset_env("general+routes");
+  auto const routes = general_mode_env(true);
   auto const sql    = pair_fingerprint_sql(join.join);
   auto const whole  = run_with_log(con, sql);
   scoped_env slow;
@@ -11114,7 +11097,7 @@ TEST_CASE("a routed threshold join whose settle's table read fails reports it",
   auto con          = env.make_connection();
   auto const join   = make_routed_settle_join(con, scratch, "srf", 3000, 641);
   auto const want   = rule_pair_ids(join.rows, join.rows, join.eps);
-  auto const routes = preset_env("general+routes");
+  auto const routes = general_mode_env(true);
   bool const ahead  = GENERATE(true, false);
   INFO((ahead ? "read ahead" : "read in turn"));
   scoped_env mode;
@@ -11134,14 +11117,14 @@ TEST_CASE("a routed threshold join whose settle's table read fails reports it",
 TEST_CASE("a routed threshold self-join over few deleted or NULL rows gives the rule's pairs",
           "[vss][kmeans][approx][scan_bounded][isolated_context]")
 {
-  // The general+routes preset over tables a corpus scan can make empty or nearly so: no rows, one,
-  // fewer than the clusters, all in one cluster, every row or half of them deleted, and NULL
-  // vectors. A table without deletes, or whose rows were all deleted and checkpointed, must give
-  // every pair the rule keeps over its live rows (rule_pair_ids()) through every cluster and a
-  // subset through one; every table, the general mode's answer, count and error through every
-  // cluster. In either mode a scanned join still returns rows whose delete was not checkpointed,
-  // and those of a checkpointed table that keeps others, so those tables are held to the general
-  // mode only; NULL vectors are refused.
+  // The forced general mode with one shared scan over tables a corpus scan can make empty or nearly
+  // so: no rows, one, fewer than the clusters, all in one cluster, every row or half of them
+  // deleted, and NULL vectors. A table without deletes, or whose rows were all deleted and
+  // checkpointed, must give every pair the rule keeps over its live rows (rule_pair_ids()) through
+  // every cluster and a subset through one; every table, the general mode's answer, count and error
+  // through every cluster. In either mode a scanned join still returns rows whose delete was not
+  // checkpointed, and those of a checkpointed table that keeps others, so those tables are held to
+  // the general mode only; NULL vectors are refused.
   scoped_env vars;
   vars.set("SIRIUS_VECTOR_JOIN_PHASE_DEBUG", "1");
   sirius::test::scratch_dir scratch{"routes_edges"};
@@ -11226,12 +11209,12 @@ TEST_CASE("a routed threshold self-join over few deleted or NULL rows gives the 
     };
     tier_answer general, general_count;
     {
-      auto const preset = preset_env("general");
-      general       = try_with_log(con, "SELECT left_id, right_id FROM " + join(clusters) + ";");
-      general_count = try_with_log(con, "SELECT count(*) FROM " + join(clusters) + ";");
+      auto const mode = general_mode_env(false);
+      general         = try_with_log(con, "SELECT left_id, right_id FROM " + join(clusters) + ";");
+      general_count   = try_with_log(con, "SELECT count(*) FROM " + join(clusters) + ";");
     }
     INFO("general tier: " << general.tier() << "; general error: " << general.error);
-    auto const routes = preset_env("general+routes");
+    auto const routes = general_mode_env(true);
     for (int const probes : {1, clusters}) {
       INFO("n_probes " << probes);
       auto const routed  = try_with_log(con, "SELECT left_id, right_id FROM " + join(probes) + ";");
@@ -11262,7 +11245,7 @@ TEST_CASE("a routed threshold self-join over few deleted or NULL rows gives the 
   }
 }
 
-TEST_CASE("the general+routes preset runs a join it does not serve as the general mode",
+TEST_CASE("carried routing runs a join it does not serve as the general mode",
           "[vss][kmeans][approx][scan_bounded][isolated_context]")
 {
   // Carried routing serves a threshold or top-k L2 self-join over one scanned table. A two-table
@@ -11322,16 +11305,16 @@ TEST_CASE("the general+routes preset runs a join it does not serve as the genera
     INFO(c.name);
     tier_answer general;
     {
-      auto const preset = preset_env("general");
-      general           = try_with_log(con, c.sql);
+      auto const mode = general_mode_env(false);
+      general         = try_with_log(con, c.sql);
     }
     INFO("general error: " << general.error);
     REQUIRE(general.error.empty());
     REQUIRE(general.rows.size() > 0u);
     tier_answer routed;
     {
-      auto const preset = preset_env("general+routes");
-      routed            = try_with_log(con, c.sql);
+      auto const mode = general_mode_env(true);
+      routed          = try_with_log(con, c.sql);
     }
     INFO("general tier: " << general.tier() << "; routed tier: " << routed.tier()
                           << "; routed error: " << routed.error);
