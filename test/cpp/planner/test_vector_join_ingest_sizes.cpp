@@ -31,7 +31,9 @@ constexpr std::uint64_t kGroupRows  = 122880;
 
 /// Row groups a scan packs into a batch of @p batch_bytes, or of @p session_bytes when it is 0.
 std::uint64_t groups_of(std::uint64_t batch_bytes, std::uint64_t session_bytes, std::uint64_t dim)
-{ return (batch_bytes > 0 ? batch_bytes : session_bytes) / (kGroupRows * (dim * 4 + 16)); }
+{
+  return (batch_bytes > 0 ? batch_bytes : session_bytes) / (kGroupRows * (dim * 4 + 16));
+}
 
 }  // namespace
 

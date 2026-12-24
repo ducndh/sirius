@@ -71,9 +71,9 @@ std::uint64_t ingest_scan_batch_bytes(std::uint64_t slice_bytes,
   if (n_ranges > 1) {
     auto const rows = static_cast<double>(slice_bytes) / static_cast<double>(row.stored_bytes()) *
                       static_cast<double>(n_ranges);
-    auto groups     = static_cast<std::uint64_t>(std::llround(
+    auto groups = static_cast<std::uint64_t>(std::llround(
       std::min(rows / static_cast<double>(group_rows), double(kMaxIngestScanGroups + 1))));
-    groups          = std::min({groups, kMaxIngestScanGroups, most_list_groups});
+    groups      = std::min({groups, kMaxIngestScanGroups, most_list_groups});
     if (device_bytes > 0) { groups = std::min(groups, device_bytes / 6 / group_peak); }
     if (groups > 1 && groups * group_bytes > session_bytes) { return batch_of(groups); }
   }
