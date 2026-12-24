@@ -529,6 +529,7 @@ set(TEST_SOURCES
     test/cpp/utils/pipeline_conversion_test_utils.cpp
     test/cpp/utils/sirius_test_env.cpp
     test/cpp/utils/test_child_process_environment.cpp
+    test/cpp/utils/test_segfault_backtrace_handler.cpp
     test/cpp/utils/test_gpu_execution_comparator.cpp
     test/cpp/utils/test_tpch_havoc_queries.cpp
     test/cpp/utils/tpch_havoc_queries.cpp

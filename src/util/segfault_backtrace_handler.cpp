@@ -124,7 +124,24 @@ static const char* signal_name(int sig)
   }
 }
 
-static void segfault_handler(int sig)
+// Writes "Fault address: 0x<hex>\n" with write() alone, so it is async-signal-safe.
+static void write_fault_address(int fd, unsigned long address)
+{
+  const char* label = "Fault address: ";
+  write(fd, label, __builtin_strlen(label));
+  std::array<char, 2 + 2 * sizeof(address) + 1> buf{};
+  char* p = buf.data() + buf.size();
+  *--p    = '\n';
+  do {
+    *--p = "0123456789abcdef"[address & 0xf];
+    address >>= 4;
+  } while (address != 0);
+  *--p = 'x';
+  *--p = '0';
+  write(fd, p, static_cast<size_t>((buf.data() + buf.size()) - p));
+}
+
+static void segfault_handler(int sig, siginfo_t* info, void* /*context*/)
 {
   // Re-entrancy guard: SA_RESETHAND resets only the delivered signal, so a
   // *different* fault raised while we run the allocation-heavy backtrace or the
@@ -146,6 +163,11 @@ static void segfault_handler(int sig)
 
   long tid          = static_cast<long>(syscall(SYS_gettid));
   const char* sname = signal_name(sig);
+  // si_addr is the accessed address (SIGSEGV, SIGBUS) or the faulting instruction (SIGILL, SIGFPE).
+  // It is unset in a signal sent by a process (si_code <= 0), as abort() does, and in a SI_KERNEL
+  // one, which x86-64 raises for a non-canonical address.
+  bool const has_address = info->si_code > 0 && info->si_code != SI_KERNEL;
+  auto const address     = has_address ? reinterpret_cast<unsigned long>(info->si_addr) : 0UL;
 
   // Emit the async-signal-safe form FIRST. backtrace_symbols_fd() writes straight to the fd with
   // no allocation and no loader lock, so this reaches stderr even if the demangled pass below
@@ -157,6 +179,7 @@ static void segfault_handler(int sig)
     write(STDERR_FILENO, sname, strlen(sname));
     const char* raw_suffix = " — raw frames (async-signal-safe) ***\n";
     write(STDERR_FILENO, raw_suffix, __builtin_strlen(raw_suffix));
+    if (has_address) { write_fault_address(STDERR_FILENO, address); }
     backtrace_symbols_fd(frames.data(), n, STDERR_FILENO);
   }
 
@@ -200,6 +223,7 @@ static void segfault_handler(int sig)
     if (log_fd >= 0) {
       write_header(log_fd);
       write_tid(log_fd);
+      if (has_address) { write_fault_address(log_fd, address); }
       write_backtrace(log_fd);
       const char* tail = "*** end backtrace ***\n";
       write(log_fd, tail, __builtin_strlen(tail));
@@ -281,9 +305,9 @@ void install_segfault_backtrace_handler()
   sigaltstack(&ss, nullptr);
 
   struct sigaction sa{};
-  sa.sa_handler = segfault_handler;
+  sa.sa_sigaction = segfault_handler;
   sigemptyset(&sa.sa_mask);
-  sa.sa_flags = SA_RESETHAND | SA_ONSTACK;
+  sa.sa_flags = SA_SIGINFO | SA_RESETHAND | SA_ONSTACK;
   sigaction(SIGSEGV, &sa, nullptr);
   sigaction(SIGBUS, &sa, nullptr);
   sigaction(SIGABRT, &sa, nullptr);
