@@ -58,6 +58,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <numeric>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -804,22 +805,6 @@ constexpr std::int64_t kCandidatesPerRow = 4 * kSeedStride + 16;
 /// first, then adds the bound, the FP16 rows and the re-score.
 constexpr std::int64_t kMinFilteredCentroids = 1000;
 
-// bound[r] = row r's FP32 distance to its seed centroid, raised by the sum's rounding so it is
-// at least the true distance of every centroid whose computed distance is no larger.
-__global__ void seed_bound_kernel(float const* x,
-                                  int64_t m,
-                                  int64_t d,
-                                  float const* seeds,
-                                  int const* seed,
-                                  float inflate,
-                                  float* bound)
-{
-  for (int64_t r = blockIdx.x * static_cast<int64_t>(blockDim.x) + threadIdx.x; r < m;
-       r += static_cast<int64_t>(gridDim.x) * blockDim.x) {
-    bound[r] = direct_sq_distance(x + r * d, seeds + seed[r] * d, d) * inflate;
-  }
-}
-
 __global__ void reset_rows_kernel(unsigned* nearest_bits, unsigned long long* best, int64_t m)
 {
   for (int64_t r = blockIdx.x * static_cast<int64_t>(blockDim.x) + threadIdx.x; r < m;
@@ -897,8 +882,9 @@ __global__ void take_labels_kernel(unsigned long long const* best,
   }
 }
 
-// bound[r] = the largest of row r's FP32 distances to its k seeds, raised by the sum's rounding:
-// k distinct centroids lie within it, so the k nearest by computed distance do too.
+// bound[r] = the largest of row r's FP32 distances to its k seeds, raised by the sum's rounding, so
+// it is at least the true distance of every centroid whose computed distance is no larger: k
+// distinct centroids lie within it, so the k nearest by computed distance do too.
 __global__ void seeds_bound_kernel(float const* x,
                                    int64_t m,
                                    int64_t d,
@@ -1096,6 +1082,88 @@ struct centroid_labeler::impl {
       raft::make_device_vector_view<int, std::int64_t>(labels, m));
   }
 
+  /// The FP32 sum of dim squared differences is within this of the true distance, relatively.
+  float sum_error() const { return 2.f * static_cast<float>(dim) * 5.9604645e-8f; }
+
+  /// Up to @p rows rows as the filter reads them, and room for @p per_row candidates of each.
+  struct filtered_batch {
+    filtered_batch(impl& s, std::int64_t rows, std::int64_t per_row)
+      : filtered_batch(rows, per_row, s.dim, raft::resource::get_cuda_stream(s.res), s.mr)
+    {
+      auto const stream = raft::resource::get_cuda_stream(s.res);
+      if (s.identity && static_cast<std::int64_t>(s.identity->size()) >= rows) { return; }
+      std::vector<std::int64_t> numbers(static_cast<std::size_t>(rows));
+      std::iota(numbers.begin(), numbers.end(), std::int64_t{0});
+      s.identity.emplace(numbers.size(), stream, s.mr);
+      CUDF_CUDA_TRY(cudaMemcpyAsync(s.identity->data(),
+                                    numbers.data(),
+                                    numbers.size() * sizeof(std::int64_t),
+                                    cudaMemcpyHostToDevice,
+                                    stream.get()));
+      stream.sync();
+    }
+
+    rmm::device_uvector<float> bound, limit, x_sq, x_error;
+    rmm::device_uvector<std::uint16_t> x_half;
+    rmm::device_uvector<unsigned long long> unusable;
+    bound_candidates candidates;
+
+   private:
+    filtered_batch(std::int64_t rows,
+                   std::int64_t per_row,
+                   std::int64_t dim,
+                   ::cuda::stream_ref stream,
+                   rmm::device_async_resource_ref mr)
+      : bound(static_cast<std::size_t>(rows), stream, mr),
+        limit(static_cast<std::size_t>(rows), stream, mr),
+        x_sq(static_cast<std::size_t>(rows), stream, mr),
+        x_error(static_cast<std::size_t>(rows), stream, mr),
+        x_half(static_cast<std::size_t>(rows * dim), stream, mr),
+        unusable(1, stream, mr),
+        candidates(rows * per_row, stream, mr)
+    {
+    }
+  };
+
+  /// Leaves in @p f the centroids that may be among the @p k nearest of each of the @p m rows
+  /// @p x, given k seeds a row: those within the FP16 limit of the seeds' bound. Issued, not
+  /// waited for.
+  void filter(
+    float const* x, std::int64_t m, std::int32_t const* seed, std::int64_t k, filtered_batch& f)
+  {
+    auto const stream = raft::resource::get_cuda_stream(res);
+    seeds_bound_kernel<<<grid_for(m), kLabelBlock, 0, stream.get()>>>(
+      x, m, dim, seeds->data(), seed, k, 1.f + 2.f * sum_error(), f.bound.data());
+    CUDF_CHECK_CUDA(stream.get());
+    narrow_to_float16(x, m * dim, f.x_half.data(), stream);
+    half_rows_norms(
+      x, f.x_half.data(), m, dim, f.x_sq.data(), f.x_error.data(), nullptr, nullptr, stream);
+    float16_bound_limit(f.bound.data(),
+                        f.x_sq.data(),
+                        f.x_error.data(),
+                        half_error,
+                        half_norm,
+                        dim,
+                        m,
+                        f.limit.data(),
+                        stream);
+    CUDF_CUDA_TRY(
+      cudaMemsetAsync(f.candidates.count.data(), 0, sizeof(unsigned long long), stream.get()));
+    CUDF_CUDA_TRY(cudaMemsetAsync(f.unusable.data(), 0, sizeof(unsigned long long), stream.get()));
+    bound_filter_f16(half->data(),
+                     half_sq->data(),
+                     n_centers,
+                     0,
+                     f.x_half.data(),
+                     f.x_sq.data(),
+                     identity->data(),
+                     m,
+                     dim,
+                     f.limit.data(),
+                     f.candidates,
+                     stream);
+  }
+
   /// Each row's nearest centroid by the distance the filtered path re-scores with; @p unit when
   /// @p x and the centroids are unit rows already.
   void nearest(float const* x, std::int64_t m, int* labels, bool unit)
@@ -1213,31 +1281,13 @@ void centroid_labeler::label(cudf::column_view const& vectors, std::int32_t* lab
   }
   auto const mr    = s.mr;
   auto const batch = std::min(total, kLabelBatch);
-  if (!s.identity || static_cast<std::int64_t>(s.identity->size()) < batch) {
-    std::vector<std::int64_t> rows(static_cast<std::size_t>(batch));
-    for (std::int64_t i = 0; i < batch; ++i) {
-      rows[static_cast<std::size_t>(i)] = i;
-    }
-    s.identity.emplace(rows.size(), stream, mr);
-    CUDF_CUDA_TRY(cudaMemcpyAsync(s.identity->data(),
-                                  rows.data(),
-                                  rows.size() * sizeof(std::int64_t),
-                                  cudaMemcpyHostToDevice,
-                                  stream.get()));
-    stream.sync();
-  }
-  auto const rows_sz = static_cast<std::size_t>(batch);
+  impl::filtered_batch f(s, batch, kCandidatesPerRow);
+  auto const& candidates = f.candidates;
+  auto const capacity    = static_cast<unsigned long long>(candidates.capacity());
+  auto const rows_sz     = static_cast<std::size_t>(batch);
   rmm::device_uvector<int> seed(rows_sz, stream, mr);
-  rmm::device_uvector<float> bound(rows_sz, stream, mr), limit(rows_sz, stream, mr);
-  rmm::device_uvector<float> x_sq(rows_sz, stream, mr), x_error(rows_sz, stream, mr);
-  rmm::device_uvector<std::uint16_t> x_half(static_cast<std::size_t>(batch * dim), stream, mr);
   rmm::device_uvector<unsigned> nearest_bits(rows_sz, stream, mr);
   rmm::device_uvector<unsigned long long> best(rows_sz, stream, mr);
-  rmm::device_uvector<unsigned long long> unusable(1, stream, mr);
-  bound_candidates candidates(batch * kCandidatesPerRow, stream, mr);
-  auto const capacity = static_cast<unsigned long long>(candidates.capacity());
-  // The FP32 sum of d squared differences is within this of the true distance, relatively.
-  float const gamma = 2.f * static_cast<float>(dim) * 5.9604645e-8f;
   std::optional<rmm::device_uvector<float>> unit_rows;
   if (s.unit_centers) { unit_rows.emplace(static_cast<std::size_t>(batch * dim), stream, mr); }
 
@@ -1249,45 +1299,16 @@ void centroid_labeler::label(cudf::column_view const& vectors, std::int32_t* lab
       x = unit_rows->data();
     }
     s.predict(x, m, s.seeds->data(), s.n_seeds, seed.data());
-    seed_bound_kernel<<<grid_for(m), kLabelBlock, 0, stream.get()>>>(
-      x, m, dim, s.seeds->data(), seed.data(), 1.f + 2.f * gamma, bound.data());
-    CUDF_CHECK_CUDA(stream.get());
-    narrow_to_float16(x, m * dim, x_half.data(), stream);
-    half_rows_norms(
-      x, x_half.data(), m, dim, x_sq.data(), x_error.data(), nullptr, nullptr, stream);
-    float16_bound_limit(bound.data(),
-                        x_sq.data(),
-                        x_error.data(),
-                        s.half_error,
-                        s.half_norm,
-                        dim,
-                        m,
-                        limit.data(),
-                        stream);
-    CUDF_CUDA_TRY(
-      cudaMemsetAsync(candidates.count.data(), 0, sizeof(unsigned long long), stream.get()));
-    CUDF_CUDA_TRY(cudaMemsetAsync(unusable.data(), 0, sizeof(unsigned long long), stream.get()));
+    s.filter(x, m, seed.data(), 1, f);
     reset_rows_kernel<<<grid_for(m), kLabelBlock, 0, stream.get()>>>(
       nearest_bits.data(), best.data(), m);
-    bound_filter_f16(s.half->data(),
-                     s.half_sq->data(),
-                     s.n_centers,
-                     0,
-                     x_half.data(),
-                     x_sq.data(),
-                     s.identity->data(),
-                     m,
-                     dim,
-                     limit.data(),
-                     candidates,
-                     stream);
     auto const grid = grid_for(static_cast<std::int64_t>(capacity));
     nearest_filtered_kernel<<<grid, kLabelBlock, 0, stream.get()>>>(candidates.rows.data(),
                                                                     candidates.distances.data(),
                                                                     candidates.count.data(),
                                                                     capacity,
                                                                     nearest_bits.data(),
-                                                                    unusable.data());
+                                                                    f.unusable.data());
     rescore_kernel<<<grid, kLabelBlock, 0, stream.get()>>>(x,
                                                            dim,
                                                            s.centers,
@@ -1297,24 +1318,24 @@ void centroid_labeler::label(cudf::column_view const& vectors, std::int32_t* lab
                                                            candidates.count.data(),
                                                            capacity,
                                                            nearest_bits.data(),
-                                                           bound.data(),
-                                                           limit.data(),
-                                                           1.f + 4.f * gamma + 1e-6f,
+                                                           f.bound.data(),
+                                                           f.limit.data(),
+                                                           1.f + 4.f * s.sum_error() + 1e-6f,
                                                            best.data());
     take_labels_kernel<<<grid_for(m), kLabelBlock, 0, stream.get()>>>(
-      best.data(), m, labels + at, unusable.data());
+      best.data(), m, labels + at, f.unusable.data());
     // A zero row has no direction, and every centroid is equally far from it but for rounding. It
     // takes the first list, as cuVS's nearest does, which is the one a zero probe row reaches.
     if (unit_rows) {
       zero_rows_to_first_kernel<<<blocks_for(m), kLabelBlock, 0, stream.get()>>>(
-        x_sq.data(), m, labels + at);
+        f.x_sq.data(), m, labels + at);
     }
     CUDF_CHECK_CUDA(stream.get());
     unsigned long long passed = 0, bad = 0;
     CUDF_CUDA_TRY(cudaMemcpyAsync(
       &passed, candidates.count.data(), sizeof(passed), cudaMemcpyDeviceToHost, stream.get()));
     CUDF_CUDA_TRY(
-      cudaMemcpyAsync(&bad, unusable.data(), sizeof(bad), cudaMemcpyDeviceToHost, stream.get()));
+      cudaMemcpyAsync(&bad, f.unusable.data(), sizeof(bad), cudaMemcpyDeviceToHost, stream.get()));
     stream.sync();
     // More candidates than the buffer holds, a value past half's range, or a device without
     // the tensor-core kernel: this batch is ranked in FP32.
@@ -1322,7 +1343,7 @@ void centroid_labeler::label(cudf::column_view const& vectors, std::int32_t* lab
       s.nearest(x, m, labels + at, unit_rows.has_value());
       if (unit_rows) {
         zero_rows_to_first_kernel<<<blocks_for(m), kLabelBlock, 0, stream.get()>>>(
-          x_sq.data(), m, labels + at);
+          f.x_sq.data(), m, labels + at);
         CUDF_CHECK_CUDA(stream.get());
         stream.sync();
       }
@@ -1401,33 +1422,16 @@ void centroid_labeler::route(cudf::column_view const& vectors, std::int64_t k, s
     return;
   }
   auto const rows_cap = std::min(total, batch);
-  if (!s.identity || static_cast<std::int64_t>(s.identity->size()) < rows_cap) {
-    std::vector<std::int64_t> rows(static_cast<std::size_t>(rows_cap));
-    for (std::int64_t i = 0; i < rows_cap; ++i) {
-      rows[static_cast<std::size_t>(i)] = i;
-    }
-    s.identity.emplace(rows.size(), stream, mr);
-    CUDF_CUDA_TRY(cudaMemcpyAsync(s.identity->data(),
-                                  rows.data(),
-                                  rows.size() * sizeof(std::int64_t),
-                                  cudaMemcpyHostToDevice,
-                                  stream.get()));
-    stream.sync();
-  }
-  auto const rows_sz = static_cast<std::size_t>(rows_cap);
-  rmm::device_uvector<float> bound(rows_sz, stream, mr), limit(rows_sz, stream, mr);
-  rmm::device_uvector<float> x_sq(rows_sz, stream, mr), x_error(rows_sz, stream, mr);
-  rmm::device_uvector<std::uint16_t> x_half(static_cast<std::size_t>(rows_cap * dim), stream, mr);
+  impl::filtered_batch f(s, rows_cap, per_row);
+  auto const& candidates = f.candidates;
+  auto const capacity    = static_cast<unsigned long long>(candidates.capacity());
+  auto const rows_sz     = static_cast<std::size_t>(rows_cap);
   rmm::device_uvector<std::int64_t> start(rows_sz, stream, mr), end(rows_sz, stream, mr);
-  rmm::device_uvector<unsigned long long> unusable(1, stream, mr);
-  bound_candidates candidates(rows_cap * per_row, stream, mr);
-  auto const capacity = static_cast<unsigned long long>(candidates.capacity());
   rmm::device_uvector<unsigned long long> order_in(capacity, stream, mr),
     order_out(capacity, stream, mr);
   rmm::device_uvector<std::int32_t> slot_in(capacity, stream, mr), slot_out(capacity, stream, mr);
   rmm::device_uvector<unsigned long long> keys(capacity, stream, mr);
-  float const gamma = 2.f * static_cast<float>(dim) * 5.9604645e-8f;
-  int row_bits      = 1;
+  int row_bits = 1;
   while ((std::int64_t{1} << row_bits) < rows_cap) {
     ++row_bits;
   }
@@ -1458,38 +1462,9 @@ void centroid_labeler::route(cudf::column_view const& vectors, std::int64_t k, s
                           cuvs::distance::DistanceType::L2Expanded,
                           stream,
                           mr);
-    seeds_bound_kernel<<<grid_for(m), kLabelBlock, 0, stream.get()>>>(
-      x, m, dim, s.seeds->data(), seed.data(), k, 1.f + 2.f * gamma, bound.data());
-    CUDF_CHECK_CUDA(stream.get());
-    narrow_to_float16(x, m * dim, x_half.data(), stream);
-    half_rows_norms(
-      x, x_half.data(), m, dim, x_sq.data(), x_error.data(), nullptr, nullptr, stream);
-    float16_bound_limit(bound.data(),
-                        x_sq.data(),
-                        x_error.data(),
-                        s.half_error,
-                        s.half_norm,
-                        dim,
-                        m,
-                        limit.data(),
-                        stream);
-    CUDF_CUDA_TRY(
-      cudaMemsetAsync(candidates.count.data(), 0, sizeof(unsigned long long), stream.get()));
-    CUDF_CUDA_TRY(cudaMemsetAsync(unusable.data(), 0, sizeof(unsigned long long), stream.get()));
+    s.filter(x, m, seed.data(), k, f);
     CUDF_CUDA_TRY(cudaMemsetAsync(start.data(), 0, rows_sz * sizeof(std::int64_t), stream.get()));
     CUDF_CUDA_TRY(cudaMemsetAsync(end.data(), 0, rows_sz * sizeof(std::int64_t), stream.get()));
-    bound_filter_f16(s.half->data(),
-                     s.half_sq->data(),
-                     s.n_centers,
-                     0,
-                     x_half.data(),
-                     x_sq.data(),
-                     s.identity->data(),
-                     m,
-                     dim,
-                     limit.data(),
-                     candidates,
-                     stream);
     unsigned long long passed = 0;
     CUDF_CUDA_TRY(cudaMemcpyAsync(
       &passed, candidates.count.data(), sizeof(passed), cudaMemcpyDeviceToHost, stream.get()));
@@ -1508,7 +1483,7 @@ void centroid_labeler::route(cudf::column_view const& vectors, std::int64_t k, s
                                                                     capacity,
                                                                     order_in.data(),
                                                                     slot_in.data(),
-                                                                    unusable.data());
+                                                                    f.unusable.data());
     CUDF_CHECK_CUDA(stream.get());
     CUDF_CUDA_TRY(cub::DeviceRadixSort::SortPairs(sort_scratch.data(),
                                                   sort_bytes,
@@ -1530,19 +1505,19 @@ void centroid_labeler::route(cudf::column_view const& vectors, std::int64_t k, s
                                                               candidates.ids.data(),
                                                               start.data(),
                                                               end.data(),
-                                                              bound.data(),
-                                                              limit.data(),
+                                                              f.bound.data(),
+                                                              f.limit.data(),
                                                               k,
-                                                              1.f + 4.f * gamma + 1e-6f,
+                                                              1.f + 4.f * s.sum_error() + 1e-6f,
                                                               n,
                                                               keys.data(),
-                                                              unusable.data());
+                                                              f.unusable.data());
     route_take_kernel<<<grid_for(m * 32), kLabelBlock, 0, stream.get()>>>(
-      keys.data(), start.data(), end.data(), m, k, out, unusable.data());
+      keys.data(), start.data(), end.data(), m, k, out, f.unusable.data());
     CUDF_CHECK_CUDA(stream.get());
     unsigned long long bad = 0;
     CUDF_CUDA_TRY(
-      cudaMemcpyAsync(&bad, unusable.data(), sizeof(bad), cudaMemcpyDeviceToHost, stream.get()));
+      cudaMemcpyAsync(&bad, f.unusable.data(), sizeof(bad), cudaMemcpyDeviceToHost, stream.get()));
     stream.sync();
     if (bad != 0) {
       ranked(x, m, out);
