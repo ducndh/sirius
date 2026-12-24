@@ -157,8 +157,8 @@ sirius:
 
 The build merges each cluster range on the device, holding the range's input while it writes the
 merged table and then copying that out in `concat_batch_bytes` pieces: about 4x the range's bytes.
-Ranges are `max_sort_partition_bytes` of FP32 rows (rows x (4d + 16) bytes), even in cluster ids, so
-up to ~10% larger in rows. Keep 4.4 x `max_sort_partition_bytes` + 0.5 GiB under the GPU limit
+Ranges are `max_sort_partition_bytes` of FP32 rows (rows x (4d + 16) bytes, plus 4 bytes x `n_probes`
+a row in a self-join that carries its routing), even in cluster ids, so up to ~10% larger in rows. Keep 4.4 x `max_sort_partition_bytes` + 0.5 GiB under the GPU limit
 (4e9 needs ~17.7 GiB; at a 14.2 GiB limit use 3.3e9); a half-precision tier stores half the bytes
 a range. A range that cannot fit fails every one of the engine's retries (Known issues).
 
@@ -416,8 +416,10 @@ Sizing rules from these runs (scale by your corpus's FP32 bytes; the 465 GB corp
 size measured):
 
 - Tier: peak about 0.53x the FP32 corpus bytes in `general` (self-join or two-table, the probe read
-  from its table), about 1.02x in `fp32-tier`. Give `capacity_bytes` 15-20% above that and keep the
-  drive's free space above `capacity_bytes`.
+  from its table), about 1.02x in `fp32-tier`. A self-join that carries its routing (the default for
+  a corpus larger than the GPU limit) adds rows x `n_probes` x 4 bytes (4.1 GB at 32.2M rows and 32
+  probes: 74 GB against 70.5 GB in the second machine's table). Give `capacity_bytes` 15-20% above
+  that and keep the drive's free space above `capacity_bytes`.
 - Device: probe blocks follow the GPU limit (10 blocks of up to 11.44M rows at 54 GB, modeled
   37.3 GiB a block); each block reads the corpus about once, so a larger limit means fewer passes.
   Larger limits than 54 GB have not run.
@@ -427,6 +429,9 @@ size measured):
   (`SIRIUS_VSS_HALF_LOG_SPARES`, default one per block running); the crowded settle's index
   vectors while it runs (up to about the log's size again, inferred); pinned settle staging,
   2 x 128 MiB per block running; the layout cache (708 MiB at 113.5M rows, at most 16 GiB).
+  A self-join that carries its routing also keeps rows x `n_probes` x 2 bytes (4 above 65,536
+  clusters) for the whole join: 7.7 GB at 60M rows and 64 probes. The `[vecjoin-host]` line does
+  not count it.
   Each join ends with a `[vecjoin-host]` line (and an engine
   log line) giving what each of these reached. The pool
   plus these must fit under the process limit.
