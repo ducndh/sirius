@@ -2243,7 +2243,9 @@ TEST_CASE_METHOD(SqlRewriteFixture,
 
   auto const as_vector_join = [&](std::string const& prepare, std::string const& execute) {
     INFO(execute);
-    run_ok("PREPARE sr_prepared AS " + prepare + ";");
+    // DuckDB plans a statement over tables again at EXECUTE, so PREPARE leaves the rewrite out.
+    CHECK_FALSE(any_line_has(
+      rewrite_log([&] { run_ok("PREPARE sr_prepared AS " + prepare + ";"); }), "rewritten "));
     for (int run = 0; run < 2; ++run) {
       auto const before = sirius::test::get_transparent_execution_stats(*con);
       std::vector<std::vector<std::string>> got;

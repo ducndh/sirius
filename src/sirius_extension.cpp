@@ -49,6 +49,7 @@
 #include "duckdb/parser/parsed_data/create_table_function_info.hpp"
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/qualified_name.hpp"
+#include "duckdb/planner/operator/logical_prepare.hpp"
 #include "duckdb/planner/planner.hpp"
 #include "duckdb/planner/planner_extension.hpp"
 #include "duckdb/storage/object_cache.hpp"
@@ -3929,7 +3930,10 @@ static void SiriusPostOptimizeVectorJoin(OptimizerExtensionInput& input,
                          plan->type == LogicalOperatorType::LOGICAL_EXECUTE) &&
                         plan->children.size() == 1;
   auto& statement = prepared ? plan->children[0] : plan;
-  if (gpu_plan && sirius::vss::plan_has_vector_distance(*statement)) {
+  // DuckDB drops this plan and plans the statement again at every EXECUTE.
+  bool const dropped = plan->type == LogicalOperatorType::LOGICAL_PREPARE &&
+                       plan->Cast<LogicalPrepare>().prepared->properties.always_require_rebind;
+  if (gpu_plan && !dropped && sirius::vss::plan_has_vector_distance(*statement)) {
     // A rewritten plan has no CPU form, so it replaces DuckDB's only if Sirius will plan the rest
     // of the query as well.
     try {
