@@ -33,6 +33,7 @@
 #include <cudf/unary.hpp>
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/traits.hpp>
+#include <cudf/utilities/type_dispatcher.hpp>
 
 #include <rmm/device_buffer.hpp>
 #include <rmm/resource_ref.hpp>
@@ -266,22 +267,25 @@ void sirius_physical_vector_join_stream::ensure_cluster_index(
     stream.sync();
     row_base += static_cast<std::int64_t>(rows);
 
-    if (build_errors) {
-      auto const staged_errors = stage_for_fold(*build_errors, j, space, stream, stream);
-      if (staged_errors.view.type().id() != cudf::type_id::FLOAT32 ||
-          static_cast<std::size_t>(staged_errors.view.size()) != rows) {
+    // A column the corpus carries beside its vectors, copied to the end of @p to; where it starts.
+    auto const append = [&]<typename T>(
+                          vector_chunk_source& source, std::vector<T>& to, char const* what) {
+      auto const staged = stage_for_fold(source, j, space, stream, stream);
+      if (staged.view.type().id() != cudf::type_to_id<T>() ||
+          static_cast<std::size_t>(staged.view.size()) != rows) {
         throw std::runtime_error("[sirius_physical_vector_join_stream] corpus batch " +
-                                 std::to_string(j) +
-                                 " does not carry its rows' half-precision rounding errors");
+                                 std::to_string(j) + " does not carry " + what);
       }
-      auto const before = _half_row_error.size();
-      _half_row_error.resize(before + rows);
-      vss::copy_async(_half_row_error.data() + before,
-                      staged_errors.view.data<float>(),
-                      rows,
-                      cudaMemcpyDeviceToHost,
-                      stream);
+      auto const before = to.size();
+      to.resize(before + rows);
+      vss::copy_async(
+        to.data() + before, staged.view.template data<T>(), rows, cudaMemcpyDeviceToHost, stream);
       stream.sync();
+      return before;
+    };
+    if (build_errors) {
+      auto const before =
+        append(*build_errors, _half_row_error, "its rows' half-precision rounding errors");
       // An error that is not a number (a value outside half's range) is no bound: infinite.
       float largest = 0.f;
       for (auto i = before; i < _half_row_error.size(); ++i) {
@@ -292,21 +296,7 @@ void sirius_physical_vector_join_stream::ensure_cluster_index(
       _half_chunk_error[j] = largest;
     }
     if (build_positions) {
-      auto const staged_positions = stage_for_fold(*build_positions, j, space, stream, stream);
-      if (staged_positions.view.type().id() != cudf::type_id::INT64 ||
-          static_cast<std::size_t>(staged_positions.view.size()) != rows) {
-        throw std::runtime_error("[sirius_physical_vector_join_stream] corpus batch " +
-                                 std::to_string(j) +
-                                 " does not carry where its rows' FP32 copies are");
-      }
-      auto const before = _half_row_source.size();
-      _half_row_source.resize(before + rows);
-      vss::copy_async(_half_row_source.data() + before,
-                      staged_positions.view.data<std::int64_t>(),
-                      rows,
-                      cudaMemcpyDeviceToHost,
-                      stream);
-      stream.sync();
+      append(*build_positions, _half_row_source, "where its rows' FP32 copies are");
     }
     if (build_routes) {
       auto const staged_routes = stage_for_fold(*build_routes, j, space, stream, stream);
