@@ -2321,11 +2321,12 @@ class rewriter {
 
   /// `ORDER BY distance(a.v, b.v) LIMIT k` over a cross product of the two sides (a scalar
   /// subquery vector is one): TOP_N <- PROJECTION* <- CROSS_PRODUCT. The cross product becomes a
-  /// global top-k join producing the k nearest pairs; the TOP_N stays to order them.
+  /// global top-k join producing the k nearest pairs; the TOP_N stays to order them. Further sort
+  /// keys choose among the pairs at the k-th distance, of which the join keeps any.
   bool try_global_topk(unique_ptr<LogicalOperator>& slot)
   {
     auto& topn = slot->Cast<duckdb::LogicalTopN>();
-    if (topn.orders.empty() || topn.limit == 0) { return false; }
+    if (topn.orders.size() != 1 || topn.limit == 0) { return false; }
     std::vector<duckdb::LogicalProjection*> projs;
     unique_ptr<LogicalOperator>* cur = &topn.children[0];
     while ((*cur)->type == LogicalOperatorType::LOGICAL_PROJECTION) {

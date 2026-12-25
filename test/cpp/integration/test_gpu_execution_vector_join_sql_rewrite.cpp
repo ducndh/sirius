@@ -2551,3 +2551,29 @@ TEST_CASE_METHOD(SqlRewriteFixture,
                                     corpus + " x WHERE array_distance(q.vec, x.vec) <= 1.2;");
   }
 }
+
+TEST_CASE_METHOD(SqlRewriteFixture,
+                 "a global top-k keeps the pairs its later sort keys choose",
+                 "[integration][gpu_execution][array][vss][vector_join][sql_rewrite]")
+{
+  // Every row holds one of three vectors, so the k-th distance is shared by many pairs.
+  run_ok(
+    "CREATE TABLE sr_ties AS SELECT i::INTEGER AS id, (i % 5)::INTEGER AS cat, "
+    "list_transform(range(8), lambda d: ((i % 3) * 0.25 + d * 0.125)::FLOAT)::FLOAT[8] AS vec "
+    "FROM range(3000) t(i);");
+  SqlRewriteTables tables(*this);
+  run_ok("SELECT * FROM pin_table(name => 'sr_ties', tier => 'gpu', format => 'duckdb');");
+  for (auto const* order : {"array_distance(o.vec, c.vec), c.id DESC, o.id",
+                            "array_distance(o.vec, c.vec), o.id DESC, c.id DESC",
+                            "array_distance(o.vec, c.vec), c.cat DESC, c.id DESC, o.id"}) {
+    for (auto const* from : {"sr_probe o, sr_ties c", "sr_ties o, sr_ties c"}) {
+      require_answer_matches_duckdb(
+        *con, std::string{"SELECT o.id, c.id FROM "} + from + " ORDER BY " + order + " LIMIT 7;");
+    }
+  }
+  require_answer_matches_duckdb(
+    *con,
+    "SELECT c.id FROM sr_ties c ORDER BY array_distance(c.vec, (SELECT vec FROM sr_one)), c.id "
+    "DESC LIMIT 7;");
+  con->Query("SELECT * FROM unpin_table('sr_ties');");
+}
