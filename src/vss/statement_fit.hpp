@@ -96,7 +96,8 @@ struct statement_placement {
 
 /// A clustering a statement fits for itself. The statement's bind data holds it and hands it to
 /// the plan's label operator; holding it keeps its centroid column alive, so a plan may borrow the
-/// column after another statement registers the same name. Nothing outside a statement holds it.
+/// column after another statement registers the same name. Once the statements are gone, the index
+/// cache still holds the last column stored under the name, until the database closes.
 struct statement_clustering;
 
 /// Registers the clustering a statement over @p table fits for itself, @p n_clusters centroids

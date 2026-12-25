@@ -2902,3 +2902,36 @@ TEST_CASE_METHOD(SqlRewriteFixture,
   run_ok("RESET vector_join_clustering;");
   run_ok("SELECT * FROM unpin_table('sr_alone');");
 }
+
+TEST_CASE_METHOD(SqlRewriteFixture,
+                 "a cosine join answers for zero vectors as DuckDB does",
+                 "[integration][gpu_execution][array][vss][vector_join][sql_rewrite]")
+{
+  SqlRewriteTables tables(*this);
+  run_ok(
+    "CREATE TABLE sr_zeros AS SELECT id, CASE WHEN id % 5000 = 7 THEN "
+    "list_transform(vec, lambda x: 0)::FLOAT[8] ELSE vec END AS vec FROM sr_corpus;");
+  run_ok("CHECKPOINT;");
+  bool const pinned = GENERATE(true, false);
+  if (pinned) {
+    run_ok("SELECT * FROM pin_table(name => 'sr_zeros', tier => 'gpu', format => 'duckdb');");
+  }
+  // DuckDB's similarity to a zero vector is NaN, which it orders above every number.
+  for (std::string const predicate : {"array_cosine_similarity(p.vec, c.vec) >= 0.9",
+                                      "array_cosine_similarity(p.vec, c.vec) > 0.9",
+                                      "array_cosine_distance(p.vec, c.vec) <= 0.1",
+                                      "array_cosine_distance(p.vec, c.vec) < 0.1"}) {
+    require_answer_matches_duckdb(
+      *con, "SELECT p.id, c.id FROM sr_probe p, sr_zeros c WHERE " + predicate + ";");
+    require_answer_matches_duckdb(
+      *con, "SELECT p.id, c.id FROM sr_zeros p, sr_probe c WHERE " + predicate + ";");
+  }
+  for (std::string const order :
+       {"array_cosine_similarity(p.vec, c.vec) DESC", "array_cosine_distance(p.vec, c.vec)"}) {
+    require_answer_matches_duckdb(*con,
+                                  "SELECT p.id, n.id FROM sr_probe p, LATERAL (SELECT c.id FROM "
+                                  "sr_zeros c ORDER BY " +
+                                    order + " LIMIT 4) n;");
+  }
+  if (pinned) { run_ok("SELECT * FROM unpin_table('sr_zeros');"); }
+}

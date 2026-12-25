@@ -50,8 +50,13 @@ different number on each of four runs.
 
 A zero row has no cosine distance. Every search that normalizes the rows refuses it with an
 error naming the zero rows, and so does building lists with `metric => 'cosine'`. The clustered
-search over rows as stored that probes fewer clusters leaves the zero row's pairs out instead,
-as DuckDB does: its `array_cosine_distance` is NaN for a zero vector, which is never within eps.
+search over rows as stored that probes fewer clusters leaves the zero row's pairs out instead.
+In DuckDB both `array_cosine_distance` and `array_cosine_similarity` are NaN for a zero vector, and
+NaN compares above every number: `array_cosine_distance(a, b) <= 0.1` is false for it, but
+`array_cosine_similarity(a, b) >= 0.9` is true, and it comes first in a descending order by
+similarity. A plain-SQL join the search refuses is answered by DuckDB, by those rules. Only the
+clustered search that probes fewer clusters differs from them, in the similarity forms: it returns
+no pair of a zero row.
 
 ## Clusters built by the statement
 
