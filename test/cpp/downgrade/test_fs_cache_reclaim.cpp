@@ -524,7 +524,12 @@ TEST_CASE("a host reservation reclaims the bytes it misses and not the whole idl
   dispose_and_wait(fixture, idle);
   auto& cache      = fixture.fs_cache();
   auto const chunk = cache.chunk_size();
-  REQUIRE(cache.releasable_bytes() == 8 * chunk);
+  // The cache's own evictor, awake after the disposal, frees some of the chunks as well: it could
+  // make the room the reservation waits for. It has nothing left to do once this returns.
+  cache.evict_sync(chunk);
+  auto const idle_bytes = cache.claimed_bytes();
+  REQUIRE(idle_bytes >= 4 * chunk);
+  REQUIRE(cache.releasable_bytes() == idle_bytes);
   auto* host = sirius::scan_test_utils::get_space(*fixture.memory, Tier::HOST);
   REQUIRE(host != nullptr);
   auto const held = host->make_reservation_or_null(host->get_available_memory() - chunk);
@@ -549,7 +554,7 @@ TEST_CASE("a host reservation reclaims the bytes it misses and not the whole idl
   auto const reservation = pending.get();
   REQUIRE(reservation != nullptr);
   CHECK(reservation->size() >= 3 * chunk);
-  CHECK(cache.claimed_bytes() == 6 * chunk);
+  CHECK(cache.claimed_bytes() == idle_bytes - 2 * chunk);
 }
 
 TEST_CASE("GPU downgrade ignores the HOST cache binding", "[downgrade_executor][fs_cache]")
