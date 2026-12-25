@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include "utils/thread_start_fault.hpp"
 #include "vss/table_rows.hpp"
 
 #include <catch.hpp>
@@ -382,4 +383,24 @@ TEST_CASE("table rows of an ALPRD column come back as DuckDB returns them", "[vs
     CHECK(capped.stats().find(" 0 clears") == std::string::npos);
   }
   std::filesystem::remove(path);
+}
+
+TEST_CASE("table rows are read with as many threads as can be started", "[vss][table_rows]")
+{
+  // 5,000 rows ask for a thread per 64 of them.
+  for (std::size_t const started : {std::size_t{0}, std::size_t{2}}) {
+    INFO(started << " threads can be started");
+    stored_rows t;
+    std::vector<std::int64_t> ids(static_cast<std::size_t>(t.total));
+    std::iota(ids.rbegin(), ids.rend(), 0);
+    std::vector<float> got(ids.size() * stored_rows::kDim, -1.f);
+    sirius::test::scoped_thread_start_fault const fault(started);
+    t.rows->read(ids, got.data());
+    CHECK(fault.refused() > 0);
+    CHECK(t.wrong(ids, got) == 0);
+    // Again, with the threads the first read left.
+    std::fill(got.begin(), got.end(), -1.f);
+    t.rows->read(ids, got.data());
+    CHECK(t.wrong(ids, got) == 0);
+  }
 }
