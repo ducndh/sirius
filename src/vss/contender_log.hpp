@@ -71,8 +71,9 @@ class contender_log {
   /// Empties the log, and keeps its storage in @p spares for a later block unless it grew well
   /// past what it is held to or @p most_kept are kept; @p host records its largest size.
   void release(settle_spares& spares, half_host_bytes& host, std::size_t most_kept);
-  /// Keeps the logged pairs @p keep marks, in their order.
-  void compact(std::vector<std::uint8_t> const& keep);
+  /// Keeps the logged pairs before @p from, and of those after it the ones @p keep marks, in
+  /// their order.
+  void compact(std::vector<std::uint8_t> const& keep, std::size_t from = 0);
   /// Each probe row's logged pairs again, after a prune changed the log (row caps on).
   void recount_held();
   /// Throws if the log holds a (probe row, corpus row) pair twice, which the crowded and final

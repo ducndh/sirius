@@ -14,7 +14,9 @@
  * limitations under the License.
  */
 
-#include "cagra_index.hpp"
+#include "cuda/vss/cagra_index.hpp"
+#include "cuda/vss/kernel_grid.hpp"
+#include "vss/device_copy.hpp"
 
 #include <cudf/utilities/error.hpp>
 
@@ -241,12 +243,11 @@ class cagra_index_impl final : public cagra_index {
     std::visit(
       [&](auto const& index) {
         auto const graph = index.graph();
-        CUDF_CUDA_TRY(
-          cudaMemcpyAsync(out,
-                          graph.data_handle(),
-                          static_cast<std::size_t>(graph.size()) * sizeof(std::uint32_t),
-                          cudaMemcpyDeviceToHost,
-                          stream.get()));
+        copy_async(out,
+                   graph.data_handle(),
+                   static_cast<std::size_t>(graph.size()),
+                   cudaMemcpyDeviceToHost,
+                   stream);
       },
       _index);
     stream.sync();
@@ -306,9 +307,7 @@ void cagra_convert_rows(float const* in,
   if (n == 0) { return; }
   rmm::device_uvector<float> norms(static_cast<std::size_t>(n), stream, mr);
   int constexpr block_threads = 256;
-  int const warps_per_block   = block_threads / 32;
-  auto const grid             = static_cast<int>(
-    std::clamp<std::int64_t>((n + warps_per_block - 1) / warps_per_block, 1, 65535));
+  auto const grid             = grid_for_warps(n);
   if (type == cagra_row_type::float16) {
     convert_rows_kernel<std::uint16_t><<<grid, block_threads, 0, stream.get()>>>(
       in,
@@ -418,9 +417,7 @@ void cagra_partition_distances(float const* rows,
 {
   if (n == 0) { return; }
   int constexpr block_threads = 256;
-  int const warps_per_block   = block_threads / 32;
-  auto const grid             = static_cast<int>(
-    std::clamp<std::int64_t>((n + warps_per_block - 1) / warps_per_block, 1, 65535));
+  auto const grid             = grid_for_warps(n);
   partition_distances_kernel<<<grid, block_threads, 0, stream.get()>>>(
     rows, n, static_cast<int>(dim), centers, offsets, static_cast<int>(P), out);
   CUDF_CUDA_TRY(cudaGetLastError());
@@ -434,8 +431,7 @@ void cagra_widen_ids(std::uint32_t const* neighbors,
 {
   if (n == 0) { return; }
   int constexpr block_threads = 256;
-  auto const grid =
-    static_cast<int>(std::clamp<std::int64_t>((n + block_threads - 1) / block_threads, 1, 65535));
+  auto const grid             = grid_for(n);
   widen_ids_kernel<<<grid, block_threads, 0, stream.get()>>>(neighbors, n, n_rows, ids);
   CUDF_CUDA_TRY(cudaGetLastError());
 }
@@ -451,8 +447,7 @@ void cagra_sort_rows(
 {
   if (m == 0 || k == 0) { return; }
   int constexpr block_threads = 256;
-  auto const grid =
-    static_cast<int>(std::clamp<std::int64_t>((m + block_threads - 1) / block_threads, 1, 65535));
+  auto const grid             = grid_for(m);
   sort_rows_kernel<<<grid, block_threads, 0, stream.get()>>>(distances, ids, m, k);
   CUDF_CUDA_TRY(cudaGetLastError());
 }

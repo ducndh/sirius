@@ -30,6 +30,7 @@
 #include "vss/cluster_lists.hpp"
 #include "vss/cuvs_index_cache.hpp"
 #include "vss/device_context_guard.hpp"
+#include "vss/device_copy.hpp"
 #include "vss/distance_metric.hpp"
 #include "vss/pinned_column.hpp"
 #include "vss/sirius_physical_vector_join_stream.hpp"
@@ -1008,11 +1009,11 @@ cluster_lists_result build_lists(duckdb::SiriusContext& ctx,
         if (kind == "host") {
           auto const host = random_rotation(dim, seed);
           rotation = std::make_unique<rmm::device_buffer>(host.size() * sizeof(float), stream, mr);
-          CUDF_CUDA_TRY(cudaMemcpyAsync(rotation->data(),
-                                        host.data(),
-                                        host.size() * sizeof(float),
-                                        cudaMemcpyHostToDevice,
-                                        stream.get()));
+          copy_async(static_cast<float*>(rotation->data()),
+                     host.data(),
+                     host.size(),
+                     cudaMemcpyHostToDevice,
+                     stream);
           stream.sync();  // `host` goes out of scope
         } else if (kind == "dense" || !structured_rotation_supports(dim)) {
           auto const q = random_rotation_f64_device(dim, seed, stream, mr);
@@ -1025,11 +1026,11 @@ cluster_lists_result build_lists(duckdb::SiriusContext& ctx,
           rotation_structured = true;
           rotation =
             std::make_unique<rmm::device_buffer>(signs.size() * sizeof(std::uint32_t), stream, mr);
-          CUDF_CUDA_TRY(cudaMemcpyAsync(rotation->data(),
-                                        signs.data(),
-                                        signs.size() * sizeof(std::uint32_t),
-                                        cudaMemcpyHostToDevice,
-                                        stream.get()));
+          copy_async(static_cast<std::uint32_t*>(rotation->data()),
+                     signs.data(),
+                     signs.size(),
+                     cudaMemcpyHostToDevice,
+                     stream);
           stream.sync();  // `signs` goes out of scope
         }
       });
@@ -1123,11 +1124,11 @@ cluster_lists_result build_lists(duckdb::SiriusContext& ctx,
       // Before the copy below, which waits for the labels: into pageable memory it is synchronous.
       if (!labeler) { walk.prefetch_after(i); }
       if (labeler) {
-        CUDF_CUDA_TRY(cudaMemcpyAsync(labels.get() + base,
-                                      chunk_labels.data(),
-                                      static_cast<std::size_t>(rows) * sizeof(std::int32_t),
-                                      cudaMemcpyDeviceToHost,
-                                      stream.get()));
+        copy_async(labels.get() + base,
+                   chunk_labels.data(),
+                   static_cast<std::size_t>(rows),
+                   cudaMemcpyDeviceToHost,
+                   stream);
       }
       stream.sync();
       // One value that is not a byte settles it, unless 'uint8' has to report how many there are.
@@ -1231,16 +1232,8 @@ cluster_lists_result build_lists(duckdb::SiriusContext& ctx,
   float code_scale = 0.f;
   if (want_int8) {
     std::vector<unsigned int> lo(static_cast<std::size_t>(dim)), hi(static_cast<std::size_t>(dim));
-    CUDF_CUDA_TRY(cudaMemcpyAsync(lo.data(),
-                                  col_min->data(),
-                                  lo.size() * sizeof(unsigned int),
-                                  cudaMemcpyDeviceToHost,
-                                  stream.get()));
-    CUDF_CUDA_TRY(cudaMemcpyAsync(hi.data(),
-                                  col_max->data(),
-                                  hi.size() * sizeof(unsigned int),
-                                  cudaMemcpyDeviceToHost,
-                                  stream.get()));
+    copy_async(lo.data(), col_min->data(), lo.size(), cudaMemcpyDeviceToHost, stream);
+    copy_async(hi.data(), col_max->data(), hi.size(), cudaMemcpyDeviceToHost, stream);
     stream.sync();
     code_offset_host.resize(static_cast<std::size_t>(dim));
     float half_range = 0.f;
@@ -1473,11 +1466,11 @@ cluster_lists_result build_lists(duckdb::SiriusContext& ctx,
       }
       lists.exact_blocks = std::make_unique<rmm::device_buffer>(
         device_ptrs.size() * sizeof(float const*), persistent, persistent_mr);
-      CUDF_CUDA_TRY(cudaMemcpyAsync(lists.exact_blocks->data(),
-                                    device_ptrs.data(),
-                                    device_ptrs.size() * sizeof(float const*),
-                                    cudaMemcpyHostToDevice,
-                                    persistent.get()));
+      copy_async(static_cast<float const**>(lists.exact_blocks->data()),
+                 device_ptrs.data(),
+                 device_ptrs.size(),
+                 cudaMemcpyHostToDevice,
+                 persistent);
     }
   }
   if (lists.has_exact_rows()) {
@@ -1511,11 +1504,11 @@ cluster_lists_result build_lists(duckdb::SiriusContext& ctx,
     lists.code_scale  = code_scale;
     lists.code_offset = std::make_unique<rmm::device_buffer>(
       code_offset_host.size() * sizeof(float), persistent, persistent_mr);
-    CUDF_CUDA_TRY(cudaMemcpyAsync(lists.code_offset->data(),
-                                  code_offset_host.data(),
-                                  code_offset_host.size() * sizeof(float),
-                                  cudaMemcpyHostToDevice,
-                                  persistent.get()));
+    copy_async(static_cast<float*>(lists.code_offset->data()),
+               code_offset_host.data(),
+               code_offset_host.size(),
+               cudaMemcpyHostToDevice,
+               persistent);
     if (rotation) {
       lists.code_rotation = std::make_unique<rmm::device_buffer>(
         rotation->data(), rotation->size(), persistent, persistent_mr);
@@ -1814,11 +1807,11 @@ cluster_lists_result build_lists(duckdb::SiriusContext& ctx,
       row_stage.wait();
 
       rmm::device_uvector<std::int64_t> chunk_dest(static_cast<std::size_t>(rows), stream, mr);
-      CUDF_CUDA_TRY(cudaMemcpyAsync(chunk_dest.data(),
-                                    dest.get() + base,
-                                    static_cast<std::size_t>(rows) * sizeof(std::int64_t),
-                                    cudaMemcpyHostToDevice,
-                                    stream.get()));
+      copy_async(chunk_dest.data(),
+                 dest.get() + base,
+                 static_cast<std::size_t>(rows),
+                 cudaMemcpyHostToDevice,
+                 stream);
       std::optional<rmm::device_uvector<std::int64_t>> order_d, grouped_dest_d;
       // The rows the steps below read: the chunk's own, unless grouped or made unit.
       std::optional<rmm::device_uvector<float>> rewritten;
@@ -1829,16 +1822,16 @@ cluster_lists_result build_lists(duckdb::SiriusContext& ctx,
       if (grouped_copies) {
         order_d.emplace(static_cast<std::size_t>(rows), stream, mr);
         grouped_dest_d.emplace(static_cast<std::size_t>(rows), stream, mr);
-        CUDF_CUDA_TRY(cudaMemcpyAsync(order_d->data(),
-                                      order.data(),
-                                      static_cast<std::size_t>(rows) * sizeof(std::int64_t),
-                                      cudaMemcpyHostToDevice,
-                                      stream.get()));
-        CUDF_CUDA_TRY(cudaMemcpyAsync(grouped_dest_d->data(),
-                                      grouped_dest.data(),
-                                      static_cast<std::size_t>(rows) * sizeof(std::int64_t),
-                                      cudaMemcpyHostToDevice,
-                                      stream.get()));
+        copy_async(order_d->data(),
+                   order.data(),
+                   static_cast<std::size_t>(rows),
+                   cudaMemcpyHostToDevice,
+                   stream);
+        copy_async(grouped_dest_d->data(),
+                   grouped_dest.data(),
+                   static_cast<std::size_t>(rows),
+                   cudaMemcpyHostToDevice,
+                   stream);
         gather_rows(in_rows, dim, order_d->data(), rows, rewritten->data(), stream);
         in_rows = rewritten->data();
       }

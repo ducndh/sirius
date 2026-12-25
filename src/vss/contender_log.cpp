@@ -30,57 +30,45 @@ std::size_t contender_log::bytes() const
          distances.capacity() * sizeof(float) + exact.capacity();
 }
 
-void contender_log::compact(std::vector<std::uint8_t> const& keep)
+void contender_log::compact(std::vector<std::uint8_t> const& keep, std::size_t from)
 {
-  auto const total  = keep.size();
-  auto const ranges = lanes(total);
-  if (ranges > 1) {
-    // Each range compacts in place to its own start, then the ranges move down in order: a
-    // range's destination ends at or before its start and after the ranges already moved.
-    std::vector<std::size_t> kept_of(ranges, 0);
-    over_ranges(total, ranges, [&](std::size_t first, std::size_t last, std::size_t t) {
-      auto to = first;
-      for (auto i = first; i < last; ++i) {
-        if (keep[i] == 0) { continue; }
-        rows[to]      = rows[i];
-        ids[to]       = ids[i];
-        distances[to] = distances[i];
-        exact[to]     = exact[i];
-        ++to;
-      }
-      kept_of[t] = to - first;
-    });
-    std::size_t to = 0;
-    for (std::size_t t = 0; t < ranges; ++t) {
-      auto const first = total * t / ranges;
-      auto const n     = kept_of[t];
-      if (to != first && n > 0) {
-        std::memmove(rows.data() + to, rows.data() + first, n * sizeof(std::int32_t));
-        std::memmove(ids.data() + to, ids.data() + first, n * sizeof(std::int64_t));
-        std::memmove(distances.data() + to, distances.data() + first, n * sizeof(float));
-        std::memmove(exact.data() + to, exact.data() + first, n * sizeof(std::uint8_t));
-      }
-      to += n;
+  auto const total     = keep.size();
+  auto const ranges    = lanes(total);
+  auto* const row      = rows.data() + from;
+  auto* const id       = ids.data() + from;
+  auto* const distance = distances.data() + from;
+  auto* const exactly  = exact.data() + from;
+  // Each range compacts in place to its own start, then the ranges move down in order: a
+  // range's destination ends at or before its start and after the ranges already moved.
+  std::vector<std::size_t> kept_of(ranges, 0);
+  over_ranges(total, ranges, [&](std::size_t first, std::size_t last, std::size_t t) {
+    auto to = first;
+    for (auto i = first; i < last; ++i) {
+      if (keep[i] == 0) { continue; }
+      row[to]      = row[i];
+      id[to]       = id[i];
+      distance[to] = distance[i];
+      exactly[to]  = exactly[i];
+      ++to;
     }
-    rows.resize(to);
-    ids.resize(to);
-    distances.resize(to);
-    exact.resize(to);
-    return;
-  }
+    kept_of[t] = to - first;
+  });
   std::size_t to = 0;
-  for (std::size_t i = 0; i < keep.size(); ++i) {
-    if (keep[i] == 0) { continue; }
-    rows[to]      = rows[i];
-    ids[to]       = ids[i];
-    distances[to] = distances[i];
-    exact[to]     = exact[i];
-    ++to;
+  for (std::size_t t = 0; t < ranges; ++t) {
+    auto const first = total * t / ranges;
+    auto const n     = kept_of[t];
+    if (to != first && n > 0) {
+      std::memmove(row + to, row + first, n * sizeof(std::int32_t));
+      std::memmove(id + to, id + first, n * sizeof(std::int64_t));
+      std::memmove(distance + to, distance + first, n * sizeof(float));
+      std::memmove(exactly + to, exactly + first, n * sizeof(std::uint8_t));
+    }
+    to += n;
   }
-  rows.resize(to);
-  ids.resize(to);
-  distances.resize(to);
-  exact.resize(to);
+  rows.resize(from + to);
+  ids.resize(from + to);
+  distances.resize(from + to);
+  exact.resize(from + to);
 }
 
 void contender_log::recount_held()

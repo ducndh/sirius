@@ -17,8 +17,10 @@
 #include "cuda/vss/brute_force_search.hpp"
 #include "cuda/vss/brute_force_threshold.hpp"
 #include "cuda/vss/direct_distance.cuh"
+#include "cuda/vss/kernel_grid.hpp"
 #include "vss/bound_gemm.hpp"
 #include "vss/cluster_fold.hpp"
+#include "vss/device_copy.hpp"
 #include "vss/exact_rows.hpp"
 #include "vss/half_tier.hpp"
 #include "vss/size_limits.hpp"
@@ -38,7 +40,6 @@
 #include <rmm/device_uvector.hpp>
 
 #include <cub/block/block_scan.cuh>
-#include <cub/device/device_radix_sort.cuh>
 #include <cub/device/device_segmented_radix_sort.cuh>
 #include <thrust/copy.h>
 #include <thrust/for_each.h>
@@ -288,17 +289,6 @@ __global__ void threshold_bounds_kernel(
       bounds[r]       = eps2 - norms[r];  // s + |q|^2 <= eps^2
     }
   }
-}
-
-int grid_for_warps(int64_t rows)
-{
-  constexpr int64_t per_block = kBlock / kWarp;
-  return static_cast<int>(std::clamp<int64_t>((rows + per_block - 1) / per_block, 1, 65535));
-}
-
-int grid_for(int64_t n)
-{
-  return static_cast<int>(std::clamp<int64_t>((n + kBlock - 1) / kBlock, 1, 65535));
 }
 
 /// The prepared operands of a GEMM-ranked search and the tiled GEMM over them.
@@ -940,8 +930,7 @@ void launch_pair_keys(Pairs pairs,
                       unsigned long long* keys,
                       ::cuda::stream_ref stream)
 {
-  auto const blocks = static_cast<int>(
-    std::clamp<int64_t>((total + kKeyWarps * kWarp - 1) / (kKeyWarps * kWarp), 1, 65535));
+  auto const blocks = grid_for(total, kKeyWarps * kWarp);
   pair_keys_kernel<<<blocks, kKeyWarps * kWarp, 0, stream.get()>>>(pairs, total, q, x, d, ip, keys);
   CUDF_CHECK_CUDA(stream.get());
 }
@@ -1117,21 +1106,9 @@ rmm::device_uvector<int32_t> gemm_nearest_ids(raft::device_resources const& res,
     auto const total = offsets.back();
     rmm::device_uvector<int64_t> rows_d(rows.size(), stream, mr), off_d(offsets.size(), stream, mr);
     rmm::device_uvector<float> lim_d(limits.size(), stream, mr);
-    CUDF_CUDA_TRY(cudaMemcpyAsync(rows_d.data(),
-                                  rows.data(),
-                                  rows.size() * sizeof(int64_t),
-                                  cudaMemcpyHostToDevice,
-                                  stream.get()));
-    CUDF_CUDA_TRY(cudaMemcpyAsync(off_d.data(),
-                                  offsets.data(),
-                                  offsets.size() * sizeof(int64_t),
-                                  cudaMemcpyHostToDevice,
-                                  stream.get()));
-    CUDF_CUDA_TRY(cudaMemcpyAsync(lim_d.data(),
-                                  limits.data(),
-                                  limits.size() * sizeof(float),
-                                  cudaMemcpyHostToDevice,
-                                  stream.get()));
+    copy_async(rows_d.data(), rows.data(), rows.size(), cudaMemcpyHostToDevice, stream);
+    copy_async(off_d.data(), offsets.data(), offsets.size(), cudaMemcpyHostToDevice, stream);
+    copy_async(lim_d.data(), limits.data(), limits.size(), cudaMemcpyHostToDevice, stream);
     rmm::device_uvector<int32_t> cand(static_cast<std::size_t>(total), stream, mr),
       owner(cand.size(), stream, mr);
     rmm::device_uvector<unsigned long long> keys(cand.size(), stream, mr);
@@ -1186,21 +1163,9 @@ rmm::device_uvector<int32_t> gemm_nearest_ids(raft::device_resources const& res,
     CUDF_CHECK_CUDA(stream.get());
     std::vector<int64_t> h_cnt(static_cast<std::size_t>(nr)), h_rows(h_cnt.size());
     std::vector<float> h_lim(h_cnt.size());
-    CUDF_CUDA_TRY(cudaMemcpyAsync(h_cnt.data(),
-                                  cnt.data(),
-                                  h_cnt.size() * sizeof(int64_t),
-                                  cudaMemcpyDeviceToHost,
-                                  stream.get()));
-    CUDF_CUDA_TRY(cudaMemcpyAsync(h_lim.data(),
-                                  lim.data(),
-                                  h_lim.size() * sizeof(float),
-                                  cudaMemcpyDeviceToHost,
-                                  stream.get()));
-    CUDF_CUDA_TRY(cudaMemcpyAsync(h_rows.data(),
-                                  retry.data(),
-                                  h_rows.size() * sizeof(int64_t),
-                                  cudaMemcpyDeviceToHost,
-                                  stream.get()));
+    copy_async(h_cnt.data(), cnt.data(), h_cnt.size(), cudaMemcpyDeviceToHost, stream);
+    copy_async(h_lim.data(), lim.data(), h_lim.size(), cudaMemcpyDeviceToHost, stream);
+    copy_async(h_rows.data(), retry.data(), h_rows.size(), cudaMemcpyDeviceToHost, stream);
     stream.sync();
     std::vector<int64_t> rows, offsets{0};
     std::vector<float> limits;
@@ -1233,11 +1198,11 @@ rmm::device_uvector<int32_t> gemm_nearest_ids(raft::device_resources const& res,
         } else {
           auto const at = full_rows.size();
           full_rows.resize(at + static_cast<std::size_t>(s));
-          CUDF_CUDA_TRY(cudaMemcpyAsync(full_rows.data() + at,
-                                        retry.data(),
-                                        static_cast<std::size_t>(s) * sizeof(int64_t),
-                                        cudaMemcpyDeviceToHost,
-                                        stream.get()));
+          copy_async(full_rows.data() + at,
+                     retry.data(),
+                     static_cast<std::size_t>(s),
+                     cudaMemcpyDeviceToHost,
+                     stream);
           stream.sync();
         }
         continue;
@@ -1299,11 +1264,7 @@ rmm::device_uvector<int32_t> gemm_nearest_ids(raft::device_resources const& res,
   // Rows with a non-finite score or bound are ranked over every centroid by the same distance.
   auto const total = static_cast<int64_t>(full_rows.size());
   rmm::device_uvector<int64_t> unsettled(full_rows.size(), stream, mr);
-  CUDF_CUDA_TRY(cudaMemcpyAsync(unsettled.data(),
-                                full_rows.data(),
-                                full_rows.size() * sizeof(int64_t),
-                                cudaMemcpyHostToDevice,
-                                stream.get()));
+  copy_async(unsettled.data(), full_rows.data(), full_rows.size(), cudaMemcpyHostToDevice, stream);
   auto const batch = std::clamp<int64_t>((int64_t{8} << 20) / n, 1, total);
   rmm::device_uvector<unsigned long long> keys(static_cast<std::size_t>(batch * n), stream, mr);
   rmm::device_uvector<unsigned long long> sorted(keys.size(), stream, mr);
@@ -1720,69 +1681,18 @@ __global__ void screen_select_kernel(float const* selected,
   }
 }
 
-// Pairs by accumulator row, then distance: the bits of a distance >= 0 order as its value.
-__global__ void screen_merge_keys_kernel(int32_t const* rows,
-                                         int64_t const* row_map,
-                                         float const* distances,
-                                         int64_t n,
-                                         uint64_t* keys,
-                                         int64_t* order)
+// Candidates renamed from the search's rows and ids to the accumulator's.
+__global__ void screen_targets_kernel(int32_t* rows,
+                                      int64_t* ids,
+                                      int64_t n,
+                                      int64_t const* row_map,
+                                      int64_t const* id_map,
+                                      int64_t id_base)
 {
   for (int64_t i = blockIdx.x * static_cast<int64_t>(blockDim.x) + threadIdx.x; i < n;
        i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
-    auto const row = row_map != nullptr ? row_map[rows[i]] : static_cast<int64_t>(rows[i]);
-    keys[i]        = (static_cast<uint64_t>(row) << 32) | __float_as_uint(distances[i]);
-    order[i]       = i;
-  }
-}
-
-// The thread at a row's first pair merges the row's pairs into its accumulator row, in place, as
-// fold_topk_rows does: ties go to the accumulator.
-__global__ void screen_merge_kernel(uint64_t const* keys,
-                                    int64_t const* order,
-                                    float const* distances,
-                                    int64_t const* ids,
-                                    int64_t n,
-                                    int64_t const* id_map,
-                                    int64_t id_base,
-                                    float* acc_d,
-                                    int64_t* acc_n,
-                                    int64_t k)
-{
-  for (int64_t first = blockIdx.x * static_cast<int64_t>(blockDim.x) + threadIdx.x; first < n;
-       first += static_cast<int64_t>(gridDim.x) * blockDim.x) {
-    auto const row = keys[first] >> 32;
-    if (first > 0 && (keys[first - 1] >> 32) == row) { continue; }
-    int64_t end = first + 1;
-    while (end < n && (keys[end] >> 32) == row && end - first < k) {
-      ++end;
-    }
-    auto const count = end - first;
-    auto* ad         = acc_d + static_cast<int64_t>(row) * k;
-    auto* an         = acc_n + static_cast<int64_t>(row) * k;
-    auto const dist  = [&](int64_t i) { return distances[order[first + i]]; };
-    int64_t ia       = 0;
-    int64_t ib       = 0;
-    while (ia + ib < k) {
-      if (ib < count && (ia >= k || dist(ib) < ad[ia])) {
-        ++ib;
-      } else {
-        ++ia;
-      }
-    }
-    if (ib == 0) { continue; }
-    for (int64_t p = k - 1; p >= 0; --p) {
-      if (ia == 0 || (ib > 0 && dist(ib - 1) >= ad[ia - 1])) {
-        --ib;
-        auto const id = ids[order[first + ib]];
-        ad[p]         = dist(ib);
-        an[p]         = id_map != nullptr ? id_map[id] : id + id_base;
-      } else {
-        --ia;
-        ad[p] = ad[ia];
-        an[p] = an[ia];
-      }
-    }
+    if (row_map != nullptr) { rows[i] = static_cast<int32_t>(row_map[rows[i]]); }
+    ids[i] = id_map != nullptr ? id_map[ids[i]] : ids[i] + id_base;
   }
 }
 
@@ -2209,10 +2119,6 @@ void screened_topk_fold(raft::device_resources const& res,
     bound_candidates candidates(room, stream, mr);
     chunk_rows_source const source(dataset, stream, mr);
 
-    int row_bits = 1;
-    while ((int64_t{1} << row_bits) < target.n_rows) {
-      ++row_bits;
-    }
     int64_t size     = 0;
     auto const merge = [&] {
       if (size == 0) { return; }
@@ -2227,51 +2133,16 @@ void screened_topk_fold(raft::device_resources const& res,
                       stream,
                       mr);
       if (take_sqrt) { sqrt_in_place(candidates.distances.data(), size, stream); }
-      rmm::device_uvector<uint64_t> keys(static_cast<std::size_t>(size), stream, mr);
-      rmm::device_uvector<uint64_t> keys_sorted(static_cast<std::size_t>(size), stream, mr);
-      rmm::device_uvector<int64_t> order(static_cast<std::size_t>(size), stream, mr);
-      rmm::device_uvector<int64_t> order_sorted(static_cast<std::size_t>(size), stream, mr);
-      screen_merge_keys_kernel<<<grid_for(size), kBlock, 0, stream.get()>>>(
-        candidates.rows.data(),
-        target.rows,
-        candidates.distances.data(),
-        size,
-        keys.data(),
-        order.data());
-      std::size_t sort_bytes = 0;
-      CUDF_CUDA_TRY(cub::DeviceRadixSort::SortPairs(nullptr,
-                                                    sort_bytes,
-                                                    keys.data(),
-                                                    keys_sorted.data(),
-                                                    order.data(),
-                                                    order_sorted.data(),
-                                                    static_cast<int>(size),
-                                                    0,
-                                                    32 + row_bits,
-                                                    stream.get()));
-      rmm::device_buffer temp(sort_bytes, stream, mr);
-      CUDF_CUDA_TRY(cub::DeviceRadixSort::SortPairs(temp.data(),
-                                                    sort_bytes,
-                                                    keys.data(),
-                                                    keys_sorted.data(),
-                                                    order.data(),
-                                                    order_sorted.data(),
-                                                    static_cast<int>(size),
-                                                    0,
-                                                    32 + row_bits,
-                                                    stream.get()));
-      screen_merge_kernel<<<grid_for(size), kBlock, 0, stream.get()>>>(keys_sorted.data(),
-                                                                       order_sorted.data(),
-                                                                       candidates.distances.data(),
-                                                                       candidates.ids.data(),
-                                                                       size,
-                                                                       target.id_map,
-                                                                       target.id_base,
-                                                                       target.distances,
-                                                                       target.neighbors,
-                                                                       target.k);
+      screen_targets_kernel<<<grid_for(size), kBlock, 0, stream.get()>>>(candidates.rows.data(),
+                                                                         candidates.ids.data(),
+                                                                         size,
+                                                                         target.rows,
+                                                                         target.id_map,
+                                                                         target.id_base);
       CUDF_CHECK_CUDA(stream.get());
-      // Its keys go with this scope, and a concurrent task may be handed their memory.
+      merge_candidates(
+        target.distances, target.neighbors, target.n_rows, target.k, candidates, size, stream, mr);
+      // The merge's scratch is gone, and a concurrent task may be handed its memory.
       stream.sync();
       size = 0;
     };
@@ -2317,7 +2188,7 @@ void screened_topk_fold(raft::device_resources const& res,
           selected_cols.data(), t, K),
         /*select_min=*/true,
         /*sorted=*/true);
-      screen_select_kernel<<<grid_for(t), kBlock, 0, stream.get()>>>(
+      screen_select_kernel<<<blocks_for(t), kBlock, 0, stream.get()>>>(
         selected.data(),
         selected_cols.data(),
         t,
@@ -2336,11 +2207,7 @@ void screened_topk_fold(raft::device_resources const& res,
         counters.data() + 1,
         static_cast<unsigned long long>(room - size));
       CUDF_CHECK_CUDA(stream.get());
-      CUDF_CUDA_TRY(cudaMemcpyAsync(seen,
-                                    counters.data(),
-                                    2 * sizeof(unsigned long long),
-                                    cudaMemcpyDeviceToHost,
-                                    stream.get()));
+      copy_async(seen, counters.data(), 2, cudaMemcpyDeviceToHost, stream);
       stream.sync();
       size += static_cast<int64_t>(seen[0]);
       if (2 * static_cast<int64_t>(seen[1]) > t) {

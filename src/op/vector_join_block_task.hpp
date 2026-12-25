@@ -22,6 +22,7 @@
 // members, which sirius_physical_vector_join_stream.cpp calls in order; each group of declarations
 // names its file.
 
+#include "cuda/vss/brute_force_search.hpp"
 #include "cuda/vss/brute_force_threshold.hpp"
 #include "cuda/vss/cudf_raft_interop.hpp"
 #include "downgrade/memory_room.hpp"
@@ -106,6 +107,12 @@ void copy_earlier_keys(cudf::column_view const& keys,
                        std::string const& name,
                        ::cuda::stream_ref stream,
                        rmm::device_async_resource_ref mr);
+
+/// @p rows with @p by added to each.
+std::unique_ptr<cudf::column> shift_rows(std::unique_ptr<cudf::column> rows,
+                                         std::int64_t by,
+                                         ::cuda::stream_ref stream,
+                                         rmm::device_async_resource_ref mr);
 
 bool search_can_shrink(std::exception const& thrown);
 
@@ -384,12 +391,11 @@ class sirius_physical_vector_join_stream::block_task {
   // vector_join_block_load.cpp
   void load_rows();
   template <typename Append>
-  bool load_pieces_concurrently(std::size_t first_piece,
-                                std::size_t reads,
-                                std::size_t& reading,
-                                double& read_s,
-                                double& append_s,
-                                Append&& append);
+  bool load_pieces(
+    std::size_t reads, std::size_t& reading, double& read_s, double& append_s, Append&& append);
+  template <typename Append>
+  bool load_pieces_concurrently(
+    std::size_t reads, std::size_t& reading, double& read_s, double& append_s, Append&& append);
   void room_for_rows_on_device();
   void record_load_peak();
 
@@ -407,10 +413,17 @@ class sirius_physical_vector_join_stream::block_task {
 
   // vector_join_exhaustive_search.cpp
   void prepare_rows_for_pairs();
+  void keep_corpus_edges(vss::threshold_join_result&& edges,
+                         std::int64_t first_row,
+                         std::int64_t base,
+                         cudf::column const* row_ids = nullptr);
   [[nodiscard]] std::optional<vss::pair_schedule::step> search_pair();
 
   // vector_join_block_answer.cpp
   [[nodiscard]] std::unique_ptr<operator_data> pair_answer();
+  [[nodiscard]] std::unique_ptr<operator_data> count_answer();
+  [[nodiscard]] std::shared_ptr<cucascade::data_batch> batch_of(
+    std::vector<std::unique_ptr<cudf::column>>&& cols);
 
   /// A build task's output: nothing goes on to materialize.
   [[nodiscard]] std::unique_ptr<operator_data> no_answer() { return output({}); }
@@ -436,6 +449,12 @@ class sirius_physical_vector_join_stream::block_task {
   [[nodiscard]] bool must_flush();
   void flush_radius();
   void note_radius_part(std::int64_t pairs, bool may_stop = false);
+  void keep_pairs(vss::kept_pairs&& pairs);
+  void keep_pairs(std::unique_ptr<cudf::column> left,
+                  std::unique_ptr<cudf::column> neighbors,
+                  std::unique_ptr<cudf::column> distances,
+                  bool may_stop = false);
+  void keep_edges(std::unique_ptr<cudf::column> left, vss::threshold_join_result&& edges);
   void fold_best(std::int32_t const* rows,
                  std::int64_t const* ids,
                  float const* distances,
@@ -644,6 +663,10 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
 
   // vector_join_candidate_flush.cpp
   [[nodiscard]] bool joins_group(std::int64_t m, std::int64_t n);
+  [[nodiscard]] bounded_slice part_of(bounded_slice const& sl,
+                                      std::int64_t first,
+                                      std::int64_t n) const;
+  void add_to_group(bounded_slice const& sl, bool may_defer);
   void launch_bounded(bounded_slice const& sl);
   void launch_bounded_untimed(bounded_slice const& sl);
   [[nodiscard]] std::int64_t read_count();
@@ -702,6 +725,15 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   [[nodiscard]] bool first_met_rule(rmm::device_uvector<std::int32_t>& clusters);
 
   // vector_join_clustered_chunks.cpp
+  void send_host_rows(std::int64_t const* host_rows, std::int64_t n);
+  [[nodiscard]] vss::knn_result rank_fp32(vss::dataset_matrix_view slice_view,
+                                          vss::dataset_matrix_view queries,
+                                          std::int64_t k,
+                                          cuvs::distance::DistanceType metric);
+  void make_exact(vss::knn_result const& knn,
+                  std::int64_t m,
+                  std::size_t j,
+                  vss::exact_rows const& source);
   void bound_first_met(std::size_t j, float const* chunk_data, std::int64_t chunk_n);
   void rank_on_host_rows(chunk_cluster_run const& slice,
                          std::size_t j,
@@ -766,6 +798,10 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   void gather_routed_probe(std::int64_t m, std::int64_t const* rows_c);
   [[nodiscard]] bool search_bounded_slice(chunk_rows const& rows, routed_slice const& rs);
   void search_radius_slice(routed_slice const& rs);
+  void keep_slice_edges(vss::threshold_join_result&& edges,
+                        std::int64_t const* rows_c,
+                        std::int64_t id_base,
+                        std::int64_t const* id_map);
   void search_ranked_slice(chunk_rows const& rows, routed_slice const& rs);
   [[nodiscard]] bool search_slice_of_pair(std::size_t run,
                                           vss::dataset_matrix_view slice_view,
@@ -788,14 +824,13 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   [[nodiscard]] float half_lists_filter_bound() const;
 
   // vector_join_settles.cpp
-  void append_radius_pairs(vss::radius_pairs& kept);
-
   /// Open pairs a radius join logs before it settles them (settle_half_radius()): 16 bytes each
   /// on the host, whatever share of the pairs straddles the radius.
   static constexpr std::size_t kHalfRadiusLogPairs = std::size_t{1} << 22;
 
   [[nodiscard]] static std::size_t read_half_radius_log_pairs();
   void half_radius_flush();
+  void append_to_log(vss::kept_pairs const& open);
   void settle_half_radius(bool last);
   void select_settled(vss::log_vectors log,
                       std::vector<std::int32_t>& rows,

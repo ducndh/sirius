@@ -32,6 +32,7 @@
 #include "vss/block_host_rows.hpp"
 #include "vss/bound_gemm.hpp"
 #include "vss/cluster_lists.hpp"
+#include "vss/device_copy.hpp"
 #include "vss/exact_rows.hpp"
 #include "vss/routed_edges.hpp"
 #include "vss/sirius_physical_vector_join_stream.hpp"
@@ -187,11 +188,7 @@ sirius_physical_vector_join_stream::clustered_search::carried_routing()
   }
   rmm::device_uvector<std::int32_t> out(host.size(), stream, mr);
   // From a pageable vector, so the copy has completed when the call returns.
-  CUDF_CUDA_TRY(cudaMemcpyAsync(out.data(),
-                                host.data(),
-                                host.size() * sizeof(std::int32_t),
-                                cudaMemcpyHostToDevice,
-                                stream.get()));
+  vss::copy_async(out.data(), host.data(), host.size(), cudaMemcpyHostToDevice, stream);
   return out;
 }
 
@@ -274,11 +271,11 @@ void sirius_physical_vector_join_stream::clustered_search::route_block()
         metric,
         stream,
         mr);
-      CUDF_CUDA_TRY(cudaMemcpyAsync(all.data() + at * plan.n_probes,
-                                    part.data(),
-                                    part.size() * sizeof(std::int32_t),
-                                    cudaMemcpyDeviceToDevice,
-                                    stream.get()));
+      vss::copy_async(all.data() + at * plan.n_probes,
+                      part.data(),
+                      part.size(),
+                      cudaMemcpyDeviceToDevice,
+                      stream);
       stream.sync();
     };
     if (st.probe_rows_on_host) {
@@ -600,11 +597,11 @@ void sirius_physical_vector_join_stream::clustered_search::plan_search()
         (st.probe_rows_on_host || !radius_join || _op._route_column)) {
       s.plan.half_probe = true;
       w.half_probe_error.resize(static_cast<std::size_t>(n_left));
-      CUDF_CUDA_TRY(cudaMemcpyAsync(w.half_probe_error.data(),
-                                    s.probe.half_error->data(),
-                                    w.half_probe_error.size() * sizeof(float),
-                                    cudaMemcpyDeviceToHost,
-                                    stream.get()));
+      vss::copy_async(w.half_probe_error.data(),
+                      s.probe.half_error->data(),
+                      w.half_probe_error.size(),
+                      cudaMemcpyDeviceToHost,
+                      stream);
       stream.sync();
     }
   }
@@ -810,11 +807,11 @@ void sirius_physical_vector_join_stream::clustered_search::search_fp32_rows()
                 ids.begin() + static_cast<std::ptrdiff_t>(at + n));
     w.reads.seconds += read_fp32_rows(part, rows.data());
     // From a pageable buffer: the call returns once the piece is copied out of it.
-    CUDF_CUDA_TRY(cudaMemcpyAsync(st.block_probe->data() + at * row_floats,
-                                  rows.data(),
-                                  n * row_floats * sizeof(float),
-                                  cudaMemcpyHostToDevice,
-                                  stream.get()));
+    vss::copy_async(st.block_probe->data() + at * row_floats,
+                    rows.data(),
+                    n * row_floats,
+                    cudaMemcpyHostToDevice,
+                    stream);
   }
   if (s.unit_probe) {
     vss::normalize_rows(st.queries.data_handle(), n_left, dim, s.unit_probe->data(), stream);

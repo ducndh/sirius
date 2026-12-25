@@ -1705,6 +1705,43 @@ class rewriter {
     return copy;
   }
 
+  /// The scan of the vector join @p bind describes, every column read: over the plans of the sides
+  /// the join takes as input (null for one read from its pin), estimated at @p per_probe rows for
+  /// each of @p probe_rows.
+  unique_ptr<duckdb::LogicalGet> join_scan(
+    SiriusVectorJoinBindData&& bind,
+    duckdb::vector<duckdb::LogicalType> const& returned_types,
+    duckdb::vector<std::string> const& returned_names,
+    unique_ptr<LogicalOperator> probe,
+    unique_ptr<LogicalOperator> corpus,
+    duckdb::idx_t probe_rows,
+    duckdb::idx_t per_probe)
+  {
+    auto& entry = duckdb::Catalog::GetEntry<duckdb::TableFunctionCatalogEntry>(
+      _context, SYSTEM_CATALOG, DEFAULT_SCHEMA, "sirius_knn_join_rel");
+    auto get = duckdb::make_uniq<duckdb::LogicalGet>(
+      _binder.GenerateTableIndex(),
+      duckdb::BoundTableFunction(entry.functions.GetFunctionByOffset(0)),
+      duckdb::make_uniq<SiriusVectorJoinBindData>(std::move(bind)),
+      returned_types,
+      duckdb::StringsToIdentifiers(returned_names));
+    for (std::size_t i = 0; i < returned_types.size(); ++i) {
+      get->AddColumnId(i);
+    }
+    if (probe) {
+      get->input_table_types = probe->types;
+      for (auto const& name :
+           get->bind_data->Cast<SiriusVectorJoinBindData>().req.left.relation_columns) {
+        get->input_table_names.emplace_back(name);
+      }
+      get->children.push_back(std::move(probe));
+    }
+    if (corpus) { get->children.push_back(std::move(corpus)); }
+    get->SetEstimatedCardinality(std::max<duckdb::idx_t>(probe_rows, 1) * per_probe);
+    get->ResolveOperatorTypes();
+    return get;
+  }
+
   /// use_lists for a corpus relation the join scans: named after the table it reads, when it is
   /// one, for the log.
   bool use_lists_over_scan(vector_join_request& req,
@@ -2680,32 +2717,16 @@ class rewriter {
       use_lists_over_scan(req, *corpus, right_rows, static_cast<double>(probe_rows));
     }
 
-    auto& entry = duckdb::Catalog::GetEntry<duckdb::TableFunctionCatalogEntry>(
-      _context, SYSTEM_CATALOG, DEFAULT_SCHEMA, "sirius_knn_join_rel");
-    auto function          = duckdb::BoundTableFunction(entry.functions.GetFunctionByOffset(0));
-    auto const table_index = _binder.GenerateTableIndex();
-    auto get               = duckdb::make_uniq<duckdb::LogicalGet>(
-      table_index,
-      function,
-      duckdb::make_uniq<SiriusVectorJoinBindData>(std::move(bind)),
-      returned_types,
-      duckdb::StringsToIdentifiers(returned_names));
-    for (std::size_t i = 0; i < returned_types.size(); ++i) {
-      get->AddColumnId(i);
-    }
-    if (!probe_pinned) {
-      get->input_table_types = probe->types;
-      for (auto const& name :
-           get->bind_data->Cast<SiriusVectorJoinBindData>().req.left.relation_columns) {
-        get->input_table_names.emplace_back(name);
-      }
-      get->children.push_back(std::move(probe));
-    }
-    if (!pinned) { get->children.push_back(std::move(corpus)); }
-    get->SetEstimatedCardinality(std::max<duckdb::idx_t>(probe_rows, 1) *
-                                 static_cast<duckdb::idx_t>(k));
-    get->ResolveOperatorTypes();
-    auto* get_ptr = get.get();
+    auto get = join_scan(std::move(bind),
+                         returned_types,
+                         returned_names,
+                         probe_pinned ? nullptr : std::move(probe),
+                         pinned ? nullptr : std::move(corpus),
+                         probe_rows,
+                         static_cast<duckdb::idx_t>(k));
+
+    auto* get_ptr          = get.get();
+    auto const table_index = get->table_index;
 
     // The replaced operator's columns keep their positions: probe columns pass through, subquery
     // columns become corpus columns or the score, and one of the pair's vectors -- which only
@@ -3092,30 +3113,16 @@ class rewriter {
     bind.probe_is_relation = true;
     use_lists_over_scan(req, *corpus, corpus_rows, static_cast<double>(probe_rows));
 
-    auto& entry = duckdb::Catalog::GetEntry<duckdb::TableFunctionCatalogEntry>(
-      _context, SYSTEM_CATALOG, DEFAULT_SCHEMA, "sirius_knn_join_rel");
-    auto function = duckdb::BoundTableFunction(entry.functions.GetFunctionByOffset(0));
+    auto get = join_scan(std::move(bind),
+                         returned_types,
+                         returned_names,
+                         std::move(probe),
+                         std::move(corpus),
+                         probe_rows,
+                         10);
 
-    auto const table_index = _binder.GenerateTableIndex();
-    auto get               = duckdb::make_uniq<duckdb::LogicalGet>(
-      table_index,
-      function,
-      duckdb::make_uniq<SiriusVectorJoinBindData>(std::move(bind)),
-      returned_types,
-      duckdb::StringsToIdentifiers(returned_names));
-    for (std::size_t i = 0; i < returned_types.size(); ++i) {
-      get->AddColumnId(i);
-    }
-    get->input_table_types = probe->types;
-    for (auto const& name :
-         get->bind_data->Cast<SiriusVectorJoinBindData>().req.left.relation_columns) {
-      get->input_table_names.emplace_back(name);
-    }
-    get->children.push_back(std::move(probe));
-    get->children.push_back(std::move(corpus));
-    get->SetEstimatedCardinality(std::max<duckdb::idx_t>(probe_rows, 1) * 10);
-    get->ResolveOperatorTypes();
-    auto* get_ptr = get.get();
+    auto* get_ptr          = get.get();
+    auto const table_index = get->table_index;
 
     ColumnBinding const score{table_index, duckdb::ProjectionIndex(score_pos)};
     // Residual conjuncts: everything but the threshold, plus the strict edge the inclusive
@@ -3500,30 +3507,16 @@ class rewriter {
     bind.right_rows        = right_rows;
     bind.probe_is_relation = !probe_pinned;
 
-    auto& entry = duckdb::Catalog::GetEntry<duckdb::TableFunctionCatalogEntry>(
-      _context, SYSTEM_CATALOG, DEFAULT_SCHEMA, "sirius_knn_join_rel");
-    auto function          = duckdb::BoundTableFunction(entry.functions.GetFunctionByOffset(0));
-    auto const table_index = _binder.GenerateTableIndex();
-    auto get               = duckdb::make_uniq<duckdb::LogicalGet>(
-      table_index,
-      function,
-      duckdb::make_uniq<SiriusVectorJoinBindData>(std::move(bind)),
-      returned_types,
-      duckdb::StringsToIdentifiers(returned_names));
-    for (std::size_t i = 0; i < returned_types.size(); ++i) {
-      get->AddColumnId(i);
-    }
-    if (!probe_pinned) {
-      get->input_table_types = probe->types;
-      for (auto const& name :
-           get->bind_data->Cast<SiriusVectorJoinBindData>().req.left.relation_columns) {
-        get->input_table_names.emplace_back(name);
-      }
-      get->children.push_back(std::move(probe));
-    }
-    get->SetEstimatedCardinality(std::max<duckdb::idx_t>(probe_rows, 1) * 10);
-    get->ResolveOperatorTypes();
-    auto* get_ptr = get.get();
+    auto get = join_scan(std::move(bind),
+                         returned_types,
+                         returned_names,
+                         probe_pinned ? nullptr : std::move(probe),
+                         nullptr,
+                         probe_rows,
+                         10);
+
+    auto* get_ptr          = get.get();
+    auto const table_index = get->table_index;
 
     unique_ptr<LogicalOperator> in_place = std::move(get);
     // A constant comparison the operator evaluates itself, masking the corpus before the search
@@ -3537,17 +3530,11 @@ class rewriter {
       static_cast<double>(get_ptr->bind_data->Cast<SiriusVectorJoinBindData>().left_rows));
     auto device_filter = [&](const duckdb::TableFilter& f, const duckdb::LogicalType& column) {
       if (via_lists) { return false; }
-      auto comparable = [](const duckdb::LogicalType& t) {
-        return (t.IsIntegral() && t.id() != duckdb::LogicalTypeId::HUGEINT &&
-                t.id() != duckdb::LogicalTypeId::UHUGEINT) ||
-               t.id() == duckdb::LogicalTypeId::FLOAT || t.id() == duckdb::LogicalTypeId::DOUBLE ||
-               t.id() == duckdb::LogicalTypeId::BOOLEAN || t.id() == duckdb::LogicalTypeId::VARCHAR;
-      };
-      if (!comparable(column)) { return false; }
+      if (!device_comparable(column)) { return false; }
       auto const comparisons = constant_comparisons_of(f);
       return comparisons &&
              std::all_of(comparisons->begin(), comparisons->end(), [&](auto const& c) {
-               return !c.constant.IsNull() && comparable(c.constant.type());
+               return !c.constant.IsNull() && device_comparable(c.constant.type());
              });
     };
     auto filter = duckdb::make_uniq<duckdb::LogicalFilter>();

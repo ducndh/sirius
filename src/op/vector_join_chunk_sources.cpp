@@ -231,18 +231,7 @@ class host_pinned_chunk_source : public vector_chunk_source {
         space, bytes, "[sirius_physical_vector_join_stream] host chunk " + std::to_string(i));
     }
 
-    auto const batch_id = sirius::get_next_batch_id();
-    auto batch          = cucascade::data_batch::make(
-      batch_id,
-      std::move(data_rep),
-      telemetry::quent_data_batch_probe::create(_telemetry_info, batch_id));
-
-    {
-      auto mut = batch->to_mutable();
-      mut.convert_to<cucascade::gpu_table_representation>(
-        sirius::converter_registry::get(), &space, stream);
-      mut.rebind_stream(stream);  // the converter binds the copy to its own stream
-    }
+    auto batch       = vss::device_copy_of(std::move(data_rep), space, stream, _telemetry_info);
     auto const table = sirius::get_cudf_table_view(*batch);
     return staged_vector_chunk{table.column(0), std::move(batch)};
   }
@@ -947,17 +936,7 @@ class materialized_chunk_source : public vector_chunk_source {
     }
     note_read(bytes);
 
-    auto const batch_id = sirius::get_next_batch_id();
-    auto staged         = cucascade::data_batch::make(
-      batch_id,
-      std::move(data_rep),
-      telemetry::quent_data_batch_probe::create(_telemetry_info, batch_id));
-    {
-      auto mut = staged->to_mutable();
-      mut.convert_to<cucascade::gpu_table_representation>(
-        sirius::converter_registry::get(), &space, stream);
-      mut.rebind_stream(stream);  // the converter binds the copy to its own stream
-    }
+    auto staged      = vss::device_copy_of(std::move(data_rep), space, stream, _telemetry_info);
     auto const table = sirius::get_cudf_table_view(*staged);
     return widened(staged_vector_chunk{table.column(0), std::move(staged), std::move(ro)},
                    space,

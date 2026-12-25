@@ -348,6 +348,29 @@ std::size_t pinned_column_chunk_count(const scan_manager::pinned_entry& pin,
   return it->second.size();
 }
 
+std::shared_ptr<::cucascade::data_batch> device_copy_of(
+  std::unique_ptr<::cucascade::idata_representation> host_columns,
+  ::cucascade::memory::memory_space& space,
+  ::cuda::stream_ref stream,
+  telemetry::batch_telemetry_info const& telemetry_info,
+  ::cucascade::memory::reservation* reservation)
+{
+  auto const batch_id = sirius::get_next_batch_id();
+  auto batch          = cucascade::data_batch::make(
+    batch_id,
+    std::move(host_columns),
+    telemetry::quent_data_batch_probe::create(telemetry_info, batch_id));
+  auto copy       = batch->to_mutable();
+  auto& to_device = sirius::converter_registry::get();
+  if (reservation != nullptr) {
+    copy.convert_to<cucascade::gpu_table_representation>(to_device, *reservation, stream);
+  } else {
+    copy.convert_to<cucascade::gpu_table_representation>(to_device, &space, stream);
+  }
+  copy.rebind_stream(stream);
+  return batch;
+}
+
 namespace {
 
 /// @ref stage_pinned_column_chunk, except that with @p may_decline a chunk whose own reservation
@@ -402,26 +425,8 @@ std::optional<staged_pinned_chunk> stage_chunk(
     }
   }
 
-  auto const batch_id = sirius::get_next_batch_id();
-  auto batch          = cucascade::data_batch::make(
-    batch_id,
-    std::move(data_rep),
-    telemetry::quent_data_batch_probe::create(telemetry_info, batch_id));
-  {
-    auto mut = batch->to_mutable();
-    if (reservation) {
-      mut.convert_to<cucascade::gpu_table_representation>(
-        sirius::converter_registry::get(), *reservation, stream);
-    } else {
-      mut.convert_to<cucascade::gpu_table_representation>(
-        sirius::converter_registry::get(), &gpu_space, stream);
-    }
-    // The converter copies on a stream of its own and binds the copy to it, so the copy's free
-    // would be ordered behind nothing the caller does: dropping the chunk right after enqueueing a
-    // gather on `stream` hands its memory back while the gather still reads it, and another task
-    // can overwrite it first. Freed on the reading stream instead.
-    mut.rebind_stream(stream);
-  }
+  auto batch =
+    device_copy_of(std::move(data_rep), gpu_space, stream, telemetry_info, reservation.get());
   auto view = sirius::get_cudf_table_view(*batch).column(0);
   return staged_pinned_chunk{view, std::move(batch), std::move(reservation)};
 }

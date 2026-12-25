@@ -35,6 +35,7 @@
 #include "vss/bound_gemm.hpp"
 #include "vss/cluster_fold.hpp"
 #include "vss/cluster_lists.hpp"
+#include "vss/device_copy.hpp"
 #include "vss/exact_rows.hpp"
 #include "vss/pinned_column.hpp"
 #include "vss/routed_edges.hpp"
@@ -93,6 +94,64 @@ class sync_stream_on_throw {
 
 }  // namespace
 
+/// Gathers @p n of the block's rows, kept on the host, into @ref routed_queries.
+void sirius_physical_vector_join_stream::clustered_search::send_host_rows(
+  std::int64_t const* host_rows, std::int64_t n)
+{
+  auto const floats = static_cast<std::size_t>(n * dim);
+  auto* const gathered =
+    w.query_stage.next(std::max(floats, static_cast<std::size_t>(routed_queries->size())));
+  st.host_rows->gather(host_rows, static_cast<std::size_t>(n), gathered);
+  vss::copy_async(routed_queries->data(), gathered, floats, cudaMemcpyHostToDevice, stream);
+  w.query_stage.sent(stream);
+}
+
+/// Each query's @p k nearest of a slice by FP32 distances: the GEMM where it has the metric.
+vss::knn_result sirius_physical_vector_join_stream::clustered_search::rank_fp32(
+  vss::dataset_matrix_view slice_view,
+  vss::dataset_matrix_view queries,
+  std::int64_t k,
+  cuvs::distance::DistanceType metric)
+{
+  return gemm_search_enabled() && vss::gemm_search_supports(metric)
+           ? vss::gemm_topk(res, slice_view, queries, k, metric, mr)
+           : vss::brute_force_knn_untrimmed(
+               res, vss::brute_force_build(res, slice_view, metric), queries, k, mr);
+}
+
+/// Replaces the ranked distances of the first @p m rows of @ref routed_queries by exact ones, read
+/// from the slice's rows (@p source). When those rows are half copies of chunk @p j, by the upper
+/// end of each distance's interval, so the largest of k is still a bound.
+void sirius_physical_vector_join_stream::clustered_search::make_exact(vss::knn_result const& knn,
+                                                                      std::int64_t m,
+                                                                      std::size_t j,
+                                                                      vss::exact_rows const& source)
+{
+  auto* const distances = knn.distances->mutable_view().data<float>();
+  vss::exact_distances(routed_queries->data(),
+                       nullptr,
+                       knn.k,
+                       knn.neighbors->view().data<std::int64_t>(),
+                       distances,
+                       m * knn.k,
+                       source,
+                       dim,
+                       stream,
+                       mr,
+                       nullptr,
+                       0.f,
+                       ip);
+  if (!plan.half_intervals) { return; }
+  vss::half_interval_upper(distances,
+                           nullptr,
+                           0,
+                           nullptr,
+                           bound_rounding(j),
+                           vss::half_interval_widening(dim),
+                           m * knn.k,
+                           stream);
+}
+
 /// Bounds the rows chunk @p j's clusters lead (first_met_rule()): each is ranked against its
 /// cluster's run here in FP32, and the largest of its k exact distances becomes its bound, before
 /// the chunk's filter reads it.
@@ -123,11 +182,7 @@ void sirius_physical_vector_join_stream::clustered_search::bound_first_met(std::
   }
   rmm::device_uvector<float const*> device_bases(bases.size(), stream, mr);
   // From a pageable vector, so the copy has completed when the call returns.
-  CUDF_CUDA_TRY(cudaMemcpyAsync(device_bases.data(),
-                                bases.data(),
-                                bases.size() * sizeof(float const*),
-                                cudaMemcpyHostToDevice,
-                                stream.get()));
+  vss::copy_async(device_bases.data(), bases.data(), bases.size(), cudaMemcpyHostToDevice, stream);
   std::vector<std::int64_t> host_rows_c;
   for (std::size_t i = 0; i < met.size(); ++i) {
     auto const& slice     = runs[met[i]];
@@ -145,22 +200,10 @@ void sirius_physical_vector_join_stream::clustered_search::bound_first_met(std::
       auto const* rows_c = s.routed_rows + edge_begin[c] + at;
       if (st.probe_rows_on_host) {
         host_rows_c.resize(static_cast<std::size_t>(m));
-        CUDF_CUDA_TRY(cudaMemcpyAsync(host_rows_c.data(),
-                                      rows_c,
-                                      host_rows_c.size() * sizeof(std::int64_t),
-                                      cudaMemcpyDeviceToHost,
-                                      stream.get()));
+        vss::copy_async(
+          host_rows_c.data(), rows_c, host_rows_c.size(), cudaMemcpyDeviceToHost, stream);
         stream.sync();
-        auto const floats = static_cast<std::size_t>(m * dim);
-        auto* const gathered =
-          w.query_stage.next(std::max(floats, static_cast<std::size_t>(routed_queries->size())));
-        st.host_rows->gather(host_rows_c.data(), static_cast<std::size_t>(m), gathered);
-        CUDF_CUDA_TRY(cudaMemcpyAsync(routed_queries->data(),
-                                      gathered,
-                                      floats * sizeof(float),
-                                      cudaMemcpyHostToDevice,
-                                      stream.get()));
-        w.query_stage.sent(stream);
+        send_host_rows(host_rows_c.data(), m);
       } else {
         vss::gather_rows(
           s.search_queries.data_handle(), dim, rows_c, m, routed_queries->data(), stream);
@@ -168,38 +211,8 @@ void sirius_physical_vector_join_stream::clustered_search::bound_first_met(std::
       auto const queries_view =
         raft::make_device_matrix_view<const float, std::int64_t, raft::row_major>(
           routed_queries->data(), m, dim);
-      auto const knn =
-        gemm_search_enabled() && vss::gemm_search_supports(plan.search_metric)
-          ? vss::gemm_topk(res, slice_view, queries_view, k_join, plan.search_metric, mr)
-          : vss::brute_force_knn_untrimmed(
-              res,
-              vss::brute_force_build(res, slice_view, plan.search_metric),
-              queries_view,
-              k_join,
-              mr);
-      vss::exact_distances(routed_queries->data(),
-                           nullptr,
-                           knn.k,
-                           knn.neighbors->view().data<std::int64_t>(),
-                           knn.distances->mutable_view().data<float>(),
-                           m * knn.k,
-                           source,
-                           dim,
-                           stream,
-                           mr,
-                           nullptr,
-                           0.f,
-                           ip);
-      if (plan.half_intervals) {
-        vss::half_interval_upper(knn.distances->mutable_view().data<float>(),
-                                 nullptr,
-                                 0,
-                                 nullptr,
-                                 bound_rounding(j),
-                                 vss::half_interval_widening(dim),
-                                 m * knn.k,
-                                 stream);
-      }
+      auto const knn = rank_fp32(slice_view, queries_view, k_join, plan.search_metric);
+      make_exact(knn, m, j, source);
       if (knn.k == k_join) {
         vss::lower_bound_to_row_max(
           knn.distances->view().data<float>(), rows_c, m, knn.k, s.probe.bound->data(), stream);
@@ -239,61 +252,24 @@ void sirius_physical_vector_join_stream::clustered_search::rank_on_host_rows(
     w.nearest_rows.resize(static_cast<std::size_t>(w.nearest_at.back()));
     for (std::size_t c = 0; c < nearest_edges.size(); ++c) {
       if (nearest_edges[c] == 0) { continue; }
-      CUDF_CUDA_TRY(
-        cudaMemcpyAsync(w.nearest_rows.data() + w.nearest_at[c],
-                        s.routed_rows + edge_begin[c],
-                        static_cast<std::size_t>(nearest_edges[c]) * sizeof(std::int64_t),
-                        cudaMemcpyDeviceToHost,
-                        stream.get()));
+      vss::copy_async(w.nearest_rows.data() + w.nearest_at[c],
+                      s.routed_rows + edge_begin[c],
+                      static_cast<std::size_t>(nearest_edges[c]),
+                      cudaMemcpyDeviceToHost,
+                      stream);
     }
     stream.sync();
   }
   auto const* host_rows_c = w.nearest_rows.data() + w.nearest_at[cluster];
   auto const piece_rows   = static_cast<std::int64_t>(routed_queries->size()) / dim;
-  auto const ranked       = plan.search_metric;
   for (std::int64_t at = 0; at < m; at += piece_rows) {
-    auto const n      = std::min(piece_rows, m - at);
-    auto const floats = static_cast<std::size_t>(n * dim);
-    auto* const gathered =
-      w.query_stage.next(std::max(floats, static_cast<std::size_t>(routed_queries->size())));
-    st.host_rows->gather(host_rows_c + at, static_cast<std::size_t>(n), gathered);
-    CUDF_CUDA_TRY(cudaMemcpyAsync(routed_queries->data(),
-                                  gathered,
-                                  floats * sizeof(float),
-                                  cudaMemcpyHostToDevice,
-                                  stream.get()));
-    w.query_stage.sent(stream);
+    auto const n = std::min(piece_rows, m - at);
+    send_host_rows(host_rows_c + at, n);
     auto const queries_view =
       raft::make_device_matrix_view<const float, std::int64_t, raft::row_major>(
         routed_queries->data(), n, dim);
-    auto const knn =
-      gemm_search_enabled() && vss::gemm_search_supports(ranked)
-        ? vss::gemm_topk(res, slice_view, queries_view, k_eff, ranked, mr)
-        : vss::brute_force_knn_untrimmed(
-            res, vss::brute_force_build(res, slice_view, ranked), queries_view, k_eff, mr);
-    vss::exact_distances(routed_queries->data(),
-                         nullptr,
-                         knn.k,
-                         knn.neighbors->view().data<std::int64_t>(),
-                         knn.distances->mutable_view().data<float>(),
-                         n * knn.k,
-                         source,
-                         dim,
-                         stream,
-                         mr,
-                         nullptr,
-                         0.f,
-                         ip);
-    if (plan.half_intervals) {
-      vss::half_interval_upper(knn.distances->mutable_view().data<float>(),
-                               nullptr,
-                               0,
-                               nullptr,
-                               bound_rounding(j),
-                               vss::half_interval_widening(dim),
-                               n * knn.k,
-                               stream);
-    }
+    auto const knn = rank_fp32(slice_view, queries_view, k_eff, plan.search_metric);
+    make_exact(knn, n, j, source);
     vss::fold_topk_rows(st.acc_distances->mutable_view().data<float>(),
                         st.acc_neighbors->mutable_view().data<std::int64_t>(),
                         k_join,
@@ -535,11 +511,8 @@ void sirius_physical_vector_join_stream::clustered_search::code_scanned_chunk(
   }
   rows.scan_blocks.emplace(bases.size(), stream, mr);
   // From a pageable vector, so the copy has completed when the call returns.
-  CUDF_CUDA_TRY(cudaMemcpyAsync(rows.scan_blocks->data(),
-                                bases.data(),
-                                bases.size() * sizeof(float const*),
-                                cudaMemcpyHostToDevice,
-                                stream.get()));
+  vss::copy_async(
+    rows.scan_blocks->data(), bases.data(), bases.size(), cudaMemcpyHostToDevice, stream);
   if (sweep == 1) {
     // The chunk as the FLOAT16 lists would hold it: rounded rows, their norms, and the
     // largest rounding error and norm, which this chunk's filter limit allows for.
@@ -586,11 +559,11 @@ void sirius_physical_vector_join_stream::clustered_search::code_scanned_chunk(
       chunk_error.emplace(static_cast<std::size_t>(rows.n), stream, mr);
       chunk_error_base = rows.base;
       // From a pageable vector, so the copy has completed when the call returns.
-      CUDF_CUDA_TRY(cudaMemcpyAsync(chunk_error->data(),
-                                    _op._half_row_error.data() + rows.base,
-                                    static_cast<std::size_t>(rows.n) * sizeof(float),
-                                    cudaMemcpyHostToDevice,
-                                    stream.get()));
+      vss::copy_async(chunk_error->data(),
+                      _op._half_row_error.data() + rows.base,
+                      static_cast<std::size_t>(rows.n),
+                      cudaMemcpyHostToDevice,
+                      stream);
     }
     if (!(row_norm_max < 65504.f)) {
       throw std::runtime_error(
@@ -658,14 +631,7 @@ bool sirius_physical_vector_join_stream::clustered_search::search_bounded_slice(
       auto const from = std::max(i == 0 ? std::int64_t{0} : ends[i - 1], at);
       auto const to   = std::min(ends[i], at + slice_rows);
       if (from >= to) { continue; }
-      auto const o = from - at;
-      auto piece   = sl;
-      piece.x      = static_cast<std::byte const*>(sl.x) + o * dim * (plan.f16_bounded ? 2 : 1);
-      piece.x_sq   = static_cast<std::byte const*>(sl.x_sq) + o * 4;
-      piece.n      = to - from;
-      piece.id_base += o;
-      if (piece.id_map != nullptr) { piece.id_map += o; }
-      stretches[i].push_back(piece);
+      stretches[i].push_back(part_of(sl, from - at, to - from));
     }
     return true;
   }
@@ -683,33 +649,16 @@ bool sirius_physical_vector_join_stream::clustered_search::search_bounded_slice(
         }
       }
       auto const n = std::min(slice_rows - o, part);
-      auto piece   = sl;
-      piece.x      = static_cast<std::byte const*>(sl.x) + o * dim * (plan.f16_bounded ? 2 : 1);
-      piece.x_sq   = static_cast<std::byte const*>(sl.x_sq) + o * 4;
-      piece.n      = n;
-      piece.id_base += o;
-      if (piece.id_map != nullptr) { piece.id_map += o; }
-      launch_bounded(piece);
-      ++w.bounded_launches;
-      w.bounded_padded += ((n + 127) / 128) * ((m + 127) / 128);
-      group.push_back(piece);
+      add_to_group(part_of(sl, o, n), /*may_defer=*/false);
       o += n;
     }
     return !stopped_at;
   }
   if (plan.running_bound_rows > 0) {
     for (std::int64_t o = 0; o < slice_rows;) {
-      auto const n = std::min(slice_rows - o, w.running_piece - w.since_merge);
-      auto piece   = sl;
-      piece.x      = static_cast<std::byte const*>(sl.x) + o * dim * (plan.f16_bounded ? 2 : 1);
-      piece.x_sq   = static_cast<std::byte const*>(sl.x_sq) + o * 4;
-      piece.n      = n;
-      piece.id_base += o;
-      if (piece.id_map != nullptr) { piece.id_map += o; }
-      launch_bounded(piece);
-      ++w.bounded_launches;
-      w.bounded_padded += ((n + 127) / 128) * ((m + 127) / 128);
-      group.push_back(piece);
+      auto const n     = std::min(slice_rows - o, w.running_piece - w.since_merge);
+      auto const piece = part_of(sl, o, n);
+      add_to_group(piece, /*may_defer=*/false);
       o += n;
       w.since_merge += n;
       if (w.since_merge >= w.running_piece) {
@@ -729,14 +678,7 @@ bool sirius_physical_vector_join_stream::clustered_search::search_bounded_slice(
     }
     return true;
   }
-  if (joins_group(m, slice_rows)) {
-    deferred.push_back(sl);
-  } else {
-    launch_bounded(sl);
-  }
-  ++w.bounded_launches;
-  w.bounded_padded += ((slice_rows + 127) / 128) * ((m + 127) / 128);
-  group.push_back(sl);
+  add_to_group(sl, /*may_defer=*/true);
   if (group.size() >= plan.bounded_group) {
     check_group();
   } else {
@@ -757,8 +699,7 @@ void sirius_physical_vector_join_stream::clustered_search::search_radius_slice(
   auto const& queries_view = rs.queries_view;
   ++w.plain_slices;
   // Same construction as the exhaustive radius path: a slice's in-range pairs are
-  // final when produced, so they are appended, never folded, and there is no k. The
-  // kernel numbers query rows within the gathered matrix; rows_c maps them back.
+  // final when produced, so they are appended, never folded, and there is no k.
   auto edges = threshold_search(res,
                                 slice_view,
                                 queries_view,
@@ -768,44 +709,36 @@ void sirius_physical_vector_join_stream::clustered_search::search_radius_slice(
                                 0,
                                 count_only && !keyed,
                                 &w.slices_screen);
+  keep_slice_edges(std::move(edges), rows_c, id_base, id_map);
+}
+
+/// Keeps a slice search's pairs. The kernel numbers query rows within the gathered matrix, whose
+/// block rows are @p rows_c, and neighbors within the slice.
+void sirius_physical_vector_join_stream::clustered_search::keep_slice_edges(
+  vss::threshold_join_result&& edges,
+  std::int64_t const* rows_c,
+  std::int64_t id_base,
+  std::int64_t const* id_map)
+{
   if (count_only && !keyed) {
     note_radius_part(edges.n_edges);
-  } else if (edges.n_edges > 0) {
-    auto left = cudf::make_numeric_column(cudf::data_type{cudf::type_id::INT32},
-                                          vss::column_size(edges.n_edges, "vector join threshold"),
-                                          cudf::mask_state::UNALLOCATED,
-                                          stream,
-                                          mr);
-    vss::remap_radius_edges(edges.query_rows->view().data<std::int64_t>(),
-                            rows_c,
-                            left->mutable_view().data<std::int32_t>(),
-                            edges.neighbors->mutable_view().data<std::int64_t>(),
-                            edges.n_edges,
-                            id_base,
-                            stream,
-                            id_map);
-    if (best_only) {
-      fold_best(left->view().data<std::int32_t>(),
-                edges.neighbors->view().data<std::int64_t>(),
-                edges.distances->view().data<float>(),
-                edges.n_edges,
-                std::numeric_limits<float>::infinity(),
-                st.pin_keys,
-                nullptr);
-      return;
-    }
-    if (keyed) {
-      keep_keyed(left->view().data<std::int32_t>(),
-                 edges.neighbors->view().data<std::int64_t>(),
-                 edges.distances->view().data<float>(),
-                 edges.n_edges);
-      return;
-    }
-    found.left.push_back(std::move(left));
-    found.neighbors.push_back(std::move(edges.neighbors));
-    found.distances.push_back(std::move(edges.distances));
-    note_radius_part(edges.n_edges);
+    return;
   }
+  if (edges.n_edges == 0) { return; }
+  auto left = cudf::make_numeric_column(cudf::data_type{cudf::type_id::INT32},
+                                        vss::column_size(edges.n_edges, "vector join threshold"),
+                                        cudf::mask_state::UNALLOCATED,
+                                        stream,
+                                        mr);
+  vss::remap_radius_edges(edges.query_rows->view().data<std::int64_t>(),
+                          rows_c,
+                          left->mutable_view().data<std::int32_t>(),
+                          edges.neighbors->mutable_view().data<std::int64_t>(),
+                          edges.n_edges,
+                          id_base,
+                          stream,
+                          id_map);
+  keep_edges(std::move(left), std::move(edges));
 }
 
 /// The ranked search of a slice, folded into each row's top k: screened, or the GEMM over FP32,
@@ -885,43 +818,14 @@ void sirius_physical_vector_join_stream::clustered_search::search_ranked_slice(
         mr);
     }
     // A re-scored sweep 0 only sets each row's bound, so it keeps the GEMM.
-    auto const ranked = plan.rescore ? plan.search_metric : plan.ranked_metric;
-    return gemm_search_enabled() && vss::gemm_search_supports(ranked)
-             ? vss::gemm_topk(res, slice_view, queries_view, k_eff, ranked, mr)
-             : vss::brute_force_knn_untrimmed(
-                 res, vss::brute_force_build(res, slice_view, ranked), queries_view, k_eff, mr);
+    return rank_fp32(
+      slice_view, queries_view, k_eff, plan.rescore ? plan.search_metric : plan.ranked_metric);
   }();
 
   // Over a scanned corpus this sweep only sets each row's bound, the largest of its k
   // distances, so they are made exact first, read from the slice's rows. The accumulator
   // may then be out of order; only that largest distance is read before it is reset.
-  if (plan.scan_f16) {
-    auto const s = static_cast<std::size_t>(&slice - runs_of(rows.j).data());
-    vss::exact_distances(routed_queries->data(),
-                         nullptr,
-                         knn.k,
-                         knn.neighbors->view().data<std::int64_t>(),
-                         knn.distances->mutable_view().data<float>(),
-                         m * knn.k,
-                         rows.scan_source(s),
-                         dim,
-                         stream,
-                         mr,
-                         nullptr,
-                         0.f,
-                         ip);
-  }
-  if (plan.half_intervals) {
-    // The bound this sweep leaves is the largest of k upper ends.
-    vss::half_interval_upper(knn.distances->mutable_view().data<float>(),
-                             nullptr,
-                             0,
-                             nullptr,
-                             bound_rounding(rows.j),
-                             vss::half_interval_widening(dim),
-                             m * knn.k,
-                             stream);
-  }
+  if (plan.scan_f16) { make_exact(knn, m, rows.j, rows.scan_source(rs.run)); }
   // Fold in place: a row is routed to a cluster at most once, so the rows of one slice
   // are distinct and no two threads of the fold write the same accumulator row.
   vss::fold_topk_rows(st.acc_distances->mutable_view().data<float>(),
@@ -975,29 +879,7 @@ bool sirius_physical_vector_join_stream::clustered_search::search_slice_of_pair(
       continue;
     }
     call_rows = rows_for_next_call(call_rows, rows, edges->n_edges);
-    if (count_only) {
-      note_radius_part(edges->n_edges);
-    } else if (edges->n_edges > 0) {
-      auto left =
-        cudf::make_numeric_column(cudf::data_type{cudf::type_id::INT32},
-                                  vss::column_size(edges->n_edges, "vector join threshold"),
-                                  cudf::mask_state::UNALLOCATED,
-                                  stream,
-                                  mr);
-      vss::remap_radius_edges(edges->query_rows->view().data<std::int64_t>(),
-                              rows_c + at,
-                              left->mutable_view().data<std::int32_t>(),
-                              edges->neighbors->mutable_view().data<std::int64_t>(),
-                              edges->n_edges,
-                              id_base,
-                              stream,
-                              id_map);
-      auto const pairs = edges->n_edges;
-      found.left.push_back(std::move(left));
-      found.neighbors.push_back(std::move(edges->neighbors));
-      found.distances.push_back(std::move(edges->distances));
-      note_radius_part(pairs, /*may_stop=*/true);
-    }
+    keep_slice_edges(std::move(*edges), rows_c + at, id_base, id_map);
     at += rows;
     if (at < m && holds_enough_to_stop()) {
       stopped_at = rest_of_chunk(run, at, call_rows);

@@ -27,6 +27,7 @@
 #include "vss/bound_gemm.hpp"
 #include "vss/cagra_join_index.hpp"
 #include "vss/cagra_partitions.hpp"
+#include "vss/device_copy.hpp"
 #include "vss/join_result_shaping.hpp"
 #include "vss/pinned_column.hpp"
 #include "vss/sirius_physical_vector_join_stream.hpp"
@@ -343,11 +344,7 @@ vss::shaped_join_result sirius_physical_vector_join_stream::index_join_task(
     std::vector<std::int64_t> merged;
     vss::cagra_merge_partition_answers(
       *state.partition_answers, state.partition_answers->chunk_first[left_idx], n_left, merged);
-    CUDF_CUDA_TRY(cudaMemcpyAsync(ids,
-                                  merged.data(),
-                                  merged.size() * sizeof(std::int64_t),
-                                  cudaMemcpyHostToDevice,
-                                  stream.get()));
+    vss::copy_async(ids, merged.data(), merged.size(), cudaMemcpyHostToDevice, stream);
     vss::exact_distances(queries.data_handle(),
                          nullptr,
                          k_join,

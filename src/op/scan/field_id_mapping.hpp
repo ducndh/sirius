@@ -18,6 +18,13 @@ std::unordered_map<int32_t, std::size_t> index_parquet_field_ids(
 // Available scalar codecs; adapters qualify their own logical type profiles.
 std::optional<cudf::data_type> field_mapping_type(duckdb::LogicalType const&);
 
+/// A constant of the statement or the schema as a scalar of the device type @p type; a NULL one is
+/// an invalid scalar.
+std::unique_ptr<cudf::scalar> constant_scalar(duckdb::Value const& value,
+                                              cudf::data_type type,
+                                              ::cuda::stream_ref stream,
+                                              ::cuda::mr::device_resource_ref mr);
+
 struct field_requirement {
   int32_t id;
   duckdb::LogicalType type;

@@ -130,7 +130,7 @@ struct earlier_keys {
   bool differ{false};
 };
 
-/// Pairs taken out of a candidate buffer, or a join's best matches.
+/// Pairs taken out of a candidate buffer, or a join's best matches or settled pairs.
 struct kept_pairs {
   rmm::device_uvector<int32_t> rows;
   rmm::device_uvector<int64_t> ids;
@@ -152,6 +152,17 @@ kept_pairs take_pairs(int32_t const* rows,
                       bool take_sqrt,
                       ::cuda::stream_ref stream,
                       rmm::device_async_resource_ref mr);
+
+/// As take_pairs(), the pairs whose verdict[i] is @p want (half_verdicts()).
+kept_pairs take_verdict(int32_t const* rows,
+                        int64_t const* ids,
+                        float const* distances,
+                        int64_t n,
+                        uint8_t const* verdict,
+                        uint8_t want,
+                        bool take_sqrt,
+                        ::cuda::stream_ref stream,
+                        rmm::device_async_resource_ref mr);
 
 // A best-match join keeps, per probe row, only its nearest corpus row within the radius. The
 // pairs are folded into one (distance, id) per row as they arrive; and where the search filters

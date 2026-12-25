@@ -44,6 +44,7 @@ class memory_space;
 }  // namespace cucascade::memory
 namespace cucascade {
 class data_batch;
+class idata_representation;
 namespace memory {
 class reservation;
 }  // namespace memory
@@ -74,6 +75,18 @@ struct staged_pinned_column {
   std::vector<std::shared_ptr<::cucascade::data_batch>> owners;
   std::vector<std::shared_ptr<::cucascade::memory::reservation>> reservations;
 };
+
+/// A device copy of @p host_columns as a batch of its own, on @p reservation when it is given. The
+/// converter copies on a stream of its own and binds the copy to it, so the copy's free would be
+/// ordered behind nothing the caller does: dropping it right after enqueueing a gather on
+/// @p stream would hand its memory back while the gather still reads it, and another task could
+/// overwrite it first. It is freed on @p stream instead.
+[[nodiscard]] std::shared_ptr<::cucascade::data_batch> device_copy_of(
+  std::unique_ptr<::cucascade::idata_representation> host_columns,
+  ::cucascade::memory::memory_space& space,
+  ::cuda::stream_ref stream,
+  telemetry::batch_telemetry_info const& telemetry_info,
+  ::cucascade::memory::reservation* reservation = nullptr);
 
 /// One chunk of @ref staged_pinned_column. @c owner and @c reservation are null for a GPU-tier
 /// pin, where the view aliases the pinned chunk; for a HOST-tier pin they hold the staged copy

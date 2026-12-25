@@ -24,6 +24,7 @@
 #include "scan_manager/sirius_scan_manager.hpp"
 #include "sirius_context.hpp"
 #include "vss/device_accounting.hpp"
+#include "vss/device_copy.hpp"
 #include "vss/pinned_column.hpp"
 #include "vss/sirius_physical_vector_join_stream.hpp"
 #include "vss/spilled_read.hpp"
@@ -276,18 +277,11 @@ sirius_physical_vector_join_materialize::build_side_output_columns(
       throw std::runtime_error(
         "[sirius_physical_vector_join_materialize] build-side batch has no data representation");
     }
-    auto data_rep       = data->cast<cucascade::host_data_representation>().slice(out_cols);
-    auto const batch_id = sirius::get_next_batch_id();
-    auto staged         = cucascade::data_batch::make(
-      batch_id,
-      std::move(data_rep),
-      telemetry::quent_data_batch_probe::create(batch_telemetry(), batch_id));
-    {
-      auto mut = staged->to_mutable();
-      mut.convert_to<cucascade::gpu_table_representation>(
-        sirius::converter_registry::get(), &space, stream);
-      mut.rebind_stream(stream);
-    }
+    auto const staged =
+      vss::device_copy_of(data->cast<cucascade::host_data_representation>().slice(out_cols),
+                          space,
+                          stream,
+                          batch_telemetry());
     auto const table = sirius::get_cudf_table_view(*staged);
     for (std::size_t c = 0; c < num_output_columns; ++c) {
       parts[c].push_back(
@@ -378,18 +372,11 @@ sirius_physical_vector_join_materialize::probe_chunk_output_columns(
       throw std::runtime_error(
         "[sirius_physical_vector_join_materialize] probe-side batch has no data representation");
     }
-    auto data_rep       = data->cast<cucascade::host_data_representation>().slice(out_cols);
-    auto const batch_id = sirius::get_next_batch_id();
-    out.staged          = cucascade::data_batch::make(
-      batch_id,
-      std::move(data_rep),
-      telemetry::quent_data_batch_probe::create(batch_telemetry(), batch_id));
-    {
-      auto mut = out.staged->to_mutable();
-      mut.convert_to<cucascade::gpu_table_representation>(
-        sirius::converter_registry::get(), &space, stream);
-      mut.rebind_stream(stream);
-    }
+    out.staged =
+      vss::device_copy_of(data->cast<cucascade::host_data_representation>().slice(out_cols),
+                          space,
+                          stream,
+                          batch_telemetry());
     auto const table = sirius::get_cudf_table_view(*out.staged);
     for (std::size_t c = 0; c < num_output_columns; ++c) {
       out.views.push_back(table.column(static_cast<cudf::size_type>(c)));
@@ -518,11 +505,7 @@ std::unique_ptr<cudf::table> sirius_physical_vector_join_materialize::gather_rig
 
   std::vector<std::int64_t> rows(n);
   if (n > 0) {
-    CUDF_CUDA_TRY(cudaMemcpyAsync(rows.data(),
-                                  neighbors.data<std::int64_t>(),
-                                  n * sizeof(std::int64_t),
-                                  cudaMemcpyDeviceToHost,
-                                  stream.get()));
+    vss::copy_async(rows.data(), neighbors.data<std::int64_t>(), n, cudaMemcpyDeviceToHost, stream);
     stream.sync();
   }
   // Each row's chunk and its row within it.
@@ -580,11 +563,11 @@ std::unique_ptr<cudf::table> sirius_physical_vector_join_materialize::gather_rig
   // Each neighbour's chunk is the first whose end lies past it.
   auto ends = cudf::make_numeric_column(
     cudf::data_type{cudf::type_id::INT64}, n_chunks, cudf::mask_state::UNALLOCATED, stream, mr);
-  CUDF_CUDA_TRY(cudaMemcpyAsync(ends->mutable_view().data<std::int64_t>(),
-                                _right_chunk_ends.data(),
-                                _right_chunk_ends.size() * sizeof(std::int64_t),
-                                cudaMemcpyHostToDevice,
-                                stream.get()));
+  vss::copy_async(ends->mutable_view().data<std::int64_t>(),
+                  _right_chunk_ends.data(),
+                  _right_chunk_ends.size(),
+                  cudaMemcpyHostToDevice,
+                  stream);
   auto const chunk_of   = cudf::upper_bound(cudf::table_view{{ends->view()}},
                                           cudf::table_view{{neighbors}},
                                             {cudf::order::ASCENDING},
@@ -601,11 +584,11 @@ std::unique_ptr<cudf::table> sirius_physical_vector_join_materialize::gather_rig
   auto const n_needed   = needed_col->num_rows();
   std::vector<cudf::size_type> needed(static_cast<std::size_t>(n_needed));
   if (n_needed > 0) {
-    CUDF_CUDA_TRY(cudaMemcpyAsync(needed.data(),
-                                  needed_col->view().column(0).data<cudf::size_type>(),
-                                  needed.size() * sizeof(cudf::size_type),
-                                  cudaMemcpyDeviceToHost,
-                                  stream.get()));
+    vss::copy_async(needed.data(),
+                    needed_col->view().column(0).data<cudf::size_type>(),
+                    needed.size(),
+                    cudaMemcpyDeviceToHost,
+                    stream);
     stream.sync();
   }
   std::sort(needed.begin(), needed.end());
@@ -623,11 +606,11 @@ std::unique_ptr<cudf::table> sirius_physical_vector_join_materialize::gather_rig
   }
   auto shifts = cudf::make_numeric_column(
     cudf::data_type{cudf::type_id::INT64}, n_chunks, cudf::mask_state::UNALLOCATED, stream, mr);
-  CUDF_CUDA_TRY(cudaMemcpyAsync(shifts->mutable_view().data<std::int64_t>(),
-                                shift.data(),
-                                shift.size() * sizeof(std::int64_t),
-                                cudaMemcpyHostToDevice,
-                                stream.get()));
+  vss::copy_async(shifts->mutable_view().data<std::int64_t>(),
+                  shift.data(),
+                  shift.size(),
+                  cudaMemcpyHostToDevice,
+                  stream);
   auto const shift_of = cudf::gather(cudf::table_view{{shifts->view()}},
                                      chunk_of->view(),
                                      cudf::out_of_bounds_policy::DONT_CHECK,

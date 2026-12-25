@@ -751,13 +751,6 @@ duckdb::unique_ptr<sirius::op::sirius_physical_operator> make_side_scan(
   auto const names    = columns.GetColumnNames();
   auto const types    = columns.GetColumnTypes();
 
-  auto const it = std::find(names.begin(), names.end(), side.column);
-  if (it == names.end()) {
-    throw duckdb::InternalException("sirius_knn_join: vector column '" + side.column +
-                                    "' vanished between bind and plan");
-  }
-  auto const vec_idx = static_cast<duckdb::idx_t>(std::distance(names.begin(), it));
-
   duckdb::unique_ptr<duckdb::FunctionData> bind_data;
   auto scan_function = table_entry.GetScanFunction(context, bind_data);
 
@@ -765,38 +758,24 @@ duckdb::unique_ptr<sirius::op::sirius_physical_operator> make_side_scan(
   // batch order, so they have to travel in the batches the fold numbered -- not be re-read from
   // the table afterwards.
   duckdb::vector<duckdb::ColumnIndex> column_ids;
-  column_ids.emplace_back(vec_idx);
   duckdb::vector<duckdb::LogicalType> projected_types;
-  projected_types.push_back(types[vec_idx]);
-  for (auto const& out_col : side.output_columns) {
-    auto const out_it = std::find(names.begin(), names.end(), out_col);
-    if (out_it == names.end()) {
-      throw duckdb::InternalException("sirius_knn_join: output column '" + out_col +
+  auto const add = [&](std::string const& column) {
+    auto const it = std::find(names.begin(), names.end(), column);
+    if (it == names.end()) {
+      throw duckdb::InternalException("sirius_knn_join: column '" + column +
                                       "' vanished between bind and plan");
     }
-    auto const idx = static_cast<duckdb::idx_t>(std::distance(names.begin(), out_it));
+    auto const idx = static_cast<duckdb::idx_t>(std::distance(names.begin(), it));
     column_ids.emplace_back(idx);
     projected_types.push_back(types[idx]);
+  };
+  add(side.column);
+  for (auto const& column : side.output_columns) {
+    add(column);
   }
-  if (!extra_column.empty()) {
-    auto const extra_it = std::find(names.begin(), names.end(), extra_column);
-    if (extra_it == names.end()) {
-      throw duckdb::InternalException("sirius_knn_join: cluster column '" + extra_column +
-                                      "' vanished between bind and plan");
-    }
-    auto const extra_idx = static_cast<duckdb::idx_t>(std::distance(names.begin(), extra_it));
-    column_ids.emplace_back(extra_idx);
-    projected_types.push_back(types[extra_idx]);
-  }
-  for (auto const& col : trailing_columns) {
-    auto const trailing_it = std::find(names.begin(), names.end(), col);
-    if (trailing_it == names.end()) {
-      throw duckdb::InternalException("sirius_knn_join: output column '" + col +
-                                      "' vanished between bind and plan");
-    }
-    auto const idx = static_cast<duckdb::idx_t>(std::distance(names.begin(), trailing_it));
-    column_ids.emplace_back(idx);
-    projected_types.push_back(types[idx]);
+  if (!extra_column.empty()) { add(extra_column); }
+  for (auto const& column : trailing_columns) {
+    add(column);
   }
   if (with_rowid) {
     column_ids.emplace_back(duckdb::COLUMN_IDENTIFIER_ROW_ID);

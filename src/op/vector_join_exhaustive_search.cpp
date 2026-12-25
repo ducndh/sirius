@@ -267,6 +267,34 @@ void ensure_device_headroom(duckdb::SiriusContext* ctx,
 
 }  // namespace
 
+/// Keeps a chunk search's pairs: its query rows count from @p first_row of the block, its
+/// neighbors from @p base of the corpus, or through @p row_ids when only some rows were searched.
+void sirius_physical_vector_join_stream::block_task::keep_corpus_edges(
+  vss::threshold_join_result&& edges,
+  std::int64_t first_row,
+  std::int64_t base,
+  cudf::column const* row_ids)
+{
+  if (count_only && !keyed) {
+    note_radius_part(edges.n_edges);
+    return;
+  }
+  if (edges.n_edges == 0) { return; }
+  if (row_ids != nullptr) {
+    auto mapped     = cudf::gather(cudf::table_view{{row_ids->view()}},
+                               edges.neighbors->view(),
+                               cudf::out_of_bounds_policy::DONT_CHECK,
+                               stream,
+                               mr);
+    edges.neighbors = std::move(mapped->release().front());
+  } else {
+    edges.neighbors = shift_rows(std::move(edges.neighbors), base, stream, mr);
+  }
+  auto left =
+    cudf::cast(edges.query_rows->view(), cudf::data_type{cudf::type_id::INT32}, stream, mr);
+  keep_edges(shift_rows(std::move(left), first_row, stream, mr), std::move(edges));
+}
+
 /// The whole-corpus fold, chunk by chunk.
 void sirius_physical_vector_join_stream::block_task::search_corpus()
 {
@@ -411,58 +439,8 @@ void sirius_physical_vector_join_stream::block_task::search_corpus()
         static_cast<std::size_t>(edges.n_edges) * (2 * sizeof(std::int64_t) + sizeof(float));
       advance(j + 1);
       release_staged(staged);
-      auto const chunk_base = offset;
+      keep_corpus_edges(std::move(edges), 0, offset, kept ? kept->row_ids.get() : nullptr);
       offset += batch_rows;
-      if (count_only && !keyed) {
-        note_radius_part(edges.n_edges);
-      } else if (edges.n_edges > 0) {
-        if (kept) {
-          auto mapped     = cudf::gather(cudf::table_view{{kept->row_ids->view()}},
-                                     edges.neighbors->view(),
-                                     cudf::out_of_bounds_policy::DONT_CHECK,
-                                     stream,
-                                     mr);
-          edges.neighbors = std::move(mapped->release().front());
-        } else if (chunk_base != 0) {
-          // Local dataset-batch rows -> right-table row space, the same shift the top-k path
-          // applies to its neighbour ids.
-          cudf::numeric_scalar<std::int64_t> const off_scalar(chunk_base, true, stream);
-          edges.neighbors = cudf::binary_operation(edges.neighbors->view(),
-                                                   off_scalar,
-                                                   cudf::binary_operator::ADD,
-                                                   cudf::data_type{cudf::type_id::INT64},
-                                                   stream,
-                                                   mr);
-        }
-        // shaped_join_result carries left_rows as INT32; the kernel emits INT64.
-        auto const pairs = static_cast<std::int64_t>(edges.neighbors->size());
-        if (best_only) {
-          auto const left =
-            cudf::cast(edges.query_rows->view(), cudf::data_type{cudf::type_id::INT32}, stream, mr);
-          fold_best(left->view().data<std::int32_t>(),
-                    edges.neighbors->view().data<std::int64_t>(),
-                    edges.distances->view().data<float>(),
-                    pairs,
-                    std::numeric_limits<float>::infinity(),
-                    st.pin_keys,
-                    nullptr);
-          continue;
-        }
-        if (keyed) {
-          auto const left =
-            cudf::cast(edges.query_rows->view(), cudf::data_type{cudf::type_id::INT32}, stream, mr);
-          keep_keyed(left->view().data<std::int32_t>(),
-                     edges.neighbors->view().data<std::int64_t>(),
-                     edges.distances->view().data<float>(),
-                     pairs);
-          continue;
-        }
-        found.left.push_back(
-          cudf::cast(edges.query_rows->view(), cudf::data_type{cudf::type_id::INT32}, stream, mr));
-        found.neighbors.push_back(std::move(edges.neighbors));
-        found.distances.push_back(std::move(edges.distances));
-        note_radius_part(pairs);
-      }
       continue;
     }
 
@@ -532,15 +510,10 @@ void sirius_physical_vector_join_stream::block_task::search_corpus()
                         stream);
   }
   emit_best();
-  if (exhaustive_cosine) {
-    if (radius_join) {
-      for (auto& part : found.distances) {
-        vss::scale_in_place(part->mutable_view().data<float>(), part->size(), 0.5f, stream);
-      }
-    } else {
-      vss::scale_in_place(
-        st.acc_distances->mutable_view().data<float>(), n_left * k_join, 0.5f, stream);
-    }
+  // A radius join's pairs are scaled as they are closed (closed_pairs()).
+  if (!radius_join && st.radius_scale != 1.0f) {
+    vss::scale_in_place(
+      st.acc_distances->mutable_view().data<float>(), n_left * k_join, st.radius_scale, stream);
   }
 }
 
@@ -615,36 +588,7 @@ sirius_physical_vector_join_stream::block_task::search_pair()
       continue;
     }
     call_rows = rows_for_next_call(call_rows, rows, edges->n_edges);
-    if (count_only) {
-      note_radius_part(edges->n_edges);
-    } else if (edges->n_edges > 0) {
-      if (base != 0) {
-        cudf::numeric_scalar<std::int64_t> const shift(base, true, stream);
-        edges->neighbors = cudf::binary_operation(edges->neighbors->view(),
-                                                  shift,
-                                                  cudf::binary_operator::ADD,
-                                                  cudf::data_type{cudf::type_id::INT64},
-                                                  stream,
-                                                  mr);
-      }
-      auto left =
-        cudf::cast(edges->query_rows->view(), cudf::data_type{cudf::type_id::INT32}, stream, mr);
-      if (row != 0) {
-        cudf::numeric_scalar<std::int32_t> const shift(
-          static_cast<std::int32_t>(row), true, stream);
-        left = cudf::binary_operation(left->view(),
-                                      shift,
-                                      cudf::binary_operator::ADD,
-                                      cudf::data_type{cudf::type_id::INT32},
-                                      stream,
-                                      mr);
-      }
-      auto const pairs = edges->n_edges;
-      found.left.push_back(std::move(left));
-      found.neighbors.push_back(std::move(edges->neighbors));
-      found.distances.push_back(std::move(edges->distances));
-      note_radius_part(pairs, /*may_stop=*/true);
-    }
+    keep_corpus_edges(std::move(*edges), row, base);
     row += rows;
     if (row < n_left && holds_enough_to_stop()) { return rest_of_chunk(0, row, call_rows); }
   }

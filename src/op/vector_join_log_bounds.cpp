@@ -27,6 +27,7 @@
 #include "op/vector_join_switches.hpp"
 #include "vss/bound_gemm.hpp"
 #include "vss/contender_log.hpp"
+#include "vss/device_copy.hpp"
 #include "vss/half_tier.hpp"
 #include "vss/run_preset.hpp"
 #include "vss/settle_spares.hpp"
@@ -235,13 +236,14 @@ void sirius_physical_vector_join_stream::clustered_search::keep_half_contenders(
                        verdict.data(),
                        static_cast<std::int64_t>(m),
                        stream);
-    CUDF_CUDA_TRY(cudaMemcpyAsync(w.buffer.candidates->distances.data() + first,
-                                  to_half.data() + first,
-                                  m * sizeof(float),
-                                  cudaMemcpyDeviceToDevice,
-                                  stream.get()));
-    auto open       = vss::take_verdict(*w.buffer.candidates,
-                                  static_cast<std::int64_t>(first),
+    vss::copy_async(w.buffer.candidates->distances.data() + first,
+                    to_half.data() + first,
+                    m,
+                    cudaMemcpyDeviceToDevice,
+                    stream);
+    auto open       = vss::take_verdict(w.buffer.candidates->rows.data() + first,
+                                  w.buffer.candidates->ids.data() + first,
+                                  w.buffer.candidates->distances.data() + first,
                                   static_cast<std::int64_t>(m),
                                   verdict.data(),
                                   static_cast<std::uint8_t>(vss::half_tier::verdict::open),
@@ -267,27 +269,7 @@ void sirius_physical_vector_join_stream::clustered_search::keep_half_contenders(
     }
     auto const h2 = std::chrono::steady_clock::now();
     w.log.grow(held + take, limit_pairs, _op._settle_spares);
-    w.log.rows.resize(held + take);
-    w.log.ids.resize(held + take);
-    w.log.distances.resize(held + take);
-    w.log.exact.resize(held + take, 0);
-    w.log.logged += static_cast<std::int64_t>(take);
-    CUDF_CUDA_TRY(cudaMemcpyAsync(w.log.rows.data() + held,
-                                  open.rows.data(),
-                                  take * sizeof(std::int32_t),
-                                  cudaMemcpyDeviceToHost,
-                                  stream.get()));
-    CUDF_CUDA_TRY(cudaMemcpyAsync(w.log.ids.data() + held,
-                                  open.ids.data(),
-                                  take * sizeof(std::int64_t),
-                                  cudaMemcpyDeviceToHost,
-                                  stream.get()));
-    CUDF_CUDA_TRY(cudaMemcpyAsync(w.log.distances.data() + held,
-                                  open.distances.data(),
-                                  take * sizeof(float),
-                                  cudaMemcpyDeviceToHost,
-                                  stream.get()));
-    stream.sync();
+    append_to_log(open);
     if (half_times()) { w.ht_log_copy += since(h2); }
     settle_crowded_tail(held);
     prune_half_log(limit_pairs, false);
@@ -472,25 +454,15 @@ void sirius_physical_vector_join_stream::clustered_search::settle_lowest_first(
   if (!w.half_cap_dev) {
     w.half_cap_dev.emplace(n, stream, mr);
     std::vector<float> none(n, std::numeric_limits<float>::infinity());
-    CUDF_CUDA_TRY(cudaMemcpyAsync(w.half_cap_dev->data(),
-                                  none.data(),
-                                  n * sizeof(float),
-                                  cudaMemcpyHostToDevice,
-                                  stream.get()));
+    vss::copy_async(w.half_cap_dev->data(), none.data(), n, cudaMemcpyHostToDevice, stream);
     stream.sync();
   }
   rmm::device_uvector<std::int32_t> at(changed_rows.size(), stream, mr);
   rmm::device_uvector<float> values(changed_caps.size(), stream, mr);
-  CUDF_CUDA_TRY(cudaMemcpyAsync(at.data(),
-                                changed_rows.data(),
-                                changed_rows.size() * sizeof(std::int32_t),
-                                cudaMemcpyHostToDevice,
-                                stream.get()));
-  CUDF_CUDA_TRY(cudaMemcpyAsync(values.data(),
-                                changed_caps.data(),
-                                changed_caps.size() * sizeof(float),
-                                cudaMemcpyHostToDevice,
-                                stream.get()));
+  vss::copy_async(
+    at.data(), changed_rows.data(), changed_rows.size(), cudaMemcpyHostToDevice, stream);
+  vss::copy_async(
+    values.data(), changed_caps.data(), changed_caps.size(), cudaMemcpyHostToDevice, stream);
   vss::scatter_floats(
     w.half_cap_dev->data(), at.data(), values.data(), static_cast<std::int64_t>(at.size()), stream);
   stream.sync();
@@ -532,19 +504,7 @@ void sirius_physical_vector_join_stream::clustered_search::settle_crowded_tail(s
       keep[i - from] = 0;
       --w.log.held[static_cast<std::size_t>(w.log.rows[i])];
     }
-    auto to = from;
-    for (auto i = from; i < total; ++i) {
-      if (keep[i - from] == 0) { continue; }
-      w.log.rows[to]      = w.log.rows[i];
-      w.log.ids[to]       = w.log.ids[i];
-      w.log.distances[to] = w.log.distances[i];
-      w.log.exact[to]     = w.log.exact[i];
-      ++to;
-    }
-    w.log.rows.resize(to);
-    w.log.ids.resize(to);
-    w.log.distances.resize(to);
-    w.log.exact.resize(to);
+    w.log.compact(keep, from);
     w.log.cap_dropped += static_cast<std::int64_t>(dropped.size());
   }
   if (row_cap_adapts()) {
@@ -587,11 +547,8 @@ void sirius_physical_vector_join_stream::clustered_search::prune_half_log(std::s
   raise_to(_op._half_host.log_largest, w.log.bytes());
   if (vss::contender_log::checks_on()) { w.log.check_pairs_once(); }
   std::vector<float> bound(n);
-  CUDF_CUDA_TRY(cudaMemcpyAsync(bound.data(),
-                                s.probe.bound->data(),
-                                bound.size() * sizeof(float),
-                                cudaMemcpyDeviceToHost,
-                                stream.get()));
+  vss::copy_async(
+    bound.data(), s.probe.bound->data(), bound.size(), cudaMemcpyDeviceToHost, stream);
   stream.sync();
   std::vector<std::uint32_t> per_row(n, 0);
   std::vector<std::uint8_t> keep(w.log.rows.size(), 0);

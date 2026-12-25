@@ -208,17 +208,29 @@ void fill_misses(float* distances, int64_t* ids, int64_t n, ::cuda::stream_ref s
 void map_ids(int64_t* ids, int64_t n, int64_t const* id_map, ::cuda::stream_ref stream);
 
 /**
- * @brief Merge the first @p n_candidates of @p candidates into a nearest-first [n_rows x k]
- * accumulator and lower bound[r] to row r's new k-th distance where that is smaller.
+ * @brief Merge the first @p n_candidates of @p candidates into the rows they name of a
+ * nearest-first [n_rows x k] accumulator.
  *
  * On equal distances an accumulator entry ranks before a candidate, the order fold_topk_rows
  * gives. A candidate must not repeat a pair already in the accumulator.
  *
  * Sorts only the candidates, @p piece_candidates at a time (0: the default), and rewrites only
- * the rows they name. The result is that of one stable sort of each row's accumulator entries
- * followed by its candidates in their order, keeping the first k: every row ends sorted. With no
- * candidates it returns at once and leaves every row as it is.
+ * the rows they name. The result is that of one stable sort of each such row's accumulator entries
+ * followed by its candidates in their order, keeping the first k.
  */
+void merge_candidates(float* acc_distances,
+                      int64_t* acc_neighbors,
+                      int64_t n_rows,
+                      int64_t k,
+                      bound_candidates const& candidates,
+                      int64_t n_candidates,
+                      ::cuda::stream_ref stream,
+                      rmm::device_async_resource_ref mr,
+                      int64_t piece_candidates = 0);
+
+/// merge_candidates(), then every row is sorted, a row no candidate names too, and bound[r]
+/// lowered to row r's k-th distance where that is smaller. With no candidates it returns at once
+/// and leaves every row as it is.
 void merge_bound_candidates(float* acc_distances,
                             int64_t* acc_neighbors,
                             int64_t n_rows,
@@ -307,36 +319,5 @@ void normalize_rows(float const* x,
 
 /// bound[i] = value for i in [0, n): the fixed radius a threshold join searches with.
 void fill_bound(float* bound, int64_t n, float value, ::cuda::stream_ref stream);
-
-/// The pairs a radius join keeps from a candidate buffer, in buffer order.
-struct radius_pairs {
-  rmm::device_uvector<int32_t> rows;
-  rmm::device_uvector<int64_t> ids;
-  rmm::device_uvector<float> distances;
-};
-
-/**
- * @brief The first @p n_candidates of @p candidates whose distance is <= @p max_distance, with
- * ids mapped through @p id_map when it is given and distances square-rooted when @p take_sqrt.
- * Blocks until the count is known, so the result is sized exactly.
- */
-radius_pairs take_within(bound_candidates const& candidates,
-                         int64_t n_candidates,
-                         float max_distance,
-                         int64_t const* id_map,
-                         bool take_sqrt,
-                         ::cuda::stream_ref stream,
-                         rmm::device_async_resource_ref mr);
-
-/// As take_within() over candidates [@p first, @p first + @p n_candidates), keeping those whose
-/// verdict[i - first] is @p want (half_verdicts()).
-radius_pairs take_verdict(bound_candidates const& candidates,
-                          int64_t first,
-                          int64_t n_candidates,
-                          uint8_t const* verdict,
-                          uint8_t want,
-                          bool take_sqrt,
-                          ::cuda::stream_ref stream,
-                          rmm::device_async_resource_ref mr);
 
 }  // namespace sirius::vss

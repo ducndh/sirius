@@ -35,6 +35,7 @@
 #include "vss/bound_gemm.hpp"
 #include "vss/contender_log.hpp"
 #include "vss/device_accounting.hpp"
+#include "vss/device_copy.hpp"
 #include "vss/half_tier.hpp"
 #include "vss/host_lanes.hpp"
 #include "vss/settle_spares.hpp"
@@ -88,22 +89,6 @@ bool settle_reservation_short()
 
 }  // namespace
 
-void sirius_physical_vector_join_stream::clustered_search::append_radius_pairs(
-  vss::radius_pairs& kept)
-{
-  if (kept.rows.size() == 0) { return; }
-  auto const pairs = static_cast<std::int64_t>(kept.rows.size());
-  if (!count_only) {
-    found.left.push_back(std::make_unique<cudf::column>(
-      std::move(kept.rows), cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED), 0));
-    found.neighbors.push_back(std::make_unique<cudf::column>(
-      std::move(kept.ids), cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED), 0));
-    found.distances.push_back(std::make_unique<cudf::column>(
-      std::move(kept.distances), cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED), 0));
-  }
-  note_radius_part(pairs);
-}
-
 /// kHalfRadiusLogPairs, or SIRIUS_VSS_HALF_RADIUS_LOG_PAIRS (tests: a small log settles often).
 std::size_t sirius_physical_vector_join_stream::clustered_search::read_half_radius_log_pairs()
 {
@@ -146,8 +131,9 @@ void sirius_physical_vector_join_stream::clustered_search::half_radius_flush()
                        verdict.data(),
                        count,
                        stream);
-    auto in = vss::take_verdict(*w.buffer.candidates,
-                                first,
+    auto in = vss::take_verdict(w.buffer.candidates->rows.data() + first,
+                                w.buffer.candidates->ids.data() + first,
+                                w.buffer.candidates->distances.data() + first,
                                 count,
                                 verdict.data(),
                                 static_cast<std::uint8_t>(vss::half_tier::verdict::in),
@@ -155,39 +141,18 @@ void sirius_physical_vector_join_stream::clustered_search::half_radius_flush()
                                 stream,
                                 mr);
     w.half_radius_in += static_cast<std::int64_t>(in.rows.size());
-    append_radius_pairs(in);
-    auto open    = vss::take_verdict(*w.buffer.candidates,
-                                  first,
+    keep_pairs(std::move(in));
+    auto open = vss::take_verdict(w.buffer.candidates->rows.data() + first,
+                                  w.buffer.candidates->ids.data() + first,
+                                  w.buffer.candidates->distances.data() + first,
                                   count,
                                   verdict.data(),
                                   static_cast<std::uint8_t>(vss::half_tier::verdict::open),
                                   false,
                                   stream,
                                   mr);
-    auto const m = open.rows.size();
-    if (m == 0) { continue; }
-    auto const at = w.log.rows.size();
-    w.log.rows.resize(at + m);
-    w.log.ids.resize(at + m);
-    w.log.distances.resize(at + m);
-    w.log.exact.resize(at + m, 0);
-    CUDF_CUDA_TRY(cudaMemcpyAsync(w.log.rows.data() + at,
-                                  open.rows.data(),
-                                  m * sizeof(std::int32_t),
-                                  cudaMemcpyDeviceToHost,
-                                  stream.get()));
-    CUDF_CUDA_TRY(cudaMemcpyAsync(w.log.ids.data() + at,
-                                  open.ids.data(),
-                                  m * sizeof(std::int64_t),
-                                  cudaMemcpyDeviceToHost,
-                                  stream.get()));
-    CUDF_CUDA_TRY(cudaMemcpyAsync(w.log.distances.data() + at,
-                                  open.distances.data(),
-                                  m * sizeof(float),
-                                  cudaMemcpyDeviceToHost,
-                                  stream.get()));
-    stream.sync();
-    w.log.logged += static_cast<std::int64_t>(m);
+    if (open.rows.size() == 0) { continue; }
+    append_to_log(open);
     if (settle_off_walk()) {
       if (w.log.rows.size() >= log_pairs / 2) { start_settle_off_walk(); }
     } else if (w.log.rows.size() >= log_pairs) {
@@ -195,6 +160,24 @@ void sirius_physical_vector_join_stream::clustered_search::half_radius_flush()
     }
   }
   w.half_radius_candidates += n;
+}
+
+/// Copies pairs a merge left open to the end of the contender log, none exact yet.
+void sirius_physical_vector_join_stream::clustered_search::append_to_log(
+  vss::kept_pairs const& open)
+{
+  auto const at = w.log.rows.size();
+  auto const m  = open.rows.size();
+  w.log.rows.resize(at + m);
+  w.log.ids.resize(at + m);
+  w.log.distances.resize(at + m);
+  w.log.exact.resize(at + m, 0);
+  vss::copy_async(w.log.rows.data() + at, open.rows.data(), m, cudaMemcpyDeviceToHost, stream);
+  vss::copy_async(w.log.ids.data() + at, open.ids.data(), m, cudaMemcpyDeviceToHost, stream);
+  vss::copy_async(
+    w.log.distances.data() + at, open.distances.data(), m, cudaMemcpyDeviceToHost, stream);
+  stream.sync();
+  w.log.logged += static_cast<std::int64_t>(m);
 }
 
 /// Settles a radius join's logged open pairs: each one's FP32 corpus row is read (read_exact()),
@@ -256,26 +239,15 @@ void sirius_physical_vector_join_stream::clustered_search::append_settled(
   ++w.half_radius_settles;
   w.half_radius_kept += static_cast<std::int64_t>(rows.size());
   if (!rows.empty()) {
-    vss::radius_pairs kept{rmm::device_uvector<std::int32_t>(rows.size(), stream, mr),
-                           rmm::device_uvector<std::int64_t>(ids.size(), stream, mr),
-                           rmm::device_uvector<float>(dist.size(), stream, mr)};
-    CUDF_CUDA_TRY(cudaMemcpyAsync(kept.rows.data(),
-                                  rows.data(),
-                                  rows.size() * sizeof(std::int32_t),
-                                  cudaMemcpyHostToDevice,
-                                  stream.get()));
-    CUDF_CUDA_TRY(cudaMemcpyAsync(kept.ids.data(),
-                                  ids.data(),
-                                  ids.size() * sizeof(std::int64_t),
-                                  cudaMemcpyHostToDevice,
-                                  stream.get()));
-    CUDF_CUDA_TRY(cudaMemcpyAsync(kept.distances.data(),
-                                  dist.data(),
-                                  dist.size() * sizeof(float),
-                                  cudaMemcpyHostToDevice,
-                                  stream.get()));
+    vss::kept_pairs kept{rmm::device_uvector<std::int32_t>(rows.size(), stream, mr),
+                         rmm::device_uvector<std::int64_t>(ids.size(), stream, mr),
+                         rmm::device_uvector<float>(dist.size(), stream, mr)};
+    vss::copy_async(kept.rows.data(), rows.data(), rows.size(), cudaMemcpyHostToDevice, stream);
+    vss::copy_async(kept.ids.data(), ids.data(), ids.size(), cudaMemcpyHostToDevice, stream);
+    vss::copy_async(
+      kept.distances.data(), dist.data(), dist.size(), cudaMemcpyHostToDevice, stream);
     stream.sync();
-    append_radius_pairs(kept);
+    keep_pairs(std::move(kept));
   }
 }
 
@@ -415,16 +387,16 @@ void sirius_physical_vector_join_stream::clustered_search::settle_half_intervals
   }();
   std::vector<float> acc_d(n * k);
   std::vector<std::int64_t> acc_n(n * k);
-  CUDF_CUDA_TRY(cudaMemcpyAsync(acc_d.data(),
-                                st.acc_distances->view().data<float>(),
-                                acc_d.size() * sizeof(float),
-                                cudaMemcpyDeviceToHost,
-                                stream.get()));
-  CUDF_CUDA_TRY(cudaMemcpyAsync(acc_n.data(),
-                                st.acc_neighbors->view().data<std::int64_t>(),
-                                acc_n.size() * sizeof(std::int64_t),
-                                cudaMemcpyDeviceToHost,
-                                stream.get()));
+  vss::copy_async(acc_d.data(),
+                  st.acc_distances->view().data<float>(),
+                  acc_d.size(),
+                  cudaMemcpyDeviceToHost,
+                  stream);
+  vss::copy_async(acc_n.data(),
+                  st.acc_neighbors->view().data<std::int64_t>(),
+                  acc_n.size(),
+                  cudaMemcpyDeviceToHost,
+                  stream);
   stream.sync();
   if (vss::contender_log::checks_on()) { w.log.check_pairs_once(); }
   auto& rows       = w.log.rows;
@@ -576,16 +548,16 @@ void sirius_physical_vector_join_stream::clustered_search::settle_half_intervals
                  w.ht_final);
     report_settle_steps();
   }
-  CUDF_CUDA_TRY(cudaMemcpyAsync(st.acc_distances->mutable_view().data<float>(),
-                                acc_d.data(),
-                                acc_d.size() * sizeof(float),
-                                cudaMemcpyHostToDevice,
-                                stream.get()));
-  CUDF_CUDA_TRY(cudaMemcpyAsync(st.acc_neighbors->mutable_view().data<std::int64_t>(),
-                                acc_n.data(),
-                                acc_n.size() * sizeof(std::int64_t),
-                                cudaMemcpyHostToDevice,
-                                stream.get()));
+  vss::copy_async(st.acc_distances->mutable_view().data<float>(),
+                  acc_d.data(),
+                  acc_d.size(),
+                  cudaMemcpyHostToDevice,
+                  stream);
+  vss::copy_async(st.acc_neighbors->mutable_view().data<std::int64_t>(),
+                  acc_n.data(),
+                  acc_n.size(),
+                  cudaMemcpyHostToDevice,
+                  stream);
   stream.sync();
   if (dbg) {
     std::fprintf(
