@@ -12046,3 +12046,32 @@ TEST_CASE("a threshold join's probe splits read on threads go into the block in 
     within([&] { return ok_rows(con, join(eps)); }, "the statement after a failed probe read");
   CHECK(after == one.rows);
 }
+
+TEST_CASE_METHOD(KMeansFixture,
+                 "a prepared fit or list build runs at every EXECUTE",
+                 "[integration][gpu_execution][vss][vector_join][kmeans]")
+{
+  run_ok(
+    "CREATE TABLE km_again AS SELECT i::INTEGER AS id, list_transform(range(8), lambda d: (hash(i "
+    "* 100 + d) % 1000)::FLOAT)::FLOAT[8] AS vec FROM range(2000) t(i);");
+  run_ok("CHECKPOINT;");
+  run_ok("SELECT * FROM pin_table(name => 'km_again', tier => 'gpu', format => 'duckdb');");
+  run_ok(
+    "PREPARE km_fit AS SELECT * FROM sirius_kmeans_fit('km_again', 'vec', name => 'km_c', "
+    "n_clusters => 8);");
+  run_ok("PREPARE km_build AS SELECT * FROM sirius_kmeans_build_lists('km_again', 'vec', 'km_c');");
+  auto const fit   = ok_rows(*con, "EXECUTE km_fit;");
+  auto const built = ok_rows(*con, "EXECUTE km_build;");
+  REQUIRE(fit.size() == 1);
+  REQUIRE(built.size() == 1);
+  // The second fit drops the lists of the first, so the join below needs the second build.
+  CHECK(ok_rows(*con, "EXECUTE km_fit;") == fit);
+  CHECK(ok_rows(*con, "EXECUTE km_build;") == built);
+  CHECK(ok_rows(*con,
+                "SELECT left_id, right_id FROM sirius_knn_join('km_again','vec','km_again','vec', "
+                "k => 1, search_mode => 'approx', clustering => 'km_c', n_probes => 8);")
+          .size() == 2000);
+  run_ok("DEALLOCATE km_fit;");
+  run_ok("DEALLOCATE km_build;");
+  run_ok("SELECT * FROM unpin_table('km_again');");
+}

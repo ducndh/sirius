@@ -2856,8 +2856,18 @@ static int64_t ResolveVectorColumn(ClientContext& context,
 
 struct KMeansFitData : public TableFunctionData {
   sirius::vss::kmeans_fit_request req;
+};
+
+/// One result row per execution: the state is made anew at every EXECUTE of a prepared statement,
+/// which the bind data is not.
+struct OneRowGlobalState : public GlobalTableFunctionState {
   bool finished = false;
 };
+
+static unique_ptr<GlobalTableFunctionState> OneRowInit(ClientContext&, TableFunctionInitInput&)
+{
+  return make_uniq<OneRowGlobalState>();
+}
 
 static unique_ptr<FunctionData> SiriusKMeansFitBind(ClientContext& context,
                                                     TableFunctionBindInput& input,
@@ -2934,8 +2944,9 @@ static void SiriusKMeansFitFunction(ClientContext& context,
                                     TableFunctionInput& data_p,
                                     DataChunk& output)
 {
-  auto& data = data_p.bind_data->CastNoConst<KMeansFitData>();
-  if (data.finished) {
+  auto& data  = data_p.bind_data->CastNoConst<KMeansFitData>();
+  auto& state = data_p.global_state->Cast<OneRowGlobalState>();
+  if (state.finished) {
     output.SetCardinality(0);
     return;
   }
@@ -2953,7 +2964,7 @@ static void SiriusKMeansFitFunction(ClientContext& context,
   output.SetValue(1, 0, Value::BIGINT(fit.dim));
   output.SetValue(2, 0, Value::BIGINT(fit.train_rows));
   output.SetValue(3, 0, Value::BIGINT(fit.n_rows));
-  data.finished = true;
+  state.finished = true;
 }
 
 struct KMeansBuildListsData : public TableFunctionData {
@@ -2961,7 +2972,6 @@ struct KMeansBuildListsData : public TableFunctionData {
   sirius::vss::list_storage storage{sirius::vss::list_storage::automatic};
   bool host_tier = false;
   bool unit_rows = false;
-  bool finished  = false;
 };
 
 static unique_ptr<FunctionData> SiriusKMeansBuildListsBind(ClientContext& context,
@@ -3051,8 +3061,9 @@ static void SiriusKMeansBuildListsFunction(ClientContext& context,
                                            TableFunctionInput& data_p,
                                            DataChunk& output)
 {
-  auto& data = data_p.bind_data->CastNoConst<KMeansBuildListsData>();
-  if (data.finished) {
+  auto& data  = data_p.bind_data->CastNoConst<KMeansBuildListsData>();
+  auto& state = data_p.global_state->Cast<OneRowGlobalState>();
+  if (state.finished) {
     output.SetCardinality(0);
     return;
   }
@@ -3074,7 +3085,7 @@ static void SiriusKMeansBuildListsFunction(ClientContext& context,
   output.SetValue(5, 0, Value(built.tier));
   output.SetValue(6, 0, Value(built.encoding));
   output.SetValue(7, 0, Value(built.exact_rows));
-  data.finished = true;
+  state.finished = true;
 }
 
 struct KMeansAssignBindData : public TableFunctionData {
@@ -4150,7 +4161,8 @@ void SiriusRegistration::RegisterGPUFunctions(DatabaseInstance& instance)
   TableFunction kmeans_fit("sirius_kmeans_fit",
                            {LogicalType::VARCHAR, LogicalType::VARCHAR},
                            SiriusKMeansFitFunction,
-                           SiriusKMeansFitBind);
+                           SiriusKMeansFitBind,
+                           OneRowInit);
   kmeans_fit.GetSignature().WithTypedKwargs("options", [](TypedKwargs& options) {
     options.Add("name", LogicalType::VARCHAR);
     options.Add("n_clusters", LogicalType::BIGINT);
@@ -4169,7 +4181,8 @@ void SiriusRegistration::RegisterGPUFunctions(DatabaseInstance& instance)
     "sirius_kmeans_build_lists",
     {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR},
     SiriusKMeansBuildListsFunction,
-    SiriusKMeansBuildListsBind);
+    SiriusKMeansBuildListsBind,
+    OneRowInit);
   kmeans_build_lists.GetSignature().WithTypedKwargs("options", [](TypedKwargs& options) {
     options.Add("schema_name", LogicalType::VARCHAR);
     options.Add("storage", LogicalType::VARCHAR);
