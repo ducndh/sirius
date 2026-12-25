@@ -3651,7 +3651,7 @@ void drop_kept_for_stale_pins(duckdb::ClientContext& context,
       if (pin != nullptr) {
         if (auto const why =
               pinned_rows_mismatch(context, *pin, table->Cast<duckdb::DuckTableEntry>())) {
-          auto const dropped = erase_lists_of_pin(ctx, *pin);
+          auto const dropped = erase_lists_of_pin(ctx, pin->snapshot_identity);
           SIRIUS_LOG_INFO(
             "[vector_join_rewrite] the pin of '{}' no longer holds its rows ({}): dropped {} "
             "sets of lists kept beside it, and the join reads the table through a scan",

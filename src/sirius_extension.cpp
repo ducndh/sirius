@@ -1272,6 +1272,11 @@ void SiriusRegistration::PinTableFunction(ClientContext& context,
 
     auto& scan_mgr               = sirius_ctx->get_scan_manager();
     std::size_t const batch_size = duckdb::query_operator_options(context)->scan_task_batch_size;
+    // Only the identity of a pin already there: its entry is merged into, which holding it refuses.
+    auto const replaced = [&]() -> std::shared_ptr<const sirius::pin_snapshot_identity> {
+      auto const pin = scan_mgr.find_pinned_entry(data.args.name);
+      return pin != nullptr ? pin->snapshot_identity : nullptr;
+    }();
 
     // materialize_all_batches round-robins reads across these GPUs and reports the
     // per-batch placement; insert_pinned_entry wants non-const memory_space*.
@@ -1666,6 +1671,7 @@ void SiriusRegistration::PinTableFunction(ClientContext& context,
         std::move(mat.column_storage),
         pin_metadata(mat.unique_verdicts, std::move(base_row_count_per_chunk)));
     }
+    if (replaced != nullptr) { sirius::vss::erase_lists_of_pin(*sirius_ctx, replaced); }
 
     output.data[0].Append(Value::BOOLEAN(true));
     output.CheckCardinality(1);
@@ -1720,7 +1726,7 @@ void SiriusRegistration::UnpinTableFunction(ClientContext& context,
     auto& scan_manager = sirius_ctx->get_scan_manager();
     auto const pin     = scan_manager.find_pinned_entry(data.name);
     scan_manager.remove_pinned_entry(data.name);
-    if (pin) { sirius::vss::erase_lists_of_pin(*sirius_ctx, *pin); }
+    if (pin) { sirius::vss::erase_lists_of_pin(*sirius_ctx, pin->snapshot_identity); }
   }
 
   output.data[0].Append(Value::BOOLEAN(true));

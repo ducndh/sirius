@@ -2817,6 +2817,54 @@ TEST_CASE_METHOD(SqlRewriteFixture,
 }
 
 TEST_CASE_METHOD(SqlRewriteFixture,
+                 "pinning a table again frees the lists built over its earlier pin",
+                 "[integration][gpu_execution][array][vss][vector_join][sql_rewrite]")
+{
+  create_dedup_table(*this, "sr_source", "INTEGER");
+  run_ok("CREATE TABLE sr_again AS SELECT *, id % 7 AS extra FROM sr_source;");
+  run_ok("CHECKPOINT;");
+  struct again {
+    std::string first;
+    std::string change;
+    std::string second;
+  };
+  std::string const gpu              = "tier => 'gpu', format => 'duckdb'";
+  auto const [first, change, second] = std::vector<again>{
+    {gpu, "", gpu},
+    {gpu + ", cols => ['id', 'vec']", "", gpu + ", cols => ['extra']"},
+    {gpu,
+     "INSERT INTO sr_again SELECT id + 900, list_transform(vec, lambda x: -x), extra FROM "
+     "sr_again;",
+     gpu},
+    {gpu, "", "tier => 'host', format => 'duckdb'"}}[GENERATE(as<std::size_t>{}, 0, 1, 2, 3)];
+  INFO(first << " then " << change << " " << second);
+  run_ok("SELECT * FROM pin_table(name => 'sr_again', " + first + ");");
+  sirius::test::vector_join::scoped_env access_path;
+  access_path.set("SIRIUS_VSS_ACCESS_PATH", "lists");
+  require_gpu_matches_duckdb(*con, lateral_topk("sr_again", "sr_again") + ";");
+  run_ok("SELECT * FROM sirius_kmeans_fit('sr_again', 'vec', name => 'sr_mine', n_clusters => 4);");
+  run_ok("SELECT * FROM sirius_kmeans_build_lists('sr_again', 'vec', 'sr_mine');");
+  auto ctx = con->context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
+  std::vector<std::weak_ptr<sirius::vss::pinned_index_entry const>> lists;
+  for (auto const& name : cached_lists(*this, "main", "sr_again")) {
+    lists.push_back(ctx->get_cuvs_index_cache().find(name + "::lists"));
+  }
+  REQUIRE(lists.size() == 2);
+  if (!change.empty()) {
+    run_ok(change);
+    run_ok("CHECKPOINT;");
+  }
+  run_ok("SELECT * FROM pin_table(name => 'sr_again', " + second + ");");
+  for (auto const& held : lists) {
+    CHECK(held.expired());
+  }
+  CHECK(cached_clusterings(*this, "main", "sr_again") == std::vector<std::string>{"sr_mine"});
+  require_gpu_matches_duckdb(*con, lateral_topk("sr_again", "sr_again") + ";");
+  run_ok("SELECT * FROM unpin_table('sr_again');");
+  CHECK(cached_lists(*this, "main", "sr_again").empty());
+}
+
+TEST_CASE_METHOD(SqlRewriteFixture,
                  "EXPLAIN of a vector join builds no lists",
                  "[integration][gpu_execution][array][vss][vector_join][sql_rewrite]")
 {

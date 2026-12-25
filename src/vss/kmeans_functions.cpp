@@ -792,10 +792,11 @@ void erase_cluster_lists(duckdb::SiriusContext& ctx, const std::string& clusteri
   ctx.get_cuvs_index_cache().erase(lists_key(clustering));
 }
 
-std::size_t erase_lists_of_pin(duckdb::SiriusContext& ctx, scan_manager::pinned_entry const& pin)
+std::size_t erase_lists_of_pin(duckdb::SiriusContext& ctx,
+                               std::shared_ptr<const pin_snapshot_identity> const& snapshot)
 {
   auto& cache       = ctx.get_cuvs_index_cache();
-  auto const erased = cache.erase_built_from(pin.snapshot_identity, index_kind::cluster_lists);
+  auto const erased = cache.erase_built_from(snapshot, index_kind::cluster_lists);
   for (auto const& key : erased) {
     if (key.starts_with(kAutoClusteringPrefix)) {
       cache.erase(key.substr(0, key.size() - lists_key({}).size()));
