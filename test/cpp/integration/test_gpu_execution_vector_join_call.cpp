@@ -110,3 +110,38 @@ TEST_CASE_METHOD(VectorJoinCallFixture,
                   ", eps => 100.0)) j JOIN vc_left l ON l.id = j.left_id LIMIT 5000;")
           .size() == 5000);
 }
+
+TEST_CASE_METHOD(VectorJoinCallFixture,
+                 "sirius_knn_join takes any eps it is given as a radius",
+                 "[integration][gpu_execution][array][vss][vector_join]")
+{
+  std::string const pairs = "SELECT left_id, right_id FROM " + std::string(kCall);
+  auto const equal        = duckdb_rows(
+    "SELECT l.id, r.id FROM vc_left l, vc_right r WHERE array_distance(l.vec, r.vec) <= 0;");
+  REQUIRE(equal.size() == 200);
+  CHECK(ok_rows(*con, pairs + ", eps => 0);") == equal);
+  CHECK(ok_rows(*con, pairs + ", eps => 0.0, metric => 'l2');") == equal);
+  CHECK(ok_rows(*con, pairs + ", eps => 0, join_mode => 'threshold');") == equal);
+  // Equal rows have equal unit rows, so their cosine distance is 0 too.
+  CHECK(ok_rows(*con, pairs + ", eps => 0, metric => 'cosine', output_type => 'distance');") ==
+        equal);
+  // The other two bound the score they return.
+  CHECK(ok_rows(*con, pairs + ", eps => 0, metric => 'cosine');") ==
+        duckdb_rows("SELECT l.id, r.id FROM vc_left l, vc_right r WHERE "
+                    "array_cosine_similarity(l.vec, r.vec) >= 0;"));
+  CHECK(ok_rows(*con, pairs + ", eps => 0, metric => 'ip');") ==
+        duckdb_rows("SELECT l.id, r.id FROM vc_left l, vc_right r WHERE "
+                    "array_inner_product(l.vec, r.vec) >= 0;"));
+  // Without one the call is a top-k join.
+  CHECK(ok_rows(*con, pairs + ", k => 2);").size() == 200);
+
+  for (auto const* metric : {"l2", "cosine", "ip"}) {
+    expect_error(
+      *con, pairs + ", eps => 'nan'::DOUBLE, metric => '" + metric + "');", "eps must be a number");
+  }
+  for (auto const* mode : {"per-row", "global"}) {
+    expect_error(*con,
+                 pairs + ", eps => 0.5, join_mode => '" + mode + "');",
+                 "eps applies to join_mode => 'threshold'");
+  }
+}

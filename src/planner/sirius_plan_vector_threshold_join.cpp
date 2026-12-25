@@ -24,6 +24,7 @@
 #include "planner/sirius_physical_plan_generator.hpp"
 #include "sirius_context.hpp"
 
+#include <cmath>
 #include <optional>
 
 namespace sirius::planner {
@@ -146,6 +147,8 @@ std::optional<threshold_match> match_threshold_join(duckdb::LogicalAnyJoin& op)
   auto const& constant = const_expr->Cast<duckdb::BoundConstantExpression>();
   auto const const_val = static_cast<float>(
     constant.GetValue().DefaultCastAs(duckdb::LogicalType::DOUBLE).GetValue<double>());
+  // DuckDB sorts NaN above every number; the kernel compares it as IEEE does.
+  if (std::isnan(const_val)) { return std::nullopt; }
   // brute_force_threshold keeps cosine *distance* <= cutoff. For the similarity form (higher =
   // closer), `similarity >= eps` is equivalent to `distance <= 1 - eps`.
   auto const cutoff = is_similarity ? (1.0F - const_val) : const_val;

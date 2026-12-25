@@ -2577,3 +2577,30 @@ TEST_CASE_METHOD(SqlRewriteFixture,
     "DESC LIMIT 7;");
   con->Query("SELECT * FROM unpin_table('sr_ties');");
 }
+
+TEST_CASE_METHOD(SqlRewriteFixture,
+                 "a distance bound that is not a number is read as DuckDB reads it",
+                 "[integration][gpu_execution][array][vss][vector_join][sql_rewrite]")
+{
+  SqlRewriteTables tables(*this);
+  // NaN compares above every number: every pair is within it, and none is past it.
+  for (std::string const bound : {"'nan'::FLOAT",
+                                  "'inf'::FLOAT",
+                                  "'-inf'::FLOAT",
+                                  "(-1)::FLOAT",
+                                  "0::FLOAT",
+                                  "3.4028235e38::FLOAT",
+                                  "'nan'::DOUBLE",
+                                  "1e39::DOUBLE"}) {
+    for (std::string const& predicate : {"array_distance(p.vec, c.vec) <= " + bound,
+                                         "array_distance(p.vec, c.vec) < " + bound,
+                                         "array_cosine_distance(p.vec, c.vec) <= " + bound,
+                                         "array_cosine_similarity(p.vec, c.vec) >= " + bound,
+                                         "array_inner_product(p.vec, c.vec) >= " + bound}) {
+      require_answer_matches_duckdb(
+        *con,
+        "SELECT p.id, count(*), sum(c.id) FROM sr_probe p, sr_corpus c WHERE " + predicate +
+          " GROUP BY p.id;");
+    }
+  }
+}

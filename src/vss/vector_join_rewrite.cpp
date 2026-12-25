@@ -219,7 +219,10 @@ std::optional<threshold_predicate> as_threshold(const Expression& e)
   if (!call) { return std::nullopt; }
   auto const& value = const_side->Cast<duckdb::BoundConstantExpression>().GetValue();
   if (value.IsNull() || !value.type().IsNumeric()) { return std::nullopt; }
-  auto const bound      = value.GetValue<double>();
+  auto const bound = value.GetValue<double>();
+  // DuckDB sorts NaN above every number, so a NaN bound keeps all pairs or none; the join would
+  // compare it as IEEE does.
+  if (std::isnan(bound)) { return std::nullopt; }
   bool const similarity = is_similarity(call->kind);
   switch (type) {
     case ExpressionType::COMPARE_LESSTHAN:

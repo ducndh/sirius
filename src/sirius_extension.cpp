@@ -3502,16 +3502,19 @@ static unique_ptr<FunctionData> VectorJoinBindImpl(ClientContext& context,
   }
   // 'ip' is DuckDB's inner product: the score is q.x (output_type 'similarity', the default) or
   // array_negative_inner_product's -q.x ('distance'), and eps bounds that score, so it may be
-  // negative; any eps given makes the join a threshold join unless mode says otherwise.
+  // negative.
   bool const ip = req.metric == "ip";
+  if (std::isnan(req.eps)) { throw BinderException("sirius_knn_join: eps must be a number"); }
   if (req.eps < 0.0 && !ip) { throw BinderException("sirius_knn_join: eps must be >= 0"); }
   if (req.metric != "l2" && req.metric != "cosine" && !ip) {
     throw BinderException("sirius_knn_join: metric must be one of 'l2', 'cosine', 'ip', got '" +
                           req.metric + "'");
   }
   if (!join_mode_is_set) {
-    req.mode = (ip ? eps_is_set : req.eps > 0.0) ? vector_join_mode::threshold
-                                                 : vector_join_mode::per_row_top_k;
+    req.mode = eps_is_set ? vector_join_mode::threshold : vector_join_mode::per_row_top_k;
+  } else if (eps_is_set && req.mode != vector_join_mode::threshold) {
+    throw BinderException(
+      "sirius_knn_join: eps applies to join_mode => 'threshold'; a top-k join has no radius");
   }
   if (!output_type_is_set) {
     req.output_type = req.metric == "cosine" || ip ? vector_join_output_type::similarity
