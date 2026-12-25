@@ -19,6 +19,7 @@
 #include "data/data_batch_utils.hpp"
 #include "helper/numeric_narrowing.hpp"
 #include "log/logging.hpp"
+#include "memory/out_of_memory.hpp"
 #include "memory/runtime_stream_pool.hpp"
 #include "op/dynamic_filter/bloom_sizing.hpp"
 #include "op/dynamic_filter/detail/accumulated_bloom_builder.hpp"
@@ -1036,11 +1037,12 @@ void dynamic_filter_publication_session::observe_whole_build(
                         : outcome.filters_pushed != 0                    ? completion::PUBLISHED
                                                                          : completion::SKIPPED;
     operation.complete(result, true);
-  } catch (rmm::out_of_memory const& error) {
+  } catch (std::exception const& error) {
     {
       std::scoped_lock lock(operation.mutex);
       operation.complete(completion::FAILED, true);
     }
+    if (!memory::is_out_of_memory(error)) { throw; }
     SIRIUS_LOG_WARN(
       "[publish_dynamic_filters] publication exhausted device memory; continuing without filters: "
       "{}",
@@ -1391,7 +1393,8 @@ dynamic_filter_publication_outcome publish_dynamic_filters(
           nvtx_scoped_range vr{"dynfilter::key_range"};
           try {
             key_range = membership_key_range_of(col, stream, allocator_ref);
-          } catch (rmm::out_of_memory const& error) {
+          } catch (std::exception const& error) {
+            if (!memory::is_out_of_memory(error)) { throw; }
             SIRIUS_LOG_DEBUG(
               "[publish_dynamic_filters] dynamic filter key {}: no key range, device memory "
               "exhausted: {}",

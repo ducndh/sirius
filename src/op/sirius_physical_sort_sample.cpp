@@ -20,6 +20,7 @@
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "helper/cuda_launch_error.hpp"
 #include "log/logging.hpp"
+#include "memory/out_of_memory.hpp"
 #include "op/cudf_sort_order.hpp"
 #include "op/input_free_operator_data.hpp"
 #include "op/pipeline_wake.hpp"
@@ -94,10 +95,11 @@ std::optional<std::size_t> count_repeated_boundaries(sort_boundaries const& made
   try {
     return shared + rows -
            static_cast<std::size_t>(cudf::unique_count(view, cudf::null_equality::EQUAL, stream));
-  } catch (rmm::out_of_memory const&) {
-    return std::nullopt;
   } catch (thrust::system_error const& error) {
     if (!is_retryable_launch_error(static_cast<cudaError_t>(error.code().value()))) { throw; }
+    return std::nullopt;
+  } catch (std::exception const& error) {
+    if (!memory::is_out_of_memory(error)) { throw; }
     return std::nullopt;
   }
 }
@@ -145,9 +147,10 @@ void drop_repeated_boundaries(sort_boundaries& made,
                               stream,
                               mr);
     made.num_partitions = static_cast<std::size_t>(made.table->num_rows()) + 1;
-  } catch (rmm::out_of_memory const&) {
   } catch (thrust::system_error const& error) {
     if (!is_retryable_launch_error(static_cast<cudaError_t>(error.code().value()))) { throw; }
+  } catch (std::exception const& error) {
+    if (!memory::is_out_of_memory(error)) { throw; }
   }
 }
 

@@ -28,6 +28,8 @@
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
+#include <raft/util/cuda_rt_essentials.hpp>
+
 #include <rmm/error.hpp>
 #include <rmm/mr/cuda_memory_resource.hpp>
 #include <rmm/mr/limiting_resource_adaptor.hpp>
@@ -44,6 +46,42 @@
 #include <tuple>
 #include <utility>
 #include <vector>
+
+TEST_CASE("an allocation raft reports as failed counts as out of memory", "[out_of_memory]")
+{
+  using sirius::memory::is_out_of_memory;
+  using sirius::memory::reporting_out_of_memory;
+  auto const raft_failure = [](cudaError_t status) {
+    return [status] {
+      raft::check_cuda_error(status, "temporary");
+      return 1;
+    };
+  };
+  try {
+    raft_failure(cudaErrorMemoryAllocation)();
+    FAIL("no error");
+  } catch (std::exception const& e) {
+    INFO(e.what());
+    CHECK(is_out_of_memory(e));
+  }
+  try {
+    raft_failure(cudaErrorLaunchFailure)();
+    FAIL("no error");
+  } catch (std::exception const& e) {
+    INFO(e.what());
+    CHECK_FALSE(is_out_of_memory(e));
+  }
+
+  // What the pipeline retries on is rmm's type.
+  CHECK_THROWS_AS(reporting_out_of_memory(raft_failure(cudaErrorMemoryAllocation)),
+                  rmm::out_of_memory);
+  CHECK_THROWS_AS(reporting_out_of_memory(raft_failure(cudaErrorLaunchFailure)), raft::cuda_error);
+  CHECK_THROWS_AS(reporting_out_of_memory([]() -> int {
+                    throw cudf::cuda_error("temporary", cudaErrorMemoryAllocation);
+                  }),
+                  rmm::out_of_memory);
+  CHECK(reporting_out_of_memory(raft_failure(cudaSuccess)) == 1);
+}
 
 TEST_CASE("a libcudf temporary that does not fit counts as out of memory", "[out_of_memory]")
 {

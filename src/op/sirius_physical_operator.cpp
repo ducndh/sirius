@@ -18,6 +18,7 @@
 
 #include "cucascade/utils/overloaded.hpp"
 #include "log/logging.hpp"
+#include "memory/out_of_memory.hpp"
 #include "pipeline/batch_lock_utils.hpp"
 #include "pipeline/sirius_meta_pipeline.hpp"
 #include "pipeline/sirius_pipeline.hpp"
@@ -194,8 +195,10 @@ void pipelineable_operator_data::prepare_for_processing(
       // cross-GPU clone.
       if (std::optional<pipeline::lock_and_prepare_batch_result> maybe_result =
             _materialize_on_gpu
-              ? pipeline::lock_and_prepare_batch(
-                  batch, requested_memory_space, stream, preparation_stop())
+              ? memory::reporting_out_of_memory([&] {
+                  return pipeline::lock_and_prepare_batch(
+                    batch, requested_memory_space, stream, preparation_stop());
+                })
               : pipeline::lock_batch_in_place(batch, requested_memory_space, stream)) {
         std::visit(
           cucascade::utils::overloaded{

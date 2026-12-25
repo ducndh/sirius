@@ -362,11 +362,13 @@ std::unique_ptr<op::operator_data> run_one_operator(
     // original exception, so the retry runs without a requested-bytes hint.
     try {
       std::rethrow_exception(error);
-    } catch (cudf::cuda_error const& cuda_err) {
+    } catch (rmm::out_of_memory const&) {
+      throw;
+    } catch (std::exception const& cuda_err) {
       if (memory::is_out_of_memory(cuda_err)) {
         log::log_noexcept([&] {
           SIRIUS_LOG_WARN(
-            "Pipeline {}: {} (id={}) failed a libcudf temporary allocation as a cuda_error; "
+            "Pipeline {}: {} (id={}) failed a library's temporary allocation as a cuda_error; "
             "retrying it as an out-of-memory",
             pipeline->get_pipeline_id(),
             op.get_name(),
@@ -948,7 +950,8 @@ void gpu_pipeline_task::execute(::cuda::stream_ref stream)
       // some of them, and replaying the whole sink input would emit those rows twice. The
       // reschedule window therefore closes before sink() is entered; an OOM there propagates.
       try {
-        materialized = materialize_sink_input(*output_data, stream);
+        materialized = memory::reporting_out_of_memory(
+          [&] { return materialize_sink_input(*output_data, stream); });
       } catch (const memory::host_staging_out_of_memory& oom) {
         if (auto failure = failure_after_gpu_work(std::current_exception(), stream)) {
           throw_unjoined(std::current_exception(), *failure);
