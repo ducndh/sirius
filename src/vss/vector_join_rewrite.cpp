@@ -3664,6 +3664,16 @@ void drop_kept_for_stale_pins(duckdb::ClientContext& context,
   }
 }
 
+/// Whether a scan under @p op reads a sample of its table, which a pin holds whole.
+bool scans_a_sample(LogicalOperator const& op)
+{
+  return (op.type == LogicalOperatorType::LOGICAL_GET &&
+          op.Cast<duckdb::LogicalGet>().extra_info.sample_options) ||
+         std::any_of(op.children.begin(), op.children.end(), [](auto const& child) {
+           return child && scans_a_sample(*child);
+         });
+}
+
 /// Gives the join conditions of @p to, a copy of @p from, the column statistics DuckDB left on the
 /// originals. Serialization leaves them out, and band_selectivity reads them.
 void copy_join_statistics(LogicalOperator const& from, LogicalOperator& to)
@@ -3747,7 +3757,7 @@ bool has_bound_perrow_topk(LogicalOperator& bound_plan)
 duckdb::unique_ptr<duckdb::LogicalOperator> rewrite_plain_sql_vector_joins(
   duckdb::ClientContext& context, duckdb::Binder& binder, duckdb::LogicalOperator const& plan)
 {
-  if (!rewrite_enabled(context)) { return nullptr; }
+  if (!rewrite_enabled(context) || scans_a_sample(plan)) { return nullptr; }
   auto copy = sirius::transparent::copy_logical_plan(plan, context);
   copy_join_statistics(plan, *copy);
   // A pin a DELETE, INSERT or UPDATE since (or a CHECKPOINT) left behind its table is not read:

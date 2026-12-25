@@ -2832,3 +2832,32 @@ TEST_CASE_METHOD(SqlRewriteFixture,
   CHECK(any_line_has(rewrite_log([&] { run_ok("EXPLAIN ANALYZE " + topk); }), "built lists"));
   run_ok("SELECT * FROM unpin_table('sr_explained');");
 }
+
+TEST_CASE_METHOD(SqlRewriteFixture,
+                 "a sampled table is joined by its sample",
+                 "[integration][gpu_execution][array][vss][vector_join][sql_rewrite]")
+{
+  SqlRewriteTables tables(*this);
+  // One seed for every statement; a system sample takes whole vectors of rows.
+  for (std::string const sample : {"40% (system, 3)", "40% (bernoulli, 3)"}) {
+    auto const some = "(SELECT id, vec FROM sr_corpus TABLESAMPLE " + sample + ")";
+    con->Query("SET gpu_execution = false;");
+    auto const rows = std::stoll(sorted_rows(*con, "SELECT count(*) FROM " + some + ";")[0][0]);
+    REQUIRE(rows > 1000);
+    REQUIRE(rows < 19000);
+    for (std::string const& sql :
+         {"SELECT count(id), sum(id) FROM " + some,
+          "SELECT p.id, c.id FROM sr_probe p, " + some +
+            " c WHERE array_distance(p.vec, c.vec) <= 0.8",
+          "SELECT p.id, c.id FROM " + some +
+            " p, sr_probe c WHERE array_distance(p.vec, c.vec) <= 0.8",
+          lateral_topk("sr_probe", some),
+          lateral_topk(some, "sr_probe"),
+          "SELECT p.id, c.id FROM sr_probe p, " + some +
+            " c ORDER BY array_distance(p.vec, c.vec) LIMIT 9",
+          "SELECT c.id FROM " + some +
+            " c WHERE array_distance(c.vec, (SELECT vec FROM sr_one)) <= 0.9"}) {
+      require_answer_matches_duckdb(*con, sql + ";");
+    }
+  }
+}
