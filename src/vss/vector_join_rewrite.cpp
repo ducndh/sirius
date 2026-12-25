@@ -89,6 +89,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace sirius::vss {
@@ -330,17 +331,36 @@ void collect_bindings(const Expression& e, duckdb::column_binding_set_t& out)
     e, [&](const Expression& child) { collect_bindings(child, out); });
 }
 
-/// Walk the plan outside @p skip, handing @p fn every expression slot.
-void for_each_expression_outside(LogicalOperator& op,
-                                 const LogicalOperator* skip,
-                                 const std::function<void(unique_ptr<Expression>&)>& fn)
+/// The columns the table function @p get reads from its children, which it finds by position and
+/// not through an expression: a vector join over relations reads each one's vector and output
+/// columns, any other function all there are.
+duckdb::vector<ColumnBinding> columns_read_by_position(duckdb::LogicalGet& get)
 {
-  if (&op == skip) { return; }
-  duckdb::LogicalOperatorVisitor::EnumerateExpressions(op,
-                                                       [&](unique_ptr<Expression>* e) { fn(*e); });
-  for (auto& child : op.children) {
-    if (child) { for_each_expression_outside(*child, skip, fn); }
+  duckdb::vector<ColumnBinding> out;
+  auto const* join   = dynamic_cast<SiriusVectorJoinBindData const*>(get.bind_data.get());
+  auto const read_by = [&](LogicalOperator& child, vector_join_side const* side) {
+    auto const bindings = child.GetColumnBindings();
+    bool const named    = side != nullptr && side->relation_columns.size() == bindings.size();
+    for (std::size_t i = 0; i < bindings.size(); ++i) {
+      if (named) {
+        auto const& name        = side->relation_columns[i];
+        auto const& out_columns = side->output_columns;
+        if (name != side->column &&
+            std::find(out_columns.begin(), out_columns.end(), name) == out_columns.end()) {
+          continue;
+        }
+      }
+      out.push_back(bindings[i]);
+    }
+  };
+  for (std::size_t i = 0; i < get.children.size(); ++i) {
+    bool const probe = join != nullptr && i == 0 && join->probe_is_relation;
+    read_by(*get.children[i],
+            join == nullptr ? nullptr
+            : probe         ? &join->req.left
+                            : &join->req.right);
   }
+  return out;
 }
 
 /// Whether an expression reads either vector binding other than through a distance call on the
@@ -1227,7 +1247,12 @@ class rewriter {
     // nor a rewrite below an operator keeps them in step with its columns.
     resolve_types_bottom_up(*_root);
     // One pattern per pass: a rewrite moves subtrees, so the search restarts from the root.
-    while (rewrites < 16 && try_one(_root)) {
+    auto const pass = [&] {
+      _read_by_position.clear();
+      note_columns_read_by_position(*_root);
+      return try_one(_root);
+    };
+    while (rewrites < 16 && pass()) {
       ++rewrites;
       resolve_types_bottom_up(*_root);
     }
@@ -1424,6 +1449,39 @@ class rewriter {
       if (_slot_bindings[i] == b) { return i; }
     }
     return std::nullopt;
+  }
+
+  /// Notes what the table functions under @p op read by position, for for_each_expression_outside.
+  void note_columns_read_by_position(LogicalOperator& op)
+  {
+    if (op.type == LogicalOperatorType::LOGICAL_GET && !op.children.empty()) {
+      _read_by_position[&op] = columns_read_by_position(op.Cast<duckdb::LogicalGet>());
+    }
+    for (auto& child : op.children) {
+      if (child) { note_columns_read_by_position(*child); }
+    }
+  }
+
+  /// Walk the plan outside @p skip, handing @p fn every expression slot, and for each column a
+  /// table function reads by position a reference to it. DuckDB keeps a projection under every
+  /// other operator that reads its child by position.
+  void for_each_expression_outside(LogicalOperator& op,
+                                   const LogicalOperator* skip,
+                                   const std::function<void(unique_ptr<Expression>&)>& fn) const
+  {
+    if (&op == skip) { return; }
+    duckdb::LogicalOperatorVisitor::EnumerateExpressions(
+      op, [&](unique_ptr<Expression>* e) { fn(*e); });
+    if (auto const read = _read_by_position.find(&op); read != _read_by_position.end()) {
+      for (auto const& binding : read->second) {
+        unique_ptr<Expression> column = duckdb::make_uniq<duckdb::BoundColumnRefExpression>(
+          duckdb::LogicalType(duckdb::LogicalTypeId::ANY), binding);
+        fn(column);
+      }
+    }
+    for (auto& child : op.children) {
+      if (child) { for_each_expression_outside(*child, skip, fn); }
+    }
   }
 
   bool try_one(unique_ptr<LogicalOperator>& slot)
@@ -3477,6 +3535,9 @@ class rewriter {
   /// The columns and types of the operator try_one last handed to a pattern.
   duckdb::vector<ColumnBinding> _slot_bindings;
   duckdb::vector<duckdb::LogicalType> _slot_types;
+  /// The columns each table function in the plan reads from its children by position, taken before
+  /// a pattern takes the plan apart.
+  std::unordered_map<LogicalOperator const*, duckdb::vector<ColumnBinding>> _read_by_position;
 };
 
 }  // namespace

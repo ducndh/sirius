@@ -2478,3 +2478,50 @@ TEST_CASE("a plain-SQL vector join runs on DuckDB once the runtime is unavailabl
     fx.run_ok("DEALLOCATE sr_gone;");
   }
 }
+
+TEST_CASE_METHOD(SqlRewriteFixture,
+                 "two distance joins in one FROM clause keep every column",
+                 "[integration][gpu_execution][array][vss][vector_join][sql_rewrite]")
+{
+  SqlRewriteTables tables(*this);
+  // Two joins above one another, each reading by position what the other emits or passes up.
+  std::string const pairs =
+    "sr_probe p, sr_corpus r, sr_probe q, sr_corpus s WHERE array_distance(p.vec, r.vec) <= 0.8 "
+    "AND array_distance(q.vec, s.vec) <= 0.8 AND r.cat = q.cat";
+  std::string const shared = "sr_probe q JOIN sr_corpus a ON array_distance(q.vec, a.vec) <= 0.8 ";
+  for (std::string const& sql :
+       {"SELECT p.id, r.id, q.id, s.id FROM " + pairs,
+        "SELECT p.id, r.id, q.id, s.id, p.cat, r.cat, q.cat, s.cat FROM " + pairs,
+        "SELECT s.id, count(*), sum(p.id), sum(r.id), sum(q.id) FROM " + pairs + " GROUP BY s.id",
+        "SELECT q.id, a.id, b.id FROM " + shared +
+          "JOIN sr_corpus b ON array_distance(q.vec, b.vec) <= 0.8",
+        "SELECT q.id, a.id, b.id FROM " + shared +
+          "JOIN sr_corpus b ON array_distance(a.vec, b.vec) <= 0.6"}) {
+    auto const lines = rewrite_log([&] { require_gpu_matches_duckdb(*con, sql + ";"); });
+    CHECK_FALSE(any_line_has(lines, "kept DuckDB"));
+  }
+  auto const lines = rewrite_log(
+    [&] { require_gpu_matches_duckdb(*con, "SELECT p.id, r.id, q.id, s.id FROM " + pairs + ";"); });
+  CHECK(std::count_if(lines.begin(), lines.end(), [](std::string const& line) {
+          return line.find("threshold join rewritten") != std::string::npos;
+        }) == 2);
+  // Forms part of which is DuckDB's.
+  for (std::string const& sql :
+       {"SELECT p.id, r.id, s.id, array_distance(p.vec, r.vec), array_distance(q.vec, s.vec) "
+        "FROM " +
+          pairs,
+        std::string{
+          "SELECT q.id, a.id, b.id FROM sr_probe q, sr_corpus a, sr_corpus b WHERE "
+          "array_distance(q.vec, a.vec) <= 0.8 AND array_distance(q.vec, b.vec) <= 0.8 AND a.cat = "
+          "b.cat"},
+        std::string{
+          "SELECT p.id, r.id, s.id FROM sr_probe p, sr_corpus r, sr_corpus s WHERE "
+          "array_distance(p.vec, r.vec) <= 0.7 AND array_distance(r.vec, s.vec) <= 0.6 AND r.cat = "
+          "s.cat"},
+        std::string{
+          "SELECT o.id, o.cat, n.id, q.id, s.id FROM sr_probe o, LATERAL (SELECT c.id, c.cat FROM "
+          "sr_corpus c ORDER BY array_distance(o.vec, c.vec) LIMIT 3) n, sr_probe q, sr_corpus s "
+          "WHERE array_distance(q.vec, s.vec) <= 0.8 AND s.cat = n.cat"}}) {
+    require_answer_matches_duckdb(*con, sql + ";");
+  }
+}
