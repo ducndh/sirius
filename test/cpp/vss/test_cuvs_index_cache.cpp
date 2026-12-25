@@ -367,6 +367,30 @@ TEST_CASE("cuvs_index_cache erase and clear release entries", "[vss]")
   }
 }
 
+TEST_CASE("cuvs_index_cache erase of a looked-up entry leaves its replacement", "[vss]")
+{
+  auto manager = sirius::test::operator_utils::initialize_memory_manager();
+  cuvs_index_cache cache(*manager);
+  insert_dummy(cache, "idx", make_meta("docs", "vec", Metric::L2SqrtExpanded));
+  // A handle to the index shares ownership of its entry.
+  auto const handle_to = [&] {
+    auto entry        = cache.find("idx");
+    auto const* index = entry->index_as<int>();
+    return std::shared_ptr<const void>(std::move(entry), index);
+  };
+  auto const first = handle_to();
+
+  insert_dummy(cache, "idx", make_meta("docs", "vec", Metric::L2SqrtExpanded));
+  REQUIRE_FALSE(cache.erase("idx", first));
+  REQUIRE(cache.contains("idx"));
+  REQUIRE_FALSE(cache.erase("idx", nullptr));
+  REQUIRE_FALSE(cache.erase("other", first));
+
+  REQUIRE(cache.erase("idx", handle_to()));
+  REQUIRE_FALSE(cache.contains("idx"));
+  REQUIRE_FALSE(cache.erase("idx", first));
+}
+
 TEST_CASE("cuvs_index_cache find_by_column returns a match among several entries", "[vss]")
 {
   auto manager = sirius::test::operator_utils::initialize_memory_manager();

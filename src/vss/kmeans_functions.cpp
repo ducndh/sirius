@@ -745,7 +745,7 @@ std::optional<exact_lists_choice> find_exact_lists(duckdb::ClientContext& contex
     // Lists of an earlier pin can never serve again: drop them, and a statement that wants lists
     // builds its own from the pin as it is.
     if (!built_from_current_pin(context, ctx, *lists, catalog, schema, table)) {
-      erase_cluster_lists(ctx, name);
+      ctx.get_cuvs_index_cache().erase(lists_key(name), lists);
       continue;
     }
     if (lists->n_rows != n_rows || lists->unit_rows != cosine) { continue; }

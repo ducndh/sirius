@@ -273,6 +273,10 @@ class cuvs_index_cache {
   /// removed.
   bool erase(std::string_view name);
 
+  /// As erase(@p name), unless the entry is no longer the one @p held was looked up from: another
+  /// connection may have replaced it since.
+  bool erase(std::string_view name, std::shared_ptr<const void> const& held);
+
   /// Remove entries on (@p catalog, @p schema, @p table, @p column). With a
   /// @p metric, only the entry for that metric is removed (compared up to
   /// canonicalization); with no metric, every index on the column is removed

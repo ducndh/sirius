@@ -178,6 +178,17 @@ bool cuvs_index_cache::erase(std::string_view name)
   return _entries.erase(std::string(name)) > 0;
 }
 
+bool cuvs_index_cache::erase(std::string_view name, std::shared_ptr<const void> const& held)
+{
+  std::scoped_lock lock(_mutex);
+  auto const it = _entries.find(std::string(name));
+  if (it == _entries.end() || it->second.owner_before(held) || held.owner_before(it->second)) {
+    return false;
+  }
+  _entries.erase(it);
+  return true;
+}
+
 std::size_t cuvs_index_cache::erase_by_column(std::string_view catalog,
                                               std::string_view schema,
                                               std::string_view table,
