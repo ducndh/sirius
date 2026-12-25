@@ -196,6 +196,41 @@ TEST_CASE_METHOD(PinMvccUpdateFixture,
 }
 
 TEST_CASE_METHOD(PinMvccUpdateFixture,
+                 "mvcc update guard: an UPDATE inside another statement is rejected",
+                 "[integration][gpu_execution][pin_table_mvcc_update]")
+{
+  run_ok("CREATE TABLE t AS SELECT 1::INTEGER AS k, 10::INTEGER AS v;");
+  run_ok("CREATE TABLE free_t AS SELECT 1::INTEGER AS k, 10::INTEGER AS v;");
+  run_ok("CHECKPOINT;");
+  run_ok("CALL pin_table(format='duckdb', name='t', tier='gpu');");
+
+  // The second UPDATE of a statement is as much an UPDATE as the first.
+  std::string const sql =
+    GENERATE(as<std::string>{},
+             "EXPLAIN ANALYZE UPDATE t SET v = 99 WHERE k = 1;",
+             "WITH u AS (UPDATE t SET v = 99 WHERE k = 1 RETURNING v) SELECT * FROM u;",
+             "WITH a AS (UPDATE free_t SET v = 99 RETURNING v), u AS (UPDATE t SET v = 99 "
+             "RETURNING v) SELECT * FROM a, u;",
+             "WITH u AS (UPDATE t SET v = 99 RETURNING v) DELETE FROM free_t WHERE v IN (SELECT v "
+             "FROM u);");
+  INFO(sql);
+  auto result = con->Query(sql);
+  REQUIRE(result);
+  require_pinned_update_error(*result, "t", "t");
+
+  // EXPLAIN runs nothing, and an UPDATE of a table without a pin is free to run.
+  run_ok("EXPLAIN UPDATE t SET v = 99 WHERE k = 1;");
+  run_ok("EXPLAIN ANALYZE UPDATE free_t SET v = 11;");
+
+  run_ok("SET gpu_execution = false;");
+  auto unchanged = con->Query("SELECT v FROM t;");
+  REQUIRE(unchanged);
+  REQUIRE_FALSE(unchanged->HasError());
+  REQUIRE(unchanged->Collection().GetValue(0, 0) == duckdb::Value::INTEGER(10));
+  run_ok("CALL unpin_table('t');");
+}
+
+TEST_CASE_METHOD(PinMvccUpdateFixture,
                  "mvcc update guard: prepared UPDATE observes pins created after prepare",
                  "[integration][gpu_execution][pin_table_mvcc_update]")
 {

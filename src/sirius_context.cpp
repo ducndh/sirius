@@ -99,12 +99,14 @@
 #include <cstdlib>  // for std::getenv
 #include <exception>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace duckdb {
 
@@ -120,32 +122,37 @@ static constexpr std::string_view EFFECTIVE_CONFIG_FILE_NAME = "effective_config
 /// yes): ~/.sirius/effective_config.yaml. Any other value is the path to write it to.
 static constexpr std::string_view EFFECTIVE_CONFIG_ENV_NAME = "SIRIUS_WRITE_EFFECTIVE_CONFIG";
 
-optional_ptr<TableCatalogEntry> find_update_target(PhysicalOperator const& op)
+/// Calls @p fn on every operator of the plan under @p op, a MERGE's actions included.
+void for_each_operator(PhysicalOperator const& op,
+                       std::function<void(PhysicalOperator const&)> const& fn)
 {
-  switch (op.type) {
-    case PhysicalOperatorType::UPDATE: return &op.Cast<PhysicalUpdate>().tableref;
-    case PhysicalOperatorType::INSERT: {
-      auto const& insert = op.Cast<PhysicalInsert>();
-      if (insert.action_type == OnConflictAction::UPDATE && insert.insert_table) {
-        return insert.insert_table.get_mutable();
-      }
-      break;
+  fn(op);
+  if (op.type == PhysicalOperatorType::MERGE_INTO) {
+    for (auto const& action : op.Cast<PhysicalMergeInto>().actions) {
+      if (action->op) { for_each_operator(*action->op, fn); }
     }
-    case PhysicalOperatorType::MERGE_INTO: {
-      auto const& merge = op.Cast<PhysicalMergeInto>();
-      for (auto const& action : merge.actions) {
-        if (action->action_type == MergeActionType::MERGE_UPDATE && action->op) {
-          return find_update_target(*action->op);
-        }
-      }
-      break;
-    }
-    default: break;
   }
   for (auto const& child : op.GetChildren()) {
-    if (auto target = find_update_target(child.get())) { return target; }
+    for_each_operator(child.get(), fn);
   }
-  return nullptr;
+}
+
+/// The tables the plan under @p root updates rows of. A CTE, EXPLAIN ANALYZE, a trigger or an
+/// EXECUTE can hold an UPDATE, so the statement's type does not say whether there are any.
+std::vector<std::reference_wrapper<TableCatalogEntry>> update_targets(PhysicalOperator const& root)
+{
+  std::vector<std::reference_wrapper<TableCatalogEntry>> targets;
+  for_each_operator(root, [&](PhysicalOperator const& op) {
+    if (op.type == PhysicalOperatorType::UPDATE) {
+      targets.emplace_back(op.Cast<PhysicalUpdate>().tableref);
+    } else if (op.type == PhysicalOperatorType::INSERT) {
+      auto const& insert = op.Cast<PhysicalInsert>();
+      if (insert.action_type == OnConflictAction::UPDATE && insert.insert_table) {
+        targets.emplace_back(*insert.insert_table.get_mutable());
+      }
+    }
+  });
+  return targets;
 }
 
 /// Find the pin for this table incarnation. A recreated same-name table does not match.
@@ -173,16 +180,9 @@ void reject_update_to_pinned_table(SiriusContext& sirius_context,
                                    ClientContext& context,
                                    PreparedStatementData& prepared)
 {
-  switch (prepared.statement_type) {
-    case StatementType::UPDATE_STATEMENT:
-    case StatementType::INSERT_STATEMENT:
-    case StatementType::MERGE_INTO_STATEMENT:
-    case StatementType::EXECUTE_STATEMENT: break;
-    default: return;
-  }
   if (!prepared.physical_plan) { return; }
-  auto target = find_update_target(prepared.physical_plan->Root());
-  if (!target) { return; }
+  auto const targets = update_targets(prepared.physical_plan->Root());
+  if (targets.empty()) { return; }
 
   auto connection_state = get_sirius_connection_state(context);
   if (!connection_state) {
@@ -193,13 +193,12 @@ void reject_update_to_pinned_table(SiriusContext& sirius_context,
   if (!connection_state->has_pinned_update_guard()) {
     update_guard = sirius_context.acquire_pinned_update_guard(context);
   }
-  {
-    auto pinned_name = pinned_name_for_table(sirius_context.get_scan_manager(), *target);
-    if (pinned_name) {
+  for (TableCatalogEntry& target : targets) {
+    if (auto pinned_name = pinned_name_for_table(sirius_context.get_scan_manager(), target)) {
       throw InvalidInputException(
         "Sirius does not support UPDATE on pinned DuckDB table '%s'. Run CALL "
         "unpin_table('%s') before updating it",
-        target->name.GetIdentifierName(),
+        target.name.GetIdentifierName(),
         *pinned_name);
     }
   }
