@@ -137,11 +137,20 @@ std::int64_t resolve_n_clusters(std::int64_t requested, std::int64_t n_rows)
 
 std::int64_t resolve_train_rows(std::int64_t requested,
                                 std::int64_t n_rows,
-                                std::int64_t n_clusters)
+                                std::int64_t n_clusters,
+                                std::int64_t dim)
 {
   if (n_rows <= 0 || n_clusters <= 0) { return 0; }
+  auto const held =
+    (std::numeric_limits<cudf::size_type>::max() - 1) / std::max<std::int64_t>(dim, 1);
+  if (n_clusters > held) {
+    throw std::invalid_argument(std::to_string(n_clusters) + " centroids of " +
+                                std::to_string(dim) +
+                                " values exceed a column's limit of 2^31 - 1 values; ask for fewer "
+                                "clusters");
+  }
   auto const resolved = requested > 0 ? requested : n_clusters * default_train_rows_per_cluster;
-  return std::clamp<std::int64_t>(resolved, n_clusters, n_rows);
+  return std::clamp<std::int64_t>(std::min(resolved, held), n_clusters, n_rows);
 }
 
 std::unique_ptr<cudf::column> train_centroids(std::vector<cudf::column_view> const& chunks,
@@ -159,7 +168,7 @@ std::unique_ptr<cudf::column> train_centroids(std::vector<cudf::column_view> con
   if (n_rows == 0) { throw std::invalid_argument("train_centroids: no rows to cluster"); }
 
   auto const n_clusters = resolve_n_clusters(spec.n_clusters, n_rows);
-  auto const train_rows = resolve_train_rows(spec.train_rows, n_rows, n_clusters);
+  auto const train_rows = resolve_train_rows(spec.train_rows, n_rows, n_clusters, dim);
 
   // Each chunk contributes in proportion to its size, rounded up so a chunk small relative to
   // train_rows still lands at least one row rather than dropping out of the sample entirely.

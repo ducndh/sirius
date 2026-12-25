@@ -284,7 +284,7 @@ kmeans_fit_result fit_centroids(duckdb::SiriusContext& ctx,
     req.spec.rows_are_centroids ? n_rows : resolve_n_clusters(req.spec.n_clusters, n_rows);
   auto train_rows = req.spec.rows_are_centroids
                       ? n_rows
-                      : resolve_train_rows(req.spec.train_rows, n_rows, n_clusters);
+                      : resolve_train_rows(req.spec.train_rows, n_rows, n_clusters, req.dim);
 
   // Over-reserved to cover the sample, the concatenated copy train_centroids makes of it, and
   // k-means' own scratch; shrunk to the centroids alone once the fit is done.
@@ -475,8 +475,8 @@ kmeans_fit_result fit_centroids_on_rows(duckdb::SiriusContext& ctx,
   device_context_guard device_guard{space->get_device_id()};
 
   auto const n_clusters = resolve_n_clusters(req.spec.n_clusters, n_rows);
-  auto train_rows =
-    resolve_train_rows(req.spec.train_rows > 0 ? req.spec.train_rows : n_rows, n_rows, n_clusters);
+  auto train_rows       = resolve_train_rows(
+    req.spec.train_rows > 0 ? req.spec.train_rows : n_rows, n_rows, n_clusters, req.dim);
   kmeans_fit_result result{n_clusters, req.dim, train_rows, table_rows};
   result.rows_before_shrink = train_rows;
   // The admission check of fit_centroids: the sample, train_centroids' copy of it and its scratch.

@@ -150,6 +150,23 @@ TEST_CASE("resolve_train_rows never trains on fewer rows than centroids", "[vss]
   CHECK(resolve_train_rows(10, 1000, 100) == 100);
 }
 
+TEST_CASE("resolve_train_rows keeps the sample within one column", "[vss]")
+{
+  constexpr std::int64_t max_values = std::numeric_limits<cudf::size_type>::max();
+  for (std::int64_t const dim : {1024, 1536, 2048, 4096}) {
+    for (std::int64_t const n_clusters : {16384, 20000}) {
+      for (std::int64_t const asked : {std::int64_t{0}, std::int64_t{100'000'000}}) {
+        INFO(dim << " values, " << n_clusters << " clusters, " << asked << " rows asked");
+        auto const rows = resolve_train_rows(asked, 100'000'000, n_clusters, dim);
+        CHECK(rows >= n_clusters);
+        CHECK(rows * dim <= max_values);
+      }
+    }
+  }
+  CHECK(resolve_train_rows(0, 1000000, 100, 2048) == 12800);
+  CHECK_THROWS_AS(resolve_train_rows(0, 100'000'000, 2'000'000, 2048), std::invalid_argument);
+}
+
 TEST_CASE("train_centroids places one centroid per separated group", "[vss]")
 {
   constexpr cudf::size_type dim = 2;

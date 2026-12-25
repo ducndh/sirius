@@ -108,10 +108,12 @@ struct cluster_assignment {
 
 /// Requested count, or @ref default_train_rows_per_cluster a cluster when @p requested is 0.
 /// Clamped to [n_clusters, n_rows], since balanced k-means cannot place more centroids than it has
-/// training rows.
+/// training rows, and to the vectors of @p dim values one column holds, since the sample is one.
+/// Throws when the centroids alone would not fit a column.
 [[nodiscard]] std::int64_t resolve_train_rows(std::int64_t requested,
                                               std::int64_t n_rows,
-                                              std::int64_t n_clusters);
+                                              std::int64_t n_clusters,
+                                              std::int64_t dim = 1);
 
 /// Rows @c start, @c start + @c stride, ... (@c count of them): the rows @ref sample_vector_rows
 /// takes from a @p rows-row column.

@@ -479,12 +479,13 @@ void run_statement_fits(duckdb::ClientContext* client,
     }
     auto const physical   = table->GetColumn(duckdb::Identifier(spec.column)).Physical().index;
     auto const table_rows = live_table_rows(*table);
-    auto const sample     = sample_table_rows(context,
-                                          *table,
-                                          static_cast<std::uint64_t>(physical),
-                                          spec.dim,
-                                          resolve_train_rows(0, table_rows, spec.n_clusters),
-                                          2 * spec.n_clusters);
+    auto const sample =
+      sample_table_rows(context,
+                        *table,
+                        static_cast<std::uint64_t>(physical),
+                        spec.dim,
+                        resolve_train_rows(0, table_rows, spec.n_clusters, spec.dim),
+                        2 * spec.n_clusters);
     if (sample.n_rows < spec.n_clusters) {
       throw std::runtime_error("vector join: sampled " + std::to_string(sample.n_rows) +
                                " rows of '" + spec.table + "' to fit " +
