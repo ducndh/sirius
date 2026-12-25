@@ -73,6 +73,7 @@
 #include "scan_manager/sirius_scan_manager.hpp"
 #include "sirius_context.hpp"
 #include "transparent/read_view_registry.hpp"
+#include "vss/cluster_lists.hpp"
 #include "vss/distance_metric.hpp"
 #include "vss/kmeans_functions.hpp"
 #include "vss/run_preset.hpp"
@@ -1904,11 +1905,14 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
     if (!req.build_from_scan || !req.cluster_on_ingest || req.clustering.empty()) {
       return "the corpus is not clustered as it is scanned";
     }
-    auto ctx          = context.registered_state->Get<duckdb::SiriusContext>("sirius_state");
-    auto const* cents = !ctx ? nullptr
-                        : req.statement != nullptr
+    auto ctx = context.registered_state->Get<duckdb::SiriusContext>("sirius_state");
+    std::shared_ptr<const cudf::column> named;
+    if (ctx && req.statement == nullptr) {
+      named = sirius::vss::find_clustering_centroids(*ctx, req.clustering);
+    }
+    auto const* cents = ctx && req.statement != nullptr
                           ? sirius::vss::statement_centroids(*ctx, *req.statement)
-                          : sirius::vss::find_clustering_centroids(*ctx, req.clustering);
+                          : named.get();
     if (cents == nullptr) { return "no clustering"; }
     if (!sirius::op::sirius_physical_vector_join_stream::scanned_search_reads_half(
           req, static_cast<std::int64_t>(cents->size()))) {
@@ -2081,14 +2085,14 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
     nullptr;  // the materialize stage restores disk-resident pieces through it
   {
     // Resolved here rather than inside the operator: the operator holds only a scan manager and
-    // has no route to the session's index cache, while the planner does. The cache owns the
-    // centroids, so the operator borrows them for the life of the query.
+    // has no route to the session's index cache, while the planner does. The operators share the
+    // cache's ownership, so another connection may drop or replace the entries meanwhile.
     const cudf::column* centroids = nullptr;
+    std::shared_ptr<const cudf::column> held_centroids;
+    std::shared_ptr<const sirius::vss::cluster_lists> held_lists;
     // A clustering the statement fits for itself: held by its label operator, which keeps the
     // centroids every operator here borrows alive for the life of the plan.
     std::shared_ptr<sirius::vss::statement_clustering> statement_clustering;
-    // The centroids in nearness order, when the plan labels its corpus by a copy of its own.
-    std::shared_ptr<const cudf::column> ordered_centroids;
     // Borrowed for the life of the query: the context is the session's, the clustered path
     // reports what it pruned to it, and a streamed corpus asks its downgrade executor for room.
     auto sirius_ctx = context.registered_state->Get<duckdb::SiriusContext>("sirius_state");
@@ -2106,9 +2110,18 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
           "sirius_knn_join: the clustering this statement fits for itself was not kept with it; "
           "run the statement again");
       }
-      centroids = statement_clustering != nullptr
-                    ? sirius::vss::statement_centroids(*sirius_ctx, *statement_clustering)
-                    : sirius::vss::find_clustering_centroids(*sirius_ctx, req.clustering);
+      if (statement_clustering != nullptr) {
+        centroids = sirius::vss::statement_centroids(*sirius_ctx, *statement_clustering);
+      } else {
+        // Lists over a pinned corpus are searched by the centroids they were built under.
+        if (req.build_cluster_column.empty() && !req.build_from_scan) {
+          held_lists = sirius::vss::find_cluster_lists(*sirius_ctx, req.clustering);
+        }
+        held_centroids = held_lists != nullptr
+                           ? held_lists->centroids
+                           : sirius::vss::find_clustering_centroids(*sirius_ctx, req.clustering);
+        centroids      = held_centroids.get();
+      }
       if (centroids == nullptr) {
         throw duckdb::InvalidInputException("sirius_knn_join: no clustering named '" +
                                             req.clustering + "'; run sirius_kmeans_fit first");
@@ -2122,10 +2135,10 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
       if (statement_clustering == nullptr && req.build_from_scan && req.cluster_on_ingest &&
           centroids->size() <= sirius::vss::nearness_chain_max_centroids &&
           (nearness == nullptr || std::string_view{nearness} != "0")) {
-        auto const from   = std::chrono::steady_clock::now();
-        ordered_centroids = sirius::vss::nearness_ordered_centroids(
+        auto const from = std::chrono::steady_clock::now();
+        held_centroids  = sirius::vss::nearness_ordered_centroids(
           centroids->view(), static_cast<std::int64_t>(req.dim), cudf::get_default_stream());
-        centroids = ordered_centroids.get();
+        centroids = held_centroids.get();
         if (std::getenv("SIRIUS_VECTOR_JOIN_PHASE_DEBUG") != nullptr) {
           std::fprintf(
             stderr,
@@ -2149,7 +2162,8 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
                                                                         probe_side,
                                                                         centroids,
                                                                         prune_stats);
-    if (ordered_centroids) { stream_op->hold_centroids(ordered_centroids); }
+    stream_op->hold_centroids(held_centroids);
+    stream_op->hold_lists(std::move(held_lists));
     // The same contract wiring create_plan(LogicalGet&) gives a scan.
     auto wired_side_scan = [&](duckdb::unique_ptr<sirius::op::sirius_physical_operator> plan) {
       auto& scan                        = plan->Cast<sirius::op::sirius_physical_table_scan>();
@@ -2232,7 +2246,7 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
                                                               /*exact_unexpanded=*/false),
         cardinality);
       label->fit_in_statement(statement_clustering);
-      if (ordered_centroids) { label->hold_centroids(ordered_centroids); }
+      label->hold_centroids(held_centroids);
       auto* label_ptr = label.get();
       // SIRIUS_VSS_TIER_HALF=2: the corpus goes to the tiers in half precision, each batch also
       // carrying its FP32 rows and their rounding errors after its other columns

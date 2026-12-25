@@ -28,6 +28,7 @@
 #include <utils/gpu_execution_fixture.hpp>
 #include <utils/parquet_fixture_utils.hpp>
 #include <vss/cluster_lists.hpp>
+#include <vss/cuvs_index_cache.hpp>
 #include <vss/run_preset.hpp>
 
 #include <algorithm>
@@ -104,6 +105,26 @@ class stderr_to_string {
   int _saved{-1};
   std::FILE* _file{nullptr};
 };
+
+/// The name a plain-SQL join keeps the clustering of @p table's vec column under, in the current
+/// database and schema.
+inline std::string auto_clustering(duckdb::Connection& con,
+                                   std::string const& table,
+                                   std::string const& metric = "l2",
+                                   std::string const& kind   = "")
+{
+  auto const at = ok_rows(con, "SELECT current_database(), current_schema();").at(0);
+  return std::string{sirius::vss::kAutoClusteringPrefix} + kind +
+         sirius::vss::build_ann_index_cache_key(at[0], at[1], table, "vec", metric);
+}
+
+/// The same for the lists of codes an exact join searches.
+inline std::string auto_codes(duckdb::Connection& con,
+                              std::string const& table,
+                              std::string const& metric = "l2")
+{
+  return auto_clustering(con, table, metric, "codes_");
+}
 
 inline void expect_error(duckdb::Connection& con, const std::string& sql, const std::string& needle)
 {

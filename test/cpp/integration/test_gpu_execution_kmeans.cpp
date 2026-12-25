@@ -1609,8 +1609,8 @@ struct lists_bytes {
 
 lists_bytes read_lists(duckdb::Connection& con, const std::string& clustering)
 {
-  auto const ctx    = sirius::test::get_registered_sirius_context(con);
-  auto const* lists = sirius::vss::find_cluster_lists(*ctx, clustering);
+  auto const ctx   = sirius::test::get_registered_sirius_context(con);
+  auto const lists = sirius::vss::find_cluster_lists(*ctx, clustering);
   REQUIRE(lists != nullptr);
   auto const n         = static_cast<std::size_t>(lists->n_rows);
   auto const row_bytes = lists->row_bytes();

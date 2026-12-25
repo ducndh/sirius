@@ -82,7 +82,7 @@ class sirius_physical_vector_cluster_label : public sirius_physical_operator {
     return _statement;
   }
 
-  /// Holds the centroids it borrows when the plan made them for itself, for the life of the plan.
+  /// Holds the centroids it labels by, for the life of the plan.
   void hold_centroids(std::shared_ptr<const cudf::column> centroids)
   {
     _held_centroids = std::move(centroids);

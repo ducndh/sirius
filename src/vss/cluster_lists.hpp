@@ -37,6 +37,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace duckdb {
@@ -123,6 +124,9 @@ struct cluster_lists {
   std::int64_t n_rows{0};
   std::int64_t dim{0};
   std::int64_t n_clusters{0};
+  /// The centroids the rows are listed under: a search routes its probe rows by these, whatever
+  /// the clustering's name has come to hold since. Null for lists a statement builds for itself.
+  std::shared_ptr<const cudf::column> centroids;
   /// Rows per staged chunk; only the last chunk may be shorter.
   std::int64_t chunk_rows{0};
   /// List c is layout rows [offsets[c], offsets[c + 1]).
@@ -268,9 +272,10 @@ struct statement_lists {
                                                     const std::string& metric,
                                                     std::int64_t n_clusters);
 
-/// The lists built for @p clustering, or nullptr when there are none.
-[[nodiscard]] const cluster_lists* find_cluster_lists(duckdb::SiriusContext& ctx,
-                                                      const std::string& clustering);
+/// The lists built for @p clustering, or nullptr when there are none. Another connection can drop
+/// or replace them at any time, so the handle keeps them alive for as long as it is held.
+[[nodiscard]] std::shared_ptr<const cluster_lists> find_cluster_lists(
+  duckdb::SiriusContext& ctx, const std::string& clustering);
 
 /// A clustering whose lists answer a join exactly once every cluster is probed.
 struct exact_lists_choice {
@@ -316,6 +321,9 @@ struct exact_lists_choice {
                                                                  const std::string& column,
                                                                  bool cosine,
                                                                  std::int64_t n_rows);
+
+/// What the names of the clusterings plain SQL fits for itself begin with.
+inline constexpr std::string_view kAutoClusteringPrefix = "__sirius_auto_";
 
 /// Drop the lists built for @p clustering, if any; a re-fit makes them stale.
 void erase_cluster_lists(duckdb::SiriusContext& ctx, const std::string& clustering);

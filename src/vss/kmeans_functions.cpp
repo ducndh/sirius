@@ -201,11 +201,21 @@ kmeans_context resolve_context(duckdb::SiriusContext& ctx,
 
 /// The clustering stored under @p name, or nullptr when the name is free or holds something
 /// that is not a clustering.
-const pinned_index_entry* find_clustering_entry(duckdb::SiriusContext& ctx, const std::string& name)
+std::shared_ptr<const pinned_index_entry> find_clustering_entry(duckdb::SiriusContext& ctx,
+                                                                const std::string& name)
 {
-  auto const entry = ctx.get_cuvs_index_cache().find(name);
+  auto entry = ctx.get_cuvs_index_cache().find(name);
   if (entry == nullptr || entry->meta.kind != index_kind::kmeans_centroids) { return nullptr; }
-  return entry.get();
+  return entry;
+}
+
+/// The centroids @p entry holds, sharing ownership of it; nullptr when it is null or holds none.
+std::shared_ptr<const cudf::column> centroids_of(std::shared_ptr<const pinned_index_entry> entry)
+{
+  if (entry == nullptr) { return nullptr; }
+  auto const* held = entry->index_as<std::unique_ptr<cudf::column>>();
+  if (held == nullptr) { return nullptr; }
+  return {std::move(entry), held->get()};
 }
 
 /// The lists live beside their clustering under a derived name, so re-fitting the clustering
@@ -237,12 +247,10 @@ rmm::device_async_resource_ref mapped_host_resource()
 
 }  // namespace
 
-const cudf::column* find_clustering_centroids(duckdb::SiriusContext& ctx, const std::string& name)
+std::shared_ptr<const cudf::column> find_clustering_centroids(duckdb::SiriusContext& ctx,
+                                                              const std::string& name)
 {
-  const auto* entry = find_clustering_entry(ctx, name);
-  if (entry == nullptr) { return nullptr; }
-  auto* held = entry->index_as<std::unique_ptr<cudf::column>>();
-  return held != nullptr ? held->get() : nullptr;
+  return centroids_of(find_clustering_entry(ctx, name));
 }
 
 namespace {
@@ -604,7 +612,7 @@ std::unique_ptr<cucascade::host_data_representation> run_kmeans_assign(
   ::cuda::stream_ref stream = stream_owner;
   auto const mr             = c.space->get_default_allocator();
 
-  const auto* entry = find_clustering_entry(ctx, req.clustering);
+  auto const entry = find_clustering_entry(ctx, req.clustering);
   if (entry == nullptr) {
     throw duckdb::InvalidInputException(fn + ": no clustering named '" + req.clustering +
                                         "'; run sirius_kmeans_fit first");
@@ -615,7 +623,7 @@ std::unique_ptr<cucascade::host_data_representation> run_kmeans_assign(
                                         "] vectors but column '" + req.column + "' is FLOAT[" +
                                         std::to_string(req.dim) + "]");
   }
-  const auto* centroids = find_clustering_centroids(ctx, req.clustering);
+  auto const centroids = centroids_of(entry);
   if (centroids == nullptr) {
     throw duckdb::InvalidInputException(fn + ": clustering '" + req.clustering +
                                         "' holds no centroids");
@@ -669,11 +677,13 @@ std::unique_ptr<cucascade::host_data_representation> run_kmeans_assign(
   return vss_table_to_host(*c.space, *c.host_space, stream, std::move(table));
 }
 
-const cluster_lists* find_cluster_lists(duckdb::SiriusContext& ctx, const std::string& clustering)
+std::shared_ptr<const cluster_lists> find_cluster_lists(duckdb::SiriusContext& ctx,
+                                                        const std::string& clustering)
 {
-  auto const entry = ctx.get_cuvs_index_cache().find(lists_key(clustering));
+  auto entry = ctx.get_cuvs_index_cache().find(lists_key(clustering));
   if (entry == nullptr || entry->meta.kind != index_kind::cluster_lists) { return nullptr; }
-  return entry->index_as<cluster_lists>();
+  auto const* lists = entry->index_as<cluster_lists>();
+  return {std::move(entry), lists};
 }
 
 namespace {
@@ -710,7 +720,7 @@ std::optional<exact_lists_choice> find_exact_lists(duckdb::ClientContext& contex
   std::optional<exact_lists_choice> found;
   for (auto const& name : ctx.get_cuvs_index_cache().names_on_column(
          catalog, schema, table, column, index_kind::kmeans_centroids)) {
-    auto const* lists = find_cluster_lists(ctx, name);
+    auto const lists = find_cluster_lists(ctx, name);
     if (lists == nullptr) { continue; }
     // Lists of an earlier pin can never serve again: drop them, and a statement that wants lists
     // builds its own from the pin as it is.
@@ -759,8 +769,8 @@ std::optional<exact_lists_choice> find_named_lists(duckdb::ClientContext& contex
   if (std::find(on_column.begin(), on_column.end(), clustering) == on_column.end()) {
     return std::nullopt;
   }
-  auto const* lists = find_cluster_lists(ctx, clustering);
-  auto const entry  = find_clustering_entry(ctx, clustering);
+  auto const lists = find_cluster_lists(ctx, clustering);
+  auto const entry = find_clustering_entry(ctx, clustering);
   if (lists == nullptr || entry == nullptr || lists->n_rows != n_rows ||
       lists->unit_rows != cosine ||
       !built_from_current_pin(context, ctx, *lists, catalog, schema, table)) {
@@ -2059,8 +2069,8 @@ cluster_lists_result run_kmeans_build_lists(duckdb::SiriusContext& ctx,
   device_context_guard device_guard{c.target_gpu};
   auto& index_cache = ctx.get_cuvs_index_cache();
 
-  const auto* entry     = find_clustering_entry(ctx, req.clustering);
-  const auto* centroids = find_clustering_centroids(ctx, req.clustering);
+  auto const entry     = find_clustering_entry(ctx, req.clustering);
+  auto const centroids = centroids_of(entry);
   if (entry == nullptr || centroids == nullptr) {
     throw duckdb::InvalidInputException(fn + ": no clustering named '" + req.clustering +
                                         "'; run sirius_kmeans_fit first");
@@ -2118,12 +2128,13 @@ cluster_lists_result run_kmeans_build_lists(duckdb::SiriusContext& ctx,
                             host_tier,
                             unit_rows,
                             c,
-                            centroids,
+                            centroids.get(),
                             n_clusters,
                             metric,
                             lists,
                             reserved_bytes,
                             int8_if_float16);
+  lists.centroids            = centroids;
 
   index_metadata meta;
   meta.kind           = index_kind::cluster_lists;
@@ -2134,10 +2145,19 @@ cluster_lists_result run_kmeans_build_lists(duckdb::SiriusContext& ctx,
   meta.n_lists        = n_clusters;
   meta.metric         = metric;
   meta.resident_bytes = reserved_bytes;
+  meta.pin_snapshot   = c.pin->snapshot_identity;
   index_cache.insert(lists_key(req.clustering),
                      std::move(meta),
                      make_cuvs_index(std::move(lists)),
                      rmm::cuda_stream{});
+  // unpin_table drops the lists of the pin it removes, and may have run since the pin was found.
+  auto const pin = ctx.get_scan_manager().find_pinned_entry_for_duckdb_table(
+    req.catalog, req.schema, req.table, req.table_identity);
+  if (pin == nullptr || pin->snapshot_identity != c.pin->snapshot_identity) {
+    index_cache.erase(lists_key(req.clustering));
+    throw duckdb::InvalidInputException(fn + ": the pin of table '" + req.table +
+                                        "' was dropped while its lists were built");
+  }
   return result;
 }
 
@@ -2278,11 +2298,11 @@ std::unique_ptr<cucascade::host_data_representation> run_kmeans_centroids(
   ::cuda::stream_ref stream = stream_owner;
   auto const mr             = space->get_default_allocator();
 
-  const auto* entry = find_clustering_entry(ctx, clustering);
+  auto const entry = find_clustering_entry(ctx, clustering);
   if (entry == nullptr) {
     throw duckdb::InvalidInputException(fn + ": no clustering named '" + clustering + "'");
   }
-  const auto* centroids = find_clustering_centroids(ctx, clustering);
+  auto const centroids = centroids_of(entry);
   if (centroids == nullptr) {
     throw duckdb::InvalidInputException(fn + ": clustering '" + clustering +
                                         "' holds no centroids");

@@ -29,6 +29,7 @@
 #include <duckdb.hpp>
 #include <utils/gpu_execution_fixture.hpp>
 #include <utils/transparent_execution_test_utils.hpp>
+#include <utils/vector_join_test_utils.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -40,6 +41,9 @@
 using InnerProductFixture = sirius::test::GpuExecutionFixture;
 
 namespace {
+
+using sirius::test::vector_join::auto_clustering;
+using sirius::test::vector_join::auto_codes;
 
 std::vector<std::vector<std::string>> sorted_rows(duckdb::Connection& con, const std::string& sql)
 {
@@ -232,7 +236,8 @@ TEST_CASE_METHOD(InnerProductFixture,
     require_gpu_matches_duckdb(*con, kLateralNegIp);
     auto centroids = con->Query(
       "SELECT count(DISTINCT cluster_id) FROM "
-      "sirius_kmeans_centroids('__sirius_auto_codes_ip_corpus_vec_ip');");
+      "sirius_kmeans_centroids('" +
+      auto_codes(*con, "ip_corpus", "ip") + "');");
     REQUIRE_FALSE(centroids->HasError());
     CHECK(centroids->Collection().GetValue(0, 0).GetValue<std::int64_t>() == 1);
   }
@@ -252,7 +257,8 @@ TEST_CASE_METHOD(InnerProductFixture,
   require_gpu_matches_duckdb(*con, kLateralIp);
   auto partitions = con->Query(
     "SELECT count(DISTINCT cluster_id) FROM "
-    "sirius_kmeans_centroids('__sirius_auto_ip_corpus_vec_ip');");
+    "sirius_kmeans_centroids('" +
+    auto_clustering(*con, "ip_corpus", "ip") + "');");
   REQUIRE_FALSE(partitions->HasError());
   CHECK(partitions->Collection().GetValue(0, 0).GetValue<std::int64_t>() == 8);
 }
@@ -563,7 +569,7 @@ TEST_CASE_METHOD(InnerProductFixture,
     require_gpu_matches_duckdb(*con, threshold_on("ipg", "array_inner_product", ">= 150.0"));
     require_gpu_matches_duckdb(*con,
                                threshold_on("ipg", "array_negative_inner_product", "<= -150.0"));
-    CHECK_FALSE(lists_exist(*con, "__sirius_auto_codes_ipg_corpus_vec_ip"));
+    CHECK_FALSE(lists_exist(*con, auto_codes(*con, "ipg_corpus", "ip")));
   }
 
   SECTION("UINT8 lists (byte-valued rows)")
@@ -615,7 +621,7 @@ TEST_CASE_METHOD(InnerProductFixture,
       sirius::test::require_transparent_execution_delta(before, after, 1, 0, 1);
       CHECK(rows_match(got, per_row));
     }
-    CHECK(lists_exist(*con, "__sirius_auto_codes_ipu_corpus_vec_ip"));
+    CHECK(lists_exist(*con, auto_codes(*con, "ipu_corpus", "ip")));
     require_gpu_matches_duckdb(*con, threshold_on("ipu", "array_inner_product", ">= " + eps));
   }
 }
@@ -670,7 +676,8 @@ TEST_CASE_METHOD(InnerProductFixture,
   }
   auto partitions = con->Query(
     "SELECT count(DISTINCT cluster_id) FROM "
-    "sirius_kmeans_centroids('__sirius_auto_ipa_corpus_vec_ip');");
+    "sirius_kmeans_centroids('" +
+    auto_clustering(*con, "ipa_corpus", "ip") + "');");
   REQUIRE_FALSE(partitions->HasError());
   CHECK(partitions->Collection().GetValue(0, 0).GetValue<std::int64_t>() == 16);
 }

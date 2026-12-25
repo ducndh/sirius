@@ -520,10 +520,17 @@ class sirius_physical_vector_join_stream : public sirius_physical_partition_cons
     return sirius::OrderPreservationType::NO_ORDER;
   }
 
-  /// Holds the centroids it borrows when the plan made them for itself, for the life of the plan.
+  /// Holds the centroids it searches by, for the life of the plan.
   void hold_centroids(std::shared_ptr<const cudf::column> centroids)
   {
     _held_centroids = std::move(centroids);
+  }
+
+  /// The lists over the pinned corpus the plan found, null when there are none, and the centroids
+  /// they were built under being the ones the operator was made with.
+  void hold_lists(std::shared_ptr<const sirius::vss::cluster_lists> lists)
+  {
+    _held_lists = std::move(lists);
   }
 
   /// @param build_side  When non-null the corpus comes from this operator's build port -- a
@@ -874,21 +881,21 @@ class sirius_physical_vector_join_stream : public sirius_physical_partition_cons
 
   sirius::vss::vector_join_request _request;
   sirius::scan_manager::sirius_scan_manager* _scan_manager;
-  /// Centroids of @c _request.clustering, owned by the session's index cache and valid until
-  /// that entry is dropped. Null for an exhaustive join, which is what selects the fold's
-  /// visit-everything path.
+  /// Centroids of @c _request.clustering, kept alive by @c _held_centroids or by the statement's
+  /// clustering. Null for an exhaustive join, which is what selects the fold's visit-everything
+  /// path.
   const cudf::column* _centroids{nullptr};
   /// The corpus in cluster order, when the clustering was built into lists rather than carried
-  /// as a column of the table. Owned by the index cache, like the centroids.
+  /// as a column of the table. Kept alive by @c _held_lists or @c _statement_lists.
   const sirius::vss::cluster_lists* _lists{nullptr};
   /// HOST-tier lists registered in this query's repository manager under port "lists", which
   /// is what lets the downgrade executor spill them when the host fills; emptied when the
   /// operator finishes so the manager does not report them as leaked.
   ::cucascade::shared_data_repository* _lists_repo{nullptr};
-  /// What @c _centroids and @c _lists point at when this join built them over its scanned corpus,
-  /// rather than borrowing them from the index cache.
-  std::shared_ptr<const cudf::column> _statement_centroids;
   std::shared_ptr<const cudf::column> _held_centroids;
+  std::shared_ptr<const sirius::vss::cluster_lists> _held_lists;
+  /// What @c _centroids and @c _lists point at when this join built them over its scanned corpus.
+  std::shared_ptr<const cudf::column> _statement_centroids;
   std::shared_ptr<const sirius::vss::cluster_lists> _statement_lists;
   /// Probe blocks' FP32 rows while their tasks run, registered the same way under port "host_rows".
   /// Each task's vss::block_host_rows owns its entries. The sweep takes this operator's ports in

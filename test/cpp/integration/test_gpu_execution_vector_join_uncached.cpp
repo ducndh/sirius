@@ -27,6 +27,7 @@
 #include <utils/gpu_execution_fixture.hpp>
 #include <utils/log_test_utils.hpp>
 #include <utils/transparent_execution_test_utils.hpp>
+#include <utils/vector_join_test_utils.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -37,6 +38,8 @@
 using UncachedFixture = sirius::test::GpuExecutionFixture;
 
 namespace {
+
+using sirius::test::vector_join::auto_codes;
 
 std::vector<std::vector<std::string>> sorted_rows(duckdb::Connection& con, const std::string& sql)
 {
@@ -179,8 +182,7 @@ TEST_CASE_METHOD(UncachedFixture,
     auto const cached = run_on_gpu(*con, pinned_form(queries[i]));
     UNSCOPED_INFO("query: " << queries[i]);
     CHECK_FALSE(any_line_has(cached.log, "scanned corpus rows"));
-    CHECK(
-      any_line_has(cached.log, "through the lists of clustering '__sirius_auto_codes_uc_corpus"));
+    CHECK(any_line_has(cached.log, "through the lists of clustering '__sirius_auto_codes_"));
     // The same codes, the same bound and the same FP32 re-score: the same pairs, the same scores.
     CHECK(cached.rows == uncached[i].rows);
   }
@@ -267,13 +269,13 @@ TEST_CASE_METHOD(UncachedFixture,
   auto const threshold =
     "SELECT p.id, c.id FROM ud_probe p, ud_corpus c WHERE array_distance(p.vec, c.vec) <= 120.0;";
   auto const kept_lists = [&] {
-    auto r = con->Query(
-      "SELECT count(*) FROM sirius_kmeans_centroids('__sirius_auto_codes_ud_corpus_vec');");
+    auto r = con->Query("SELECT count(*) FROM sirius_kmeans_centroids('" +
+                        auto_codes(*con, "ud_corpus") + "');");
     return !r->HasError();
   };
 
   auto const cached = run_on_gpu(*con, lateral);
-  CHECK(any_line_has(cached.log, "built lists '__sirius_auto_codes_ud_corpus_vec'"));
+  CHECK(any_line_has(cached.log, "built lists '" + auto_codes(*con, "ud_corpus") + "'"));
   CHECK(rows_match(cached.rows, on_duckdb(*con, lateral)));
   REQUIRE(kept_lists());
 

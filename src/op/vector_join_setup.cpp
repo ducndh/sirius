@@ -338,8 +338,7 @@ void sirius_physical_vector_join_stream::initialize_locked()
   } else if (_centroids != nullptr && _request.build_cluster_column.empty()) {
     // Lists mode: the corpus is the cluster-ordered copy, and the pin stays behind only as the
     // row space that copy's neighbour ids are reported in.
-    _lists =
-      _sirius_ctx != nullptr ? vss::find_cluster_lists(*_sirius_ctx, _request.clustering) : nullptr;
+    _lists = _held_lists.get();
     if (_lists == nullptr || _lists->pin != right_pin.get() ||
         _lists->pin_snapshot.lock() != right_pin->snapshot_identity ||
         _lists->column != right.column ||

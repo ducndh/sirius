@@ -79,17 +79,21 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <format>
 #include <functional>
 #include <limits>
+#include <map>
+#include <mutex>
 #include <new>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace sirius::vss {
@@ -762,9 +766,10 @@ class corpus_lists_chooser {
       }
     }
     if (!(c > 0.0)) { return false; }
-    bool const cosine = req.metric == "cosine";
-    bool const ip     = req.metric == "ip";
-    auto const n_rows = static_cast<std::int64_t>(rows);
+    bool const cosine    = req.metric == "cosine";
+    bool const ip        = req.metric == "ip";
+    auto const n_rows    = static_cast<std::int64_t>(rows);
+    auto const auto_name = auto_lists_name(catalog, schema, table, column, req.metric);
     std::optional<exact_lists_choice> choice;
     if (!scanned && _context.TryGetCurrentSetting("vector_join_clustering", setting) &&
         !setting.IsNull() && !setting.ToString().empty()) {
@@ -773,10 +778,10 @@ class corpus_lists_chooser {
       // An inner-product join searches FLOAT16 (re-scored) or FP32 rows only.
       if (choice && ip && !ip_searchable(ctx, *choice)) { choice.reset(); }
     }
-    if (!choice && !scanned) {
-      choice =
-        find_exact_lists(_context, ctx, catalog, schema, table, column, cosine, n_rows, 2, ip);
-    }
+    auto const kept = [&] {
+      return find_exact_lists(_context, ctx, catalog, schema, table, column, cosine, n_rows, 2, ip);
+    };
+    if (!choice && !scanned) { choice = kept(); }
     if (!choice) {
       auto const* build_env = std::getenv("SIRIUS_VSS_BUILD_IN_QUERY");
       if (build_env != nullptr && std::strcmp(build_env, "0") == 0) {
@@ -806,20 +811,12 @@ class corpus_lists_chooser {
       if (scanned) { choice = fit_for_engine_build(req, ctx, n_clusters, rows); }
       if (scanned && !choice) { choice = lists_in_statement(req, n_clusters); }
       if (!scanned) {
-        choice = build_lists_in_query(ctx,
-                                      req,
-                                      catalog,
-                                      schema,
-                                      table,
-                                      column,
-                                      rows,
-                                      n_clusters,
-                                      auto_lists_name(table, column, req.metric));
+        choice = build_lists_in_query(
+          ctx, req, catalog, schema, table, column, rows, n_clusters, auto_name, kept);
       }
     }
     if (!choice) { return false; }
-    req.n_probes = fixed_clusters == 0 &&
-                       (scanned || choice->clustering == auto_lists_name(table, column, req.metric))
+    req.n_probes = fixed_clusters == 0 && (scanned || choice->clustering == auto_name)
                      ? scaled_probes(c, choice->n_clusters)
                      : literal_probes(c, choice->n_clusters);
     if (!scanned) {
@@ -900,18 +897,20 @@ class corpus_lists_chooser {
     bool const int8_ok =
       !scanned && !cosine && !ip && req.mode == vector_join_mode::per_row_top_k &&
       bound_filter_f16_supports(req.dim) && bound_filter_int8_supports(req.dim, /*rescored=*/true);
-    auto choice = scanned ? std::nullopt
-                          : find_exact_lists(_context,
-                                             *sirius_ctx,
-                                             catalog,
-                                             schema,
-                                             table_name,
-                                             column,
-                                             cosine,
-                                             static_cast<std::int64_t>(rows),
-                                             1,
-                                             ip,
-                                             int8_ok);
+    auto const kept = [&] {
+      return find_exact_lists(_context,
+                              *sirius_ctx,
+                              catalog,
+                              schema,
+                              table_name,
+                              column,
+                              cosine,
+                              static_cast<std::int64_t>(rows),
+                              1,
+                              ip,
+                              int8_ok);
+    };
+    auto choice = scanned ? std::nullopt : kept();
     auto pin    = scanned
                     ? nullptr
                     : sirius_ctx->get_scan_manager().find_pinned_entry_for_duckdb_table(
@@ -999,16 +998,18 @@ class corpus_lists_chooser {
         }
       }
       choice = scanned ? lists_in_statement(req, 1)
-                       : build_lists_in_query(*sirius_ctx,
-                                              req,
-                                              catalog,
-                                              schema,
-                                              table_name,
-                                              column,
-                                              rows,
-                                              1,
-                                              codes_lists_name(table_name, column, req.metric),
-                                              int8);
+                       : build_lists_in_query(
+                           *sirius_ctx,
+                           req,
+                           catalog,
+                           schema,
+                           table_name,
+                           column,
+                           rows,
+                           1,
+                           codes_lists_name(catalog, schema, table_name, column, req.metric),
+                           kept,
+                           int8);
       if (!choice) { return false; }
     }
     describe(*choice);
@@ -1045,38 +1046,57 @@ class corpus_lists_chooser {
     if (_context.IsInterrupted()) { throw duckdb::InterruptException(); }
   }
 
-  /// The suffix that keeps one metric's in-query lists apart from another's: cosine lists hold
-  /// unit rows, and inner-product lists are FLOAT16 where an l2 join's may be UINT8.
-  static std::string lists_suffix(const std::string& metric)
-  {
-    return metric == "cosine" ? "_cosine" : metric == "ip" ? "_ip" : "";
-  }
-
   /// Lists an inner-product join can search: FLOAT16 rows with their FP32 rows kept (the bounded
   /// search, re-scored in FP32), or FP32 rows.
   static bool ip_searchable(duckdb::SiriusContext& ctx, exact_lists_choice const& choice)
   {
     if (choice.encoding == list_encoding::float32) { return true; }
     if (choice.encoding != list_encoding::float16) { return false; }
-    auto const* lists = find_cluster_lists(ctx, choice.clustering);
+    auto const lists = find_cluster_lists(ctx, choice.clustering);
     return lists != nullptr && lists->has_exact_rows() && bound_filter_f16_supports(lists->dim);
   }
 
-  /// The name lists built inside a query are kept under.
-  static std::string auto_lists_name(const std::string& table,
+  /// The name lists built inside a query are kept under. Cosine lists hold unit rows, and
+  /// inner-product lists are FLOAT16 where an l2 join's may be UINT8, so each metric has its own.
+  static std::string auto_lists_name(const std::string& catalog,
+                                     const std::string& schema,
+                                     const std::string& table,
                                      const std::string& column,
                                      const std::string& metric)
   {
-    return "__sirius_auto_" + table + "_" + column + lists_suffix(metric);
+    return std::string{kAutoClusteringPrefix} +
+           build_ann_index_cache_key(catalog, schema, table, column, metric);
   }
 
   /// The name the exact join's single list of codes, built inside a query, is kept under: apart
   /// from the approximate join's partitions, which it must not stand in for.
-  static std::string codes_lists_name(const std::string& table,
+  static std::string codes_lists_name(const std::string& catalog,
+                                      const std::string& schema,
+                                      const std::string& table,
                                       const std::string& column,
                                       const std::string& metric)
   {
-    return "__sirius_auto_codes_" + table + "_" + column + lists_suffix(metric);
+    return std::string{kAutoClusteringPrefix} + "codes_" +
+           build_ann_index_cache_key(catalog, schema, table, column, metric);
+  }
+
+  /// Held while the lists kept under one name are built, so that connections which want the same
+  /// ones at once build them once. Taken with no admission permit, and the build asks for none,
+  /// so no holder of the lock waits for a statement that waits for the lock.
+  std::unique_lock<std::timed_mutex> lock_lists_build(duckdb::SiriusContext& ctx,
+                                                      std::string const& name)
+  {
+    static std::mutex guard;
+    static std::map<std::pair<duckdb::SiriusContext const*, std::string>, std::timed_mutex> builds;
+    auto& build = [&]() -> std::timed_mutex& {
+      std::lock_guard lock{guard};
+      return builds[{&ctx, name}];
+    }();
+    std::unique_lock lock{build, std::defer_lock};
+    while (!lock.try_lock_for(std::chrono::milliseconds{20})) {
+      stop_if_interrupted();
+    }
+    return lock;
   }
 
   /// The lists build_lists_in_query would write, left to the join to build over the corpus it
@@ -1097,7 +1117,9 @@ class corpus_lists_chooser {
   /// Fits a clustering of the pinned column into @p n_clusters and writes its lists, under @p name,
   /// which later queries find them by: UINT8 when every value is a byte (the build checks), else
   /// FLOAT16, which keeps the FP32 rows to re-score against. Nullopt, and the join runs by brute
-  /// force, when the build is refused (no room for the lists or their FP32 copy).
+  /// force, when the build is refused (no room for the lists or their FP32 copy). @p kept looks for
+  /// lists that serve this join, asked again once no other connection is building them.
+  template <class Kept>
   std::optional<exact_lists_choice> build_lists_in_query(duckdb::SiriusContext& ctx,
                                                          vector_join_request const& req,
                                                          const std::string& catalog,
@@ -1107,9 +1129,12 @@ class corpus_lists_chooser {
                                                          std::uint64_t rows,
                                                          std::int64_t n_clusters,
                                                          std::string const& name,
+                                                         Kept const& kept,
                                                          int8_codes int8 = int8_codes::never)
   {
     bool const cosine = req.metric == "cosine";
+    auto const lock   = lock_lists_build(ctx, name);
+    if (auto choice = kept()) { return choice; }
     try {
       auto const table_identity = pinned_table_identity(_context, catalog, schema, table);
       kmeans_fit_request fit;
@@ -1147,6 +1172,7 @@ class corpus_lists_chooser {
         SIRIUS_LOG_INFO(
           "[vector_join_rewrite] building lists for '{}' declined: {}", table, e.what());
       }
+      ctx.get_cuvs_index_cache().erase(name);
       return std::nullopt;
     }
     SIRIUS_LOG_INFO(

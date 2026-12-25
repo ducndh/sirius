@@ -27,6 +27,7 @@
 #include "duckdb/optimizer/optimizer_extension.hpp"
 #include "sirius_context.hpp"
 #include "transparent/connection_provenance.hpp"
+#include "vss/cuvs_index_cache.hpp"
 #include "vss/vector_join_rewrite.hpp"
 
 #include <rmm/error.hpp>
@@ -48,6 +49,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -55,11 +57,15 @@
 #include <source_location>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 using SqlRewriteFixture = sirius::test::GpuExecutionFixture;
 
 namespace {
+
+using sirius::test::vector_join::auto_clustering;
+using sirius::test::vector_join::auto_codes;
 
 /// Rows of @p sql, sorted.
 std::vector<std::vector<std::string>> sorted_rows(duckdb::Connection& con, const std::string& sql)
@@ -1012,7 +1018,8 @@ TEST_CASE_METHOD(SqlRewriteFixture,
     before, sirius::test::get_transparent_execution_stats(*con), 1, 0, 1);
   auto centroids = con->Query(
     "SELECT count(DISTINCT cluster_id) FROM "
-    "sirius_kmeans_centroids('__sirius_auto_sr_fresh_vec');");
+    "sirius_kmeans_centroids('" +
+    auto_clustering(*con, "sr_fresh") + "');");
   REQUIRE_FALSE(centroids->HasError());
   auto const n_clusters = centroids->Collection().GetValue(0, 0).GetValue<std::int64_t>();
   REQUIRE(n_clusters == 15);
@@ -1020,7 +1027,8 @@ TEST_CASE_METHOD(SqlRewriteFixture,
     *con,
     "SELECT left_id, right_id, distance FROM sirius_knn_join('sr_fresh_probe','vec','sr_fresh',"
     "'vec', probe_source => 'scan', search_mode => 'approx', "
-    "clustering => '__sirius_auto_sr_fresh_vec', n_probes => 1, k => 5);");
+    "clustering => '" +
+      auto_clustering(*con, "sr_fresh") + "', n_probes => 1, k => 5);");
   REQUIRE(rows_match(got, tvf));
   run_ok("SET vector_join_probes = " + std::to_string(n_clusters) + ";");
   require_gpu_matches_duckdb(*con, sql);
@@ -1061,15 +1069,17 @@ TEST_CASE_METHOD(SqlRewriteFixture,
       *con,
       "SELECT left_id, right_id, distance FROM sirius_knn_join('sr_count_probe','vec','sr_count',"
       "'vec', probe_source => 'scan', search_mode => 'approx', "
-      "clustering => '__sirius_auto_sr_count_vec', n_probes => " +
-        std::to_string(probes) + ", k => 5);");
+      "clustering => '" +
+        auto_clustering(*con, "sr_count") + "', n_probes => " + std::to_string(probes) +
+        ", k => 5);");
   };
   run_ok("SET vector_join_clusters = 252;");
   run_ok("SET vector_join_probes = 2;");
   auto const fixed = sorted_rows(*con, sql);
   auto centroids   = con->Query(
     "SELECT count(DISTINCT cluster_id) FROM "
-      "sirius_kmeans_centroids('__sirius_auto_sr_count_vec');");
+      "sirius_kmeans_centroids('" +
+    auto_clustering(*con, "sr_count") + "');");
   REQUIRE_FALSE(centroids->HasError());
   REQUIRE(centroids->Collection().GetValue(0, 0).GetValue<std::int64_t>() == 252);
   auto const two = tvf(2), three = tvf(3), four = tvf(4);
@@ -1142,8 +1152,8 @@ TEST_CASE_METHOD(SqlRewriteFixture,
   run_ok("SET vector_join_clusters = 4096;");
   run_ok("SET vector_join_probes = 8;");
   require_through(probe_lines([&] { (void)sorted_rows(*con, sql); }), "8 of the 4096");
-  auto centroids = con->Query(
-    "SELECT count(DISTINCT cluster_id) FROM sirius_kmeans_centroids('__sirius_auto_sr_c4k_vec');");
+  auto centroids = con->Query("SELECT count(DISTINCT cluster_id) FROM sirius_kmeans_centroids('" +
+                              auto_clustering(*con, "sr_c4k") + "');");
   REQUIRE_FALSE(centroids->HasError());
   REQUIRE(centroids->Collection().GetValue(0, 0).GetValue<std::int64_t>() == 4096);
   run_ok("RESET vector_join_clusters;");
@@ -1154,8 +1164,10 @@ TEST_CASE_METHOD(SqlRewriteFixture,
   auto const tvf32 = sorted_rows(
     *con,
     "SELECT left_id, right_id, distance FROM sirius_knn_join('sr_c4k_probe','vec','sr_c4k','vec', "
-    "probe_source => 'scan', search_mode => 'approx', clustering => '__sirius_auto_sr_c4k_vec', "
-    "n_probes => 32, k => 5);");
+    "probe_source => 'scan', search_mode => 'approx', clustering => '" +
+      auto_clustering(*con, "sr_c4k") +
+      "', "
+      "n_probes => 32, k => 5);");
   CHECK(rows_match(half, tvf32));
 
   run_ok("SET vector_join_probes = 64;");
@@ -1245,7 +1257,8 @@ TEST_CASE_METHOD(SqlRewriteFixture,
   CHECK(sirius::test::get_vector_join_prune_stats(*con).pairs_exhaustive > before.pairs_exhaustive);
   auto centroids = con->Query(
     "SELECT count(DISTINCT cluster_id) FROM "
-    "sirius_kmeans_centroids('__sirius_auto_codes_sr_bytes_vec');");
+    "sirius_kmeans_centroids('" +
+    auto_codes(*con, "sr_bytes") + "');");
   REQUIRE_FALSE(centroids->HasError());
   CHECK(centroids->Collection().GetValue(0, 0).GetValue<std::int64_t>() == 1);
 
@@ -1262,7 +1275,8 @@ TEST_CASE_METHOD(SqlRewriteFixture,
   CHECK(approx->Collection().GetValue(0, 0).GetValue<std::int64_t>() == 30 * 5);
   auto partitions = con->Query(
     "SELECT count(DISTINCT cluster_id) FROM "
-    "sirius_kmeans_centroids('__sirius_auto_sr_bytes_vec');");
+    "sirius_kmeans_centroids('" +
+    auto_clustering(*con, "sr_bytes") + "');");
   REQUIRE_FALSE(partitions->HasError());
   CHECK(partitions->Collection().GetValue(0, 0).GetValue<std::int64_t>() > 1);
 }
@@ -1401,7 +1415,8 @@ TEST_CASE_METHOD(SqlRewriteFixture,
   CHECK(fell_back([&] { require_gpu_matches_duckdb(*con, lateral); }));
   auto codes = con->Query(
     "SELECT count(DISTINCT cluster_id) FROM "
-    "sirius_kmeans_centroids('__sirius_auto_codes_sr_wide16_vec');");
+    "sirius_kmeans_centroids('" +
+    auto_codes(*con, "sr_wide16") + "');");
   REQUIRE_FALSE(codes->HasError());
   CHECK(codes->Collection().GetValue(0, 0).GetValue<std::int64_t>() == 1);
   CHECK(fell_back([&] { require_gpu_matches_duckdb(*con, threshold); }));
@@ -1413,7 +1428,8 @@ TEST_CASE_METHOD(SqlRewriteFixture,
   CHECK(fell_back([&] { require_gpu_matches_duckdb(*con, lateral); }));
   auto partitions = con->Query(
     "SELECT count(DISTINCT cluster_id) FROM "
-    "sirius_kmeans_centroids('__sirius_auto_sr_wide16_vec');");
+    "sirius_kmeans_centroids('" +
+    auto_clustering(*con, "sr_wide16") + "');");
   REQUIRE_FALSE(partitions->HasError());
   CHECK(partitions->Collection().GetValue(0, 0).GetValue<std::int64_t>() > 1);
   CHECK(fell_back([&] { require_gpu_matches_duckdb(*con, threshold); }));
@@ -1603,8 +1619,8 @@ TEST_CASE_METHOD(SqlRewriteFixture,
   auto const lateral =
     "SELECT p.id, n.id, n.d FROM sr_rp_probe p, LATERAL (SELECT c.id, array_distance(p.vec, "
     "c.vec) AS d FROM sr_rp c ORDER BY d LIMIT 2) n;";
-  auto const built = [](std::vector<std::string> const& lines) {
-    return any_line_has(lines, "built lists '__sirius_auto_codes_sr_rp_vec'");
+  auto const built = [&](std::vector<std::string> const& lines) {
+    return any_line_has(lines, "built lists '" + auto_codes(*con, "sr_rp") + "'");
   };
   CHECK(built(rewrite_log([&] { require_gpu_matches_duckdb(*con, lateral); })));
   CHECK_FALSE(built(rewrite_log([&] { require_gpu_matches_duckdb(*con, lateral); })));
@@ -1989,10 +2005,12 @@ TEST_CASE_METHOD(SqlRewriteFixture,
   run_ok("SET vector_join_clusters = 16;");
   run_ok("SET vector_join_probes = 4;");
   auto const approx = sorted_rows(*con, dedup("<"));
-  CHECK(rows_match(approx,
-                   tvf("earlier_by",
-                       ", search_mode => 'approx', clustering => '__sirius_auto_sr_dd_vec_cosine', "
-                       "n_probes => 4")));
+  CHECK(rows_match(
+    approx,
+    tvf("earlier_by",
+        ", search_mode => 'approx', clustering => '" + auto_clustering(*con, "sr_dd", "cosine") +
+          "', "
+          "n_probes => 4")));
   run_ok("RESET vector_join_probes;");
   run_ok("RESET vector_join_clusters;");
 
@@ -2603,4 +2621,170 @@ TEST_CASE_METHOD(SqlRewriteFixture,
           " GROUP BY p.id;");
     }
   }
+}
+
+namespace {
+
+/// Runs @p act once, from the thread that logs the first line holding @p at.
+class acting_log_sink final : public sirius::log::sink {
+ public:
+  acting_log_sink(std::string at, std::function<void()> act)
+    : _at(std::move(at)), _act(std::move(act))
+  {
+  }
+  void set_level(sirius::log::level) override {}
+  bool should_log(sirius::log::level level) const override
+  {
+    return level >= sirius::log::level::info;
+  }
+  void log(sirius::log::level level, std::source_location const&, std::string_view text) override
+  {
+    if (should_log(level) && text.find(_at) != std::string_view::npos && !_acted.exchange(true)) {
+      _act();
+    }
+  }
+  bool flush() override { return true; }
+  bool acted() const { return _acted; }
+
+ private:
+  std::string _at;
+  std::function<void()> _act;
+  std::atomic<bool> _acted{false};
+};
+
+/// The clusterings of @p schema.table's column vec the index cache holds.
+std::vector<std::string> cached_clusterings(SqlRewriteFixture& fx,
+                                            std::string const& schema,
+                                            std::string const& table)
+{
+  auto ctx = fx.con->context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
+  REQUIRE(ctx);
+  return ctx->get_cuvs_index_cache().names_on_column(
+    fx.attach_alias, schema, table, "vec", sirius::vss::index_kind::kmeans_centroids);
+}
+
+/// Those of cached_clusterings with lists built under them.
+std::vector<std::string> cached_lists(SqlRewriteFixture& fx,
+                                      std::string const& schema,
+                                      std::string const& table)
+{
+  auto ctx = fx.con->context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
+  REQUIRE(ctx);
+  auto names = cached_clusterings(fx, schema, table);
+  std::erase_if(names, [&](std::string const& name) {
+    return !ctx->get_cuvs_index_cache().contains(name + "::lists");
+  });
+  return names;
+}
+
+std::string lateral_topk(std::string const& probe, std::string const& corpus)
+{
+  return "SELECT o.id, n.id FROM " + probe + " o, LATERAL (SELECT c.id FROM " + corpus +
+         " c ORDER BY array_distance(o.vec, c.vec) LIMIT 3) n";
+}
+
+}  // namespace
+
+TEST_CASE_METHOD(SqlRewriteFixture,
+                 "a vector join keeps the lists it was planned with",
+                 "[integration][gpu_execution][array][vss][vector_join][sql_rewrite]")
+{
+  create_dedup_table(*this, "sr_held", "INTEGER");
+  run_ok("SELECT * FROM pin_table(name => 'sr_held', tier => 'gpu', format => 'duckdb');");
+  sirius::test::vector_join::scoped_env access_path;
+  access_path.set("SIRIUS_VSS_ACCESS_PATH", "lists");
+  auto const topk = lateral_topk("sr_held", "sr_held") + ";";
+  require_gpu_matches_duckdb(*con, topk);
+  REQUIRE(cached_lists(*this, "main", "sr_held").size() == 1);
+  // Another connection may replace or drop them at any time after this statement was planned.
+  auto ctx = con->context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
+  sirius::test::scoped_recording_log_sink const restores_the_sink{"info"};
+  auto const sink = std::make_shared<acting_log_sink>("physical plan replaced with GPU operator",
+                                                      [&] { ctx->get_cuvs_index_cache().clear(); });
+  con->Query("SET gpu_execution = false;");
+  auto const expected = sorted_rows(*con, topk);
+  con->Query("SET gpu_execution = true;");
+  sirius::log::set_sink(sink, sirius::log::level::info);
+  auto const before = sirius::test::get_transparent_execution_stats(*con);
+  auto const got    = sorted_rows(*con, topk);
+  sirius::test::require_transparent_execution_delta(
+    before, sirius::test::get_transparent_execution_stats(*con), 1, 0, 1);
+  CHECK(sink->acted());
+  CHECK(rows_match(got, expected));
+  run_ok("SELECT * FROM unpin_table('sr_held');");
+}
+
+TEST_CASE_METHOD(SqlRewriteFixture,
+                 "tables of one name in two schemas keep a set of lists each",
+                 "[integration][gpu_execution][array][vss][vector_join][sql_rewrite]")
+{
+  create_dedup_table(*this, "sr_twin", "INTEGER");
+  run_ok("CREATE SCHEMA sr_other;");
+  run_ok(
+    "CREATE TABLE sr_other.sr_twin AS SELECT id, list_transform(vec, lambda x: "
+    "-x)::FLOAT[16] AS vec FROM sr_twin;");
+  run_ok("CHECKPOINT;");
+  run_ok("SELECT * FROM pin_table(name => 'sr_twin', tier => 'gpu', format => 'duckdb');");
+  run_ok("SELECT * FROM pin_table(name => 'sr_other.sr_twin', tier => 'gpu', format => 'duckdb');");
+  sirius::test::vector_join::scoped_env access_path;
+  access_path.set("SIRIUS_VSS_ACCESS_PATH", "lists");
+  require_gpu_matches_duckdb(*con,
+                             lateral_topk("sr_twin", "sr_twin") + " UNION ALL " +
+                               lateral_topk("sr_twin", "sr_other.sr_twin") + ";");
+  for (auto const* schema : {"main", "sr_other"}) {
+    CHECK(cached_lists(*this, schema, "sr_twin").size() == 1);
+  }
+  run_ok("SELECT * FROM unpin_table('sr_twin');");
+  run_ok("SELECT * FROM unpin_table('sr_other.sr_twin');");
+}
+
+TEST_CASE_METHOD(SqlRewriteFixture,
+                 "connections that first join a pinned table together build its lists once",
+                 "[integration][gpu_execution][array][vss][vector_join][sql_rewrite]")
+{
+  create_dedup_table(*this, "sr_shared", "INTEGER");
+  run_ok("SELECT * FROM pin_table(name => 'sr_shared', tier => 'gpu', format => 'duckdb');");
+  sirius::test::vector_join::scoped_env access_path;
+  access_path.set("SIRIUS_VSS_ACCESS_PATH", "lists");
+  auto const topk = lateral_topk("sr_shared", "sr_shared") + ";";
+  con->Query("SET gpu_execution = false;");
+  auto const expected = sorted_rows(*con, topk);
+  con->Query("SET gpu_execution = true;");
+
+  constexpr int kConnections = 4;
+  std::vector<std::unique_ptr<duckdb::Connection>> connections;
+  for (int i = 0; i < kConnections; ++i) {
+    connections.push_back(std::make_unique<duckdb::Connection>(*con->context->db));
+    REQUIRE_FALSE(connections.back()->Query("USE " + attach_alias + ";")->HasError());
+    REQUIRE_FALSE(connections.back()->Query("SET gpu_execution = true;")->HasError());
+    REQUIRE_FALSE(connections.back()->Query("SET enable_duckdb_fallback = false;")->HasError());
+  }
+  std::vector<std::vector<std::vector<std::string>>> got(kConnections);
+  std::vector<std::string> errors(kConnections);
+  auto const lines = rewrite_log([&] {
+    std::vector<std::thread> threads;
+    for (int i = 0; i < kConnections; ++i) {
+      threads.emplace_back([&, i] {
+        auto result = connections[i]->Query(topk);
+        if (result->HasError()) {
+          errors[i] = result->GetError();
+        } else {
+          got[i] = collect_rows(*result, /*sort=*/true);
+        }
+      });
+    }
+    for (auto& thread : threads) {
+      thread.join();
+    }
+  });
+  for (int i = 0; i < kConnections; ++i) {
+    CHECK(errors[i] == "");
+    CHECK(got[i].size() == expected.size());
+    CHECK(rows_match(got[i], expected));
+  }
+  CHECK(std::count_if(lines.begin(), lines.end(), [](std::string const& line) {
+          return line.find("built lists") != std::string::npos;
+        }) == 1);
+  connections.clear();
+  run_ok("SELECT * FROM unpin_table('sr_shared');");
 }

@@ -140,8 +140,9 @@ std::unique_ptr<cucascade::host_data_representation> run_kmeans_centroids(
   duckdb::SiriusContext& ctx, const std::string& clustering);
 
 /// The centroid column a named clustering holds, or nullptr when @p name is absent or names an
-/// entry that is not a clustering. Owned by the cache; valid until that entry is dropped.
-[[nodiscard]] const cudf::column* find_clustering_centroids(duckdb::SiriusContext& ctx,
-                                                            const std::string& name);
+/// entry that is not a clustering. Another connection can drop or replace the entry at any time,
+/// so the handle keeps the column alive for as long as it is held.
+[[nodiscard]] std::shared_ptr<const cudf::column> find_clustering_centroids(
+  duckdb::SiriusContext& ctx, const std::string& name);
 
 }  // namespace sirius::vss
