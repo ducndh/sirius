@@ -9994,6 +9994,30 @@ TEST_CASE("a statement's lists are built in memory only where the host pool hold
   }
 }
 
+TEST_CASE("a join whose setup runs out of memory fails at once and says so",
+          "[vss][kmeans][scan_bounded][isolated_context]")
+{
+  blob_session s{"setup_oom"};
+  auto& con = s.con;
+  ok_rows(con, blob_rows_sql("so", 2000, "hash(i, 3) % 64"));
+  ok_rows(con, "CHECKPOINT;");
+  std::string const join =
+    "SELECT left_id, right_id FROM sirius_knn_join('bp','vec','so','vec', metric => 'l2', k => 10, "
+    "left_output_columns => ['id'], right_output_columns => ['id'], probe_source => 'scan', "
+    "build_source => 'scan');";
+  {
+    scoped_env vars;
+    vars.set("SIRIUS_VSS_TEST_SETUP_OOM", "1");
+    auto const failed = con.Query(join);
+    REQUIRE(failed);
+    REQUIRE(failed->HasError());
+    INFO("query error: " << failed->GetError());
+    CHECK(failed->GetError().find("out of memory setting up the join") != std::string::npos);
+    CHECK(failed->GetError().find("retry limit") == std::string::npos);
+  }
+  CHECK(ok_rows(con, join).size() == 128u * 10u);
+}
+
 struct dense_session {
   sirius::test::scratch_dir scratch;
   sirius::test::shared_test_env env;

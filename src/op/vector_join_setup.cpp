@@ -22,6 +22,7 @@
 
 #include "helper/logical_type.hpp"
 #include "log/logging.hpp"
+#include "memory/out_of_memory.hpp"
 #include "memory/sirius_memory_reservation_manager.hpp"
 #include "op/sirius_physical_operator_type.hpp"
 #include "op/sirius_physical_partition_consumer_operator.hpp"
@@ -44,6 +45,7 @@
 
 #include <cudf/column/column.hpp>
 
+#include <rmm/error.hpp>
 #include <rmm/resource_ref.hpp>
 
 #include <cuda/stream>
@@ -152,7 +154,18 @@ void sirius_physical_vector_join_stream::ensure_initialized_locked()
   // task's destructor re-evaluates the pipeline through them). A failure is kept instead, and the
   // one task scheduled for it throws it, which fails the query the way any task's error does.
   try {
+    // SIRIUS_VSS_TEST_SETUP_OOM=1 (tests only): what the setup allocates does not fit.
+    if (auto const* v = std::getenv("SIRIUS_VSS_TEST_SETUP_OOM"); v != nullptr && *v == '1') {
+      throw rmm::out_of_memory("injected vector join setup shortage");
+    }
     initialize_locked();
+  } catch (std::exception const& e) {
+    // An out-of-memory would have its task run again, only to throw what is kept here.
+    _init_error = memory::is_out_of_memory(e)
+                    ? std::make_exception_ptr(std::runtime_error(
+                        "[sirius_physical_vector_join_stream] out of memory setting up the join (" +
+                        std::string(e.what()) + "): free device memory and run it again"))
+                    : std::current_exception();
   } catch (...) {
     _init_error = std::current_exception();
   }
