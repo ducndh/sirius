@@ -12119,3 +12119,23 @@ TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
           .size() == 500);
   run_ok("SELECT * FROM unpin_table('km_ann');");
 }
+
+TEST_CASE_METHOD(KMeansFixture,
+                 "a clustering the user named outlives a DELETE and a plain-SQL vector join",
+                 "[integration][gpu_execution][vss][vector_join][kmeans]")
+{
+  run_ok(
+    "CREATE TABLE km_kept AS SELECT i::INTEGER AS id, list_transform(range(8), lambda d: (hash(i * "
+    "100 + d) % 1000)::FLOAT)::FLOAT[8] AS vec FROM range(2000) t(i);");
+  run_ok("CHECKPOINT;");
+  run_ok("SELECT * FROM pin_table(name => 'km_kept', tier => 'gpu', format => 'duckdb');");
+  run_ok("SELECT * FROM sirius_kmeans_fit('km_kept', 'vec', name => 'km_k', n_clusters => 4);");
+  run_ok("SELECT * FROM sirius_kmeans_build_lists('km_kept', 'vec', 'km_k');");
+  auto const centroids = ok_rows(*con, "SELECT * FROM sirius_kmeans_centroids('km_k');");
+  run_ok("DELETE FROM km_kept WHERE id = 3;");
+  run_ok(
+    "SELECT o.id, n.id FROM (SELECT * FROM km_kept WHERE id < 20) o, LATERAL (SELECT c.id FROM "
+    "km_kept c ORDER BY array_distance(o.vec, c.vec) LIMIT 3) n;");
+  CHECK(ok_rows(*con, "SELECT * FROM sirius_kmeans_centroids('km_k');") == centroids);
+  run_ok("SELECT * FROM unpin_table('km_kept');");
+}

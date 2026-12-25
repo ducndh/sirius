@@ -3614,10 +3614,10 @@ class rewriter {
 
 namespace {
 
-/// Drops what the pin of each table @p op reads kept beside it -- its clusterings and their lists,
-/// on every vector column -- once the pin no longer holds the table's rows (pinned_rows_mismatch).
-/// They describe rows the table may no longer hold. The rewrite then reads such a table through a
-/// scan, as an unpinned one, and builds what it needs from that.
+/// Drops the lists kept beside the pin of each table @p op reads, and the clusterings plain SQL
+/// fitted for them, once the pin no longer holds the table's rows (pinned_rows_mismatch). They
+/// describe rows the table may no longer hold. The rewrite then reads such a table through a scan,
+/// as an unpinned one, and builds what it needs from that.
 void drop_kept_for_stale_pins(duckdb::ClientContext& context,
                               duckdb::SiriusContext& ctx,
                               LogicalOperator& op)
@@ -3633,21 +3633,10 @@ void drop_kept_for_stale_pins(duckdb::ClientContext& context,
       if (pin != nullptr) {
         if (auto const why =
               pinned_rows_mismatch(context, *pin, table->Cast<duckdb::DuckTableEntry>())) {
-          std::size_t dropped = 0;
-          auto const names    = table->GetColumns().GetColumnNames();
-          auto const types    = table->GetColumns().GetColumnTypes();
-          for (std::size_t i = 0; i < names.size(); ++i) {
-            if (types[i].id() != duckdb::LogicalTypeId::ARRAY) { continue; }
-            for (auto const& clustering : ctx.get_cuvs_index_cache().names_on_column(
-                   catalog, schema, name, names[i], index_kind::kmeans_centroids)) {
-              erase_cluster_lists(ctx, clustering);
-              ctx.get_cuvs_index_cache().erase(clustering);
-              ++dropped;
-            }
-          }
+          auto const dropped = erase_lists_of_pin(ctx, *pin);
           SIRIUS_LOG_INFO(
             "[vector_join_rewrite] the pin of '{}' no longer holds its rows ({}): dropped {} "
-            "clusterings kept beside it, and the join reads the table through a scan",
+            "sets of lists kept beside it, and the join reads the table through a scan",
             name,
             *why,
             dropped);
