@@ -2811,9 +2811,11 @@ bool SiriusContext::splice_gpu_child_under_sink(
       !sirius::vss::plan_has_vector_join(*logical_plan->children[0])) {
     return false;
   }
-  if (!prepared.physical_plan || prepared.physical_plan->Root().children.size() != 1) {
-    return false;
-  }
+  if (!prepared.physical_plan) { return false; }
+  // An EXECUTE that planned its statement again holds the sink as its plan.
+  auto& top  = prepared.physical_plan->Root();
+  auto& root = top.type == PhysicalOperatorType::EXECUTE ? top.Cast<PhysicalExecute>().plan : top;
+  if (root.children.size() != 1) { return false; }
   auto child = std::move(logical_plan->children[0]);
   child->ResolveOperatorTypes();
   auto child_types = child->types;
@@ -2821,7 +2823,6 @@ bool SiriusContext::splice_gpu_child_under_sink(
   for (idx_t i = 0; i < child_types.size(); ++i) {
     child_names.emplace_back("col" + std::to_string(i));
   }
-  auto& root = prepared.physical_plan->Root();
   try {
     unique_ptr<LogicalOperator> validation_plan;
     try {
@@ -3182,13 +3183,15 @@ RebindQueryInfo SiriusContext::OnRebindPreparedStatement(ClientContext& context,
   }
   // Only Sirius-backed statements need an extra rebind to recheck GPU eligibility
   // after data changes. Retain DuckDB's normal caching for CPU and table-function plans.
+  // The GPU operator is the plan's root, or sits under the sink of an INSERT, a COPY or a CREATE
+  // TABLE AS (splice_gpu_child_under_sink).
   if (!prepared.unbound_statement || !prepared.physical_plan) return current_rebind;
-  auto& root = prepared.physical_plan->Root();
-  if (root.type == sirius::transparent::PhysicalSiriusExecution::TYPE &&
-      dynamic_cast<sirius::transparent::PhysicalSiriusExecution*>(&root) != nullptr) {
-    return RebindQueryInfo::ATTEMPT_TO_REBIND;
-  }
-  return current_rebind;
+  bool on_gpu = false;
+  for_each_operator(prepared.physical_plan->Root(), [&](PhysicalOperator const& op) {
+    on_gpu =
+      on_gpu || dynamic_cast<sirius::transparent::PhysicalSiriusExecution const*>(&op) != nullptr;
+  });
+  return on_gpu ? RebindQueryInfo::ATTEMPT_TO_REBIND : current_rebind;
 }
 
 void SiriusContext::throw_if_not_initialized() const

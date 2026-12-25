@@ -176,3 +176,67 @@ TEST_CASE_METHOD(VectorJoinCallFixture,
   REQUIRE(scalar_i64(*con, "SELECT count(*) FROM vc_right WHERE id >= 1000;") == 10);
   expect_error(*con, pairs, "no longer holds the table's rows");
 }
+
+TEST_CASE_METHOD(VectorJoinCallFixture,
+                 "a prepared write from sirius_knn_join does not read rows deleted since",
+                 "[integration][gpu_execution][array][vss][vector_join]")
+{
+  std::string const pairs = "SELECT left_id AS l, right_id AS r FROM " + std::string(kCall) +
+                            ", eps => 0.0, join_mode => 'threshold')";
+  auto const out_csv =
+    std::filesystem::temp_directory_path() / ("vc_pairs_" + std::to_string(::getpid()) + ".csv");
+  std::string const sink = GENERATE(as<std::string>{}, "insert", "create", "copy", "select");
+  INFO(sink);
+  std::string const write   = sink == "insert"   ? "INSERT INTO vc_out " + pairs
+                              : sink == "create" ? "CREATE OR REPLACE TABLE vc_made AS " + pairs
+                              : sink == "copy"
+                                ? "COPY (" + pairs + ") TO '" + out_csv.string() + "' (HEADER)"
+                                : pairs;
+  std::string const written = sink == "insert"   ? "SELECT l, r FROM vc_out;"
+                              : sink == "create" ? "SELECT l, r FROM vc_made;"
+                                                 : "SELECT l, r FROM '" + out_csv.string() + "';";
+  run_ok("SET enable_duckdb_fallback = false;");
+  // SQL's PREPARE takes no CREATE; a client's prepare call does.
+  auto const prepared = con->Prepare(write);
+  REQUIRE_FALSE(prepared->HasError());
+  if (sink != "create") { run_ok("PREPARE vc_write AS " + write + ";"); }
+  auto const execute = [&](bool by_name) -> duckdb::unique_ptr<duckdb::QueryResult> {
+    if (by_name) { return con->Query("EXECUTE vc_write;"); }
+    duckdb::vector<duckdb::Value> none;
+    return prepared->Execute(none);
+  };
+  bool const by_name = sink != "create" && GENERATE(false, true);
+  INFO("by name: " << by_name);
+  auto const run = [&] {
+    if (sink == "insert") { run_ok("DELETE FROM vc_out;"); }
+    auto const result = execute(by_name);
+    if (result->HasError()) { FAIL_CHECK(result->GetError()); }
+    return sink == "select" ? collect_rows(*result, true) : duckdb_rows(written);
+  };
+  auto const exact = [&] {
+    return duckdb_rows(
+      "SELECT l.id, r.id FROM vc_left l, vc_right r WHERE "
+      "array_distance(l.vec, r.vec) <= 0;");
+  };
+  bool const run_before = GENERATE(false, true);
+  INFO(run_before);
+  if (run_before) { CHECK(run() == exact()); }
+
+  run_ok("DELETE FROM vc_right WHERE id < 10;");
+  REQUIRE(exact().size() == 180);
+  auto const refused = execute(by_name);
+  REQUIRE(refused->HasError());
+  CHECK(refused->GetError().find("no longer holds the table's rows") != std::string::npos);
+
+  run_ok("SET enable_duckdb_fallback = true;");
+  // The rows left, in a table and a pin of their own.
+  con->Query("SELECT * FROM unpin_table('vc_right');");
+  run_ok("CREATE OR REPLACE TABLE vc_right AS SELECT * FROM vc_right;");
+  run_ok("CHECKPOINT;");
+  con->Query("SELECT * FROM unpin_table('vc_left');");
+  pin("vc_left");
+  pin("vc_right");
+  run_ok("SET enable_duckdb_fallback = false;");
+  CHECK(run() == exact());
+  std::filesystem::remove(out_csv);
+}
