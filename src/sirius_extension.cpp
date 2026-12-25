@@ -3854,9 +3854,9 @@ static unique_ptr<NodeStatistics> SiriusVectorJoinCardinality(ClientContext&,
   if (typed->probe_is_relation) { return nullptr; }
   auto const rows =
     sirius::vss::estimate_vector_join_cardinality(typed->req, typed->left_rows, typed->right_rows);
-  // Sound as a maximum in every mode: threshold only ever drops pairs from the
-  // same per-row top-k candidate set the other modes emit in full.
-  return make_uniq<NodeStatistics>(rows, rows);
+  // Not a maximum, by which DuckDB would drop a LIMIT above the join: a threshold join emits every
+  // pair within eps, and a view's row count is unknown here.
+  return make_uniq<NodeStatistics>(rows);
 }
 
 //! Stamp the vector join's real output cardinality onto its LogicalGet.

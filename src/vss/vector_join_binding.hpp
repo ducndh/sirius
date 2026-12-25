@@ -136,9 +136,9 @@ std::int64_t resolve_relational_probe_side(const duckdb::vector<duckdb::LogicalT
 /// Pull a LIST(VARCHAR) named parameter into a string vector; throws if empty.
 std::vector<std::string> parse_output_columns(const duckdb::Value& v, const std::string& key);
 
-/// Rows the join emits, from the two pinned row counts and the request. Exact for
-/// per-row and global top-k; an upper bound for threshold mode, whose selectivity
-/// is data-dependent.
+/// Rows the join emits, from the two row counts the bind saw and the request. What per-row and
+/// global top-k emit over tables of those sizes; a guess for threshold mode, whose selectivity is
+/// data-dependent.
 std::uint64_t estimate_vector_join_cardinality(const vector_join_request& req,
                                                std::uint64_t left_rows,
                                                std::uint64_t right_rows);

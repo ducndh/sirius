@@ -423,9 +423,8 @@ std::uint64_t estimate_vector_join_cardinality(const vector_join_request& req,
   // result to k rows regardless of how many left rows fed it.
   if (req.mode == vector_join_mode::global_top_k) { return k; }
 
-  // Per-row emits exactly k rows per left row. Threshold searches to the same
-  // depth and then drops pairs outside eps, so this is its ceiling, not its
-  // expectation — no selectivity is knowable at bind time.
+  // Per-row emits k rows per left row. How many pairs a threshold join finds within eps is not
+  // knowable at bind time; k per row stands in for it.
   constexpr auto max_rows = std::numeric_limits<std::uint64_t>::max();
   if (k != 0 && left_rows > max_rows / k) { return max_rows; }
   return left_rows * k;

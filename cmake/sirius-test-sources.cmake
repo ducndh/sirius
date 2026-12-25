@@ -250,6 +250,7 @@ set(TEST_SOURCES
     test/cpp/integration/test_gpu_execution_vector_join_sql_rewrite.cpp
     test/cpp/integration/test_gpu_execution_vector_join_uncached.cpp
     test/cpp/integration/test_gpu_execution_vector_join_inner_product.cpp
+    test/cpp/integration/test_gpu_execution_vector_join_call.cpp
     test/cpp/integration/test_gpu_execution_vector_join_byte_lists.cpp
     test/cpp/integration/test_gpu_execution_vector_join_disk_tier.cpp
     test/cpp/integration/test_gpu_execution_window.cpp

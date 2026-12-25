@@ -1,0 +1,112 @@
+/*
+ * Copyright 2025, Sirius Contributors.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * @file test_gpu_execution_vector_join_call.cpp
+ * @brief sirius_knn_join called inside a larger statement: what DuckDB does around the call, and
+ *        writes to the pinned tables it reads.
+ */
+
+#include "sirius_context.hpp"
+
+#include <catch.hpp>
+#include <duckdb.hpp>
+#include <utils/gpu_execution_fixture.hpp>
+#include <utils/transparent_execution_test_utils.hpp>
+#include <utils/vector_join_test_utils.hpp>
+
+#include <algorithm>
+#include <filesystem>
+#include <string>
+#include <vector>
+
+namespace {
+
+using sirius::test::vector_join::expect_error;
+using sirius::test::vector_join::ok_rows;
+using sirius::test::vector_join::query_ok;
+using sirius::test::vector_join::scalar_i64;
+
+/// A probe side of 100 rows and a corpus of 200, pinned. Rows i and i + 50 of the corpus are equal,
+/// and every probe row is a corpus row.
+class VectorJoinCallFixture : public sirius::test::GpuExecutionFixture {
+ public:
+  VectorJoinCallFixture()
+  {
+    auto const vec = [](std::string const& row) {
+      return "list_transform(range(16), lambda d: ((hash(" + row +
+             " * 100 + d) % 2000)::FLOAT / 1000.0 - 1.0))::FLOAT[16]";
+    };
+    run_ok("CREATE TABLE vc_left AS SELECT i::INTEGER AS id, " + vec("(i % 50)") +
+           " AS vec FROM range(100) t(i);");
+    run_ok("CREATE TABLE vc_right AS SELECT i::INTEGER AS id, " + vec("(i % 50 + i // 100 * 50)") +
+           " AS vec FROM range(200) t(i);");
+    run_ok("CREATE TABLE vc_out (l INTEGER, r INTEGER);");
+    run_ok("CREATE VIEW vc_view AS SELECT * FROM vc_right WHERE id < 150;");
+    run_ok("CHECKPOINT;");
+    pin("vc_left");
+    pin("vc_right");
+  }
+  ~VectorJoinCallFixture()
+  {
+    con->Query("SELECT * FROM unpin_table('vc_left');");
+    con->Query("SELECT * FROM unpin_table('vc_right');");
+  }
+  void pin(std::string const& table)
+  {
+    run_ok("SELECT * FROM pin_table(name => '" + table + "', tier => 'gpu', format => 'duckdb');");
+  }
+  std::vector<std::vector<std::string>> duckdb_rows(std::string const& sql)
+  {
+    run_ok("SET gpu_execution = false;");
+    auto rows = ok_rows(*con, sql);
+    run_ok("SET gpu_execution = true;");
+    return rows;
+  }
+};
+
+constexpr char const* kCall = "sirius_knn_join('vc_left','vec','vc_right','vec'";
+
+}  // namespace
+
+TEST_CASE_METHOD(VectorJoinCallFixture,
+                 "a LIMIT above sirius_knn_join holds whatever the join's row count",
+                 "[integration][gpu_execution][array][vss][vector_join]")
+{
+  std::string const pairs = "SELECT left_id, right_id FROM " + std::string(kCall);
+  // Every one of the 20,000 pairs is within the radius: 200 for each probe row.
+  CHECK(ok_rows(*con, pairs + ", eps => 100.0);").size() == 20000);
+  for (auto const limit : {500, 1001, 5000, 19999, 20001}) {
+    INFO(limit);
+    CHECK(ok_rows(*con, pairs + ", eps => 100.0) LIMIT " + std::to_string(limit) + ";").size() ==
+          static_cast<std::size_t>(std::min(limit, 20000)));
+  }
+  // A view's row count is not known when the call is bound.
+  std::string const over_view =
+    "SELECT left_id, right_id FROM sirius_knn_join('vc_left','vec','vc_view','vec', build_source "
+    "=> 'scan', k => 3)";
+  CHECK(ok_rows(*con, over_view + ";").size() == 300);
+  CHECK(ok_rows(*con, over_view + " LIMIT 7;").size() == 7);
+  // The relational form, and a join of the join's rows, whose own count DuckDB derives from it.
+  CHECK(ok_rows(*con,
+                "SELECT left_id, right_id FROM sirius_knn_join_rel((SELECT id, vec FROM vc_left), "
+                "'vec', 'vc_right', 'vec', eps => 100.0) LIMIT 5000;")
+          .size() == 5000);
+  CHECK(ok_rows(*con,
+                "SELECT j.left_id, j.right_id FROM (" + pairs +
+                  ", eps => 100.0)) j JOIN vc_left l ON l.id = j.left_id LIMIT 5000;")
+          .size() == 5000);
+}
