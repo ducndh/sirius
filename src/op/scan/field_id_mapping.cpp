@@ -96,12 +96,11 @@ bool same_default(duckdb::Value const& a, duckdb::Value const& b)
            std::bit_cast<uint64_t>(b.GetValue<double>());
   return duckdb::Value::NotDistinctFrom(a, b);
 }
-}  // namespace
 
-std::unique_ptr<cudf::scalar> constant_scalar(duckdb::Value const& value,
-                                              cudf::data_type type,
-                                              ::cuda::stream_ref stream,
-                                              ::cuda::mr::device_resource_ref mr)
+std::unique_ptr<cudf::scalar> default_scalar(duckdb::Value const& value,
+                                             cudf::data_type type,
+                                             ::cuda::stream_ref stream,
+                                             ::cuda::mr::device_resource_ref mr)
 {
   if (value.IsNull()) {
     auto result = cudf::make_default_constructed_scalar(type, stream, mr);
@@ -153,9 +152,10 @@ std::unique_ptr<cudf::scalar> constant_scalar(duckdb::Value const& value,
     case cudf::type_id::STRING:
       return std::make_unique<cudf::string_scalar>(
         duckdb::StringValue::Get(value), true, stream, mr);
-    default: throw std::invalid_argument("unsupported constant type");
+    default: throw std::invalid_argument("unsupported field default");
   }
 }
+}  // namespace
 
 std::optional<cudf::data_type> field_mapping_type(duckdb::LogicalType const& type)
 {
@@ -371,7 +371,7 @@ materialized_batch field_id_mapping::apply(owning_table_view decoded,
   std::vector<std::unique_ptr<cudf::column>> output;
   for (auto const& op : operations_) {
     if (!op.physical_slot) {
-      auto value = constant_scalar(*op.field.missing_value, op.target_type, stream, mr);
+      auto value = default_scalar(*op.field.missing_value, op.target_type, stream, mr);
       output.push_back(cudf::make_column_from_scalar(*value, rows, stream, mr));
     } else {
       auto slot = *op.physical_slot;

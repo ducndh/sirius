@@ -218,11 +218,11 @@ class cuvs_index_cache {
   /// Pin a built index under @p name, replacing any existing entry with that
   /// name. The old entry is unlinked here; its index is freed once no outstanding
   /// lookup handle still refers to it. Takes ownership of the index payload and
-  /// the stream it was built on (the index is freed on that stream).
-  void insert(std::string name,
-              index_metadata meta,
-              std::unique_ptr<any_cuvs_index> index,
-              rmm::cuda_stream build_stream);
+  /// the stream it was built on (the index is freed on that stream). Returns the new entry.
+  std::shared_ptr<const pinned_index_entry> insert(std::string name,
+                                                   index_metadata meta,
+                                                   std::unique_ptr<any_cuvs_index> index,
+                                                   rmm::cuda_stream build_stream);
 
   /// Look up a pinned index by its management name, or nullptr if absent. The
   /// returned handle keeps the entry alive for as long as it is held, even if the

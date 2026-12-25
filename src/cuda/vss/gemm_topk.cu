@@ -2140,8 +2140,6 @@ void screened_topk_fold(raft::device_resources const& res,
       CUDF_CHECK_CUDA(stream.get());
       merge_candidates(
         target.distances, target.neighbors, target.n_rows, target.k, candidates, size, stream, mr);
-      // The merge's scratch is gone, and a concurrent task may be handed its memory.
-      stream.sync();
       size = 0;
     };
 

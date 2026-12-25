@@ -2129,15 +2129,15 @@ cluster_lists_result run_kmeans_build_lists(duckdb::SiriusContext& ctx,
   meta.metric         = metric;
   meta.resident_bytes = reserved_bytes;
   meta.pin_snapshot   = c.pin->snapshot_identity;
-  index_cache.insert(lists_key(req.clustering),
-                     std::move(meta),
-                     make_cuvs_index(std::move(lists)),
-                     rmm::cuda_stream{});
+  auto const built    = index_cache.insert(lists_key(req.clustering),
+                                        std::move(meta),
+                                        make_cuvs_index(std::move(lists)),
+                                        rmm::cuda_stream{});
   // unpin_table drops the lists of the pin it removes, and may have run since the pin was found.
   auto const pin = ctx.get_scan_manager().find_pinned_entry_for_duckdb_table(
     req.catalog, req.schema, req.table, req.table_identity);
   if (pin == nullptr || pin->snapshot_identity != c.pin->snapshot_identity) {
-    index_cache.erase(lists_key(req.clustering));
+    index_cache.erase(lists_key(req.clustering), built);
     throw duckdb::InvalidInputException(fn + ": the pin of table '" + req.table +
                                         "' was dropped while its lists were built");
   }

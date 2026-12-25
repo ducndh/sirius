@@ -19,9 +19,11 @@
 
 #include <catch.hpp>
 
+#include <array>
 #include <cstdint>
 #include <cstdlib>
 #include <memory>
+#include <numeric>
 #include <stdexcept>
 #include <vector>
 
@@ -93,6 +95,36 @@ TEST_CASE("contender_log keeps the marked pairs of a tail and all before it",
     CHECK(log.distances[i] == whole.distances[from]);
     CHECK(log.exact[i] == whole.exact[from]);
   }
+}
+
+TEST_CASE("contender_log keeps the marked pairs of a tail long enough for several threads",
+          "[vss][vector_join][contender_log]")
+{
+  std::size_t const from = 12345;
+  std::size_t const tail = (std::size_t{1} << 20) + 77777;
+  auto const whole       = log_of(from + tail);
+  // How many of 256 pairs each stretch of 50,000 keeps: ranges that keep all, none and some.
+  constexpr std::array<std::uint32_t, 6> kKept{256, 0, 3, 128, 0, 250};
+  std::vector<std::uint8_t> keep(tail);
+  std::vector<std::size_t> kept(from);
+  std::iota(kept.begin(), kept.end(), std::size_t{0});
+  for (std::size_t i = 0; i < tail; ++i) {
+    auto const draw = static_cast<std::uint32_t>(i) * 2654435761u >> 24;
+    keep[i]         = draw < kKept[i / 50000 % kKept.size()];
+    if (keep[i] != 0) { kept.push_back(from + i); }
+  }
+  auto log = log_of(from + tail);
+  log.compact(keep, from);
+  REQUIRE(log.rows.size() == kept.size());
+  REQUIRE(log.ids.size() == kept.size());
+  REQUIRE(log.distances.size() == kept.size());
+  REQUIRE(log.exact.size() == kept.size());
+  std::size_t wrong = 0;
+  for (std::size_t i = 0; i < kept.size(); ++i) {
+    wrong += log.rows[i] != whole.rows[kept[i]] || log.ids[i] != whole.ids[kept[i]] ||
+             log.distances[i] != whole.distances[kept[i]] || log.exact[i] != whole.exact[kept[i]];
+  }
+  CHECK(wrong == 0);
 }
 
 TEST_CASE("contender_log counts each probe row's pairs and finds a pair logged twice",

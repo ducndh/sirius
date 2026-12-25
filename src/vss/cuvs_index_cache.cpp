@@ -66,10 +66,11 @@ std::unique_ptr<cucascade::memory::reservation> cuvs_index_cache::reserve_index_
   return nullptr;
 }
 
-void cuvs_index_cache::insert(std::string name,
-                              index_metadata meta,
-                              std::unique_ptr<any_cuvs_index> index,
-                              rmm::cuda_stream build_stream)
+std::shared_ptr<const pinned_index_entry> cuvs_index_cache::insert(
+  std::string name,
+  index_metadata meta,
+  std::unique_ptr<any_cuvs_index> index,
+  rmm::cuda_stream build_stream)
 {
   auto entry          = std::make_shared<pinned_index_entry>();
   entry->meta         = std::move(meta);
@@ -77,7 +78,8 @@ void cuvs_index_cache::insert(std::string name,
   entry->index        = std::move(index);
 
   std::scoped_lock lock(_mutex);
-  _entries[std::move(name)] = std::move(entry);
+  _entries[std::move(name)] = entry;
+  return entry;
 }
 
 std::shared_ptr<const pinned_index_entry> cuvs_index_cache::find(std::string_view name) const

@@ -110,9 +110,9 @@ index_metadata make_meta(std::string table,
 // Pin a dummy (type-erased) index under `name`. The cache is index-type agnostic,
 // so an int holder stands in for a real cuVS index; only the metadata and the
 // entry lifetime are under test here.
-void insert_dummy(cuvs_index_cache& cache, std::string name, index_metadata meta)
+auto insert_dummy(cuvs_index_cache& cache, std::string name, index_metadata meta)
 {
-  cache.insert(
+  return cache.insert(
     std::move(name), std::move(meta), sirius::vss::make_cuvs_index(int{0}), rmm::cuda_stream{});
 }
 
@@ -380,7 +380,8 @@ TEST_CASE("cuvs_index_cache erase of a looked-up entry leaves its replacement", 
   };
   auto const first = handle_to();
 
-  insert_dummy(cache, "idx", make_meta("docs", "vec", Metric::L2SqrtExpanded));
+  auto const second = insert_dummy(cache, "idx", make_meta("docs", "vec", Metric::L2SqrtExpanded));
+  REQUIRE(second == cache.find("idx"));
   REQUIRE_FALSE(cache.erase("idx", first));
   REQUIRE(cache.contains("idx"));
   REQUIRE_FALSE(cache.erase("idx", nullptr));
@@ -388,6 +389,7 @@ TEST_CASE("cuvs_index_cache erase of a looked-up entry leaves its replacement", 
 
   REQUIRE(cache.erase("idx", handle_to()));
   REQUIRE_FALSE(cache.contains("idx"));
+  REQUIRE_FALSE(cache.erase("idx", second));
   REQUIRE_FALSE(cache.erase("idx", first));
 }
 

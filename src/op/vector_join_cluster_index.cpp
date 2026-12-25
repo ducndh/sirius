@@ -376,9 +376,7 @@ void sirius_physical_vector_join_stream::ensure_cluster_index(
     throw std::runtime_error("[sirius_physical_vector_join_stream] cluster column '" +
                              _request.build_cluster_column + "' is empty");
   }
-  // Only on the pinned path: there _right_total_rows is the pin's own count and exact, while on
-  // the build path it is summed from per-batch sizes that a spilled batch reports in bytes, so a
-  // mismatch there would mean the estimate is loose rather than that the labels are wrong.
+  // A build side's labels and vectors are columns of the same batches; a pin's are cached apart.
   if (pin != nullptr && row_base != _right_total_rows) {
     throw std::runtime_error("[sirius_physical_vector_join_stream] cluster column has " +
                              std::to_string(row_base) + " rows but the corpus has " +
@@ -431,8 +429,7 @@ void sirius_physical_vector_join_stream::ensure_earlier_keys(
   auto const persistent    = cudf::get_default_stream();
   auto const persistent_mr = space.get_default_allocator();
   // Row positions are their own keys: nothing is read, and over lists the row map is the keys.
-  // A probe task only has to know where its chunk starts, from the chunks' own row counts (the
-  // chunk source's are estimates from byte sizes, good for a reservation and not for an order).
+  // A probe task only has to know where its chunk starts, from the chunks' own row counts.
   std::unique_ptr<rmm::device_buffer> keys;
   if (_request.key_is_rowid) {
     std::vector<std::int64_t> base{0};

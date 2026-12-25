@@ -56,6 +56,7 @@
 #include <cuda_runtime_api.h>
 
 #include <cuvs/distance/distance.hpp>
+#include <duckdb/common/assert.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -824,6 +825,7 @@ void sirius_physical_vector_join_stream::clustered_search::search_ranked_slice(
   // Over a scanned corpus this sweep only sets each row's bound, the largest of its k
   // distances, so they are made exact first, read from the slice's rows. The accumulator
   // may then be out of order; only that largest distance is read before it is reset.
+  D_ASSERT(plan.scan_f16 || !plan.half_intervals);
   if (plan.scan_f16) { make_exact(knn, m, rows.j, rows.scan_source(rs.run)); }
   // Fold in place: a row is routed to a cluster at most once, so the rows of one slice
   // are distinct and no two threads of the fold write the same accumulator row.
