@@ -313,3 +313,25 @@ TEST_CASE_METHOD(VectorJoinCallFixture,
                     "r.vec) <= 2.6 AND r.i < 500 AND r.f > 1 AND r.u <> 300;"));
   con->Query("SELECT * FROM unpin_table('vc_typed');");
 }
+
+TEST_CASE_METHOD(VectorJoinCallFixture,
+                 "a join over a view that samples its rows names the sample",
+                 "[integration][gpu_execution][array][vss][vector_join]")
+{
+  for (std::string const sample : {"TABLESAMPLE 50% (system, 3)",
+                                   "TABLESAMPLE 50% (bernoulli, 3)",
+                                   "USING SAMPLE reservoir(20 ROWS) REPEATABLE (3)"}) {
+    INFO(sample);
+    run_ok("CREATE OR REPLACE VIEW vc_some AS SELECT id, vec FROM vc_right " + sample + ";");
+    run_ok("CREATE OR REPLACE VIEW vc_nested AS SELECT * FROM vc_some WHERE id >= 0;");
+    for (std::string const view : {"vc_some", "vc_nested"}) {
+      INFO(view);
+      auto const result = con->Query("SELECT count(*) FROM sirius_knn_join('vc_left','vec','" +
+                                     view + "','vec', build_source => 'scan', k => 3);");
+      REQUIRE(result->HasError());
+      CHECK(result->GetError().find("view '" + view + "' reads a sample") != std::string::npos);
+    }
+  }
+  run_ok("DROP VIEW vc_nested;");
+  run_ok("DROP VIEW vc_some;");
+}

@@ -200,6 +200,15 @@ duckdb::BoundStatement bind_view_select(duckdb::ClientContext& context,
   return binder->Bind(*parser.statements[0]);
 }
 
+/// Whether @p plan, as DuckDB's binder leaves it, takes a sample of rows anywhere.
+static bool samples_rows(duckdb::LogicalOperator const& plan)
+{
+  return plan.type == duckdb::LogicalOperatorType::LOGICAL_SAMPLE ||
+         std::any_of(plan.children.begin(), plan.children.end(), [](auto const& child) {
+           return samples_rows(*child);
+         });
+}
+
 std::int64_t resolve_vector_join_side(duckdb::ClientContext& context,
                                       duckdb::SiriusContext& sirius_ctx,
                                       const std::string& label,
@@ -257,7 +266,13 @@ std::int64_t resolve_vector_join_side(duckdb::ClientContext& context,
   duckdb::vector<duckdb::LogicalType> schema_types;
   std::uint64_t table_rows = 0;
   if (is_view) {
-    auto bound   = bind_view_select(context, side);
+    auto bound = bind_view_select(context, side);
+    if (samples_rows(*bound.plan)) {
+      throw duckdb::BinderException(
+        "sirius_knn_join: " + label + " view '" + side.table +
+        "' reads a sample (TABLESAMPLE or USING SAMPLE), which "
+        "Sirius does not run; store the sample in a table and join that");
+    }
     schema_names = duckdb::IdentifiersToStrings(bound.names);
     schema_types = std::move(bound.types);
   } else {
