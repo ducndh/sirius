@@ -328,6 +328,10 @@ inline constexpr std::string_view kAutoClusteringPrefix = "__sirius_auto_";
 /// Drop the lists built for @p clustering, if any; a re-fit makes them stale.
 void erase_cluster_lists(duckdb::SiriusContext& ctx, const std::string& clustering);
 
+/// Drop the lists built from @p pin, which can never serve again once it is gone, and with them the
+/// clusterings plain SQL fitted for itself. One the user named keeps its centroids.
+void erase_lists_of_pin(duckdb::SiriusContext& ctx, scan_manager::pinned_entry const& pin);
+
 /// row_ids[dest[i]] = row_base + i for i in [0, n): the row map of one scattered chunk. A null
 /// @p dest is the identity, row_ids[row_base + i] = row_base + i: a chunk of one list.
 void scatter_row_ids(std::int64_t const* dest,

@@ -204,6 +204,22 @@ std::size_t cuvs_index_cache::erase_by_column(std::string_view catalog,
   return removed;
 }
 
+std::vector<std::string> cuvs_index_cache::erase_built_from(
+  std::shared_ptr<const pin_snapshot_identity> const& snapshot, index_kind kind)
+{
+  std::scoped_lock lock(_mutex);
+  std::vector<std::string> erased;
+  for (auto it = _entries.begin(); it != _entries.end();) {
+    if (it->second->meta.kind == kind && it->second->meta.matches_pin(snapshot)) {
+      erased.push_back(it->first);
+      it = _entries.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  return erased;
+}
+
 void cuvs_index_cache::clear()
 {
   std::scoped_lock lock(_mutex);

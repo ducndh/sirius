@@ -1717,7 +1717,10 @@ void SiriusRegistration::UnpinTableFunction(ClientContext& context,
     // creates no per-query runtime state to clean.
     duckdb::SiriusContext::SlotGuard slot(
       *sirius_ctx, context, sirius::exec::query_admission::access::maintenance);
-    sirius_ctx->get_scan_manager().remove_pinned_entry(data.name);
+    auto& scan_manager = sirius_ctx->get_scan_manager();
+    auto const pin     = scan_manager.find_pinned_entry(data.name);
+    scan_manager.remove_pinned_entry(data.name);
+    if (pin) { sirius::vss::erase_lists_of_pin(*sirius_ctx, *pin); }
   }
 
   output.data[0].Append(Value::BOOLEAN(true));
@@ -3462,11 +3465,18 @@ static unique_ptr<FunctionData> VectorJoinBindImpl(ClientContext& context,
       auto ctx_for_lists = context.registered_state->Get<duckdb::SiriusContext>("sirius_state");
       auto const lists =
         ctx_for_lists ? sirius::vss::find_cluster_lists(*ctx_for_lists, req.clustering) : nullptr;
-      if (lists == nullptr || req.build_from_scan) {
+      if (req.build_from_scan) {
         throw BinderException(
           "sirius_knn_join: clustering requires cluster_column => '<col>', the corpus column "
           "holding each row's cluster id, or lists built over the pinned corpus with "
           "sirius_kmeans_build_lists");
+      }
+      if (lists == nullptr) {
+        throw BinderException(
+          "sirius_knn_join: clustering '" + req.clustering +
+          "' has no lists over the current pin of '" + req.right.table + "." + req.right.column +
+          "'; run sirius_kmeans_build_lists after pinning. Without lists it requires "
+          "cluster_column => '<col>', the corpus column holding each row's cluster id");
       }
     }
     // Checked here rather than left to the planner: a throw during planning is caught as a

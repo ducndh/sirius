@@ -280,6 +280,11 @@ class cuvs_index_cache {
                               std::optional<cuvs::distance::DistanceType> metric = std::nullopt,
                               std::optional<index_kind> kind                     = std::nullopt);
 
+  /// Remove the entries of @p kind built from the pin @p snapshot stands for, whatever their table
+  /// is called by now. Returns their names.
+  std::vector<std::string> erase_built_from(
+    std::shared_ptr<const pin_snapshot_identity> const& snapshot, index_kind kind);
+
   /// Drop all pinned indexes.
   void clear();
 

@@ -2788,3 +2788,30 @@ TEST_CASE_METHOD(SqlRewriteFixture,
   connections.clear();
   run_ok("SELECT * FROM unpin_table('sr_shared');");
 }
+
+TEST_CASE_METHOD(SqlRewriteFixture,
+                 "unpin_table frees the lists built over the pin",
+                 "[integration][gpu_execution][array][vss][vector_join][sql_rewrite]")
+{
+  create_dedup_table(*this, "sr_freed", "INTEGER");
+  run_ok("SELECT * FROM pin_table(name => 'sr_freed', tier => 'gpu', format => 'duckdb');");
+  sirius::test::vector_join::scoped_env access_path;
+  access_path.set("SIRIUS_VSS_ACCESS_PATH", "lists");
+  require_gpu_matches_duckdb(*con, lateral_topk("sr_freed", "sr_freed") + ";");
+  run_ok("SELECT * FROM sirius_kmeans_fit('sr_freed', 'vec', name => 'sr_mine', n_clusters => 4);");
+  run_ok("SELECT * FROM sirius_kmeans_build_lists('sr_freed', 'vec', 'sr_mine');");
+  auto ctx = con->context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
+  std::vector<std::weak_ptr<sirius::vss::pinned_index_entry const>> lists;
+  for (auto const& name : cached_lists(*this, "main", "sr_freed")) {
+    lists.push_back(ctx->get_cuvs_index_cache().find(name + "::lists"));
+  }
+  REQUIRE(lists.size() == 2);
+  bool const dropped = GENERATE(false, true);
+  if (dropped) { run_ok("DROP TABLE sr_freed;"); }
+  run_ok("SELECT * FROM unpin_table('sr_freed');");
+  for (auto const& held : lists) {
+    CHECK(held.expired());
+  }
+  // A clustering the user named is the user's: its centroids serve the table pinned again.
+  CHECK(cached_clusterings(*this, "main", "sr_freed") == std::vector<std::string>{"sr_mine"});
+}
