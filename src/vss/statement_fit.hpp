@@ -30,6 +30,7 @@ class sirius_physical_operator;
 }  // namespace sirius::op
 
 namespace duckdb {
+class ColumnDefinition;
 class ClientContext;
 class DuckTableEntry;
 class SiriusContext;
@@ -65,6 +66,12 @@ struct table_sample {
                                              std::int64_t dim,
                                              std::int64_t want,
                                              std::int64_t min_windows);
+
+/// Mean bytes of a string of VARCHAR column @p column of @p table, over some 256 rows read from
+/// places spread over the table; 0 when it holds none.
+[[nodiscard]] std::uint64_t mean_string_bytes(duckdb::ClientContext& context,
+                                              duckdb::DuckTableEntry& table,
+                                              duckdb::ColumnDefinition const& column);
 
 /// Where the clustered copy of a scanned corpus of @p rows rows of @p dim values goes when a
 /// statement asks for clusters: the lists the join builds after its scan (on the GPU or in pinned

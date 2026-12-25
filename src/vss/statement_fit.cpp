@@ -277,6 +277,51 @@ table_sample sample_table_rows(duckdb::ClientContext& context,
   return out;
 }
 
+std::uint64_t mean_string_bytes(duckdb::ClientContext& context,
+                                duckdb::DuckTableEntry& table,
+                                duckdb::ColumnDefinition const& column)
+{
+  constexpr std::int64_t kWindows = 32, kWindowRows = 8;
+  auto const groups = stored_groups(table, nullptr);
+  if (groups.empty()) { return 0; }
+  auto const n_vectors =
+    groups.back().first_vector + (groups.back().count + kVectorRows - 1) / kVectorRows;
+  auto const windows = std::min(kWindows, n_vectors);
+  auto& transaction  = duckdb::DuckTransaction::Get(context, table.ParentCatalog());
+  duckdb::vector<duckdb::StorageIndex> column_ids{duckdb::StorageIndex(column.StorageOid())};
+  duckdb::DataChunk chunk;
+  chunk.Initialize(duckdb::Allocator::DefaultAllocator(),
+                   duckdb::vector<duckdb::LogicalType>{duckdb::LogicalType::VARCHAR});
+  duckdb::Vector row_ids(duckdb::LogicalType::ROW_TYPE);
+  auto* const ids     = duckdb::FlatVector::GetDataMutable<duckdb::row_t>(row_ids);
+  std::uint64_t bytes = 0, rows = 0;
+  for (std::int64_t w = 0; w < windows; ++w) {
+    auto const vector_index = ((2 * w + 1) * n_vectors) / (2 * windows);
+    auto const group        = std::prev(std::upper_bound(
+      groups.begin(), groups.end(), vector_index, [](std::int64_t v, stored_group const& g) {
+        return v < g.first_vector;
+      }));
+    auto const first        = group->start + (vector_index - group->first_vector) * kVectorRows;
+    auto const n            = std::min(kWindowRows, group->start + group->count - first);
+    for (std::int64_t r = 0; r < n; ++r) {
+      ids[r] = static_cast<duckdb::row_t>(first + r);
+    }
+    chunk.Reset();
+    duckdb::ColumnFetchState fetch_state;
+    table.GetStorage().Fetch(
+      transaction, chunk, column_ids, row_ids, static_cast<duckdb::idx_t>(n), fetch_state);
+    auto& strings = chunk.data[0];
+    strings.Flatten(chunk.size());
+    auto const* values   = duckdb::FlatVector::GetData<duckdb::string_t>(strings);
+    auto const& validity = duckdb::FlatVector::Validity(strings);
+    for (duckdb::idx_t r = 0; r < chunk.size(); ++r) {
+      if (validity.RowIsValid(r)) { bytes += values[r].GetSize(); }
+    }
+    rows += chunk.size();
+  }
+  return rows == 0 ? 0 : (bytes + rows - 1) / rows;
+}
+
 statement_placement place_statement_lists(duckdb::SiriusContext& ctx,
                                           std::int64_t rows,
                                           std::int64_t dim)

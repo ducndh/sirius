@@ -157,8 +157,9 @@ sirius:
 
 The build merges each cluster range on the device, holding the range's input while it writes the
 merged table and then copying that out in `concat_batch_bytes` pieces: about 4x the range's bytes.
-Ranges are `max_sort_partition_bytes` of FP32 rows (rows x (4d + 16) bytes, plus 4 bytes x `n_probes`
-a row in a self-join that carries its routing), even in cluster ids, so up to ~10% larger in rows.
+Ranges are `max_sort_partition_bytes` of FP32 rows (rows x (4d + 16) bytes, plus what the join's
+other output columns take past 8 bytes a row, a text column at its sampled mean length, plus 4 bytes
+x `n_probes` a row in cluster-ordered mode), even in cluster ids, so up to ~10% larger in rows.
 Keep 4.4 x `max_sort_partition_bytes` + 0.5 GiB under the GPU limit (4e9 needs ~17.7 GiB; at a
 14.2 GiB limit use 3.3e9). A half-precision tier stores half the bytes of a range's vectors, but its
 routing in full, so with few dimensions and many probes a range stays near its full size.

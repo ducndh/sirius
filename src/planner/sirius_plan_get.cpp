@@ -65,6 +65,7 @@
 #include "op/sirius_physical_top_n.hpp"
 #include "op/sirius_physical_vector_cluster_label.hpp"
 #include "planner/connector_registry.hpp"
+#include "planner/gpu_admission.hpp"
 #include "planner/scan_returned_types.hpp"
 #include "planner/scan_source_names.hpp"
 #include "planner/sirius_physical_plan_generator.hpp"
@@ -2336,8 +2337,32 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
       // even counts. So the ranges need no sample, and each batch is cut into them as soon as it
       // is labelled and sorted, in the scan's own pipeline.
       auto const n_clusters = static_cast<std::uint64_t>(centroids->size());
+      auto& corpus_table =
+        duckdb::Catalog::GetEntry(context,
+                                  duckdb::CatalogType::TABLE_ENTRY,
+                                  duckdb::QualifiedName(duckdb::Identifier(req.right.catalog),
+                                                        duckdb::Identifier(req.right.schema),
+                                                        duckdb::Identifier(req.right.table)))
+          .Cast<duckdb::DuckTableEntry>();
+      // The scan's columns after the vector: the corpus's output columns, then the probe's.
+      std::uint64_t output_bytes = 0;
+      for (std::size_t c = 0; c < label_index - 1 + probe_only_columns.size(); ++c) {
+        auto const& name           = c < label_index - 1 ? req.right.output_columns[c]
+                                                         : probe_only_columns[c - label_index + 1];
+        auto const& type           = corpus_scan.types.at(1 + c);
+        std::uint64_t string_bytes = 0;
+        if (type.is_varchar()) {
+          string_bytes = sizeof(std::int32_t) +
+                         sirius::vss::mean_string_bytes(
+                           context, corpus_table, corpus_table.GetColumn(duckdb::Identifier(name)));
+        }
+        output_bytes += sirius::planner::column_bytes_per_row(type, string_bytes);
+      }
       sirius::planner::ingest_row const row{
-        static_cast<std::uint64_t>(req.dim), stored_value_bytes, routes_per_row};
+        static_cast<std::uint64_t>(req.dim),
+        stored_value_bytes,
+        routes_per_row,
+        output_bytes - std::min<std::uint64_t>(output_bytes, sizeof(std::int64_t))};
       auto const n_ranges = sirius::planner::ingest_ranges(
         static_cast<std::uint64_t>(cardinality),
         row,
@@ -2349,13 +2374,6 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
           sirius_ctx->get_memory_manager().get_memory_spaces_for_tier(cucascade::memory::Tier::GPU);
         if (!gpus.empty()) { device = gpus.front()->get_max_memory(); }
       }
-      auto& corpus_table =
-        duckdb::Catalog::GetEntry(context,
-                                  duckdb::CatalogType::TABLE_ENTRY,
-                                  duckdb::QualifiedName(duckdb::Identifier(req.right.catalog),
-                                                        duckdb::Identifier(req.right.schema),
-                                                        duckdb::Identifier(req.right.table)))
-          .Cast<duckdb::DuckTableEntry>();
       corpus_scan.batch_bytes = sirius::planner::ingest_scan_batch_bytes(
         ingest_slice_bytes(),
         n_ranges,

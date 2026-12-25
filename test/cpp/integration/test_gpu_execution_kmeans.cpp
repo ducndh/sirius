@@ -10644,6 +10644,49 @@ void check_half_radius_data_sets(duckdb::Connection& con, sirius::test::scratch_
 
 }  // namespace
 
+TEST_CASE("a join over a scanned corpus sorts it in ranges that fit with a wide output column",
+          "[vss][kmeans][approx][scan_bounded][isolated_context]")
+{
+  // 400,000 rows of 128 bytes of vector and 1,250 of text under a limit of 1.5 GB: a range sized to
+  // 60 MB by the vectors alone would hold all 550 MB of them, about four times which its merge
+  // takes.
+  sirius::test::scratch_dir scratch{"wide_text"};
+  sirius::test::shared_test_env env(write_block_rows_yaml(scratch, 1500000000, 6000000000, ""));
+  auto con = env.make_connection();
+  ok_rows(con, "ATTACH " + scratch.file_literal("wide_text.db") + " AS wtx (ROW_GROUP_SIZE 8192);");
+  ok_rows(con, "USE wtx;");
+  ok_rows(con, "SET max_sort_partition_bytes = 60000000;");
+  auto const rows = [](std::string const& columns, std::string const& range) {
+    return "SELECT i::BIGINT AS id, list_transform(range(32), lambda d: ((hash((i % 64) * 1000 + "
+           "d) "
+           "% 750) + (hash(i * 131 + d) % 250))::FLOAT / 1000.0)::FLOAT[32] AS vec" +
+           columns + " FROM range(" + range + ") t(i)";
+  };
+  ok_rows(
+    con,
+    "CREATE TABLE wtx_corpus AS " + rows(", repeat(md5(i::VARCHAR), 39) AS note", "400000") + ";");
+  ok_rows(con, "CREATE TABLE wtx_probe AS " + rows("", "1000") + ";");
+  ok_rows(con, "CREATE TABLE wtx_cents AS " + rows("", "64") + ";");
+  ok_rows(con, "CHECKPOINT;");
+  ok_rows(con, "SELECT * FROM pin_table(name => 'wtx_cents', tier => 'gpu', format => 'duckdb');");
+  ok_rows(con,
+          "SELECT * FROM sirius_kmeans_fit('wtx_cents','vec', name => 'wtx_c', "
+          "rows_are_centroids => true);");
+  ok_rows(con, "SELECT * FROM unpin_table('wtx_cents');");
+  ok_rows(con,
+          "CREATE TABLE wtx_out AS SELECT left_id, right_id, right_note FROM "
+          "sirius_knn_join('wtx_probe','vec','wtx_corpus','vec', probe_source => 'scan', "
+          "build_source => 'scan', search_mode => 'approx', metric => 'l2', clustering => 'wtx_c', "
+          "n_probes => 2, k => 5, left_output_columns => ['id'], right_output_columns => "
+          "['id','note']);");
+  CHECK(scalar_i64(con, "SELECT count(*) FROM wtx_out;") == 5000);
+  CHECK(scalar_i64(con,
+                   "SELECT count(*) FROM wtx_out o JOIN wtx_corpus c ON c.id = o.right_id WHERE "
+                   "c.note = o.right_note;") == 5000);
+  // A probe row is a corpus row.
+  CHECK(scalar_i64(con, "SELECT count(*) FROM wtx_out WHERE left_id = right_id;") == 1000);
+}
+
 TEST_CASE(
   "a k-NN row with fewer than k usable neighbours gets only those; a NaN probe row gets none",
   "[vss][kmeans][approx][scan_bounded][isolated_context]")

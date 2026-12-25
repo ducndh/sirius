@@ -27,6 +27,8 @@ struct ingest_row {
   std::uint64_t stored_value_bytes;
   /// Clusters the row carries as its routing, 0 when it carries none.
   std::uint64_t routes{0};
+  /// Bytes of the other columns the row carries, past the 8 of a row id.
+  std::uint64_t output_bytes{0};
 
   [[nodiscard]] std::uint64_t scanned_bytes() const;
   [[nodiscard]] std::uint64_t routing_bytes() const;
@@ -34,10 +36,11 @@ struct ingest_row {
 };
 
 /// The cluster-id ranges the build sorts and merges the corpus in: enough that one holds at most
-/// @p configured_bytes (0 = 2 GiB; at most 4 GiB) of FP32 rows and their routing, and at most one
-/// a cluster. Four bytes a list value under 4 GiB keep the vectors and the routing of a range at
-/// half of what one list column holds (2^31 child values) on average, with even clusters: ranges
-/// are even in cluster ids and only roughly so in rows, and none cuts a cluster.
+/// @p configured_bytes (0 = 2 GiB; at most 4 GiB) of FP32 rows, their other columns and their
+/// routing, and at most one a cluster. Four bytes a list value under 4 GiB keep the vectors and the
+/// routing of a range at half of what one list column holds (2^31 child values) on average, with
+/// even clusters: ranges are even in cluster ids and only roughly so in rows, and none cuts a
+/// cluster.
 [[nodiscard]] std::uint64_t ingest_ranges(std::uint64_t rows,
                                           ingest_row const& row,
                                           std::uint64_t configured_bytes,
