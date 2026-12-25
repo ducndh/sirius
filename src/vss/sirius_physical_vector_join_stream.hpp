@@ -444,7 +444,17 @@ class vector_join_stream_input : public operator_data {
   /// What that build holds says nothing about a search task.
   [[nodiscard]] bool exclude_from_memory_history() const noexcept override { return _builds_lists; }
 
+  /// A pair task's attempts that ran out of device memory: how many, the largest reservation one
+  /// held, and the retries since then that asked for no more. The task's retries share its input.
+  struct memory_shortage {
+    int attempts{0};
+    std::size_t most_held{0};
+    int identical_retries{0};
+  };
+  [[nodiscard]] memory_shortage& shortage() const { return _shortage; }
+
  private:
+  mutable memory_shortage _shortage;
   std::optional<vss::pair_schedule::step> _pair_step;
   bool _builds_lists{false};
   std::size_t _left_idx;
@@ -587,6 +597,10 @@ class sirius_physical_vector_join_stream : public sirius_physical_partition_cons
   /// memory changes.
   std::unique_ptr<operator_data> execute_task(const operator_data& input_data,
                                               ::cuda::stream_ref stream);
+  /// execute() for a pair task: execute_task(), then note_pair_out_of_memory() where it ran out.
+  std::unique_ptr<operator_data> execute_pair_step(vector_join_stream_input const& input,
+                                                   ::cucascade::memory::memory_space& space,
+                                                   ::cuda::stream_ref stream);
 
   /// The device as a probe block's attempt found it once its reservation was made.
   struct block_admission {
@@ -596,10 +610,15 @@ class sirius_physical_vector_join_stream : public sirius_physical_partition_cons
     /// Charged outside any reservation, and other tasks' reservations.
     std::size_t outside{0};
     std::size_t others{0};
+    /// The most a reservation could be: the device less what no reservation covers.
+    std::size_t most{0};
     /// The reservation is all the device the block could be given: no other task held one, and
     /// what was free went to it.
     bool whole_device{false};
   };
+  /// What the task on @p stream was given of @p space, @c need left at 0.
+  [[nodiscard]] static block_admission read_admission(::cucascade::memory::memory_space& space,
+                                                      ::cuda::stream_ref stream);
   /// Admits probe block @p block: compares its modeled peak with what its reservation and the
   /// device can give it. One that cannot fit even with the whole device is cut before it reads a
   /// row (rmm::out_of_memory, so the engine runs its first half), unless it cannot be cut. Takes
@@ -617,6 +636,13 @@ class sirius_physical_vector_join_stream : public sirius_physical_partition_cons
                                 ::cucascade::memory::memory_space& space,
                                 ::cuda::stream_ref stream,
                                 bool split_read);
+  /// The same for a pair task, whose block is never cut: one that was given no more than its last
+  /// attempt is retried as it is kPairRetriesAsItIs times and then throws a std::runtime_error
+  /// naming the block size. Takes _op_mutex.
+  static constexpr int kPairRetriesAsItIs = 9;
+  void note_pair_out_of_memory(vector_join_stream_input const& input,
+                               block_admission const& admitted,
+                               std::size_t max_bytes);
   /// Device bytes a probe block of @p rows read from the probe's table holds while it loads: one
   /// split's read, and the block's rows when it keeps them on the device. 0 for a parked probe.
   [[nodiscard]] std::size_t probe_load_bytes(std::int64_t rows, bool on_device) const;

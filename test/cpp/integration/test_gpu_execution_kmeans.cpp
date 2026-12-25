@@ -6988,6 +6988,28 @@ TEST_CASE(
             (after.pairs_cut_short - before.pairs_cut_short));
   }
 
+  SECTION("a task that never fits fails the query with its block's size")
+  {
+    // A retry for more while the device has more, then nine as it is.
+    scoped_env vars;
+    vars.set("SIRIUS_VSS_PAIR_OOM_ONE_IN", "1");
+    auto const failed = con.Query(select + ";");
+    REQUIRE(failed);
+    REQUIRE(failed->HasError());
+    INFO("query error: " << failed->GetError());
+    CHECK(failed->GetError().find("a pair task of probe block") != std::string::npos);
+    CHECK(failed->GetError().find("SIRIUS_VSS_PROBE_BLOCK_ROWS") != std::string::npos);
+    std::string const ran_out = "ran out of device memory ";
+    auto const at             = failed->GetError().find(ran_out);
+    REQUIRE(at != std::string::npos);
+    auto const attempts = std::atoi(failed->GetError().c_str() + at + ran_out.size());
+    CHECK(attempts >= 10);
+    CHECK(attempts <= 40);
+    vars.set("SIRIUS_VSS_PAIR_OOM_ONE_IN", "0");
+    ok_rows(con, "CREATE OR REPLACE TABLE ptr_after AS " + select + ";");
+    same_pairs("ptr_after");
+  }
+
   SECTION("the engine's injected shortages")
   {
     // At each operator's start, so across builds and pairs and the materialize after them.

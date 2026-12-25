@@ -537,11 +537,11 @@ std::unique_ptr<operator_data> sirius_physical_vector_join_stream::execute(
   const operator_data& input_data, ::cuda::stream_ref stream_ref)
 {
   auto const* join_in = dynamic_cast<const vector_join_stream_input*>(&input_data);
-  if (join_in == nullptr || !join_in->block() || join_in->pair_step() ||
-      join_in->get_gpu_memory_space() == nullptr) {
+  if (join_in == nullptr || !join_in->block() || join_in->get_gpu_memory_space() == nullptr) {
     return execute_task(input_data, stream_ref);
   }
   auto& space = *join_in->get_gpu_memory_space();
+  if (join_in->pair_step()) { return execute_pair_step(*join_in, space, stream_ref); }
   if (auto* ticket = ticket_of(join_in->ticket())) { ticket->rejoin(); }
   auto const admitted        = admit_block(*join_in, space, stream_ref);
   tl_block_whole_device      = admitted.whole_device;
@@ -566,6 +566,30 @@ std::unique_ptr<operator_data> sirius_physical_vector_join_stream::execute(
       "out of memory", static_cast<long long>(*join_in->block()), space, stream_ref);
     note_block_out_of_memory(
       *join_in, admitted, space, stream_ref, std::exchange(tl_probe_split_read_failed, false));
+    throw;
+  }
+}
+
+std::unique_ptr<operator_data> sirius_physical_vector_join_stream::execute_pair_step(
+  vector_join_stream_input const& input,
+  ::cucascade::memory::memory_space& space,
+  ::cuda::stream_ref stream)
+{
+  auto const admitted      = read_admission(space, stream);
+  auto const reading_ahead = [&] {
+    std::lock_guard<std::mutex> lg(_op_mutex);
+    return !_blocks[*input.block()].read_ahead_off;
+  };
+  bool const read_ahead = reading_ahead();
+  try {
+    return execute_task(input, stream);
+  } catch (memory::host_staging_out_of_memory const&) {
+    throw;
+  } catch (std::exception const& e) {
+    // An attempt that ran short reading ahead runs again without.
+    if (memory::is_out_of_memory(e) && read_ahead == reading_ahead()) {
+      note_pair_out_of_memory(input, admitted, space.get_max_memory());
+    }
     throw;
   }
 }
