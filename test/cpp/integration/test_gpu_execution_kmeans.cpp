@@ -12075,3 +12075,26 @@ TEST_CASE_METHOD(KMeansFixture,
   run_ok("DEALLOCATE km_build;");
   run_ok("SELECT * FROM unpin_table('km_again');");
 }
+
+TEST_CASE_METHOD(KMeansFixture,
+                 "the k-means functions refuse options that say nothing",
+                 "[integration][gpu_execution][vss][vector_join][kmeans]")
+{
+  run_ok(
+    "CREATE TABLE km_opt AS SELECT i::INTEGER AS id, list_transform(range(8), lambda d: (hash(i * "
+    "100 + d) % 1000)::FLOAT)::FLOAT[8] AS vec FROM range(500) t(i);");
+  run_ok("CHECKPOINT;");
+  run_ok("SELECT * FROM pin_table(name => 'km_opt', tier => 'gpu', format => 'duckdb');");
+  run_ok("SELECT * FROM sirius_kmeans_fit('km_opt', 'vec', name => 'km_o', n_clusters => 4);");
+  expect_error(*con,
+               "SELECT * FROM sirius_kmeans_assign('km_opt', 'vec', 'km_o', n_probes => 2, "
+               "radius_factor => 'nan'::DOUBLE);",
+               "radius_factor must be");
+  for (auto const* option : {"storage", "tier", "metric", "schema_name"}) {
+    expect_error(*con,
+                 std::string{"SELECT * FROM sirius_kmeans_build_lists('km_opt', 'vec', 'km_o', "} +
+                   option + " => NULL);",
+                 "cannot be NULL");
+  }
+  run_ok("SELECT * FROM unpin_table('km_opt');");
+}

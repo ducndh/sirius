@@ -2993,7 +2993,10 @@ static unique_ptr<FunctionData> SiriusKMeansBuildListsBind(ClientContext& contex
   std::string schema_name = "main";
   for (auto& kv : input.named_parameters) {
     auto const key = StringUtil::Lower(kv.first.GetIdentifierName());
-    if (kv.second.IsNull()) { continue; }
+    if (kv.second.IsNull()) {
+      throw BinderException("sirius_kmeans_build_lists: named parameter '" + kv.first +
+                            "' cannot be NULL");
+    }
     if (key == "schema_name") {
       schema_name = kv.second.ToString();
     } else if (key == "storage") {
@@ -3136,7 +3139,7 @@ static unique_ptr<FunctionData> SiriusKMeansAssignBind(ClientContext& context,
   if (req.spec.n_probes < 1) {
     throw BinderException("sirius_kmeans_assign: n_probes must be >= 1");
   }
-  if (req.spec.radius_factor < 0.0) {
+  if (!(req.spec.radius_factor >= 0.0)) {
     throw BinderException("sirius_kmeans_assign: radius_factor must be >= 0 (0 = fixed n_probes)");
   }
   if (req.spec.max_probes < 0) {
