@@ -448,6 +448,8 @@ void sirius_physical_vector_join_stream::clustered_search::settle_half_intervals
   }
   enum : std::uint8_t { kOut, kIn, kOpen, kOpenExact };
   std::vector<std::uint8_t> state(total, kOut);
+  vss::settle_host_bytes holds{_op._half_host};
+  holds.hold(vss::capacity_bytes(acc_d, acc_n, row_begin, order, state));
 
   // Host work only: no thread here touches the device.
   auto const n_threads = std::clamp<std::size_t>(vss::usable_cpus(), 1, 64);

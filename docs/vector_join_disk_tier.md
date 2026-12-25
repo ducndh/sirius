@@ -434,12 +434,16 @@ size measured):
 - Host outside the pool: DuckDB's `memory_limit`; the contender log (17 bytes a pair, up to
   `HALF_LOG_PAIRS`, ~3 x k x block rows before it prunes: ~6 GB a block here, inferred from the
   code), once for each probe block running and once more for each spare kept
-  (`SIRIUS_VSS_HALF_LOG_SPARES`, default one per block running); the crowded settle's index
-  vectors while it runs (up to about the log's size again, inferred); pinned settle staging,
-  2 x 128 MiB per block running; the layout cache (708 MiB at 113.5M rows, at most 16 GiB).
-  A self-join that carries its routing also keeps rows x `n_probes` x 2 bytes (4 above 65,536
-  clusters) for the whole join: 7.7 GB at 60M rows and 64 probes. The `[vecjoin-host]` line does
-  not count it.
+  (`SIRIUS_VSS_HALF_LOG_SPARES`, default one per block running); the settles' own arrays while they
+  run: 12 bytes x k a probe row and 5 bytes a logged pair at the end of a block, up to 28 bytes for
+  each pair of the rows a crowded settle takes and 16 for each pair a settle reads (inferred from the
+  code); pinned settle staging,
+  2 x 128 MiB per block running; the layout cache (708 MiB at 113.5M rows, at most 16 GiB). For the
+  whole join, 12 bytes a corpus row (its rounding error and the place of its FP32 row): 0.7 GB at 60M
+  rows. Cluster-ordered mode also keeps rows x `n_probes` x 2 bytes (4 above 65,536 clusters) for the
+  whole join, 7.7 GB at 60M rows and 64 probes, and a settle there keeps the FP32 probe rows it read
+  that the settle cache in the host pool has no room for: up to 4 GiB, and at most a quarter of the
+  host memory free then.
   Each join ends with a `[vecjoin-host]` line (and an engine
   log line) giving what each of these reached. The pool
   plus these must fit under the process limit.

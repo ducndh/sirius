@@ -8288,6 +8288,14 @@ std::size_t pairs_differing_past_band(std::vector<std::pair<std::string, std::st
   return only.size();
 }
 
+/// The MiB after @p what in a join's [vecjoin-host] line; -1 without one.
+double host_line_mib(std::string const& log, std::string const& what)
+{
+  auto const line = log.find("[vecjoin-host] ");
+  auto const at   = line == std::string::npos ? line : log.find(what, line);
+  return at == std::string::npos ? -1.0 : std::atof(log.c_str() + at + what.size());
+}
+
 TEST_CASE("with no switch a join the general mode does not take runs as with the FP32 tier",
           "[vss][kmeans][approx][scan_bounded][isolated_context]")
 {
@@ -8344,6 +8352,9 @@ TEST_CASE("with no switch a join the general mode does not take runs as with the
     auto const answer = run_with_log(con, knn("gfb_corpus", l2));
     CHECK(answer.tier() == "half precision with rounding errors, FP32 rows read from the table");
     CHECK(answer.log.find("[vecjoin-host] host memory outside the pools") != std::string::npos);
+    // The k nearest so far of a block's 2,500 rows, 12 bytes each, are among what its last settle
+    // holds.
+    CHECK(host_line_mib(answer.log, "settles' arrays up to ") > 2500 * k * 12 / 1048576.0 - 0.06);
     CHECK(rows_not_nearest(answer.rows, corpus, probe, kth, k) == 0);
     CHECK(distances_past_rounding(answer.rows, corpus, probe) == 0);
     scoped_env exact;
@@ -11264,6 +11275,48 @@ TEST_CASE(
       CHECK(pieces > reads);
     }
   }
+}
+
+TEST_CASE("a routed join counts what its settles and its corpus rows hold on the host",
+          "[vss][kmeans][approx][scan_bounded][isolated_context]")
+{
+  // Without room in the settle cache a settle keeps the FP32 probe rows it reads itself, 256 bytes
+  // each, up to a quarter of the free host memory. The rows past that are read piece by piece, to
+  // the same answer.
+  constexpr double mib = 1048576.0;
+  scoped_env vars;
+  vars.set("SIRIUS_VECTOR_JOIN_PHASE_DEBUG", "1");
+  vars.set("SIRIUS_VSS_PROBE_BLOCK_ROWS", "12000");
+  vars.set("SIRIUS_VSS_SETTLE_CACHE_HOST_SHARE", "0");
+  sirius::test::scratch_dir scratch{"settle_host_bytes"};
+  sirius::test::shared_test_env env(write_block_rows_yaml(scratch, 4000000000, 4000000000, ""));
+  auto con          = env.make_connection();
+  auto const join   = make_routed_settle_join(con, scratch, "shb", 12000, 545);
+  auto const want   = rule_pair_ids(join.rows, join.rows, join.eps);
+  auto const routes = preset_env("general+routes");
+  // The rows the settles found already read.
+  auto const rows_kept = [&](char const* free_bytes) {
+    scoped_env room;
+    room.set("SIRIUS_VSS_TEST_HOST_FREE_BYTES", free_bytes);
+    auto const got = run_with_log(con, join.sql);
+    INFO("free host memory " << free_bytes << ", stderr: " << got.log);
+    CHECK(id_pairs(got.rows) == want);
+    // Each row's rounding error, the place of its FP32 row and its 16 clusters of two bytes.
+    CHECK(host_line_mib(got.log, "places and routing ") ==
+          Approx(12000 * (4 + 8 + 16 * 2) / mib).margin(0.06));
+    // A settle sorts its pairs by 16 bytes each, and there are at most two settles.
+    auto const open = half_radius_lines(got.log).open;
+    REQUIRE(open > 100000);
+    CHECK(host_line_mib(got.log, "settles' arrays up to ") > open / 2 * 16 / mib - 0.06);
+    std::string const mark = "MiB cap, ";
+    auto const at          = got.log.find(mark, got.log.find("settle row cache: "));
+    REQUIRE(at != std::string::npos);
+    return std::atol(got.log.c_str() + at + mark.size());
+  };
+  auto const all = rows_kept("64e9"), none = rows_kept("0"), some = rows_kept("4e6");
+  CHECK(none == 0);
+  CHECK(some > none);
+  CHECK(all > some);
 }
 
 TEST_CASE("cancelling a routed threshold join while its settle reads ahead returns within a read",

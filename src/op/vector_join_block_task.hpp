@@ -615,7 +615,6 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
                     std::vector<std::uint32_t>& dropped);
   void settle_crowded_rows(std::vector<std::uint32_t>& held, std::size_t most);
   static std::size_t half_log_spares();
-  void note_crowded_bytes(std::size_t bytes);
 
   /// Empties the log, and keeps its storage for a later block (contender_log::grow()).
   void release_half_log() { w.log.release(_op._settle_spares, _op._half_host, half_log_spares()); }

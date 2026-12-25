@@ -155,8 +155,9 @@ void sirius_physical_vector_join_stream::report_half_host_bytes()
   }
   auto const line = std::format(
     "host memory outside the pools: contender log up to {:.1f} MiB a block; spare logs up to {} "
-    "({} at the end), {:.1f} MiB at most (SIRIUS_VSS_HALF_LOG_SPARES={}); crowded settle up to "
-    "{:.1f} MiB; pinned settle staging {} x {:.1f} MiB and read ahead {} x {:.1f} MiB at most; "
+    "({} at the end), {:.1f} MiB at most (SIRIUS_VSS_HALF_LOG_SPARES={}); settles' arrays up to "
+    "{:.1f} MiB at once; corpus rows' errors, places and routing {:.1f} MiB; pinned settle staging "
+    "{} x {:.1f} MiB and read ahead {} x {:.1f} MiB at most; "
     "table layout cache {:.1f} MiB of a {:.1f} MiB cap",
     static_cast<double>(h.log_largest.load()) / mib,
     h.spares_peak_count.load(),
@@ -165,7 +166,8 @@ void sirius_physical_vector_join_stream::report_half_host_bytes()
     vss::switch_value("SIRIUS_VSS_HALF_LOG_SPARES") != nullptr
       ? vss::switch_value("SIRIUS_VSS_HALF_LOG_SPARES")
       : "unset",
-    static_cast<double>(h.crowded_peak.load()) / mib,
+    static_cast<double>(h.settle_peak.load()) / mib,
+    static_cast<double>(h.corpus_rows.load()) / mib,
     h.pinned_peak.load(),
     static_cast<double>(h.pinned_each.load()) / mib,
     h.ahead_peak.load(),
@@ -179,7 +181,8 @@ void sirius_physical_vector_join_stream::report_half_host_bytes()
   h.log_largest       = 0;
   h.spares_peak       = 0;
   h.spares_peak_count = 0;
-  h.crowded_peak      = 0;
+  h.settle_peak       = 0;
+  h.corpus_rows       = 0;
   h.pinned_peak       = 0;
   h.ahead_peak        = 0;
 }

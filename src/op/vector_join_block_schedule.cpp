@@ -155,11 +155,8 @@ std::size_t answer_columns_bytes(vss::materialized_side_buffer const& side,
          n_out * 256;
 }
 
-/// Host memory the page cache could hold now: /proc/meminfo's MemAvailable, which counts
-/// reclaimable cache as free, and within a cgroup v2 limit, the limit less what the cgroup holds
-/// other than its file cache (memory.current counts the cache, memory.stat's active_file and
-/// inactive_file are it; tmpfs pages are not among them). The largest value when neither can be
-/// read; SIRIUS_VSS_TEST_HOST_FREE_BYTES in its place for tests.
+}  // namespace
+
 std::size_t host_memory_available()
 {
   if (auto const* v = std::getenv("SIRIUS_VSS_TEST_HOST_FREE_BYTES"); v != nullptr) {
@@ -200,6 +197,8 @@ std::size_t host_memory_available()
   }
   return avail;
 }
+
+namespace {
 
 bool topk_settle_overlap_enabled()
 {
