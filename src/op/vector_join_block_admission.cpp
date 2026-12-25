@@ -200,7 +200,7 @@ void sirius_physical_vector_join_stream::cut_block_locked(std::size_t b,
   }
 }
 
-void sirius_physical_vector_join_stream::note_pair_out_of_memory(
+std::string sirius_physical_vector_join_stream::note_pair_out_of_memory(
   vector_join_stream_input const& input, block_admission const& admitted, std::size_t max_bytes)
 {
   using event     = duckdb::SiriusContext::vector_join_block_event;
@@ -215,29 +215,7 @@ void sirius_physical_vector_join_stream::note_pair_out_of_memory(
   }
   auto& shortage = input.shortage();
   ++shortage.attempts;
-  // The engine's retry asks for more than this attempt held.
-  if (!admitted.whole_device && admitted.reservation > shortage.most_held) {
-    shortage.most_held = admitted.reservation;
-    note(event::ordinary_retry);
-    return;
-  }
-  note(event::whole_device_failure);
-  // Memory held outside this reservation may still go; a step that does not fit never will.
-  if (shortage.identical_retries < kPairRetriesAsItIs) {
-    ++shortage.identical_retries;
-    note(event::identical_retry);
-    SIRIUS_LOG_WARN(
-      "[sirius_physical_vector_join_stream] a pair task of probe block {} of {} rows ran out of "
-      "device memory holding {} bytes, no more to be had ({} outside any reservation): it is "
-      "retried as it is",
-      b,
-      rows,
-      admitted.reservation,
-      admitted.outside);
-    return;
-  }
-  note(event::failure);
-  throw std::runtime_error(std::format(
+  auto const text = std::format(
     "[sirius_physical_vector_join_stream] a pair task of probe block {} of {} rows ran out of "
     "device memory {} times, the last holding {} bytes of the device's {} ({} in other "
     "reservations, {} outside any), and pair tasks' blocks cannot be cut. Set "
@@ -249,7 +227,25 @@ void sirius_physical_vector_join_stream::note_pair_out_of_memory(
     max_bytes,
     admitted.others,
     admitted.outside,
-    std::max<std::int64_t>(rows / 2, 1)));
+    std::max<std::int64_t>(rows / 2, 1));
+  // What other tasks and queries hold comes back when they end.
+  bool others_hold = !admitted.whole_device;
+  if (_sirius_ctx != nullptr) {
+    auto const queries = _sirius_ctx->admission_counts();
+    others_hold        = others_hold || queries.active_queries > 1 ||
+                  queries.completed_queries != shortage.queries_ended;
+    shortage.queries_ended = queries.completed_queries;
+  }
+  auto const now = std::chrono::steady_clock::now();
+  if (others_hold || admitted.reservation > shortage.most_held) { shortage.stuck_since = now; }
+  shortage.most_held = std::max(shortage.most_held, admitted.reservation);
+  if (now - shortage.stuck_since >= kPairShortagePatience) {
+    note(event::failure);
+    throw std::runtime_error(text);
+  }
+  if (admitted.whole_device) { note(event::whole_device_failure); }
+  note(admitted.whole_device ? event::identical_retry : event::ordinary_retry);
+  return text;
 }
 
 void sirius_physical_vector_join_stream::note_block_out_of_memory(

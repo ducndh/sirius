@@ -6990,10 +6990,18 @@ TEST_CASE(
 
   SECTION("a task that never fits fails the query with its block's size")
   {
-    // A retry for more while the device has more, then nine as it is.
+    // As many attempts as the engine gives any task, or, of slow ones, those of ten seconds.
+    auto const slow = GENERATE(false, true);
+    if (slow && clustered) { return; }
+    INFO((slow ? "slow attempts" : "fast attempts"));
     scoped_env vars;
     vars.set("SIRIUS_VSS_PAIR_OOM_ONE_IN", "1");
+    if (slow) { vars.set("SIRIUS_VSS_PAIR_SLOW_MS", "400"); }
+    auto const begun  = std::chrono::steady_clock::now();
     auto const failed = con.Query(select + ";");
+    auto const took =
+      std::chrono::duration<double>(std::chrono::steady_clock::now() - begun).count();
+    INFO("took " << took << " s");
     REQUIRE(failed);
     REQUIRE(failed->HasError());
     INFO("query error: " << failed->GetError());
@@ -7003,11 +7011,57 @@ TEST_CASE(
     auto const at             = failed->GetError().find(ran_out);
     REQUIRE(at != std::string::npos);
     auto const attempts = std::atoi(failed->GetError().c_str() + at + ran_out.size());
-    CHECK(attempts >= 10);
-    CHECK(attempts <= 40);
+    if (slow) {
+      CHECK(took >= 10.0);
+      CHECK(took < 20.0);
+    } else {
+      CHECK(attempts >= 90);
+    }
+    vars.set("SIRIUS_VSS_PAIR_SLOW_MS", "0");
     vars.set("SIRIUS_VSS_PAIR_OOM_ONE_IN", "0");
     ok_rows(con, "CREATE OR REPLACE TABLE ptr_after AS " + select + ";");
     same_pairs("ptr_after");
+  }
+
+  SECTION("a shortage that ends, and a cancel while one lasts")
+  {
+    auto const seconds = GENERATE(1.0, 3.5, 0.0);
+    INFO("shortage of " << seconds << " s, 0 for one that lasts");
+    scoped_env vars;
+    vars.set("SIRIUS_VSS_PAIR_OOM_ONE_IN", "1");
+    auto const failures = [&] {
+      auto const blocks = sirius::test::get_vector_join_block_stats(con);
+      return blocks.ordinary_retries + blocks.identical_retries;
+    };
+    auto const before = failures();
+    duckdb::unique_ptr<duckdb::QueryResult> result;
+    std::thread runner(
+      [&] { result = con.Query("CREATE OR REPLACE TABLE ptr_waited AS " + select + ";"); });
+    auto const give_up = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    while (failures() == before && std::chrono::steady_clock::now() < give_up) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    std::this_thread::sleep_for(std::chrono::duration<double>(seconds > 0 ? seconds : 1.0));
+    auto const waited_for = std::chrono::steady_clock::now();
+    if (seconds > 0) {
+      vars.set("SIRIUS_VSS_PAIR_OOM_ONE_IN", "0");
+    } else {
+      con.Interrupt();
+    }
+    runner.join();
+    REQUIRE(result);
+    INFO((result->HasError() ? result->GetError() : std::string("no error")));
+    if (seconds > 0) {
+      REQUIRE(!result->HasError());
+      same_pairs("ptr_waited");
+    } else {
+      REQUIRE(result->HasError());
+      CHECK(result->GetErrorType() == duckdb::ExceptionType::INTERRUPT);
+      CHECK(std::chrono::steady_clock::now() - waited_for < std::chrono::seconds(1));
+      vars.set("SIRIUS_VSS_PAIR_OOM_ONE_IN", "0");
+      ok_rows(con, "CREATE OR REPLACE TABLE ptr_after AS " + select + ";");
+      same_pairs("ptr_after");
+    }
   }
 
   SECTION("the engine's injected shortages")

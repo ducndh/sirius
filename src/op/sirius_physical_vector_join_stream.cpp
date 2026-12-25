@@ -587,10 +587,18 @@ std::unique_ptr<operator_data> sirius_physical_vector_join_stream::execute_pair_
     throw;
   } catch (std::exception const& e) {
     // An attempt that ran short reading ahead runs again without.
-    if (memory::is_out_of_memory(e) && read_ahead == reading_ahead()) {
-      note_pair_out_of_memory(input, admitted, space.get_max_memory());
+    if (!memory::is_out_of_memory(e) || read_ahead != reading_ahead()) { throw; }
+    auto const what =
+      note_pair_out_of_memory(input, admitted, space.get_max_memory()) + " (" + e.what() + ")";
+    // The engine sizes the retry's reservation by what was refused.
+    if (auto const* refused = dynamic_cast<cucascade::memory::cucascade_out_of_memory const*>(&e)) {
+      throw cucascade::memory::cucascade_out_of_memory(what,
+                                                       refused->error_kind,
+                                                       refused->requested_bytes,
+                                                       refused->global_usage,
+                                                       refused->pool_handle);
     }
-    throw;
+    throw rmm::out_of_memory(what);
   }
 }
 

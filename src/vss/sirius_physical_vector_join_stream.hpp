@@ -445,11 +445,13 @@ class vector_join_stream_input : public operator_data {
   [[nodiscard]] bool exclude_from_memory_history() const noexcept override { return _builds_lists; }
 
   /// A pair task's attempts that ran out of device memory: how many, the largest reservation one
-  /// held, and the retries since then that asked for no more. The task's retries share its input.
+  /// held, the queries that had ended by the last one, and since when no attempt had more and
+  /// nobody else held any. The task's retries share its input.
   struct memory_shortage {
     int attempts{0};
     std::size_t most_held{0};
-    int identical_retries{0};
+    std::uint64_t queries_ended{0};
+    std::chrono::steady_clock::time_point stuck_since;
   };
   [[nodiscard]] memory_shortage& shortage() const { return _shortage; }
 
@@ -648,13 +650,15 @@ class sirius_physical_vector_join_stream : public sirius_physical_partition_cons
                                 ::cucascade::memory::memory_space& space,
                                 ::cuda::stream_ref stream,
                                 bool split_read);
-  /// The same for a pair task, whose block is never cut: one that was given no more than its last
-  /// attempt is retried as it is kPairRetriesAsItIs times and then throws a std::runtime_error
-  /// naming the block size. Takes _op_mutex.
-  static constexpr int kPairRetriesAsItIs = 9;
-  void note_pair_out_of_memory(vector_join_stream_input const& input,
-                               block_admission const& admitted,
-                               std::size_t max_bytes);
+  /// The same for a pair task, whose block is never cut: the engine retries it as often as it does
+  /// any task. One that for kPairShortagePatience had all the device could give it, while no other
+  /// query ran, throws a std::runtime_error instead: nothing is left that could free memory for it.
+  /// @return what failed, naming the block size, for the error the last retry ends with. Takes
+  /// _op_mutex.
+  static constexpr std::chrono::seconds kPairShortagePatience{10};
+  std::string note_pair_out_of_memory(vector_join_stream_input const& input,
+                                      block_admission const& admitted,
+                                      std::size_t max_bytes);
   /// Device bytes a probe block of @p rows read from the probe's table holds while it loads: one
   /// split's read, and the block's rows when it keeps them on the device. 0 for a parked probe.
   [[nodiscard]] std::size_t probe_load_bytes(std::int64_t rows, bool on_device) const;

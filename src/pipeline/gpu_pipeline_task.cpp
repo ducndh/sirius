@@ -678,7 +678,7 @@ std::unique_ptr<op::operator_data> gpu_pipeline_task::compute_task(::cuda::strea
       throw oom_reschedule_exception(
         std::move(operator_input_output_data),
         i,
-        "OOM at operator " + op.get_name() + " (index " + std::to_string(i) + ")");
+        "OOM at operator " + op.get_name() + " (index " + std::to_string(i) + "): " + oom.what());
     } catch (const thrust::system_error& cuda_err) {
       auto err = static_cast<cudaError_t>(cuda_err.code().value());
       if (is_retryable_launch_error(err)) {
