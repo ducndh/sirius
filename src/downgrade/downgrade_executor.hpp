@@ -189,7 +189,8 @@ class downgrade_executor {
    */
   bool has_disk_tier() const;
 
-  /// Whether spilling is paused after failed conversions; requests are answered at once meanwhile.
+  /// Whether every tier this space spills to is paused after failed conversions; requests are
+  /// answered at once meanwhile.
   [[nodiscard]] bool spill_paused() const noexcept;
 
   /**
@@ -252,13 +253,21 @@ class downgrade_executor {
   std::thread _processing_thread;
   std::thread _monitor_thread;
   std::atomic<bool> _monitor_request_enqueued{false};
-  /// Conversions that threw since the last one that succeeded. A long run of them means the target
-  /// tier cannot be written -- a full or unwritable disk tier -- and spilling pauses for a while.
-  std::atomic<std::uint32_t> _failed_conversions{0};
-  /// steady_clock time (ns) until which requests are answered without converting anything.
-  std::atomic<std::int64_t> _spill_paused_until_ns{0};
-  /// Count a conversion that threw with @p what, pausing spilling after a long enough run.
-  void note_failed_conversion(char const* what);
+  /// A tier this space spills to. Many conversions into it failing in a row mean that it cannot be
+  /// written, as a full or unwritable disk cannot, and it is left out of the targets for a while.
+  struct spill_tier {
+    /// Conversions into the tier that threw since the last one that succeeded.
+    std::atomic<std::uint32_t> failed{0};
+    /// steady_clock time (ns) until which the tier is no target.
+    std::atomic<std::int64_t> paused_until_ns{0};
+    [[nodiscard]] bool paused() const noexcept;
+  };
+  spill_tier _to_host;
+  spill_tier _to_disk;
+  /// Count a conversion that threw with @p what, pausing its target tier after a long enough run.
+  void note_failed_conversion(char const* what, bool at_disk);
+  /// Ends the run of failures of each tier that @p per_target says took bytes.
+  void note_conversion(std::vector<std::size_t> const& per_target, std::size_t first_disk);
   // Whether the last completed monitor request made no progress; read by the monitor's back-off.
   std::atomic<bool> _monitor_request_stalled{false};
   std::atomic<bool> _running{false};

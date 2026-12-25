@@ -42,9 +42,15 @@
 
 #include <rmm/cuda_stream.hpp>
 
+#include <absl/cleanup/cleanup.h>
+#include <unistd.h>
+
 #include <chrono>
 #include <filesystem>
+#include <fstream>
 #include <memory>
+#include <string>
+#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -814,4 +820,82 @@ TEST_CASE("HOST-source monitor backs off when a disk is configured but nothing c
 
   CHECK(requests >= 1);
   CHECK(requests <= 20);
+}
+
+// Every write to this disk fails. After a run of failures the disk is left alone, and the GPU still
+// spills to HOST as soon as HOST has room.
+TEST_CASE("a disk that cannot be written does not stop the GPU spilling to HOST",
+          "[downgrade_disk]")
+{
+  sirius::converter_registry::reset_for_testing();
+  auto const mount = std::filesystem::temp_directory_path() /
+                     ("sirius_test_broken_disk_" + std::to_string(::getpid()));
+  std::filesystem::create_directories(mount);
+  absl::Cleanup const remove_mount = [&mount] {
+    std::error_code ignored;
+    std::filesystem::remove_all(mount, ignored);
+  };
+  cucascade::memory::reservation_manager_configurator builder;
+  builder.set_number_of_gpus(1)
+    .set_gpu_usage_limit(2ull << 30)
+    .set_reservation_fraction_per_gpu(0.75)
+    .set_per_numa_region_capacity(256ull << 20)
+    .use_gpu_id_as_host_id()
+    .set_reservation_fraction_per_numa_region(0.75)
+    .set_disk_mounting_point(0, 4ull << 30, mount.string());
+  auto mem_mgr =
+    std::make_unique<sirius::memory::sirius_memory_reservation_manager>(builder.build());
+  sirius::converter_registry::initialize();
+  auto* gpu_space  = get_gpu_space(*mem_mgr);
+  auto* host_space = mem_mgr->get_memory_space(cucascade::memory::Tier::HOST, 0);
+  REQUIRE(gpu_space != nullptr);
+  REQUIRE(host_space != nullptr);
+
+  // A HOST space's only target is the disk, so there everything pauses.
+  bool const from_gpu = GENERATE(true, false);
+  INFO((from_gpu ? "GPU" : "HOST") << " batches");
+  constexpr std::size_t kBatches = 100;
+  auto repository                = std::make_unique<cucascade::shared_data_repository>();
+  std::vector<std::shared_ptr<cucascade::data_batch>> batches;
+  rmm::cuda_stream stream;
+  for (std::size_t i = 0; i < kBatches; ++i) {
+    batches.push_back(make_gpu_batch(*gpu_space));
+    if (!from_gpu) {
+      REQUIRE(sirius::convertible_data_batch(batches.back())
+                .convert({host_space}, stream, *mem_mgr, false)
+                .has_value());
+    }
+    repository->add_data_batch(batches.back());
+  }
+  // Files under a path that is a file itself cannot be opened, whoever runs this.
+  std::filesystem::remove_all(mount);
+  std::ofstream{mount} << "not a directory";
+
+  sirius::exec::query_lifecycle_registry lifecycle;
+  lifecycle.open_query(kTestQueryId);
+  sirius::data::data_repository_manager_registry registry;
+  registry.create_for_query(kTestQueryId)->add_new_repository(1, "out", std::move(repository));
+  auto* source = from_gpu ? gpu_space : host_space;
+  sirius::exec::downgrade_executor_config config{
+    .thread_pool    = {.num_threads = 1, .thread_name_prefix = "downgrade"},
+    .monitor_period = std::chrono::milliseconds{0}};
+  downgrade_executor executor(lifecycle, config, registry, source->get_id(), source, *mem_mgr);
+  executor.start();
+
+  auto held_host = exhaust_host_capacity(*mem_mgr);
+  REQUIRE_FALSE(held_host.empty());
+  auto const never  = [] { return false; };
+  auto const failed = executor.request_downgrade(never).get();
+  CHECK(failed == 0);
+  CHECK(executor.spill_paused() == !from_gpu);
+  // HOST is still full: nothing moves, and nothing is lost.
+  CHECK(executor.request_downgrade(never).get() == 0);
+
+  held_host.clear();
+  auto const freed = executor.request_downgrade(never).get();
+  executor.stop();
+  CHECK((freed > 0) == from_gpu);
+  for (auto const& batch : batches) {
+    CHECK(get_batch_tier(*batch) == cucascade::memory::Tier::HOST);
+  }
 }

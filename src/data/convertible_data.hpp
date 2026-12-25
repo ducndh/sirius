@@ -23,6 +23,7 @@
 #include <cstddef>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <vector>
 
 // Forward declarations -- avoid pulling in heavy headers
@@ -39,6 +40,13 @@ class sirius_memory_reservation_manager;
 }  // namespace sirius
 
 namespace sirius {
+
+/// What convertible_data::convert() throws when the store to a DISK space failed: the other target
+/// spaces still take data.
+class disk_store_failed : public std::runtime_error {
+ public:
+  using std::runtime_error::runtime_error;
+};
 
 /**
  * @brief Abstract interface for a single unit of data that can be converted between memory tiers.
@@ -79,7 +87,8 @@ class convertible_data {
    *                       the lock is unavailable).
    * @return A vector of bytes converted per target space index on success, or nullopt if
    *         no conversion occurred.
-   * @throws std::exception on unrecoverable conversion errors (RAII handles state restore).
+   * @throws disk_store_failed when the store to a DISK space failed.
+   * @throws std::exception on other unrecoverable conversion errors (RAII handles state restore).
    */
   virtual std::optional<std::vector<std::size_t>> convert(
     const std::vector<const cucascade::memory::memory_space*>& target_spaces,

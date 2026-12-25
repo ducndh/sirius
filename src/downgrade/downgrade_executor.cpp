@@ -245,9 +245,9 @@ void downgrade_executor::set_fs_cache(cucascade::io::cache::fs_cache* cache)
 }
 
 namespace {
-/// Failed conversions in a row after which spilling pauses, and for how long. Every candidate is
-/// copied off its tier before the write that fails, so retrying the whole candidate list for
-/// every request kept a query whose tasks wait on those requests retrying for hours.
+/// Failed conversions into a tier in a row after which it is no target, and for how long. Every
+/// candidate is copied off its tier before the write that fails, so retrying the whole candidate
+/// list for every request kept a query whose tasks wait on those requests retrying for hours.
 constexpr std::uint32_t kFailedConversionsToPause = 64;
 constexpr std::chrono::seconds kSpillPause{30};
 
@@ -259,23 +259,42 @@ std::int64_t steady_now_ns()
 }
 }  // namespace
 
-bool downgrade_executor::spill_paused() const noexcept
+bool downgrade_executor::spill_tier::paused() const noexcept
 {
-  return steady_now_ns() < _spill_paused_until_ns.load();
+  return steady_now_ns() < paused_until_ns.load();
 }
 
-void downgrade_executor::note_failed_conversion(char const* what)
+bool downgrade_executor::spill_paused() const noexcept
 {
-  auto const failed = _failed_conversions.fetch_add(1, std::memory_order_relaxed) + 1;
+  bool const spills_to_host = _space_id.tier == cucascade::memory::Tier::GPU;
+  return _to_disk.paused() && (!spills_to_host || _to_host.paused());
+}
+
+void downgrade_executor::note_conversion(std::vector<std::size_t> const& per_target,
+                                         std::size_t first_disk)
+{
+  for (std::size_t i = 0; i < per_target.size(); ++i) {
+    if (per_target[i] == 0) { continue; }
+    (i < first_disk ? _to_host : _to_disk).failed.store(0, std::memory_order_relaxed);
+  }
+}
+
+void downgrade_executor::note_failed_conversion(char const* what, bool at_disk)
+{
+  // A HOST space spills to disk alone.
+  bool const disk   = at_disk || _space_id.tier != cucascade::memory::Tier::GPU;
+  auto& tier        = disk ? _to_disk : _to_host;
+  auto const failed = tier.failed.fetch_add(1, std::memory_order_relaxed) + 1;
   if (failed % kFailedConversionsToPause != 0) { return; }
-  _spill_paused_until_ns.store(
+  tier.paused_until_ns.store(
     steady_now_ns() + std::chrono::duration_cast<std::chrono::nanoseconds>(kSpillPause).count());
   SIRIUS_LOG_ERROR(
-    "[downgrade] [{}] {} conversions in a row failed (last: {}); spilling paused for {} s, so "
-    "queries waiting for memory fail instead of retrying. A full or unwritable disk tier fails "
-    "every conversion this way.",
+    "[downgrade] [{}] {} conversions to {} in a row failed (last: {}); nothing is spilled there "
+    "for {} s, so queries waiting for memory that no other tier can take fail instead of "
+    "retrying. A full or unwritable disk tier fails every conversion this way.",
     _source_label,
     failed,
+    disk ? "DISK" : "HOST",
     what,
     kSpillPause.count());
 }
@@ -293,7 +312,7 @@ void downgrade_executor::processing_loop()
     // While spilling is paused a request is answered at once, unless this space has a file cache:
     // returning cache memory writes nothing, so those passes still run (see can_convert below).
     bool const cache_can_help = _space_id.tier == cucascade::memory::Tier::HOST && _fs_cache;
-    if (steady_now_ns() < _spill_paused_until_ns.load() && !cache_can_help) {
+    if (spill_paused() && !cache_can_help) {
       if (req->is_monitor_request) {
         _monitor_request_stalled.store(false, std::memory_order_relaxed);
         _monitor_request_enqueued.store(false, std::memory_order_release);
@@ -388,23 +407,20 @@ void downgrade_executor::processing_loop()
                                          static_cast<int>(s->get_device_id()) == pref_numa;
                                 });
         }
-        for (auto* hs : host_spaces) {
-          target_spaces.push_back(hs);
-        }
+        if (!_to_host.paused()) { target_spaces.assign(host_spaces.begin(), host_spaces.end()); }
       }
       host_end_idx = target_spaces.size();
       auto disk_spaces =
         _reservation_manager.get_memory_spaces_for_tier(cucascade::memory::Tier::DISK);
       disk_not_configured = disk_spaces.empty();
-      for (auto* ds : disk_spaces) {
-        target_spaces.push_back(ds);
+      if (!_to_disk.paused()) {
+        target_spaces.insert(target_spaces.end(), disk_spaces.begin(), disk_spaces.end());
       }
       // A HOST source without DISK has nothing to convert into: TIER 1/2 would size, borrow and
       // dispatch repository batches, and extract and requeue tasks, without freeing anything.
-      // Only the fs_cache passes can relieve that space.
-      // Nor does anything convert while spilling is paused after conversions that kept failing.
-      bool const can_convert =
-        !target_spaces.empty() && steady_now_ns() >= _spill_paused_until_ns.load();
+      // Only the fs_cache passes can relieve that space. The same holds while every target is
+      // paused after conversions that kept failing.
+      bool const can_convert = !target_spaces.empty();
 
       // === TIER 0: default-local fs_cache (HOST only, idle chunks first) ===
       // Return unused staging buffers before spilling repository data. Credit both the
@@ -528,7 +544,7 @@ void downgrade_executor::processing_loop()
                     cand->convert(targets, ::cuda::stream_ref{exc_stream.get()}, res_mgr, false);
                   if (result) {
                     std::move(rollback).Cancel();
-                    _failed_conversions.store(0, std::memory_order_relaxed);
+                    note_conversion(*result, host_end_idx);
                     req_ptr->bytes_freed.fetch_add(candidate_bytes, std::memory_order_relaxed);
                     req_ptr->batches_downgraded.fetch_add(1, std::memory_order_relaxed);
                     repo_stats.batches.fetch_add(1, std::memory_order_relaxed);
@@ -547,10 +563,11 @@ void downgrade_executor::processing_loop()
                   }
                 } catch (const std::exception& e) {
                   SIRIUS_LOG_ERROR("[downgrade] convert failed from data repository: {}", e.what());
-                  note_failed_conversion(e.what());
+                  note_failed_conversion(e.what(),
+                                         dynamic_cast<disk_store_failed const*>(&e) != nullptr);
                 } catch (...) {
                   SIRIUS_LOG_ERROR("[downgrade] convert failed from data repository");
-                  note_failed_conversion("unknown exception");
+                  note_failed_conversion("unknown exception", false);
                 }
               });
           }
@@ -620,7 +637,7 @@ void downgrade_executor::processing_loop()
                   cand->convert(targets, ::cuda::stream_ref{exc_stream.get()}, res_mgr, false);
                 if (result) {
                   std::move(rollback).Cancel();
-                  _failed_conversions.store(0, std::memory_order_relaxed);
+                  note_conversion(*result, host_end_idx);
                   // A task may move only some of its source-space batches (the target filled up,
                   // a batch was locked); credit what left the source space, not the task total.
                   auto const moved_bytes =
@@ -650,10 +667,11 @@ void downgrade_executor::processing_loop()
                 }
               } catch (const std::exception& e) {
                 SIRIUS_LOG_ERROR("[downgrade] convert failed from task queue: {}", e.what());
-                note_failed_conversion(e.what());
+                note_failed_conversion(e.what(),
+                                       dynamic_cast<disk_store_failed const*>(&e) != nullptr);
               } catch (...) {
                 SIRIUS_LOG_ERROR("[downgrade] convert failed from task queue");
-                note_failed_conversion("unknown exception");
+                note_failed_conversion("unknown exception", false);
               }
             });
         }
@@ -823,7 +841,7 @@ bool downgrade_executor::has_viable_downgrade_target() const
   using cucascade::memory::Tier;
 
   // DISK is an effectively unbounded sink and a valid target for any source tier.
-  if (has_disk_tier()) { return true; }
+  if (has_disk_tier() && !_to_disk.paused()) { return true; }
 
   // HOST cache reclaim needs no DISK target, but chunks inside the prefetch reservation
   // do not relieve pressure. Only overflow on this executor's NUMA space counts.
@@ -832,7 +850,7 @@ bool downgrade_executor::has_viable_downgrade_target() const
   }
 
   // Without a disk tier, only a GPU source has a lower tier to downgrade to (HOST).
-  if (_space_id.tier != Tier::GPU) { return false; }
+  if (_space_id.tier != Tier::GPU || _to_host.paused()) { return false; }
 
   // GPU source, no disk: viable iff some HOST space can currently accept a reservation. Probe with
   // exactly the operation a downgrade performs -- make_reservation_or_null of one chunk, released
@@ -911,8 +929,7 @@ void downgrade_executor::monitor_loop()
     // be answered at once, and logged each period.
     if (_memory_space && _memory_space->should_downgrade_memory() && !enqueued &&
         std::chrono::steady_clock::now() >= next_request &&
-        (steady_now_ns() >= _spill_paused_until_ns.load() ||
-         (_space_id.tier == cucascade::memory::Tier::HOST && _fs_cache))) {
+        (!spill_paused() || (_space_id.tier == cucascade::memory::Tier::HOST && _fs_cache))) {
       // Stateless viability gate: only issue a downgrade request when one could plausibly free
       // memory. When idle GPU batches' only lower tier is a full HOST and no DISK is configured,
       // re-firing would just re-scan every repository and the task queue, free nothing, and spam
@@ -956,7 +973,8 @@ void downgrade_executor::monitor_loop()
         if (!backed_off) {
           SIRIUS_LOG_WARN(
             "[downgrade] [{}] memory pressure but no viable downgrade target (host full, no disk "
-            "configured); backing off until memory is released. Consider configuring a disk "
+            "configured or none that can be written); backing off until memory is released. "
+            "Consider configuring a disk "
             "memory space to enable spilling.",
             _source_label);
           backed_off = true;
