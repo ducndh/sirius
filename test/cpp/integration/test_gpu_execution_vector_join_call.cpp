@@ -145,3 +145,34 @@ TEST_CASE_METHOD(VectorJoinCallFixture,
                  "eps applies to join_mode => 'threshold'");
   }
 }
+
+TEST_CASE_METHOD(VectorJoinCallFixture,
+                 "a write inside another statement is noted for the pin it writes to",
+                 "[integration][gpu_execution][array][vss][vector_join]")
+{
+  std::string const pairs = "SELECT left_id, right_id FROM " + std::string(kCall) +
+                            ", eps => 0.0, join_mode => "
+                            "'threshold');";
+  run_ok("CREATE TABLE vc_spare AS SELECT id + 1000 AS id, vec FROM vc_right WHERE id < 10;");
+  REQUIRE(ok_rows(*con, pairs).size() == 200);
+  // As many rows out as in, so the row count says nothing.
+  std::string const form = GENERATE(as<std::string>{}, "explain", "cte", "merge");
+  INFO(form);
+  if (form == "explain") {
+    run_ok("EXPLAIN ANALYZE DELETE FROM vc_right WHERE id < 10;");
+    run_ok("EXPLAIN ANALYZE INSERT INTO vc_right SELECT * FROM vc_spare;");
+  } else if (form == "cte") {
+    run_ok("WITH d AS (DELETE FROM vc_right WHERE id < 10 RETURNING id) SELECT count(*) FROM d;");
+    run_ok(
+      "WITH i AS (INSERT INTO vc_right SELECT * FROM vc_spare RETURNING id) SELECT count(*) FROM "
+      "i;");
+  } else {
+    run_ok(
+      "MERGE INTO vc_right t USING (SELECT id AS key, * FROM vc_spare UNION ALL SELECT id - 1000, "
+      "id, vec FROM vc_spare) s ON t.id = s.key WHEN MATCHED THEN DELETE WHEN NOT MATCHED THEN "
+      "INSERT (id, vec) VALUES (s.id, s.vec);");
+  }
+  run_ok("FORCE CHECKPOINT;");
+  REQUIRE(scalar_i64(*con, "SELECT count(*) FROM vc_right WHERE id >= 1000;") == 10);
+  expect_error(*con, pairs, "no longer holds the table's rows");
+}

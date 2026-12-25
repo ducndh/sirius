@@ -206,22 +206,15 @@ void reject_update_to_pinned_table(SiriusContext& sirius_context,
   if (update_guard) { connection_state->set_pinned_update_guard(std::move(update_guard)); }
 }
 
-optional_ptr<TableCatalogEntry> find_write_target(PhysicalOperator const& op)
+/// The table @p op writes rows to or deletes them from.
+optional_ptr<TableCatalogEntry> write_target(PhysicalOperator const& op)
 {
   switch (op.type) {
     case PhysicalOperatorType::UPDATE: return &op.Cast<PhysicalUpdate>().tableref;
     case PhysicalOperatorType::DELETE_OPERATOR: return &op.Cast<PhysicalDelete>().tableref;
-    case PhysicalOperatorType::INSERT: {
-      auto const& insert = op.Cast<PhysicalInsert>();
-      if (insert.insert_table) { return insert.insert_table.get_mutable(); }
-      break;
-    }
-    default: break;
+    case PhysicalOperatorType::INSERT: return op.Cast<PhysicalInsert>().insert_table.get_mutable();
+    default: return nullptr;
   }
-  for (auto const& child : op.GetChildren()) {
-    if (auto target = find_write_target(child.get())) { return target; }
-  }
-  return nullptr;
 }
 
 /// The vector join reads a pin's rows as they were pinned, and a CHECKPOINT can fold a write into
@@ -229,24 +222,17 @@ optional_ptr<TableCatalogEntry> find_write_target(PhysicalOperator const& op)
 /// pinned table, before it runs (sirius::vss::pinned_rows_mismatch reads the note).
 void note_write_to_pinned_table(SiriusContext& sirius_context, PreparedStatementData& prepared)
 {
-  switch (prepared.statement_type) {
-    case StatementType::UPDATE_STATEMENT:
-    case StatementType::INSERT_STATEMENT:
-    case StatementType::DELETE_STATEMENT:
-    case StatementType::MERGE_INTO_STATEMENT:
-    case StatementType::COPY_STATEMENT:
-    case StatementType::EXECUTE_STATEMENT: break;
-    default: return;
-  }
   if (!prepared.physical_plan) { return; }
-  auto target = find_write_target(prepared.physical_plan->Root());
-  if (!target) { return; }
-  auto& scan_manager     = sirius_context.get_scan_manager();
-  auto const pinned_name = pinned_name_for_table(scan_manager, *target);
-  if (!pinned_name) { return; }
-  if (auto pin = scan_manager.find_pinned_entry(*pinned_name)) {
-    sirius::vss::note_pinned_table_written(*pin);
-  }
+  auto& scan_manager = sirius_context.get_scan_manager();
+  for_each_operator(prepared.physical_plan->Root(), [&](PhysicalOperator const& op) {
+    auto const target = write_target(op);
+    if (!target) { return; }
+    auto const pinned_name = pinned_name_for_table(scan_manager, *target.get_mutable());
+    if (!pinned_name) { return; }
+    if (auto pin = scan_manager.find_pinned_entry(*pinned_name)) {
+      sirius::vss::note_pinned_table_written(*pin);
+    }
+  });
 }
 
 /// Resolve the config file path. Search order:
