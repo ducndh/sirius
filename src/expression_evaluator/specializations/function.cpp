@@ -849,6 +849,9 @@ evaluate_result expression_evaluator::evaluate_function_kernel(
   if (resolved_id == function_id::mod) {
     return execute_numeric_binary_func(cudf::binary_operator::MOD);
   }
+  if (resolved_id == function_id::pow) {
+    return execute_numeric_binary_func(cudf::binary_operator::POW);
+  }
 
   //----------Negation----------//
   if (resolved_id == function_id::negate) {
@@ -1138,8 +1141,8 @@ evaluate_result expression_evaluator::evaluate_function_kernel(
     }
     return evaluate_result(cudf::unary_operation(column, cudf::unary_operator::ABS, _stream, _mr));
   }
-  // DuckDB binds sqrt on DOUBLE; planning admits FLOAT and DOUBLE for floor and ceil. Each returns
-  // its argument's type.
+  // DuckDB binds sqrt, exp and ln on DOUBLE; planning admits FLOAT and DOUBLE for floor and ceil.
+  // Each returns its argument's type.
   auto execute_unary_math = [&](cudf::unary_operator op) {
     D_ASSERT(args.size() == 1);
     auto input = evaluate_as_column(*args[0]);
@@ -1148,6 +1151,8 @@ evaluate_result expression_evaluator::evaluate_function_kernel(
   if (resolved_id == function_id::sqrt) { return execute_unary_math(cudf::unary_operator::SQRT); }
   if (resolved_id == function_id::floor) { return execute_unary_math(cudf::unary_operator::FLOOR); }
   if (resolved_id == function_id::ceil) { return execute_unary_math(cudf::unary_operator::CEIL); }
+  if (resolved_id == function_id::exp) { return execute_unary_math(cudf::unary_operator::EXP); }
+  if (resolved_id == function_id::ln) { return execute_unary_math(cudf::unary_operator::LOG); }
   if (resolved_id == function_id::strlen) {
     D_ASSERT(args.size() == 1);
     auto input = evaluate_as_column(*args[0]);

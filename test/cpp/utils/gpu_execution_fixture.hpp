@@ -238,9 +238,10 @@ class GpuExecutionFixture {
   /// meaningful tolerance.
   void compare_gpu_vs_cpu_approx(const std::string& query,
                                  const std::set<size_t>& approx_cols,
-                                 double rel_tol = 1e-6)
+                                 double rel_tol                  = 1e-6,
+                                 cell_canonicalizer canonicalize = nullptr)
   {
-    compare_gpu_vs_cpu_impl(query, false, approx_cols, rel_tol);
+    compare_gpu_vs_cpu_impl(query, false, approx_cols, rel_tol, canonicalize);
   }
 
   /// GPU-vs-CPU comparison, order-insensitive, that canonicalizes every cell first. Use for

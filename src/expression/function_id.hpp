@@ -99,6 +99,9 @@ enum class function_id : uint16_t {
   sqrt,
   floor,
   ceil,
+  exp,
+  ln,
+  pow,
 };
 
 /**
