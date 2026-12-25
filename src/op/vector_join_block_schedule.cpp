@@ -241,8 +241,7 @@ void sirius_physical_vector_join_stream::plan_probe_blocks_locked()
                       (_request.mode != vss::vector_join_mode::threshold || pair_tasks) &&
                       _request.earlier_by.empty() && !_request.probe_scalar && _num_left > 0;
   if (!wanted) { return; }
-  auto const k_join = std::max<std::int64_t>(
-    1, _right_total_rows > 0 ? std::min<std::int64_t>(_request.k, _right_total_rows) : _request.k);
+  auto const k_join = planned_neighbours(_request.k, _right_total_rows);
   // Rows a block takes, and (overlap_rows) those it takes when it also holds its settle's part
   // beside the next block's walk.
   std::int64_t block_rows   = 0;
@@ -450,12 +449,10 @@ void sirius_physical_vector_join_stream::plan_probe_blocks_locked()
       static_cast<double>(estimate_for_rows(static_cast<std::size_t>(block_rows))) / 1073741824.0,
       static_cast<double>(_answer_columns_bytes) / 1073741824.0);
     if (block_rows_on_host() && _lists == nullptr && _centroids != nullptr) {
-      auto const k_est = static_cast<std::size_t>(std::max<std::int64_t>(
-        1,
-        _right_total_rows > 0 ? std::min<std::int64_t>(_request.k, _right_total_rows)
-                              : _request.k));
-      auto const b     = scanned_block_estimate(static_cast<std::size_t>(block_rows), k_est);
-      auto const gib   = [](std::size_t v) { return static_cast<double>(v) / 1073741824.0; };
+      auto const k_est =
+        static_cast<std::size_t>(planned_neighbours(_request.k, _right_total_rows));
+      auto const b   = scanned_block_estimate(static_cast<std::size_t>(block_rows), k_est);
+      auto const gib = [](std::size_t v) { return static_cast<double>(v) / 1073741824.0; };
       std::fprintf(stderr,
                    "[vecjoin-phase] block model, GiB: routing %.2f; search %.2f = rows %.2f + "
                    "candidates %.2f + staged chunks %.2f + gathered rows %.2f + "
@@ -663,8 +660,7 @@ std::size_t sirius_physical_vector_join_stream::per_left_batch_estimate(std::siz
   auto const n_left = _probe->chunk_rows(left_idx);
   // No reservation holds an output past a column's row limit: refuse here, once, instead of
   // through every out-of-memory retry of the task.
-  auto const k_join =
-    _right_total_rows > 0 ? std::min<std::int64_t>(_request.k, _right_total_rows) : _request.k;
+  auto const k_join = planned_neighbours(_request.k, _right_total_rows);
   vss::column_size(static_cast<std::int64_t>(n_left) * k_join, "vector join output");
   return estimate_for_rows(n_left, with_routing);
 }

@@ -240,3 +240,28 @@ TEST_CASE_METHOD(VectorJoinCallFixture,
   CHECK(run() == exact());
   std::filesystem::remove(out_csv);
 }
+
+TEST_CASE_METHOD(VectorJoinCallFixture,
+                 "a join over an empty corpus is empty for any k",
+                 "[integration][gpu_execution][array][vss][vector_join]")
+{
+  run_ok("CREATE TABLE vc_none AS SELECT * FROM vc_right LIMIT 0;");
+  run_ok("CHECKPOINT;");
+  pin("vc_none");
+  // 100 probe rows of this many neighbours each pass a column's row limit.
+  std::string const many = "k => 100000000";
+  for (std::string const source : {"'pin'", "'scan'"}) {
+    // Without probe blocks a scanned corpus is searched batch by batch, as a pinned one is.
+    for (std::string const block_rows : {"", "0"}) {
+      INFO(source << ", block rows " << block_rows);
+      sirius::test::vector_join::scoped_env env;
+      if (!block_rows.empty()) { env.set("SIRIUS_VSS_PROBE_BLOCK_ROWS", block_rows); }
+      std::string const from = "SELECT left_id, right_id FROM sirius_knn_join('vc_left','vec',";
+      CHECK(ok_rows(*con, from + "'vc_none','vec', build_source => " + source + ", " + many + ");")
+              .empty());
+      CHECK(ok_rows(*con, from + "'vc_right','vec', build_source => " + source + ", " + many + ");")
+              .size() == 20000);
+    }
+  }
+  con->Query("SELECT * FROM unpin_table('vc_none');");
+}

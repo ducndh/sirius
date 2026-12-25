@@ -109,6 +109,13 @@ struct block_bytes {
 
 class vector_chunk_source;
 
+/// Neighbours per probe row that sizes are planned for: @p k, or every row of a corpus that holds
+/// fewer. @p corpus_rows is a count, so 0 is an empty corpus.
+inline std::int64_t planned_neighbours(std::int64_t k, std::int64_t corpus_rows)
+{
+  return std::max<std::int64_t>(1, std::min(k, corpus_rows));
+}
+
 /// What a probe block's device estimates are read from: the corpus and probe sources, the sizes
 /// recorded over their chunks, the search forms the join takes, and the blocks planned so far.
 struct block_shape {

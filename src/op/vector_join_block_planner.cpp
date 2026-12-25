@@ -150,10 +150,7 @@ std::int64_t block_planner::pair_block_rows(double device) const
 
 std::size_t block_planner::topk_settle_bytes(std::size_t rows, bool rows_on_device) const
 {
-  auto const k   = static_cast<std::size_t>(std::max<std::int64_t>(
-    1,
-    _shape.right_total_rows > 0 ? std::min<std::int64_t>(_request.k, _shape.right_total_rows)
-                                  : _request.k));
+  auto const k = static_cast<std::size_t>(planned_neighbours(_request.k, _shape.right_total_rows));
   auto const row = static_cast<std::size_t>(_request.dim) * sizeof(float);
   // A settle piece's corpus and probe rows (128 MiB of each) and its pairs' arrays, as
   // read_exact_on() allocates them; the accumulators, and the answer and the materialize stage's
@@ -169,10 +166,7 @@ std::size_t block_planner::topk_settle_bytes(std::size_t rows, bool rows_on_devi
 
 std::size_t block_planner::topk_settle_held(std::size_t rows, bool rows_on_device) const
 {
-  auto const k   = static_cast<std::size_t>(std::max<std::int64_t>(
-    1,
-    _shape.right_total_rows > 0 ? std::min<std::int64_t>(_request.k, _shape.right_total_rows)
-                                  : _request.k));
+  auto const k = static_cast<std::size_t>(planned_neighbours(_request.k, _shape.right_total_rows));
   auto const row = static_cast<std::size_t>(_request.dim) * sizeof(float);
   // The accumulators, one [n x k] block of distances and neighbours, and the rows where on the
   // device.
@@ -198,10 +192,7 @@ std::size_t block_planner::estimate_for_rows(std::size_t n_left,
   // Live at once: the accumulator, one batch's partial, and the stacked pair the
   // merge reads (2x), plus the merge output. Six [n_left x k] blocks covers it, with
   // a 1 MiB floor. Independent of the right batch count.
-  auto const k     = static_cast<std::size_t>(std::max<std::int64_t>(
-    _shape.right_total_rows > 0 ? std::min<std::int64_t>(_request.k, _shape.right_total_rows)
-                                : _request.k,
-    1));
+  auto const k = static_cast<std::size_t>(planned_neighbours(_request.k, _shape.right_total_rows));
   auto const block = n_left * k * (sizeof(std::int64_t) + sizeof(float));
 
   // cuVS tiles the pairwise distances against a bounded internal workspace, so its
