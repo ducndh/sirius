@@ -56,6 +56,7 @@
 #include "duckdb/planner/operator/logical_cteref.hpp"
 #include "duckdb/planner/operator/logical_delim_get.hpp"
 #include "duckdb/planner/operator/logical_dependent_join.hpp"
+#include "duckdb/planner/operator/logical_explain.hpp"
 #include "duckdb/planner/operator/logical_filter.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/operator/logical_join.hpp"
@@ -716,7 +717,11 @@ bool is_bound_perrow_topk(LogicalOperator& subquery, duckdb::CorrelatedColumns c
 /// rewrite and the table function choose the same way.
 class corpus_lists_chooser {
  public:
-  explicit corpus_lists_chooser(duckdb::ClientContext& context) : _context(context) {}
+  /// With @p may_build false, only lists that are there already are considered.
+  explicit corpus_lists_chooser(duckdb::ClientContext& context, bool may_build = true)
+    : _context(context), _may_build(may_build)
+  {
+  }
 
   /// The statement's own cluster count and probes (sirius_knn_join's n_clusters and n_probes), in
   /// place of the session's vector_join_clusters and vector_join_probes.
@@ -1132,6 +1137,7 @@ class corpus_lists_chooser {
                                                          Kept const& kept,
                                                          int8_codes int8 = int8_codes::never)
   {
+    if (!_may_build) { return std::nullopt; }
     bool const cosine = req.metric == "cosine";
     auto const lock   = lock_lists_build(ctx, name);
     if (auto choice = kept()) { return choice; }
@@ -1172,6 +1178,7 @@ class corpus_lists_chooser {
         SIRIUS_LOG_INFO(
           "[vector_join_rewrite] building lists for '{}' declined: {}", table, e.what());
       }
+      erase_cluster_lists(ctx, name);
       ctx.get_cuvs_index_cache().erase(name);
       return std::nullopt;
     }
@@ -1254,6 +1261,7 @@ class corpus_lists_chooser {
 
  private:
   duckdb::ClientContext& _context;
+  bool _may_build;
   std::int64_t _asked_clusters{0};
   std::int64_t _asked_probes{0};
 };
@@ -1263,7 +1271,12 @@ class rewriter {
   rewriter(duckdb::ClientContext& context,
            duckdb::Binder& binder,
            unique_ptr<LogicalOperator>& root)
-    : _context(context), _binder(binder), _root(root)
+    : _context(context),
+      _binder(binder),
+      _root(root),
+      _only_explained(root->type == LogicalOperatorType::LOGICAL_EXPLAIN &&
+                      root->Cast<duckdb::LogicalExplain>().explain_type ==
+                        duckdb::ExplainType::EXPLAIN_STANDARD)
   {
   }
 
@@ -1701,7 +1714,7 @@ class rewriter {
         name = table->name.GetIdentifierName();
       }
     }
-    return corpus_lists_chooser{_context}.use_lists(
+    return corpus_lists_chooser{_context, !_only_explained}.use_lists(
       req, "", "", name, req.right.column, rows, probe_rows, nullptr);
   }
 
@@ -2609,7 +2622,7 @@ class rewriter {
               returned_names.push_back(rn[j]);
             }
             pinned = true;
-            corpus_lists_chooser{_context}.use_lists(
+            corpus_lists_chooser{_context, !_only_explained}.use_lists(
               req,
               *table,
               *name_of(corpus_vec),
@@ -3512,7 +3525,7 @@ class rewriter {
     // A constant comparison the operator evaluates itself, masking the corpus before the search
     // (as for the table function's own pushdown); anything else filters the join's output, and so
     // does everything when the search goes through the lists, which take no corpus predicates.
-    bool const via_lists = corpus_lists_chooser{_context}.use_lists(
+    bool const via_lists = corpus_lists_chooser{_context, !_only_explained}.use_lists(
       get_ptr->bind_data->Cast<SiriusVectorJoinBindData>().req,
       *table,
       *vec_name,
@@ -3602,6 +3615,8 @@ class rewriter {
   duckdb::ClientContext& _context;
   duckdb::Binder& _binder;
   unique_ptr<LogicalOperator>& _root;
+  /// The statement is described and not run, so nothing is built for it.
+  bool _only_explained;
   /// The columns and types of the operator try_one last handed to a pattern.
   duckdb::vector<ColumnBinding> _slot_bindings;
   duckdb::vector<duckdb::LogicalType> _slot_types;

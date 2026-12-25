@@ -2815,3 +2815,20 @@ TEST_CASE_METHOD(SqlRewriteFixture,
   // A clustering the user named is the user's: its centroids serve the table pinned again.
   CHECK(cached_clusterings(*this, "main", "sr_freed") == std::vector<std::string>{"sr_mine"});
 }
+
+TEST_CASE_METHOD(SqlRewriteFixture,
+                 "EXPLAIN of a vector join builds no lists",
+                 "[integration][gpu_execution][array][vss][vector_join][sql_rewrite]")
+{
+  create_dedup_table(*this, "sr_explained", "INTEGER");
+  run_ok("SELECT * FROM pin_table(name => 'sr_explained', tier => 'gpu', format => 'duckdb');");
+  sirius::test::vector_join::scoped_env access_path;
+  access_path.set("SIRIUS_VSS_ACCESS_PATH", "lists");
+  auto const topk      = lateral_topk("sr_explained", "sr_explained") + ";";
+  auto const explained = rewrite_log([&] { run_ok("EXPLAIN " + topk); });
+  CHECK_FALSE(any_line_has(explained, "built lists"));
+  CHECK(any_line_has(explained, "rewritten to sirius_knn_join_rel"));
+  CHECK(cached_lists(*this, "main", "sr_explained").empty());
+  CHECK(any_line_has(rewrite_log([&] { run_ok("EXPLAIN ANALYZE " + topk); }), "built lists"));
+  run_ok("SELECT * FROM unpin_table('sr_explained');");
+}
