@@ -32,6 +32,7 @@
 #include <utils/sirius_test_env.hpp>
 #include <utils/transparent_execution_test_utils.hpp>
 
+#include <cstdint>
 #include <memory>
 #include <string>
 
@@ -398,4 +399,29 @@ TEST_CASE_METHOD(PinMvccDeleteFixture,
   compare_gpu_vs_cpu(
     "SELECT a.g, count(*) FROM t a JOIN t b ON a.k = b.k + 1 GROUP BY a.g ORDER BY a.g;");
   run_ok("CALL unpin_table('t');");
+}
+
+TEST_CASE_METHOD(PinMvccDeleteFixture,
+                 "a sample pushed into a scan is left to DuckDB",
+                 "[integration][gpu_execution][pin_table_mvcc_delete]")
+{
+  run_ok(
+    "CREATE TABLE sampled AS SELECT range::INTEGER AS k, (range * 2)::INTEGER AS v FROM "
+    "range(300000);");
+  run_ok("CHECKPOINT;");
+  // DuckDB takes a system sample inside the scan, whole vectors of rows at a time.
+  auto const sampled_rows = [&] {
+    auto const before = sirius::test::get_transparent_execution_stats(*con);
+    auto result       = con->Query("SELECT count(k) FROM sampled TABLESAMPLE 40% (system, 3);");
+    REQUIRE(result);
+    REQUIRE_FALSE(result->HasError());
+    sirius::test::require_transparent_execution_delta(
+      before, sirius::test::get_transparent_execution_stats(*con), 0, 1, 0);
+    return result->Collection().GetValue(0, 0).GetValue<std::int64_t>();
+  };
+  run_ok("SET gpu_execution = true;");
+  CHECK(sampled_rows() < 300000);
+  run_ok("CALL pin_table(format='duckdb', name='sampled', tier='gpu');");
+  CHECK(sampled_rows() < 300000);
+  run_ok("CALL unpin_table('sampled');");
 }

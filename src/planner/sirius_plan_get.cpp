@@ -1035,6 +1035,9 @@ sirius_physical_plan_generator::create_plan(duckdb::LogicalGet& op)
     throw duckdb::NotImplementedException(
       "Expressions pushed into a scan are not supported in Sirius");
   }
+  if (op.extra_info.sample_options) {
+    throw duckdb::NotImplementedException("A sample pushed into a scan is not supported in Sirius");
+  }
   auto column_ids = op.GetColumnIds();
   for (auto const& column : column_ids) {
     if (column.IsPushdownExtract()) {
