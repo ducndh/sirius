@@ -55,6 +55,12 @@ enum class index_kind : std::uint8_t {
   // ivf_pq,  // not supported yet
 };
 
+/// Whether entries of @p kind answer searches, as against holding a clustering's parts.
+[[nodiscard]] constexpr bool is_search_index(index_kind kind) noexcept
+{
+  return kind != index_kind::kmeans_centroids && kind != index_kind::cluster_lists;
+}
+
 /// Small, copyable description of a pinned cuVS index. Kept separate from the
 /// (type-erased) index payload so the cache can be inspected, logged, and
 /// matched without instantiating any cuVS index type.
@@ -271,8 +277,8 @@ class cuvs_index_cache {
   /// @p metric, only the entry for that metric is removed (compared up to
   /// canonicalization); with no metric, every index on the column is removed
   /// regardless of metric. Incarnation-blind, so a rebuild reclaims a superseded
-  /// index's memory. With a @p kind, only entries of that kind. Returns the number of entries
-  /// removed.
+  /// index's memory. With a @p kind, only entries of that kind; with none, search indexes of any
+  /// kind, which leaves the column's clusterings. Returns the number of entries removed.
   std::size_t erase_by_column(std::string_view catalog,
                               std::string_view schema,
                               std::string_view table,

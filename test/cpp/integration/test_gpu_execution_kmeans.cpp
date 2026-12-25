@@ -12098,3 +12098,24 @@ TEST_CASE_METHOD(KMeansFixture,
   }
   run_ok("SELECT * FROM unpin_table('km_opt');");
 }
+
+TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
+                 "sirius_drop_ann_index leaves a column's clusterings",
+                 "[integration][gpu_execution][vss][vector_join][kmeans]")
+{
+  run_ok(
+    "CREATE TABLE km_ann AS SELECT i::INTEGER AS id, list_transform(range(8), lambda d: (hash(i * "
+    "100 + d) % 1000)::FLOAT)::FLOAT[8] AS vec FROM range(500) t(i);");
+  run_ok("CHECKPOINT;");
+  run_ok("SELECT * FROM pin_table(name => 'km_ann', tier => 'gpu', format => 'duckdb');");
+  run_ok("SELECT * FROM sirius_kmeans_fit('km_ann', 'vec', name => 'km_kept', n_clusters => 4);");
+  run_ok("SELECT * FROM sirius_kmeans_build_lists('km_ann', 'vec', 'km_kept');");
+  CHECK(ok_rows(*con, "SELECT * FROM sirius_drop_ann_index('km_ann', 'vec');") ==
+        std::vector<std::vector<std::string>>{{"false"}});
+  CHECK(ok_rows(*con, "SELECT * FROM sirius_kmeans_centroids('km_kept');").size() == 4 * 8);
+  CHECK(ok_rows(*con,
+                "SELECT left_id FROM sirius_knn_join('km_ann','vec','km_ann','vec', k => 1, "
+                "search_mode => 'approx', clustering => 'km_kept', n_probes => 4);")
+          .size() == 500);
+  run_ok("SELECT * FROM unpin_table('km_ann');");
+}
