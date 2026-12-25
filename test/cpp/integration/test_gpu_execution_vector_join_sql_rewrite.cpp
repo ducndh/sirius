@@ -2984,3 +2984,89 @@ TEST_CASE_METHOD(SqlRewriteFixture,
     require_gpu_alone_matches_duckdb(*con, topk(star, "sr_docs", "array_distance", 5));
   }
 }
+
+TEST_CASE_METHOD(SqlRewriteFixture,
+                 "a join planned after its lists were replaced or dropped answers without them",
+                 "[integration][gpu_execution][array][vss][vector_join][sql_rewrite]")
+{
+  auto const vec = [](std::string const& seed) {
+    return "list_transform(range(16), lambda d: ((hash(i * 100 + d + " + seed +
+           ") % 2000)::FLOAT / 1000.0 - 1.0))::FLOAT[16] AS vec";
+  };
+  run_ok("CREATE TABLE sr_docs AS SELECT i::INTEGER AS id, " + vec("0") +
+         " FROM range(20000) t(i);");
+  run_ok("CREATE TABLE sr_asks AS SELECT i::INTEGER AS id, " + vec("77777777") +
+         " FROM range(200) t(i);");
+  run_ok("CHECKPOINT;");
+  for (auto const* t : {"sr_docs", "sr_asks"}) {
+    run_ok(std::string{"SELECT * FROM pin_table(name => '"} + t +
+           "', tier => 'gpu', format => 'duckdb');");
+  }
+  auto const cluster = [](int clusters) {
+    return std::vector<std::string>{
+      "SELECT * FROM sirius_kmeans_fit('sr_docs', 'vec', name => 'sr_named', n_clusters => " +
+        std::to_string(clusters) + ");",
+      "SELECT * FROM sirius_kmeans_build_lists('sr_docs', 'vec', 'sr_named');"};
+  };
+  sirius::test::vector_join::scoped_env access_path;
+  access_path.set("SIRIUS_VSS_ACCESS_PATH", "lists");
+
+  std::string const within =
+    "SELECT p.id, c.id, array_distance(p.vec, c.vec) FROM sr_asks p, sr_docs c WHERE "
+    "array_distance(p.vec, c.vec) <= 2.2;";
+  std::string const nearest =
+    "SELECT p.id, n.id, n.d FROM sr_asks p, LATERAL (SELECT c.id, array_distance(p.vec, c.vec) AS "
+    "d FROM sr_docs c ORDER BY d LIMIT 5) n;";
+  std::string const call = "SELECT * FROM sirius_knn_join('sr_asks','vec','sr_docs','vec', ";
+  struct join {
+    std::string sql;
+    std::string in_duckdb;
+  };
+  auto const j =
+    std::vector<join>{{within, within},
+                      {nearest, nearest},
+                      {call + "eps => 2.2);", within},
+                      {call + "k => 5);", nearest}}[GENERATE(as<std::size_t>{}, 0, 1, 2, 3)];
+  // Refitted with more clusters, pinned again, or dropped (no statement).
+  auto const change = std::vector<std::vector<std::string>>{
+    cluster(64),
+    {"SELECT * FROM unpin_table('sr_docs');",
+     "SELECT * FROM pin_table(name => 'sr_docs', tier => 'gpu', format => 'duckdb');"},
+    {}}[GENERATE(as<std::size_t>{}, 0, 1, 2)];
+  INFO(j.sql << " then " << (change.empty() ? "lists dropped" : change.front()));
+
+  for (auto const& sql : cluster(4)) {
+    run_ok(sql);
+  }
+  con->Query("SET gpu_execution = false;");
+  auto const expected = sorted_rows(*con, j.in_duckdb);
+  con->Query("SET gpu_execution = true;");
+  duckdb::Connection other(*con->context->db);
+  REQUIRE_FALSE(other.Query("USE " + attach_alias + ";")->HasError());
+
+  auto ctx = con->context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
+  sirius::test::scoped_recording_log_sink const restores_the_sink{"info"};
+  std::string failed;
+  auto const sink =
+    std::make_shared<acting_log_sink>("through the lists of clustering 'sr_named'", [&] {
+      std::thread([&] {
+        for (auto const& sql : change) {
+          auto const result = other.Query(sql);
+          if (result->HasError()) { failed += result->GetError(); }
+        }
+      }).join();
+      if (change.empty()) { ctx->get_cuvs_index_cache().clear(); }
+    });
+  sirius::log::set_sink(sink, sirius::log::level::info);
+  auto const got = [&] {
+    sirius::test::scoped_sirius_setting const no_fallback{*con, "enable_duckdb_fallback", false};
+    return sorted_rows(*con, j.sql);
+  }();
+  CHECK(sink->acted());
+  CHECK(failed == "");
+  CHECK(got.size() == expected.size());
+  CHECK(rows_match(got, expected));
+  for (auto const* t : {"sr_docs", "sr_asks"}) {
+    run_ok(std::string{"SELECT * FROM unpin_table('"} + t + "');");
+  }
+}

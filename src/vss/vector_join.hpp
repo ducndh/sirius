@@ -147,6 +147,9 @@ struct vector_join_request {
   /// exhaustive join. When set, each probe batch visits only the corpus chunks holding clusters
   /// its rows were assigned to, which is what makes the join approximate.
   std::string clustering;
+  /// cluster_lists::id of the lists that were chosen for this join, with n_probes a number of
+  /// their clusters; 0 when the call itself named the clustering.
+  std::uint64_t lists_id{0};
   /// When the statement fits @c clustering for itself (vss::register_statement_clustering): the
   /// clustering, which the plan's label operator takes over. A copy of the plan carries its id
   /// and finds it again while the statement holds it; the planner refuses a copy that cannot.

@@ -827,6 +827,7 @@ class corpus_lists_chooser {
     if (!scanned) {
       req.search_mode = vector_join_search_mode::approx;
       req.clustering  = choice->clustering;
+      req.lists_id    = choice->lists_id;
     }
     SIRIUS_LOG_INFO(
       "[vector_join_rewrite] searching '{}' through {} of the {} clusters of '{}' "
@@ -1034,6 +1035,7 @@ class corpus_lists_chooser {
     if (!scanned) {
       req.search_mode = vector_join_search_mode::approx;
       req.clustering  = choice->clustering;
+      req.lists_id    = choice->lists_id;
     }
     SIRIUS_LOG_INFO(
       "[vector_join_rewrite] searching '{}' through the lists of clustering '{}' ({:.3f} s est. vs "
@@ -1058,7 +1060,8 @@ class corpus_lists_chooser {
     if (choice.encoding == list_encoding::float32) { return true; }
     if (choice.encoding != list_encoding::float16) { return false; }
     auto const lists = find_cluster_lists(ctx, choice.clustering);
-    return lists != nullptr && lists->has_exact_rows() && bound_filter_f16_supports(lists->dim);
+    return lists != nullptr && lists->id == choice.lists_id && lists->has_exact_rows() &&
+           bound_filter_f16_supports(lists->dim);
   }
 
   /// The name lists built inside a query are kept under. Cosine lists hold unit rows, and

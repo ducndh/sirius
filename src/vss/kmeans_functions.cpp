@@ -677,6 +677,12 @@ std::unique_ptr<cucascade::host_data_representation> run_kmeans_assign(
   return vss_table_to_host(*c.space, *c.host_space, stream, std::move(table));
 }
 
+std::uint64_t next_cluster_lists_id()
+{
+  static std::atomic<std::uint64_t> last{0};
+  return ++last;
+}
+
 std::shared_ptr<const cluster_lists> find_cluster_lists(duckdb::SiriusContext& ctx,
                                                         const std::string& clustering)
 {
@@ -701,6 +707,20 @@ bool built_from_current_pin(duckdb::ClientContext& context,
   auto const pin = ctx.get_scan_manager().find_pinned_entry_for_duckdb_table(
     catalog, schema, table, pinned_table_identity(context, catalog, schema, table));
   return pin != nullptr && lists.pin_snapshot.lock() == pin->snapshot_identity;
+}
+
+/// @p lists, kept under @p name, as a join chooses them.
+exact_lists_choice choice_of(std::string const& name, cluster_lists const& lists)
+{
+  auto const clusters = lists.n_clusters;
+  // A single list lowers its bound as it goes, which seeds it at any size.
+  return exact_lists_choice{
+    name,
+    clusters,
+    lists.encoding,
+    lists.tier == cucascade::memory::Tier::GPU,
+    clusters == 1 || (clusters > 0 && lists.offsets.back() <= clusters * 20 * kSeedSample),
+    lists.id};
 }
 
 }  // namespace
@@ -737,19 +757,9 @@ std::optional<exact_lists_choice> find_exact_lists(duckdb::ClientContext& contex
                         lists->has_exact_rows() && lists->row_sq != nullptr &&
                         bound_filter_int8_supports(lists->dim, /*rescored=*/true));
     if (!exact) { continue; }
-    auto const entry = find_clustering_entry(ctx, name);
-    if (entry == nullptr) { continue; }
-    auto const clusters = static_cast<std::int64_t>(lists->offsets.size()) - 1;
-    if (clusters < min_clusters) { continue; }
-    // A single list lowers its bound as it goes, which seeds it at any size.
-    exact_lists_choice choice{
-      name,
-      entry->meta.n_lists,
-      lists->encoding,
-      lists->tier == cucascade::memory::Tier::GPU,
-      clusters == 1 || (clusters > 0 && lists->offsets.back() <= clusters * 20 * kSeedSample)};
-    if (clusters == 1) { return choice; }
-    if (!found) { found = std::move(choice); }
+    if (lists->n_clusters < min_clusters) { continue; }
+    if (lists->n_clusters == 1) { return choice_of(name, *lists); }
+    if (!found) { found = choice_of(name, *lists); }
   }
   return found;
 }
@@ -770,19 +780,11 @@ std::optional<exact_lists_choice> find_named_lists(duckdb::ClientContext& contex
     return std::nullopt;
   }
   auto const lists = find_cluster_lists(ctx, clustering);
-  auto const entry = find_clustering_entry(ctx, clustering);
-  if (lists == nullptr || entry == nullptr || lists->n_rows != n_rows ||
-      lists->unit_rows != cosine ||
+  if (lists == nullptr || lists->n_rows != n_rows || lists->unit_rows != cosine ||
       !built_from_current_pin(context, ctx, *lists, catalog, schema, table)) {
     return std::nullopt;
   }
-  auto const clusters = static_cast<std::int64_t>(lists->offsets.size()) - 1;
-  return exact_lists_choice{
-    clustering,
-    entry->meta.n_lists,
-    lists->encoding,
-    lists->tier == cucascade::memory::Tier::GPU,
-    clusters == 1 || (clusters > 0 && lists->offsets.back() <= clusters * 20 * kSeedSample)};
+  return choice_of(clustering, *lists);
 }
 
 void erase_cluster_lists(duckdb::SiriusContext& ctx, const std::string& clustering)

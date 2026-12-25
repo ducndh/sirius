@@ -547,6 +547,7 @@ void serialize_vector_join_bind_data(duckdb::Serializer& serializer,
   serializer.WriteProperty(155, "cagra_build_settings_given", req.cagra.build_settings_given);
   serializer.WriteProperty(156, "cagra_partitions", req.cagra.build.partitions);
   serializer.WriteProperty(157, "cagra_partition_probes", req.cagra.search.partition_probes);
+  serializer.WriteProperty(158, "lists_id", req.lists_id);
 }
 
 duckdb::unique_ptr<duckdb::FunctionData> deserialize_vector_join_bind_data(
@@ -617,6 +618,7 @@ duckdb::unique_ptr<duckdb::FunctionData> deserialize_vector_join_bind_data(
   req.cagra.build.partitions = deserializer.ReadProperty<std::int64_t>(156, "cagra_partitions");
   req.cagra.search.partition_probes =
     deserializer.ReadProperty<std::int64_t>(157, "cagra_partition_probes");
+  req.lists_id = deserializer.ReadProperty<std::uint64_t>(158, "lists_id");
   return std::move(result);
 }
 

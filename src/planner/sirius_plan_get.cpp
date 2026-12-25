@@ -1720,6 +1720,23 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
   auto& scan_manager = sirius_state->get_scan_manager();
 
   auto req = bind_data.req;
+  // Lists chosen for this join can be dropped or replaced before it is planned, and the probes and
+  // the encoding were chosen for those. Searching the pinned rows needs neither.
+  std::shared_ptr<const sirius::vss::cluster_lists> chosen_lists;
+  if (req.lists_id != 0) {
+    chosen_lists = sirius::vss::find_cluster_lists(*sirius_state, req.clustering);
+    if (chosen_lists == nullptr || chosen_lists->id != req.lists_id) {
+      SIRIUS_LOG_INFO(
+        "[sirius_plan_get] the lists of clustering '{}' chosen for the join are gone or replaced; "
+        "it searches the pinned rows of '{}'",
+        req.clustering,
+        req.right.table);
+      chosen_lists.reset();
+      req.search_mode = sirius::vss::vector_join_search_mode::exact_gemm;
+      req.clustering.clear();
+      req.n_probes = 1;
+    }
+  }
   // From here on the label is the corpus's cluster column: the operators only ask whether
   // there is one, and where it sits among the scanned columns.
   if (req.cluster_on_ingest) { req.build_cluster_column = "__sirius_cluster"; }
@@ -2111,7 +2128,9 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
       } else {
         // Lists over a pinned corpus are searched by the centroids they were built under.
         if (req.build_cluster_column.empty() && !req.build_from_scan) {
-          held_lists = sirius::vss::find_cluster_lists(*sirius_ctx, req.clustering);
+          held_lists = chosen_lists != nullptr
+                         ? chosen_lists
+                         : sirius::vss::find_cluster_lists(*sirius_ctx, req.clustering);
         }
         held_centroids = held_lists != nullptr
                            ? held_lists->centroids

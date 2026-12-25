@@ -101,7 +101,12 @@ enum class list_encoding : std::uint8_t {
   }
 }
 
+/// A number no other lists of this process get.
+[[nodiscard]] std::uint64_t next_cluster_lists_id();
+
 struct cluster_lists {
+  /// Which lists these are: the name they are kept under can come to hold others.
+  std::uint64_t id{next_cluster_lists_id()};
   /// Where FLOAT16 and INT8 lists re-score from, if they can.
   [[nodiscard]] bool has_exact_rows() const noexcept { return exact_vectors || exact_pin; }
   [[nodiscard]] exact_rows exact_source() const
@@ -285,6 +290,8 @@ struct exact_lists_choice {
   bool on_device{false};
   /// FLOAT16 rows in clusters small enough that the first sweep is seeded (no fixed sweep 0).
   bool seeded{false};
+  /// cluster_lists::id of the lists, 0 when the join has yet to build them.
+  std::uint64_t lists_id{0};
 };
 
 /// A clustering of (@p catalog, @p schema, @p table, @p column) whose lists hold all @p n_rows
