@@ -1038,11 +1038,13 @@ size_t downgrade_executor::request_free_memory_and_wait(size_t bytes)
   return request_free_memory(bytes).get();
 }
 
-std::future<size_t> downgrade_executor::request_downgrade(std::function<bool()> predicate)
+std::future<size_t> downgrade_executor::request_downgrade(std::function<bool()> predicate,
+                                                          std::optional<std::size_t> target_bytes)
 {
-  auto req       = std::make_unique<downgrade_request>();
-  req->predicate = std::move(predicate);
-  auto future    = req->result.get_future();
+  auto req          = std::make_unique<downgrade_request>();
+  req->predicate    = std::move(predicate);
+  req->target_bytes = target_bytes;
+  auto future       = req->result.get_future();
   if (!_request_queue.push(std::move(req))) {
     SIRIUS_LOG_WARN("[downgrade] request_downgrade: queue inactive, dropping request");
     return future;

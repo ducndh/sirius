@@ -398,16 +398,39 @@ TEST_CASE("a request for room left behind by a cancelled wait does nothing", "[m
   CHECK(f.host->get_available_memory() == free_before);
 }
 
+// Reservations are held for moments, and what a request for room moves out has to be read back: a
+// holder that lets go soon after the wait began costs the idle batches nothing.
+TEST_CASE("a host reservation gives a holder a moment before data is spilled for it",
+          "[memory_room]")
+{
+  host_fixture f(/*disk=*/true, 16 * kMiB, 20 * kMiB);
+  auto const free_before = f.host->get_available_memory();
+  sirius::parallel::memory_room const room{&f.executors};
+  auto pending = std::async(std::launch::async, [&] {
+    return sirius::memory::reserve_host_memory(*f.manager, host_request, 24 * kMiB, {}, room);
+  });
+  std::this_thread::sleep_for(20ms);
+  f.hold.reset();
+  bool const in_time = pending.wait_for(20s) == std::future_status::ready;
+  CHECK(in_time);
+  if (!in_time) { f.executors.front()->stop(); }
+  auto reservation = pending.get();
+  REQUIRE(reservation != nullptr);
+  CHECK(reservation->size() >= 24 * kMiB);
+  // A request still under way ends before this one is served.
+  f.executors.front()->request_downgrade([] { return true; }).get();
+  CHECK(f.host->get_available_memory() == free_before + 16 * kMiB - reservation->size());
+}
+
 // With no reservation outstanding the allocator would settle for what is free. Data the executor
 // can move is moved first, so the reservation comes back whole.
-TEST_CASE("a host reservation in an idle space spills before it settles for less",
-          "[memory_room]")
+TEST_CASE("a host reservation in an idle space spills before it settles for less", "[memory_room]")
 {
   host_fixture f(/*disk=*/true, 0, 20 * kMiB);
   REQUIRE(f.host->get_active_reservation_count() == 0);
   REQUIRE_FALSE(f.host->should_downgrade_memory());
   sirius::parallel::memory_room const room{&f.executors};
-  auto pending = std::async(std::launch::async, [&] {
+  auto pending       = std::async(std::launch::async, [&] {
     return sirius::memory::reserve_host_memory(*f.manager, host_request, 24 * kMiB, {}, room);
   });
   bool const in_time = pending.wait_for(20s) == std::future_status::ready;

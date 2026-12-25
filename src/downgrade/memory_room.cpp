@@ -38,6 +38,10 @@ thread_local std::function<bool()> const* thread_stop = nullptr;
 /// How long a request for room that moved nothing waits before the next.
 constexpr std::chrono::seconds kAskAgain{1};
 
+/// How long a wait leaves the space to those holding reservations in it before it asks for room:
+/// most give them back within milliseconds, and what a request moves out is read back later.
+constexpr std::chrono::milliseconds kBeforeFirstAsk{100};
+
 std::string mib(std::size_t bytes) { return std::to_string((bytes + (1 << 20) - 1) >> 20); }
 
 char const* tier_name(cucascade::memory::Tier tier)
@@ -170,7 +174,7 @@ memory_room::wait_request::wait_request(memory_room const& room,
     _executor(room.executor_for(space.get_id())),
     _nothing_to_move(_executor == nullptr),
     _start(std::chrono::steady_clock::now()),
-    _next_ask(_start),
+    _next_ask(_start + kBeforeFirstAsk),
     _next_warning(_start + room._warn_every)
 {
 }
@@ -201,16 +205,23 @@ std::unique_ptr<cucascade::memory::reservation> memory_room::wait_request::step(
   }
   if (_executor == nullptr) { return nullptr; }
   if (!_answer.valid()) {
-    if (now < _next_ask) { return nullptr; }
-    _asked  = std::make_shared<shared_state>();
-    _answer = _executor->request_downgrade([asked = _asked, space = &_space, bytes = _bytes]() {
-      std::lock_guard<std::mutex> const lock(asked->mutex);
-      if (!asked->left && !asked->got) {
-        auto r = space->make_reservation_or_null(bytes);
-        if (r && r->size() >= bytes) { asked->got = std::move(r); }
-      }
-      return asked->left || asked->got != nullptr;
-    });
+    bool const nobody_to_wait_for = !_asked && _space.get_active_reservation_count() == 0;
+    if (now < _next_ask && !nobody_to_wait_for) { return nullptr; }
+    _asked = std::make_shared<shared_state>();
+    // What is free counts from the capacity and a reservation is held to the limit below it, so
+    // the bytes can be free without fitting: then up to all of them have to be moved.
+    auto const available = _space.get_available_memory();
+    auto const missing   = available < _bytes ? _bytes - available : _bytes;
+    _answer              = _executor->request_downgrade(
+      [asked = _asked, space = &_space, bytes = _bytes]() {
+        std::lock_guard<std::mutex> const lock(asked->mutex);
+        if (!asked->left && !asked->got) {
+          auto r = space->make_reservation_or_null(bytes);
+          if (r && r->size() >= bytes) { asked->got = std::move(r); }
+        }
+        return asked->left || asked->got != nullptr;
+      },
+      missing);
   }
   if (_answer.wait_for(std::chrono::seconds{0}) != std::future_status::ready) { return nullptr; }
   auto const moved = _answer.get();

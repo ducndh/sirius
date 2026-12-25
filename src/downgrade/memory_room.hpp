@@ -97,8 +97,9 @@ class memory_room {
     cucascade::memory::memory_space& space, std::size_t bytes) const;
 
   /**
-   * @brief The part of a reservation's wait that makes room: it asks the space's executor to move
-   *        data out until the reservation fits, asks again when a request ended without that, and
+   * @brief The part of a reservation's wait that makes room: once those holding reservations in the
+   *        space have had a moment to release them, it asks the space's executor to move out the
+   *        bytes missing, asks again when a request ended without the reservation fitting, and
    *        reports a wait that goes on.
    *
    * sirius::memory::reserve_host_memory() owns the wait and calls step() between its attempts. The

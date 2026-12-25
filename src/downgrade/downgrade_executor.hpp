@@ -177,9 +177,13 @@ class downgrade_executor {
    * are exhausted. In-flight batches finish naturally.
    *
    * @param predicate Callable returning true when the caller's condition is met
+   * @param target_bytes How much to free at most, to within a batch; the request ends there with
+   *        its predicate unmet. Without one an unmet predicate empties the space, its file cache
+   *        first.
    * @return std::future<size_t> Resolves to total bytes freed
    */
-  std::future<size_t> request_downgrade(std::function<bool()> predicate);
+  std::future<size_t> request_downgrade(std::function<bool()> predicate,
+                                        std::optional<std::size_t> target_bytes = std::nullopt);
 
   /**
    * @brief Whether a DISK tier is configured (an effectively unbounded spill sink).
