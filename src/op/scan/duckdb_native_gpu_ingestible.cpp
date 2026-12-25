@@ -287,6 +287,13 @@ duckdb_native_gpu_ingestible::duckdb_native_gpu_ingestible(
   }
   auto const& source_ids = bind.projection_ids.empty() ? source_ids_fallback : bind.projection_ids;
 
+  _filter_storage_ids.resize(bind.column_ids.size());
+  for (std::size_t k = 0; k < source_ids.size(); ++k) {
+    if (bind.projected_cols[k].is_rowid) { continue; }
+    _filter_storage_ids[source_ids[k]] =
+      duckdb::ColumnIndex(bind.projected_cols[k].storage_idx.GetPrimaryIndex());
+  }
+
   // Pre-build the coalesced filter expression once.
   if (bind.table_filters &&
       (bind.table_filters->HasFilters() || bind.table_filters->HasMultiColumnFilters())) {
@@ -335,7 +342,7 @@ void duckdb_native_gpu_ingestible::run_metadata_walk()
                                          bind.projected_cols,
                                          bind.projected_types,
                                          bind.table_filters.get(),
-                                         &bind.column_ids);
+                                         &_filter_storage_ids);
   if (!plan.viable) {
     SIRIUS_LOG_DEBUG("[duckdb_native_gpu_ingestible] non-viable: {}",
                      plan.viability_failure_reason);
