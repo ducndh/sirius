@@ -61,6 +61,7 @@
 #include <mutex>
 #include <optional>
 #include <stdexcept>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -310,7 +311,8 @@ void sirius_physical_vector_join_stream::clustered_search::read_exact_on(
   // operator's spares; pageable vectors where pinned memory cannot be had.
   auto const pinned_floats     = piece_rows * row_floats;
   std::shared_ptr<void> pinned = _op._settle_spares.take_pinned(2 * pinned_floats * sizeof(float));
-  // Every piece ends in a on sync, so no copy reads the buffers once they go back.
+  // No copy reads the buffers once they go back: every piece ends in an on sync, and so does a
+  // settle left early (synced_when_left below).
   struct pinned_return {
     sirius_physical_vector_join_stream& op;
     std::shared_ptr<void>& buffer;
@@ -431,6 +433,11 @@ void sirius_physical_vector_join_stream::clustered_search::read_exact_on(
       // As many as probe blocks run at once, at most 4, as for the settle's staging.
       op._settle_spares.give_ahead(b, std::min<std::size_t>(4, scanned_block_tasks()));
     });
+  // Declared after all that a copy or a kernel on `on` reads or writes, so that it goes first.
+  struct on_sync {
+    ::cuda::stream_ref on;
+    ~on_sync() { std::ignore = cudaStreamSynchronize(on.get()); }
+  } const synced_when_left{on};
   using group_read = settle_group_reads::group;
   // Group @p i from pair @p at: its pairs, which rows it reads, and each pair's corpus slot.
   auto const prepare = [&](std::size_t i, std::size_t at) {
