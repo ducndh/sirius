@@ -12139,3 +12139,39 @@ TEST_CASE_METHOD(KMeansFixture,
   CHECK(ok_rows(*con, "SELECT * FROM sirius_kmeans_centroids('km_k');") == centroids);
   run_ok("SELECT * FROM unpin_table('km_kept');");
 }
+
+TEST_CASE_METHOD(KMeansFixture,
+                 "rows without a finite norm do not collapse a clustering",
+                 "[integration][gpu_execution][vss][vector_join][kmeans]")
+{
+  // Sixteen far-apart groups of 250 rows, then rows no centroid can be near.
+  std::string const bad = GENERATE(as<std::string>{}, "'nan'", "'inf'", "3e38", "2e19");
+  INFO(bad);
+  run_ok(
+    "CREATE TABLE km_bad AS SELECT i::INTEGER AS id, list_transform(range(8), lambda d: ((hash((i "
+    "% 16) * 100 + d) % 1000) + (hash(i * 100 + d) % 100) / 100.0)::FLOAT)::FLOAT[8] AS vec FROM "
+    "range(4000) t(i) UNION ALL SELECT (4000 + i)::INTEGER, list_transform(range(8), lambda d: " +
+    bad + "::FLOAT)::FLOAT[8] FROM range(40) t(i);");
+  run_ok("CHECKPOINT;");
+  run_ok("SELECT * FROM pin_table(name => 'km_bad', tier => 'gpu', format => 'duckdb');");
+  // All of them trained on.
+  run_ok(
+    "SELECT * FROM sirius_kmeans_fit('km_bad', 'vec', name => 'km_b', n_clusters => 4, "
+    "train_rows => 4040);");
+  auto const built =
+    ok_rows(*con, "SELECT * FROM sirius_kmeans_build_lists('km_bad', 'vec', 'km_b');");
+  INFO("lists: min " << built[0][2] << " max " << built[0][3] << " empty " << built[0][4]);
+  CHECK(std::stoi(built[0][3]) <= 2500);
+  auto const joined =
+    ok_rows(*con,
+            "SELECT count(*) FROM (SELECT left_id, right_id FROM "
+            "sirius_knn_join('km_bad','vec','km_bad','vec', eps => 100.0, search_mode => 'approx', "
+            "clustering => 'km_b', n_probes => 4));");
+  run_ok("SET gpu_execution = false;");
+  CHECK(joined ==
+        ok_rows(*con,
+                "SELECT count(*) FROM km_bad a, km_bad b WHERE array_distance(a.vec, b.vec) <= "
+                "100.0;"));
+  run_ok("SET gpu_execution = true;");
+  run_ok("SELECT * FROM unpin_table('km_bad');");
+}

@@ -159,6 +159,9 @@ struct strided_rows {
  * a dataset already ordered by something correlated with the vectors that is a biased sample,
  * and the fix is to raise train_rows rather than to trust the stride.
  *
+ * Sampled rows with a NaN or an infinite component, or a norm whose square nears the FP32
+ * maximum, are left out: no distance places them.
+ *
  * Returns the centroids as a @p dim-wide FLOAT32 LIST column of `n_clusters` rows -- the same
  * representation as a vector column, so the result round-trips through
  * @ref list_column_as_dataset_view and can be handed straight back as a table.

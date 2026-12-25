@@ -92,6 +92,72 @@ __global__ void add_column_sums_kernel(float const* x,
   }
 }
 
+/// usable[r] = whether no squared distance between row r and another usable row can overflow FP32,
+/// or be NaN: |a - b|^2 <= 4 max(|a|^2, |b|^2). One thread per row.
+__global__ void usable_rows_kernel(float const* x,
+                                   std::int64_t rows,
+                                   std::int64_t d,
+                                   std::uint8_t* usable)
+{
+  constexpr float kMaxSquaredNorm = std::numeric_limits<float>::max() / 8;
+  for (std::int64_t r = blockIdx.x * static_cast<std::int64_t>(blockDim.x) + threadIdx.x; r < rows;
+       r += static_cast<std::int64_t>(gridDim.x) * blockDim.x) {
+    float s = 0;
+    for (std::int64_t j = 0; j < d; ++j) {
+      s += x[r * d + j] * x[r * d + j];
+    }
+    usable[r] = s <= kMaxSquaredNorm;
+  }
+}
+
+/// @p sample with each row k-means cannot place (usable_rows_kernel) replaced by one it can. A
+/// NaN row would make its centroid NaN, which then wins every row. Returned as it is when every
+/// row is usable, or none.
+std::unique_ptr<cudf::column> with_usable_rows(std::unique_ptr<cudf::column> sample,
+                                               std::int64_t dim,
+                                               ::cuda::stream_ref stream,
+                                               rmm::device_async_resource_ref mr)
+{
+  auto const rows = chunk_row_count(sample->view());
+  rmm::device_uvector<std::uint8_t> flags(static_cast<std::size_t>(rows), stream, mr);
+  auto const blocks = static_cast<unsigned>(std::clamp<std::int64_t>((rows + 255) / 256, 1, 8192));
+  usable_rows_kernel<<<blocks, 256, 0, stream.get()>>>(
+    list_column_as_dataset_view(sample->view(), dim).data_handle(), rows, dim, flags.data());
+  CUDF_CHECK_CUDA(stream.get());
+  std::vector<std::uint8_t> usable(static_cast<std::size_t>(rows));
+  CUDF_CUDA_TRY(cudaMemcpyAsync(
+    usable.data(), flags.data(), usable.size(), cudaMemcpyDeviceToHost, stream.get()));
+  stream.sync();
+  std::vector<std::int32_t> kept;
+  for (std::int64_t r = 0; r < rows; ++r) {
+    if (usable[static_cast<std::size_t>(r)]) { kept.push_back(static_cast<std::int32_t>(r)); }
+  }
+  if (kept.empty() || kept.size() == usable.size()) { return sample; }
+  std::vector<std::int32_t> from(usable.size());
+  for (std::size_t r = 0; r < from.size(); ++r) {
+    from[r] = usable[r] ? static_cast<std::int32_t>(r) : kept[r % kept.size()];
+  }
+  auto map = cudf::make_numeric_column(cudf::data_type{cudf::type_id::INT32},
+                                       static_cast<cudf::size_type>(rows),
+                                       cudf::mask_state::UNALLOCATED,
+                                       stream,
+                                       mr);
+  CUDF_CUDA_TRY(cudaMemcpyAsync(map->mutable_view().data<std::int32_t>(),
+                                from.data(),
+                                from.size() * sizeof(std::int32_t),
+                                cudaMemcpyHostToDevice,
+                                stream.get()));
+  auto columns = cudf::gather(cudf::table_view{{sample->view()}},
+                              map->view(),
+                              cudf::out_of_bounds_policy::DONT_CHECK,
+                              cudf::negative_index_policy::NOT_ALLOWED,
+                              stream,
+                              mr)
+                   ->release();
+  stream.sync();
+  return std::move(columns.front());
+}
+
 }  // namespace
 
 strided_rows strided_row_sample(std::int64_t rows, std::int64_t take, std::uint64_t seed)
@@ -196,6 +262,8 @@ std::unique_ptr<cudf::column> train_centroids(std::vector<cudf::column_view> con
   } else {
     merged = std::move(samples.front());
   }
+  samples.clear();
+  merged = with_usable_rows(std::move(merged), dim, stream, mr);
 
   auto const sample_view = list_column_as_dataset_view(merged->view(), dim);
   auto centroid_values   = cudf::make_numeric_column(cudf::data_type{cudf::type_id::FLOAT32},
