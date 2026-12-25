@@ -5296,6 +5296,7 @@ TEST_CASE("a probe block that runs out of memory at its end is cut until it fits
     {
       ::unsetenv("SIRIUS_VSS_PROBE_BLOCK_ROWS");
       ::unsetenv("SIRIUS_VSS_TEST_BLOCK_OOM_ROWS");
+      ::unsetenv("SIRIUS_VSS_TEST_BLOCK_OOM_CUDA");
       ::unsetenv("SIRIUS_VSS_TEST_BLOCK_OOM_PARTIAL");
       ::unsetenv("SIRIUS_VSS_TEST_BLOCK_NOT_WHOLE");
       ::unsetenv("SIRIUS_VSS_READ_AHEAD_DEPTH");
@@ -5344,6 +5345,14 @@ TEST_CASE("a probe block that runs out of memory at its end is cut until it fits
         // Every attempt is an ordinary retry, a failure with the whole device, or a block that ran.
         CHECK(b.attempts - a.attempts == (b.ordinary_retries - a.ordinary_retries) +
                                            (b.whole_device_failures - a.whole_device_failures) + 4);
+      }
+      SECTION("cut where the shortage is a libcudf temporary's, which comes as a cuda_error")
+      {
+        ::setenv("SIRIUS_VSS_TEST_BLOCK_OOM_CUDA", "1", 1);
+        CHECK(distance_mismatches(distance_multiset(con, join(probe, source)), reference) == 0);
+        auto const b = sirius::test::get_vector_join_block_stats(con);
+        CHECK(b.failure_cuts - a.failure_cuts == 3);
+        CHECK(b.failures == a.failures);
       }
       SECTION("not cut: retried once after a failure with the whole device, then fails")
       {

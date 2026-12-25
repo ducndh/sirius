@@ -18,6 +18,7 @@
 
 #include "duckdb/common/exception.hpp"
 #include "memory/device_transfer.hpp"
+#include "memory/out_of_memory.hpp"
 #include "op/scan/sirius_gpu_scan_operator.hpp"
 #include "op/sirius_physical_partition_consumer_operator.hpp"
 #include "op/vector_join_account.hpp"
@@ -35,6 +36,7 @@
 #include "vss/routed_edges.hpp"
 
 #include <cudf/column/column.hpp>
+#include <cudf/utilities/error.hpp>
 
 #include <rmm/device_buffer.hpp>
 
@@ -218,7 +220,8 @@ sirius_physical_vector_join_stream::clustered_search::run_pair()
 }
 
 /// SIRIUS_VSS_TEST_BLOCK_OOM_ROWS=<rows> (tests only): every attempt at a probe block of more
-/// rows runs out of memory once its search is done, as one whose answer does not fit would.
+/// rows runs out of memory once its search is done, as one whose answer does not fit would; with
+/// SIRIUS_VSS_TEST_BLOCK_OOM_CUDA=1 as libcudf reports a temporary that does not fit.
 /// SIRIUS_VSS_TEST_BLOCK_OOM_PARTIAL=1 (tests only): a block's first attempt does, if it holds
 /// less than all the device it could be given.
 void sirius_physical_vector_join_stream::clustered_search::test_block_out_of_memory() const
@@ -226,6 +229,10 @@ void sirius_physical_vector_join_stream::clustered_search::test_block_out_of_mem
   auto const* v    = std::getenv("SIRIUS_VSS_TEST_BLOCK_OOM_ROWS");
   auto const limit = v != nullptr ? std::atoll(v) : 0LL;
   if (limit > 0 && block != nullptr && block->rows > limit) {
+    if (std::getenv("SIRIUS_VSS_TEST_BLOCK_OOM_CUDA") != nullptr) {
+      throw cudf::cuda_error("probe block test: a temporary does not fit",
+                             cudaErrorMemoryAllocation);
+    }
     throw rmm::out_of_memory("probe block test: out of memory after the block's search");
   }
   auto const* partial = std::getenv("SIRIUS_VSS_TEST_BLOCK_OOM_PARTIAL");
@@ -475,8 +482,8 @@ std::unique_ptr<operator_data> sirius_physical_vector_join_stream::run_pair_step
         "[sirius_physical_vector_join_stream] no room in the host pool for a bounded pair task's "
         "threshold pairs ({}): a larger host pool or a tighter threshold leaves more",
         e.what()));
-    } catch (rmm::out_of_memory const&) {
-      read_ahead_off_if_held();
+    } catch (std::exception const& e) {
+      if (memory::is_out_of_memory(e)) { read_ahead_off_if_held(); }
       throw;
     }
   }
@@ -553,8 +560,8 @@ std::unique_ptr<operator_data> sirius_physical_vector_join_stream::execute(
     std::lock_guard<std::mutex> lg(_op_mutex);
     if (*join_in->block() < _blocks.size()) { _blocks[*join_in->block()].read_ahead_held = false; }
     return out;
-  } catch (rmm::out_of_memory const&) {
-    if (tl_block_cut_in_task) { throw; }
+  } catch (std::exception const& e) {
+    if (tl_block_cut_in_task || !memory::is_out_of_memory(e)) { throw; }
     vss::audit_device_accounting(
       "out of memory", static_cast<long long>(*join_in->block()), space, stream_ref);
     note_block_out_of_memory(

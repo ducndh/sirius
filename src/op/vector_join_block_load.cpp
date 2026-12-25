@@ -22,6 +22,7 @@
 #include "downgrade/memory_room.hpp"
 #include "log/logging.hpp"
 #include "memory/host_reservation.hpp"
+#include "memory/out_of_memory.hpp"
 #include "memory/sirius_memory_reservation_manager.hpp"
 #include "op/vector_join_account.hpp"
 #include "op/vector_join_block_task.hpp"
@@ -145,7 +146,8 @@ void sirius_physical_vector_join_stream::block_task::load_rows()
           append_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count();
         }
       }
-    } catch (rmm::out_of_memory const&) {
+    } catch (std::exception const& e) {
+      if (!memory::is_out_of_memory(e)) { throw; }
       auto const* source         = dynamic_cast<source_chunk_source const*>(_op._probe.get());
       tl_probe_split_read_failed = source != nullptr && source->deferred(reading);
       throw;
@@ -380,23 +382,29 @@ bool sirius_physical_vector_join_stream::block_task::load_pieces_concurrently(
         cv.notify_all();
         cv.wait(lock, [&] { return released || next_append > i; });
         done.erase(kept);
-      } catch (rmm::out_of_memory const&) {
-        std::lock_guard<std::mutex> lock(m);
-        --in_flight;
-        if (!charged) { --bare; }
-        handed_back.insert(i);
-        stop = true;
-        if (ctx != nullptr) {
-          ctx->record_vector_join_block_event(
-            duckdb::SiriusContext::vector_join_block_event::probe_read_handed_back);
-        }
       } catch (...) {
+        auto const thrown    = std::current_exception();
+        bool const no_memory = [&] {
+          try {
+            std::rethrow_exception(thrown);
+          } catch (std::exception const& e) {
+            return memory::is_out_of_memory(e);
+          } catch (...) {
+            return false;
+          }
+        }();
         std::lock_guard<std::mutex> lock(m);
         --in_flight;
         if (!charged) { --bare; }
-        // Past finish(), a read that ends is one the load left: its stop is no error.
-        if (!error && !released) {
-          error       = std::current_exception();
+        if (no_memory) {
+          handed_back.insert(i);
+          if (ctx != nullptr) {
+            ctx->record_vector_join_block_event(
+              duckdb::SiriusContext::vector_join_block_event::probe_read_handed_back);
+          }
+        } else if (!error && !released) {
+          // Past finish(), a read that ends is one the load left: its stop is no error.
+          error       = thrown;
           error_piece = i;
         }
         stop = true;

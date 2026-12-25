@@ -22,6 +22,7 @@
 #include "cuda/vss/cagra_index.hpp"
 #include "cuda/vss/cudf_raft_interop.hpp"
 #include "duckdb/common/exception.hpp"
+#include "memory/out_of_memory.hpp"
 #include "scan_manager/sirius_scan_manager.hpp"
 #include "sirius_context.hpp"
 #include "vss/bound_gemm.hpp"
@@ -424,7 +425,8 @@ vss::shaped_join_result sirius_physical_vector_join_stream::index_join_task(
       vss::cagra_sort_rows(row_distances, row_ids, m, k_join, stream);
       stream.sync();
       rescore_seconds += seconds_since(mark);
-    } catch (rmm::out_of_memory const&) {
+    } catch (std::exception const& e) {
+      if (!memory::is_out_of_memory(e)) { throw; }
       // A smaller batch needs less of what the task may not get. The engine's own retry, which
       // restarts the task with a larger reservation, is what remains below that.
       if (m <= 1024) { throw; }

@@ -24,6 +24,7 @@
 #include "log/logging.hpp"
 #include "memory/defragmenter_oom_policy.hpp"
 #include "memory/device_transfer.hpp"
+#include "memory/out_of_memory.hpp"
 #include "memory/size_arithmetic.hpp"
 #include "op/scan/sirius_gpu_scan_operator.hpp"
 #include "op/scan/sirius_gpu_scan_operator_data.hpp"
@@ -362,7 +363,7 @@ std::unique_ptr<op::operator_data> run_one_operator(
     try {
       std::rethrow_exception(error);
     } catch (cudf::cuda_error const& cuda_err) {
-      if (cuda_err.error_code() == cudaErrorMemoryAllocation) {
+      if (memory::is_out_of_memory(cuda_err)) {
         log::log_noexcept([&] {
           SIRIUS_LOG_WARN(
             "Pipeline {}: {} (id={}) failed a libcudf temporary allocation as a cuda_error; "

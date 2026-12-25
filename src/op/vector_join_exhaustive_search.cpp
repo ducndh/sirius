@@ -22,6 +22,7 @@
 #include "cuda/vss/brute_force_search.hpp"
 #include "cuda/vss/brute_force_threshold.hpp"
 #include "cuda/vss/cudf_raft_interop.hpp"
+#include "memory/out_of_memory.hpp"
 #include "op/vector_join_block_task.hpp"
 #include "op/vector_join_chunk_sources.hpp"
 #include "op/vector_join_chunk_walk.hpp"
@@ -84,7 +85,7 @@ namespace sirius::op {
 /// Whether a threshold search that threw would fit over fewer probe rows.
 bool search_can_shrink(std::exception const& thrown)
 {
-  return dynamic_cast<rmm::out_of_memory const*>(&thrown) != nullptr ||
+  return memory::is_out_of_memory(thrown) ||
          dynamic_cast<vss::threshold_pairs_exceed_device const*>(&thrown) != nullptr ||
          dynamic_cast<std::overflow_error const*>(&thrown) != nullptr;
 }
