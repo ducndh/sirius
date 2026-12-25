@@ -2861,3 +2861,44 @@ TEST_CASE_METHOD(SqlRewriteFixture,
     }
   }
 }
+
+TEST_CASE_METHOD(SqlRewriteFixture,
+                 "a probe row whose clusters hold fewer than k rows is answered by DuckDB",
+                 "[integration][gpu_execution][array][vss][vector_join][sql_rewrite]")
+{
+  create_dedup_table(*this, "sr_alone", "INTEGER");
+  run_ok("SELECT * FROM pin_table(name => 'sr_alone', tier => 'gpu', format => 'duckdb');");
+  // Every row is a centroid, so every cluster holds one row.
+  run_ok(
+    "SELECT * FROM sirius_kmeans_fit('sr_alone', 'vec', name => 'sr_singles', rows_are_centroids "
+    "=> true);");
+  run_ok("SELECT * FROM sirius_kmeans_build_lists('sr_alone', 'vec', 'sr_singles');");
+  auto const explicit_join = [](int k) {
+    return "SELECT left_id, right_id FROM sirius_knn_join('sr_alone', 'vec', 'sr_alone', 'vec', "
+           "k => " +
+           std::to_string(k) +
+           ", search_mode => 'approx', clustering => 'sr_singles', n_probes => 1);";
+  };
+  run_ok("SET gpu_execution = true;");
+  auto const refused = con->Query(explicit_join(3));
+  REQUIRE(refused->HasError());
+  CHECK(refused->GetError().find("reaches only 1 corpus rows, fewer than k=3") !=
+        std::string::npos);
+  for (auto const& row : sorted_rows(*con, explicit_join(1))) {
+    CHECK(row[0] == row[1]);
+  }
+  run_ok("SET vector_join_clustering = 'sr_singles';");
+  run_ok("SET vector_join_probes = 1;");
+  auto const topk = lateral_topk("sr_alone", "sr_alone") + ";";
+  con->Query("SET gpu_execution = false;");
+  auto const expected = sorted_rows(*con, topk);
+  con->Query("SET gpu_execution = true;");
+  auto const before = sirius::test::get_transparent_execution_stats(*con);
+  auto const lines  = rewrite_log([&] { CHECK(rows_match(sorted_rows(*con, topk), expected)); });
+  CHECK(any_line_has(lines, "clusters of 'sr_singles'"));
+  sirius::test::require_transparent_execution_delta(
+    before, sirius::test::get_transparent_execution_stats(*con), 1, 0, 1, 1);
+  run_ok("RESET vector_join_probes;");
+  run_ok("RESET vector_join_clustering;");
+  run_ok("SELECT * FROM unpin_table('sr_alone');");
+}
