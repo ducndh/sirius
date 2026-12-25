@@ -376,6 +376,7 @@ void sirius_physical_vector_join_stream::block_task::search_corpus()
   std::size_t last_edge_bytes = 0;
   screen_gate screen;
   for (std::size_t j = 0; j < n_chunks; ++j) {
+    _op.stop_if_query_ended();
     // Held for this iteration only; released at the bottom once its compute is ordered,
     // which is what keeps device memory bounded by the chunks in flight, not the corpus.
     auto staged           = std::move(prefetched);

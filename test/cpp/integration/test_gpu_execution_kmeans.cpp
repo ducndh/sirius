@@ -7137,12 +7137,20 @@ TEST_CASE("cancelling a join whose task walks many corpus chunks returns within 
   create_wide_clustered_join(con, "wkc", false, false, 16, 40000, 10000);
   ok_rows(con, "SELECT * FROM unpin_table('wkc_probe');");
   // One probe block through every cluster, so one task walks every chunk: a pair task for the
-  // threshold join, the block's task for the k-NN join.
+  // threshold join, the block's task for the k-NN join. Without clusters the k-NN join's task
+  // walks them all, and the threshold join's where it does not run in pair tasks.
   auto const threshold = GENERATE(true, false);
-  INFO((threshold ? "threshold" : "k-NN"));
+  auto const clustered = GENERATE(true, false);
+  INFO((threshold ? "threshold" : "k-NN") << (clustered ? ", clustered" : ", exhaustive"));
+  scoped_env access_path;
+  if (!clustered) {
+    access_path.set("SIRIUS_VSS_ACCESS_PATH", "brute");
+    ok_rows(con, "SET vector_join_pair_tasks = false;");
+  }
   auto const extra = std::string(
-    ", metric => 'l2', search_mode => 'approx', clustering => 'wkc_c', cluster_column => "
-    "'cluster_id', n_probes => 16");
+    clustered ? ", metric => 'l2', search_mode => 'approx', clustering => 'wkc_c', cluster_column "
+                "=> 'cluster_id', n_probes => 16"
+              : ", metric => 'l2'");
   auto const join =
     threshold ? threshold_scan_join("wkc_probe", "wkc_corpus", 1.5, extra)
               : "sirius_knn_join('wkc_probe','vec','wkc_corpus','vec', probe_source => 'scan', "
