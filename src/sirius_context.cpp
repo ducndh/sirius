@@ -2866,6 +2866,7 @@ bool SiriusContext::splice_gpu_child_under_sink(
     nullptr,
     source_policy,
     card);
+  sirius_op.Cast<sirius::transparent::PhysicalSiriusExecution>().number_batches_for_sink();
   root.children[0] = sirius_op;
   record_transparent_rebind_success();
   SIRIUS_LOG_INFO("Transparent execution: GPU operator spliced under a CPU sink");

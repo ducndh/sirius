@@ -78,11 +78,14 @@ class PhysicalSiriusExecution : public duckdb::PhysicalOperator {
 
   std::string GetName() const override { return "SIRIUS_GPU_EXECUTION"; }
 
-  /// A sink that preserves insertion order (CREATE TABLE AS, INSERT) asks its source for a batch
-  /// index per chunk. Chunks are handed out in order from one result, so the index is a counter.
+  /// Gives a batch index per chunk. For a sink that preserves insertion order (CREATE TABLE AS,
+  /// INSERT), which was planned to ask its source for one. A SELECT's result collector would ask
+  /// too, and end a result unit, such as an Arrow batch, at every index.
+  void number_batches_for_sink() { numbers_batches_ = true; }
   bool SupportsPartitioning(const duckdb::OperatorPartitionInfo& partition_info) const override
   {
-    return partition_info.partition_columns.empty();
+    return partition_info.partition_columns.empty() &&
+           (numbers_batches_ || !partition_info.batch_index);
   }
   duckdb::OperatorPartitionData GetPartitionData(
     duckdb::ExecutionContext& context,
@@ -92,6 +95,8 @@ class PhysicalSiriusExecution : public duckdb::PhysicalOperator {
     const duckdb::OperatorPartitionInfo& partition_info) const override;
 
  private:
+  bool numbers_batches_{false};
+
   /// A reusable copy of the optimized logical plan, for an execution that cannot use
   /// `validated_sirius_plan_`. Null for a parameterless SELECT, which such an execution plans
   /// again from `query_sql_` through the optimizer hooks, and when the plan contains a
