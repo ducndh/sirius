@@ -265,3 +265,48 @@ TEST_CASE_METHOD(VectorJoinCallFixture,
   }
   con->Query("SELECT * FROM unpin_table('vc_none');");
 }
+
+TEST_CASE_METHOD(VectorJoinCallFixture,
+                 "a filter on the corpus columns of a threshold join compares as DuckDB does",
+                 "[integration][gpu_execution][array][vss][vector_join]")
+{
+  // The pin stores i, l and u in one byte each.
+  run_ok(
+    "CREATE TABLE vc_typed AS SELECT id, "
+    "CASE WHEN id % 7 = 0 THEN NULL ELSE (id % 10)::INTEGER END AS i, "
+    "CASE WHEN id % 7 = 1 THEN NULL ELSE (id % 10 - 5)::BIGINT END AS l, "
+    "(id % 10)::UINTEGER AS u, "
+    "CASE WHEN id % 7 = 2 THEN NULL WHEN id % 5 = 0 THEN 'nan'::FLOAT WHEN id % 5 = 1 THEN "
+    "'inf'::FLOAT ELSE (id % 5)::FLOAT END AS f, "
+    "CASE WHEN id % 7 = 3 THEN NULL WHEN id % 5 = 0 THEN 'nan'::DOUBLE ELSE (id % 5)::DOUBLE END "
+    "AS d, vec FROM vc_right;");
+  run_ok("CHECKPOINT;");
+  pin("vc_typed");
+  std::vector<std::pair<std::string, std::vector<std::string>>> const constants{
+    {"i", {"500", "-500", "127", "128", "-129", "4"}},
+    {"l", {"3000000000", "-3000000000", "-2"}},
+    {"u", {"4000000000", "300", "4"}},
+    {"f", {"'nan'::FLOAT", "'inf'::FLOAT", "'-inf'::FLOAT", "3"}},
+    {"d", {"'nan'::DOUBLE", "3"}}};
+  for (auto const& [column, values] : constants) {
+    for (auto const& value : values) {
+      for (std::string const comparison : {"<", "<=", ">", ">=", "=", "<>"}) {
+        auto const filter = column + " " + comparison + " " + value;
+        INFO(filter);
+        CHECK(ok_rows(
+                *con,
+                "SELECT left_id, right_id FROM sirius_knn_join('vc_left','vec','vc_typed','vec', "
+                "eps => 2.6) WHERE right_" +
+                  filter + ";") == duckdb_rows("SELECT l.id, r.id FROM vc_left l, vc_typed r WHERE "
+                                               "array_distance(l.vec, r.vec) <= 2.6 AND r." +
+                                               filter + ";"));
+      }
+    }
+  }
+  CHECK(ok_rows(*con,
+                "SELECT left_id, right_id FROM sirius_knn_join('vc_left','vec','vc_typed','vec', "
+                "eps => 2.6) WHERE right_i < 500 AND right_f > 1 AND right_u <> 300;") ==
+        duckdb_rows("SELECT l.id, r.id FROM vc_left l, vc_typed r WHERE array_distance(l.vec, "
+                    "r.vec) <= 2.6 AND r.i < 500 AND r.f > 1 AND r.u <> 300;"));
+  con->Query("SELECT * FROM unpin_table('vc_typed');");
+}

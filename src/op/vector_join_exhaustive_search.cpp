@@ -22,6 +22,11 @@
 #include "cuda/vss/brute_force_search.hpp"
 #include "cuda/vss/brute_force_threshold.hpp"
 #include "cuda/vss/cudf_raft_interop.hpp"
+#include "expression/ast/node.hpp"
+#include "expression/join_condition.hpp"
+#include "expression/value.hpp"
+#include "expression_evaluator/expression_evaluator.hpp"
+#include "helper/type_conversions.hpp"
 #include "op/vector_join_block_task.hpp"
 #include "op/vector_join_chunk_sources.hpp"
 #include "op/vector_join_chunk_walk.hpp"
@@ -103,63 +108,43 @@ class sync_stream_on_exit {
   ::cuda::stream_ref _stream;
 };
 
-/// A pushed-down predicate's constant, as the cuDF scalar its column compares against.
-std::unique_ptr<cudf::scalar> predicate_scalar(duckdb::Value const& v,
-                                               cudf::data_type type,
-                                               ::cuda::stream_ref stream)
-{
-  switch (type.id()) {
-    case cudf::type_id::BOOL8:
-      return std::make_unique<cudf::numeric_scalar<bool>>(v.GetValue<bool>(), true, stream);
-    case cudf::type_id::INT8:
-      return std::make_unique<cudf::numeric_scalar<std::int8_t>>(
-        v.GetValue<std::int8_t>(), true, stream);
-    case cudf::type_id::INT16:
-      return std::make_unique<cudf::numeric_scalar<std::int16_t>>(
-        v.GetValue<std::int16_t>(), true, stream);
-    case cudf::type_id::INT32:
-      return std::make_unique<cudf::numeric_scalar<std::int32_t>>(
-        v.GetValue<std::int32_t>(), true, stream);
-    case cudf::type_id::INT64:
-      return std::make_unique<cudf::numeric_scalar<std::int64_t>>(
-        v.GetValue<std::int64_t>(), true, stream);
-    case cudf::type_id::UINT8:
-      return std::make_unique<cudf::numeric_scalar<std::uint8_t>>(
-        v.GetValue<std::uint8_t>(), true, stream);
-    case cudf::type_id::UINT16:
-      return std::make_unique<cudf::numeric_scalar<std::uint16_t>>(
-        v.GetValue<std::uint16_t>(), true, stream);
-    case cudf::type_id::UINT32:
-      return std::make_unique<cudf::numeric_scalar<std::uint32_t>>(
-        v.GetValue<std::uint32_t>(), true, stream);
-    case cudf::type_id::UINT64:
-      return std::make_unique<cudf::numeric_scalar<std::uint64_t>>(
-        v.GetValue<std::uint64_t>(), true, stream);
-    case cudf::type_id::FLOAT32:
-      return std::make_unique<cudf::numeric_scalar<float>>(v.GetValue<float>(), true, stream);
-    case cudf::type_id::FLOAT64:
-      return std::make_unique<cudf::numeric_scalar<double>>(v.GetValue<double>(), true, stream);
-    case cudf::type_id::STRING:
-      return std::make_unique<cudf::string_scalar>(v.ToString(), true, stream);
-    default:
-      throw std::runtime_error(
-        "[sirius_physical_vector_join_stream] a pushed-down corpus predicate compares a column "
-        "of an unsupported device type");
-  }
-}
-
-cudf::binary_operator predicate_operator(vss::corpus_predicate::op op)
+sirius::comparison_type comparison_of(vss::corpus_predicate::op op)
 {
   using cmp = vss::corpus_predicate::op;
   switch (op) {
-    case cmp::eq: return cudf::binary_operator::EQUAL;
-    case cmp::ne: return cudf::binary_operator::NOT_EQUAL;
-    case cmp::lt: return cudf::binary_operator::LESS;
-    case cmp::le: return cudf::binary_operator::LESS_EQUAL;
-    case cmp::gt: return cudf::binary_operator::GREATER;
-    case cmp::ge: return cudf::binary_operator::GREATER_EQUAL;
+    case cmp::eq: return sirius::comparison_type::equal;
+    case cmp::ne: return sirius::comparison_type::not_equal;
+    case cmp::lt: return sirius::comparison_type::lt;
+    case cmp::le: return sirius::comparison_type::le;
+    case cmp::gt: return sirius::comparison_type::gt;
+    case cmp::ge: return sirius::comparison_type::ge;
   }
-  return cudf::binary_operator::EQUAL;
+  return sirius::comparison_type::equal;
+}
+
+/// Which values of @p column, the pin's column that @p p names, satisfy it. Evaluated as a filter
+/// above a scan of the pin is: a constant the pin's narrower type cannot hold is compared in the
+/// column's SQL type, and NaN is the greatest value.
+std::unique_ptr<cudf::column> satisfies(vss::corpus_predicate const& p,
+                                        cudf::column_view const& column,
+                                        sirius_physical_operator const& op,
+                                        ::cuda::stream_ref stream,
+                                        rmm::device_async_resource_ref mr)
+{
+  auto const type = sirius::from_duckdb(p.value.type());
+  sirius::ast::node const comparison{
+    sirius::ast::comparison{comparison_of(p.cmp),
+                            std::make_unique<sirius::ast::node>(sirius::ast::reference{0, type}),
+                            std::make_unique<sirius::ast::node>(
+                              sirius::ast::constant{sirius::from_duckdb(p.value, type), type})}};
+  sirius::expression_evaluator evaluator{comparison,
+                                         mr,
+                                         stream,
+                                         op.expression_policy(),
+                                         sirius::expression_evaluator::default_min_ast_size,
+                                         /*like_swar_fastpath=*/false,
+                                         op.expression_caches()};
+  return std::move(evaluator.evaluate(cudf::table_view{{column}})->release().front());
 }
 
 /// The rows of corpus chunk @p j that every pushed-down predicate keeps, compacted into one
@@ -173,30 +158,27 @@ struct filtered_chunk {
 
 filtered_chunk filter_corpus_chunk(const scan_manager::pinned_entry& pin,
                                    std::vector<vss::corpus_predicate> const& preds,
+                                   sirius_physical_operator const& op,
                                    std::size_t j,
                                    vss::dataset_matrix_view vectors,
                                    std::int64_t row_base,
                                    cucascade::memory::memory_space& space,
                                    ::cuda::stream_ref stream,
-                                   rmm::device_async_resource_ref mr,
-                                   telemetry::batch_telemetry_info const& telemetry_info)
+                                   rmm::device_async_resource_ref mr)
 {
   std::vector<vss::staged_pinned_chunk> columns;
   std::unique_ptr<cudf::column> mask;
   for (auto const& p : preds) {
     columns.push_back(
-      vss::stage_pinned_column_chunk(pin, p.column, j, space, stream, telemetry_info));
-    auto const& col   = columns.back().view;
-    auto const scalar = predicate_scalar(p.value, col.type(), stream);
-    auto keep         = cudf::binary_operation(
-      col, *scalar, predicate_operator(p.cmp), cudf::data_type{cudf::type_id::BOOL8}, stream, mr);
-    mask = mask ? cudf::binary_operation(mask->view(),
+      vss::stage_pinned_column_chunk(pin, p.column, j, space, stream, op.batch_telemetry()));
+    auto keep = satisfies(p, columns.back().view, op, stream, mr);
+    mask      = mask ? cudf::binary_operation(mask->view(),
                                          keep->view(),
                                          cudf::binary_operator::LOGICAL_AND,
                                          cudf::data_type{cudf::type_id::BOOL8},
                                          stream,
                                          mr)
-                : std::move(keep);
+                     : std::move(keep);
   }
   // Compacting a LIST column through cuDF rebuilds its offsets and gathers its child element
   // by element, which cost more than the searched rows it saved. The mask is applied to row
@@ -394,13 +376,13 @@ void sirius_physical_vector_join_stream::block_task::search_corpus()
       if (!_request.right_predicates.empty()) {
         kept.emplace(filter_corpus_chunk(*_op._right_pin,
                                          _request.right_predicates,
+                                         _op,
                                          j,
                                          dataset,
                                          offset,
                                          *mem_space,
                                          stream,
-                                         mr,
-                                         _op.batch_telemetry()));
+                                         mr));
         searched = raft::make_device_matrix_view<const float, std::int64_t, raft::row_major>(
           kept->vectors.data(), kept->rows, dim);
       }
