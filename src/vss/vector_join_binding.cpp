@@ -415,8 +415,7 @@ std::uint64_t estimate_vector_join_cardinality(const vector_join_request& req,
                                                std::uint64_t left_rows,
                                                std::uint64_t right_rows)
 {
-  // create_plan_knn_join lowers k to the right-table row count; asking for more
-  // neighbours than the corpus holds cannot produce more pairs than exist.
+  // Asking for more neighbours than the corpus holds cannot produce more pairs than exist.
   auto const k = std::min(static_cast<std::uint64_t>(std::max<std::int64_t>(req.k, 0)), right_rows);
 
   // Global top-k finishes in a TOP_N above materialize, which cuts the whole

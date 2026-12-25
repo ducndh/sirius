@@ -2935,3 +2935,52 @@ TEST_CASE_METHOD(SqlRewriteFixture,
   }
   if (pinned) { run_ok("SELECT * FROM unpin_table('sr_zeros');"); }
 }
+
+TEST_CASE_METHOD(SqlRewriteFixture,
+                 "a per-row top-k over a joined corpus returns k rows where DuckDB expects fewer",
+                 "[integration][gpu_execution][array][vss][vector_join]")
+{
+  SqlRewriteTables tables(*this);
+  auto const vec = [](std::string const& seed) {
+    return "list_transform(range(16), lambda d: ((hash(i * 100 + d + " + seed +
+           ") % 2000)::FLOAT / 1000.0 - 1.0))::FLOAT[16] AS vec";
+  };
+  run_ok("CREATE TABLE sr_docs AS SELECT i::INTEGER AS id, (i % 1000)::INTEGER AS author, " +
+         vec("0") + " FROM range(20000) t(i);");
+  run_ok("CREATE TABLE sr_asks AS SELECT i::INTEGER AS id, " + vec("77777777") +
+         " FROM range(30) t(i);");
+  run_ok(
+    "CREATE TABLE sr_authors AS SELECT i::INTEGER AS id, (i % 20)::INTEGER AS org, "
+    "CASE WHEN i % 20 = 3 THEN 'X' ELSE 'c' || (i % 20) END AS country, "
+    "CASE WHEN i % 20 = 3 THEN 'Y' ELSE 'k' || (i % 20) END AS kind FROM range(1000) t(i);");
+  run_ok("CREATE TABLE sr_orgs AS SELECT i::INTEGER AS id, 'n' || i AS name FROM range(20) t(i);");
+  run_ok("CHECKPOINT;");
+  // Every condition picks the same 50 authors, so 1,000 documents pass; DuckDB takes the
+  // conditions as independent.
+  std::string const star =
+    "(SELECT r.id, r.vec FROM sr_docs r JOIN sr_authors a ON r.author = a.id JOIN sr_orgs o ON "
+    "a.org = o.id JOIN sr_authors b ON r.author = b.id WHERE o.name = 'n3' AND a.country = 'X' AND "
+    "b.kind = 'Y')";
+  REQUIRE(con->ExtractPlan("SELECT * FROM " + star + " s;")->EstimateCardinality(*con->context) <
+          10);
+  REQUIRE(sirius::test::vector_join::scalar_i64(*con, "SELECT count(*) FROM " + star + " s;") ==
+          1000);
+
+  auto const topk =
+    [](std::string const& probe, std::string const& corpus, std::string const& distance, int k) {
+      return "SELECT p.id, n.id, n.d FROM " + probe + " p, LATERAL (SELECT c.id, " + distance +
+             "(p.vec, c.vec) AS d FROM " + corpus + " c ORDER BY d LIMIT " + std::to_string(k) +
+             ") n;";
+    };
+  for (std::string const path : {"cost", "brute", "lists"}) {
+    sirius::test::vector_join::scoped_env forced;
+    forced.set("SIRIUS_VSS_ACCESS_PATH", path);
+    for (int const k : {10, 100, 2000}) {
+      INFO("path " << path << ", k " << k);
+      require_gpu_alone_matches_duckdb(*con, topk("sr_asks", star, "array_distance", k));
+      require_gpu_alone_matches_duckdb(*con, topk("sr_asks", star, "array_cosine_distance", k));
+    }
+    INFO("path " << path << ", underestimated probe");
+    require_gpu_alone_matches_duckdb(*con, topk(star, "sr_docs", "array_distance", 5));
+  }
+}

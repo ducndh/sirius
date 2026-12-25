@@ -52,6 +52,7 @@
 #include "helper/type_conversions.hpp"
 #include "io/path_utils.hpp"
 #include "log/logging.hpp"
+#include "memory/size_arithmetic.hpp"
 #include "op/scan/duckdb_block_layout.hpp"
 #include "op/scan/duckdb_mvcc_visibility.hpp"
 #include "op/scan/generator/generate_function.hpp"
@@ -1718,15 +1719,11 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
   }
   auto& scan_manager = sirius_state->get_scan_manager();
 
-  // If k is larger than the number of rows in the right table, lower it to that row count.
-  // The count comes from the bind, which reads it from the pin or from the table itself
-  // depending on where this join's corpus is coming from.
   auto req = bind_data.req;
   // From here on the label is the corpus's cluster column: the operators only ask whether
   // there is one, and where it sits among the scanned columns.
   if (req.cluster_on_ingest) { req.build_cluster_column = "__sirius_cluster"; }
-  req.pair_tasks        = duckdb::session_operator_params(context).vector_join_pair_tasks;
-  auto const right_rows = static_cast<std::int64_t>(bind_data.right_rows);
+  req.pair_tasks = duckdb::session_operator_params(context).vector_join_pair_tasks;
 
   // A side read from its pin is served only by the table incarnation it is planned against.
   for (auto* side : {&req.left, &req.right}) {
@@ -1765,12 +1762,8 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
       req.right_predicates.push_back({column, op_kind, c.constant});
     }
   }
-  // k is per left row except in the global mode, where it counts pairs across all left rows and
-  // can exceed the right table (the stream stage clamps each row's search depth on its own).
-  if (right_rows > 0 && req.k > right_rows &&
-      req.mode != sirius::vss::vector_join_mode::global_top_k) {
-    req.k = right_rows;
-  }
+  // k stays as asked: the join stage lowers its search depth to the rows the corpus turns out to
+  // hold, while the count in the bind data is DuckDB's estimate for a filtered or joined corpus.
 
   // Two stages: the streaming join (search and per-row reduction fused) -> materialize (gather
   // output columns + score into the TVF rows). Only materialize emits the TVF's declared columns.
@@ -2076,8 +2069,11 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
   if (probe_child.has_value() && !req.right.from_relation) {
     auto const child_rows = static_cast<std::size_t>(op.children[0]->estimated_cardinality);
     auto const k          = static_cast<std::size_t>(std::max<std::int64_t>(req.k, 0));
+    auto const corpus     = static_cast<std::size_t>(bind_data.right_rows);
     op.estimated_cardinality =
-      req.mode == sirius::vss::vector_join_mode::global_top_k ? k : child_rows * k;
+      req.mode == sirius::vss::vector_join_mode::global_top_k
+        ? k
+        : sirius::memory::saturating_mul(child_rows, corpus > 0 ? std::min(k, corpus) : k);
   }
 
   duckdb::unique_ptr<sirius::op::sirius_physical_operator> join_stage;
