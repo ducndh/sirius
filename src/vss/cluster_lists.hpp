@@ -34,6 +34,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -262,11 +263,14 @@ struct statement_lists {
 /// that answer exactly (UINT8 when every value is a byte, else FLOAT16 with an FP32 copy; FLOAT16
 /// of unit rows for cosine) -- built over the chunks of a corpus a statement scanned. FP32 lists
 /// on the device where FLOAT16 ones fail, as when the host pool cannot hold their FP32 copy.
+/// @p check_running is called before each chunk read and before the k-means, which is one library
+/// call, and throws to end the build.
 [[nodiscard]] statement_lists build_statement_lists(duckdb::SiriusContext& ctx,
                                                     op::vector_chunk_source& chunks,
                                                     std::int64_t dim,
                                                     const std::string& metric,
-                                                    std::int64_t n_clusters);
+                                                    std::int64_t n_clusters,
+                                                    std::function<void()> check_running);
 
 /// The lists built for @p clustering, or nullptr when there are none.
 [[nodiscard]] const cluster_lists* find_cluster_lists(duckdb::SiriusContext& ctx,

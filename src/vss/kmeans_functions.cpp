@@ -95,6 +95,8 @@ struct kmeans_context {
   std::shared_ptr<const scan_manager::pinned_entry> pin;
   int target_gpu;
   op::vector_chunk_source* chunks{nullptr};
+  /// Throws once the statement was cancelled; empty where nothing can cancel the work.
+  std::function<void()> check_running{};
 
   [[nodiscard]] std::int64_t n_rows() const
   {
@@ -129,6 +131,7 @@ struct kmeans_context {
                                           ::cuda::stream_ref stream,
                                           const telemetry::batch_telemetry_info& telemetry) const
   {
+    if (check_running) { check_running(); }
     if (pin) { return stage_pinned_column_chunk(*pin, column, i, *space, stream, telemetry); }
     auto staged = std::make_shared<op::staged_vector_chunk>(chunks->stage(i, *space, stream));
     staged_pinned_chunk out;
@@ -394,7 +397,8 @@ kmeans_fit_result fit_centroids(duckdb::SiriusContext& ctx,
       spec.n_clusters      = n_clusters;
       spec.train_rows      = sampled;
       spec.metric          = metric;
-      centroids            = train_centroids(views, req.dim, spec, stream, mr);
+      if (c.check_running) { c.check_running(); }
+      centroids = train_centroids(views, req.dim, spec, stream, mr);
     }
   }
   (void)reserved_bytes;
@@ -2145,7 +2149,8 @@ statement_lists build_statement_lists(duckdb::SiriusContext& ctx,
                                       op::vector_chunk_source& chunks,
                                       std::int64_t dim,
                                       const std::string& metric,
-                                      std::int64_t n_clusters)
+                                      std::int64_t n_clusters,
+                                      std::function<void()> check_running)
 {
   static const std::string fn = "vector join";
   auto& memory_manager        = ctx.get_memory_manager();
@@ -2155,7 +2160,8 @@ statement_lists build_statement_lists(duckdb::SiriusContext& ctx,
     throw duckdb::InvalidInputException(fn + ": no GPU or HOST memory space available");
   }
   auto* space = const_cast<cucascade::memory::memory_space*>(gpu_spaces.front());
-  kmeans_context const c{space, host_spaces.front(), nullptr, space->get_device_id(), &chunks};
+  kmeans_context const c{
+    space, host_spaces.front(), nullptr, space->get_device_id(), &chunks, std::move(check_running)};
   device_context_guard device_guard{c.target_gpu};
 
   // What build_lists_in_query asks of a pinned column: the fit's defaults, and lists that answer

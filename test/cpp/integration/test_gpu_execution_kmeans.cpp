@@ -9653,15 +9653,37 @@ struct blob_session {
   duckdb::Connection con;
 
   static std::filesystem::path config(sirius::test::scratch_dir const& scratch,
-                                      std::uint64_t host_bytes)
+                                      std::uint64_t host_bytes,
+                                      bool beside_another_query)
   {
     auto const disk = scratch.path() / "disk";
     std::filesystem::create_directories(disk);
-    return write_block_rows_yaml(scratch, 8000000000, host_bytes, disk.string());
+    auto const yaml = write_block_rows_yaml(scratch, 8000000000, host_bytes, disk.string());
+    if (beside_another_query) {
+      std::string text;
+      {
+        std::ifstream in(yaml);
+        text.assign(std::istreambuf_iterator<char>(in), {});
+      }
+      auto const put = [&](std::string const& at, std::string const& with) {
+        auto const pos = text.find(at);
+        REQUIRE(pos != std::string::npos);
+        text.replace(pos, at.size(), with);
+      };
+      put("sirius:\n", "sirius:\n  max_concurrent_queries: 2\n");
+      put("task_creator:\n      num_threads: 2\n", "task_creator:\n      num_threads: 1\n");
+      std::ofstream(yaml) << text;
+    }
+    return yaml;
   }
 
-  explicit blob_session(std::string const& name, std::uint64_t host_bytes = 250000000)
-    : scratch{name}, env{config(scratch, host_bytes)}, con{env.make_connection()}
+  /// @p beside_another_query two queries run at once, on one task creator thread.
+  explicit blob_session(std::string const& name,
+                        std::uint64_t host_bytes  = 250000000,
+                        bool beside_another_query = false)
+    : scratch{name},
+      env{config(scratch, host_bytes, beside_another_query)},
+      con{env.make_connection()}
   {
     ok_rows(con, "ATTACH " + scratch.file_literal("blobs.db") + " AS bdb;");
     ok_rows(con, "USE bdb;");
@@ -10024,6 +10046,97 @@ TEST_CASE("a join whose setup runs out of memory fails at once and says so",
     CHECK(failed->GetError().find("retry limit") == std::string::npos);
   }
   CHECK(ok_rows(con, join).size() == 128u * 10u);
+}
+
+TEST_CASE("a join builds the lists of its scanned corpus in a task, beside another query's",
+          "[vss][kmeans][approx][scan_bounded][isolated_context]")
+{
+  blob_session s{"lists_beside", 1000000000, true};
+  phase_debug_on debug;
+  auto& con = s.con;
+  ok_rows(con, blob_rows_sql("lb", 300000, "hash(i, 3) % 64"));
+  ok_rows(con, "CREATE TABLE small AS SELECT i::BIGINT AS id FROM range(5000) t(i);");
+  ok_rows(con, "CHECKPOINT;");
+  auto other = s.env.make_connection();
+  ok_rows(other, "USE bdb;");
+  std::string const small = "SELECT sum(id + 1) FROM small;";
+  REQUIRE(scalar_i64(other, small) == 12502500);
+
+  // Every probe's clusters are searched, so the answer is the exact one.
+  std::atomic<bool> joined{false};
+  std::string log;
+  std::set<std::pair<std::string, std::string>> got;
+  bool all_answered = true;
+  {
+    stderr_to_string capture{log};
+    std::thread runner([&] {
+      auto const result = con.Query(blob_join_sql("lb", 64, 64));
+      if (result && !result->HasError()) {
+        for (auto const& row : sirius::test::GpuExecutionFixture::collect_rows(*result, false)) {
+          got.emplace(row.at(0), row.at(1));
+        }
+      }
+      joined.store(true);
+    });
+    while (!joined.load()) {
+      auto const answered = other.Query(small);
+      all_answered &= answered && !answered->HasError();
+    }
+    runner.join();
+  }
+  INFO("stderr: " << log);
+  CHECK(got == nearest_ids(con, "lb"));
+  CHECK(all_answered);
+  // One task that builds the lists, then the one that searches them.
+  std::string const task = "stream task ";
+  auto const built       = log.find("statement lists ");
+  REQUIRE(built != std::string::npos);
+  auto const first = log.find(task);
+  REQUIRE(first != std::string::npos);
+  CHECK(built < first);
+  double build_seconds = 0.0, first_seconds = 0.0;
+  REQUIRE(std::sscanf(log.c_str() + built, "statement lists %lf s", &build_seconds) == 1);
+  REQUIRE(std::sscanf(log.c_str() + first, "stream task %lf s", &first_seconds) == 1);
+  CHECK(first_seconds >= build_seconds);
+  CHECK(log.find(task, first + 1) != std::string::npos);
+}
+
+TEST_CASE("cancelling a join that builds the lists of its scanned corpus stops the build",
+          "[vss][kmeans][approx][scan_bounded][isolated_context]")
+{
+  blob_session s{"lists_cancel", 400000000};
+  phase_debug_on debug;
+  auto& con = s.con;
+  ok_rows(con, blob_rows_sql("lc", 200000, "hash(i, 3) % 64"));
+  ok_rows(con, "CHECKPOINT;");
+  std::string log;
+  duckdb::unique_ptr<duckdb::QueryResult> result;
+  double waited = 0.0;
+  {
+    // The build looks for a cancel before each chunk it reads and before the k-means.
+    scoped_env vars;
+    vars.set("SIRIUS_VSS_CHUNK_SLOW_MS", "1500");
+    stderr_to_string capture{log};
+    std::atomic<bool> returned{false};
+    std::thread runner([&] {
+      result = con.Query(blob_join_sql("lc", 64, 4));
+      returned.store(true);
+    });
+    std::this_thread::sleep_for(std::chrono::seconds(2));
+    auto const interrupted = std::chrono::steady_clock::now();
+    con.Interrupt();
+    runner.join();
+    waited = std::chrono::duration<double>(std::chrono::steady_clock::now() - interrupted).count();
+  }
+  INFO("stderr: " << log);
+  REQUIRE(result);
+  CHECK(result->HasError());
+  CHECK(waited < 4.0);
+  auto const at = log.find("statement lists ");
+  REQUIRE(at != std::string::npos);
+  CHECK(log.substr(at, log.find('\n', at) - at).find("(threw)") != std::string::npos);
+  CHECK(log.find("searching its rows as scanned") == std::string::npos);
+  CHECK(ok_rows(con, blob_join_sql("lc", 64, 4)).size() == 128u * 10u);
 }
 
 struct dense_session {

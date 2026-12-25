@@ -595,6 +595,8 @@ std::unique_ptr<operator_data> sirius_physical_vector_join_stream::execute_task(
       "was not called");
   }
 
+  if (join_in->builds_lists()) { return run_lists_task(*join_in); }
+
   if (_request.probe_scalar && _scalar_probe_rows != 1) {
     throw std::runtime_error(
       _scalar_probe_rows > 1

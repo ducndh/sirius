@@ -438,8 +438,15 @@ class vector_join_stream_input : public operator_data {
     return _pair_step;
   }
 
+  /// Set on the one task that builds the lists of a corpus the join scanned.
+  void set_builds_lists() { _builds_lists = true; }
+  [[nodiscard]] bool builds_lists() const { return _builds_lists; }
+  /// What that build holds says nothing about a search task.
+  [[nodiscard]] bool exclude_from_memory_history() const noexcept override { return _builds_lists; }
+
  private:
   std::optional<vss::pair_schedule::step> _pair_step;
+  bool _builds_lists{false};
   std::size_t _left_idx;
   ::cucascade::memory::memory_space* _gpu_memory_space = nullptr;
   /// Lowered when the block is cut, so the retry asks for its first half's need.
@@ -720,11 +727,21 @@ class sirius_physical_vector_join_stream : public sirius_physical_partition_cons
   /// @ref build_side_ready_locked, so callers must check that first.
   void ensure_initialized_locked();
   void initialize_locked();
+  /// initialize_locked()'s two parts: the sources of the probe's and corpus's chunks, then the
+  /// blocks and tasks over them.
+  void open_sides_locked();
+  void plan_tasks_locked();
+  /// The input of the task that builds the lists between the two, and that task: the build, then
+  /// the rest of the initialization.
+  [[nodiscard]] std::unique_ptr<operator_data> lists_task_input_locked();
+  [[nodiscard]] std::unique_ptr<operator_data> run_lists_task(
+    vector_join_stream_input const& input);
   /// Lists of a corpus this join scanned, built once the scan is done (@c
   /// vector_join_request::statement_clusters), and searched in place of the scanned chunks. A
   /// build that is refused leaves the scanned chunks to be searched as they are, within a limit
-  /// (search_unclustered_or_fail). Caller holds _op_mutex.
-  void build_statement_lists_locked();
+  /// (search_unclustered_or_fail). Caller does not hold _op_mutex, which the scheduler's hooks
+  /// take: they are called on threads all queries share.
+  void build_statement_lists();
   /// After that build failed with @p why: searches the scanned rows without lists, with a warning
   /// that gives the distance evaluations and the time they take; a statement that asked for
   /// clusters fails instead when that time passes SIRIUS_VSS_UNCLUSTERED_SECONDS
@@ -977,7 +994,10 @@ class sirius_physical_vector_join_stream : public sirius_physical_partition_cons
   bool _cluster_index_built{false};
   std::mutex _op_mutex;
   std::shared_ptr<vector_join_admission> _admission = std::make_shared<vector_join_admission>();
-  bool _initialized{false};
+  /// What initialization does next. @c lists and @c building_lists only for a join that builds the
+  /// lists of its scanned corpus: before that build's task is made, and until it is done.
+  enum class setup_stage { sides, lists, building_lists, tasks, done };
+  setup_stage _setup{setup_stage::sides};
   //! Why initialization failed; thrown by the one task scheduled for it.
   std::exception_ptr _init_error;
   bool _init_error_task_issued{false};

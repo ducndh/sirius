@@ -27,6 +27,7 @@
 #include "op/sirius_physical_operator_type.hpp"
 #include "op/sirius_physical_partition_consumer_operator.hpp"
 #include "op/sirius_physical_passthrough_sink.hpp"
+#include "op/vector_join_admission_ticket.hpp"
 #include "op/vector_join_block_task.hpp"
 #include "op/vector_join_chunk_sources.hpp"
 #include "op/vector_join_switches.hpp"
@@ -149,7 +150,7 @@ bool sirius_physical_vector_join_stream::build_side_ready_locked()
 //===----------------------------------------------------------------------===//
 void sirius_physical_vector_join_stream::ensure_initialized_locked()
 {
-  if (_initialized || _init_error) { return; }
+  if (_setup == setup_stage::done || _init_error) { return; }
   // The callers are the scheduler's hooks, which run where an exception ends the process (a
   // task's destructor re-evaluates the pipeline through them). A failure is kept instead, and the
   // one task scheduled for it throws it, which fails the query the way any task's error does.
@@ -173,7 +174,21 @@ void sirius_physical_vector_join_stream::ensure_initialized_locked()
 
 void sirius_physical_vector_join_stream::initialize_locked()
 {
-  if (!build_side_ready_locked()) { return; }
+  if (_setup == setup_stage::sides) {
+    if (!build_side_ready_locked()) { return; }
+    open_sides_locked();
+    bool const own_lists = _request.statement_clusters > 0 && _build_side != nullptr &&
+                           _sirius_ctx != nullptr && _corpus->num_chunks() > 0;
+    _setup = own_lists ? setup_stage::lists : setup_stage::tasks;
+  }
+  if (_setup == setup_stage::tasks) {
+    plan_tasks_locked();
+    _setup = setup_stage::done;
+  }
+}
+
+void sirius_physical_vector_join_stream::open_sides_locked()
+{
   if (_scan_manager == nullptr) {
     throw std::runtime_error("[sirius_physical_vector_join_stream] no scan manager set");
   }
@@ -347,7 +362,6 @@ void sirius_physical_vector_join_stream::initialize_locked()
     for (std::size_t i = 0; i < _corpus->num_chunks(); ++i) {
       _max_chunk_bytes = std::max(_max_chunk_bytes, _corpus->chunk_bytes(i));
     }
-    if (_request.statement_clusters > 0) { build_statement_lists_locked(); }
   } else if (_centroids != nullptr && _request.build_cluster_column.empty()) {
     // Lists mode: the corpus is the cluster-ordered copy, and the pin stays behind only as the
     // row space that copy's neighbour ids are reported in.
@@ -386,7 +400,10 @@ void sirius_physical_vector_join_stream::initialize_locked()
     _corpus = make_gpu_pinned_chunk_source(
       *right_pin, right.column, vss::pinned_entry_gpu_space(*right_pin));
   }
+}
 
+void sirius_physical_vector_join_stream::plan_tasks_locked()
+{
   // Row counts per chunk are not known until a chunk is staged, so the neighbor-id base is
   // accumulated while streaming rather than pre-summed. The total comes from the pin, or on
   // the build path from the materialized batches, which report rows without being staged.
@@ -396,7 +413,7 @@ void sirius_physical_vector_join_stream::initialize_locked()
       _right_total_rows += static_cast<std::int64_t>(_corpus->chunk_rows(i));
     }
   } else {
-    _right_total_rows = static_cast<std::int64_t>(right_pin->num_rows);
+    _right_total_rows = static_cast<std::int64_t>(_right_pin->num_rows);
   }
 
   _corpus->count_reads();
@@ -485,7 +502,6 @@ void sirius_physical_vector_join_stream::initialize_locked()
     }
   }
   if (_request.search_mode == vss::vector_join_search_mode::index) { prepare_index_join_locked(); }
-  _initialized = true;
 }
 
 void sirius_physical_vector_join_stream::register_host_lists_locked()
@@ -591,9 +607,39 @@ void sirius_physical_vector_join_stream::search_unclustered_or_fail(std::string 
                why.c_str());
 }
 
-void sirius_physical_vector_join_stream::build_statement_lists_locked()
+std::unique_ptr<operator_data> sirius_physical_vector_join_stream::lists_task_input_locked()
 {
-  if (_sirius_ctx == nullptr || _corpus == nullptr || _corpus->num_chunks() == 0) { return; }
+  auto input = std::make_unique<vector_join_stream_input>(0, 0);
+  input->set_builds_lists();
+  if (auto const gpus =
+        _sirius_ctx->get_memory_manager().get_memory_spaces_for_tier(cucascade::memory::Tier::GPU);
+      !gpus.empty()) {
+    input->set_preferred_device_id(gpus.front()->get_device_id());
+  }
+  // Its release asks the task creator for the join's own tasks.
+  _admission->pipeline = get_pipeline();
+  {
+    std::lock_guard<std::mutex> const admission_lock(_admission->mutex);
+    ++_admission->in_flight;
+  }
+  input->set_ticket(std::make_shared<admission_ticket>(_admission));
+  return input;
+}
+
+std::unique_ptr<operator_data> sirius_physical_vector_join_stream::run_lists_task(
+  vector_join_stream_input const& input)
+{
+  build_statement_lists();
+  std::lock_guard<std::mutex> const lg(_op_mutex);
+  _setup = setup_stage::tasks;
+  ensure_initialized_locked();
+  if (_init_error) { std::rethrow_exception(_init_error); }
+  return std::make_unique<vector_join_stream_output>(
+    std::vector<std::shared_ptr<cucascade::data_batch>>{}, input.left_idx(), input.ticket());
+}
+
+void sirius_physical_vector_join_stream::build_statement_lists()
+{
   vector_join_debug_wall_time const wall{"statement lists"};
   vss::statement_lists built;
   try {
@@ -601,11 +647,18 @@ void sirius_physical_vector_join_stream::build_statement_lists_locked()
       throw std::runtime_error("SIRIUS_VSS_TEST_LISTS_DECLINE=1");
     }
     built = vss::build_statement_lists(
-      *_sirius_ctx, *_corpus, _request.dim, _request.metric, _request.statement_clusters);
+      *_sirius_ctx, *_corpus, _request.dim, _request.metric, _request.statement_clusters, [this] {
+        stop_if_query_ended();
+      });
+  } catch (duckdb::InterruptException const&) {
+    throw;
   } catch (std::exception const& e) {
+    // A wait for memory ends with an error of its own when the query does.
+    stop_if_query_ended();
     search_unclustered_or_fail(e.what());
     return;
   }
+  std::lock_guard<std::mutex> const lg(_op_mutex);
   _statement_centroids = std::move(built.centroids);
   _statement_lists     = std::move(built.lists);
   _centroids           = _statement_centroids.get();

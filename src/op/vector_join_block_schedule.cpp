@@ -528,6 +528,9 @@ std::optional<task_creation_hint> sirius_physical_vector_join_stream::get_next_t
     if (_init_error_task_issued) { return std::nullopt; }
     return task_creation_hint{TaskCreationHint::READY, this};
   }
+  if (_setup == setup_stage::lists) { return task_creation_hint{TaskCreationHint::READY, this}; }
+  // The release of the task that builds the lists re-arms this operator.
+  if (_setup == setup_stage::building_lists) { return std::nullopt; }
   if (_pair_schedule) {
     // A task's release re-arms this operator, so nothing waits here that a running task will not
     // wake: a build about to publish, a block's last pair, or a free place under the cap.
@@ -557,6 +560,8 @@ bool sirius_physical_vector_join_stream::all_ports_empty()
   ensure_initialized_locked();
   // Not empty until the task carrying the error has failed the query.
   if (_init_error) { return false; }
+  // Nor until the task that builds the lists has planned the join's own.
+  if (_setup != setup_stage::done) { return false; }
   if (_pair_schedule) { return _pair_schedule->exhausted(); }
   return _next_left >= num_tasks();
 }
@@ -571,6 +576,11 @@ std::unique_ptr<operator_data> sirius_physical_vector_join_stream::get_next_task
     _init_error_task_issued = true;
     return std::make_unique<vector_join_stream_input>(0, 0);
   }
+  if (_setup == setup_stage::lists) {
+    _setup = setup_stage::building_lists;
+    return lists_task_input_locked();
+  }
+  if (_setup == setup_stage::building_lists) { return nullptr; }
   if (_pair_schedule) { return next_pair_step_locked(); }
   if (_next_left >= num_tasks()) { return nullptr; }
 
