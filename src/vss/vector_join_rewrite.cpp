@@ -3228,6 +3228,46 @@ class rewriter {
     return true;
   }
 
+  /// Whether @p scan under @p op may give each of its rows once per probe row it matches: every
+  /// operator between treats a row by itself, dropping it, passing it up, or joining it to rows of
+  /// other tables. A window, a limit or a DISTINCT would see the other rows, and an outer join
+  /// would fill in for a row the vector join dropped. @p op itself is looked at too.
+  static bool scan_rows_pass_independently(LogicalOperator& op, LogicalOperator const* scan)
+  {
+    if (&op == scan) { return true; }
+    std::size_t at = 0;
+    while (at < op.children.size() && !contains(*op.children[at], scan)) {
+      ++at;
+    }
+    if (at == op.children.size()) { return false; }
+    switch (op.type) {
+      case LogicalOperatorType::LOGICAL_FILTER:
+      case LogicalOperatorType::LOGICAL_CROSS_PRODUCT: break;
+      case LogicalOperatorType::LOGICAL_ANY_JOIN:
+      case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
+      case LogicalOperatorType::LOGICAL_DELIM_JOIN: {
+        using duckdb::JoinType;
+        auto const type = op.Cast<duckdb::LogicalJoin>().join_type;
+        bool const left = type == JoinType::LEFT || type == JoinType::SEMI ||
+                          type == JoinType::ANTI || type == JoinType::MARK ||
+                          type == JoinType::SINGLE;
+        bool const right =
+          type == JoinType::RIGHT || type == JoinType::RIGHT_SEMI || type == JoinType::RIGHT_ANTI;
+        if (type != JoinType::INNER && !(at == 0 && left) && !(at == 1 && right)) { return false; }
+        break;
+      }
+      default: return false;
+    }
+    return scan_rows_pass_independently(*op.children[at], scan);
+  }
+
+  static bool contains(LogicalOperator& op, LogicalOperator const* node)
+  {
+    return &op == node || std::any_of(op.children.begin(), op.children.end(), [&](auto& child) {
+      return contains(*child, node);
+    });
+  }
+
   bool build_on_pinned_table(unique_ptr<LogicalOperator>& slot,
                              unique_ptr<LogicalOperator>& probe,
                              unique_ptr<LogicalOperator>& corpus,
@@ -3243,7 +3283,7 @@ class rewriter {
     if (get_slot == nullptr) { return false; }
     auto& scan = (*get_slot)->Cast<duckdb::LogicalGet>();
     auto table = scan.GetTable();
-    if (!table) { return false; }
+    if (!table || !scan_rows_pass_independently(*corpus, get_slot->get())) { return false; }
     // Projection maps between the corpus root and the scan select child columns by position,
     // and the join that replaces the scan lays its columns out differently. They only prune, and
     // everything above refers to columns by binding, so they are dropped on that path.

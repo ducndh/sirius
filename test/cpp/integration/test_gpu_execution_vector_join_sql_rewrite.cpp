@@ -2525,3 +2525,29 @@ TEST_CASE_METHOD(SqlRewriteFixture,
     require_answer_matches_duckdb(*con, sql + ";");
   }
 }
+
+TEST_CASE_METHOD(SqlRewriteFixture,
+                 "a corpus under an outer join or a window is joined with its rows as they are",
+                 "[integration][gpu_execution][array][vss][vector_join][sql_rewrite]")
+{
+  // Half of these ids are in sr_corpus.
+  run_ok("CREATE TABLE sr_some AS SELECT (i * 1000)::INTEGER AS id FROM range(40) t(i);");
+  SqlRewriteTables tables(*this);
+  std::string const corpus = GENERATE(
+    as<std::string>{},
+    "(SELECT s.id AS sid, r.* FROM sr_some s LEFT JOIN sr_corpus r ON s.id = r.id)",
+    "(SELECT s.id AS sid, r.* FROM sr_corpus r RIGHT JOIN sr_some s ON s.id = r.id)",
+    "(SELECT s.id AS sid, r.* FROM sr_some s FULL JOIN sr_corpus r ON s.id = r.id)",
+    "(SELECT rank() OVER (ORDER BY id) AS sid, r.* FROM sr_corpus r)",
+    "(SELECT count(*) OVER (PARTITION BY cat) AS sid, r.* FROM sr_corpus r)",
+    "(SELECT s.id AS sid, r.* FROM sr_corpus r LEFT JOIN sr_some s ON s.id = r.id)",
+    "(SELECT r.cat AS sid, r.* FROM sr_corpus r WHERE r.id NOT IN (SELECT id FROM sr_some))",
+    "(SELECT r.cat AS sid, r.* FROM sr_corpus r WHERE r.id IN (SELECT id FROM sr_some))",
+    "(SELECT DISTINCT ON (r.cat) r.cat AS sid, r.* FROM sr_corpus r ORDER BY r.cat, r.id)",
+    "(SELECT r.cat AS sid, r.* FROM sr_corpus r ORDER BY r.id LIMIT 500)");
+  for (auto const* probe : {"sr_probe", "sr_one"}) {
+    require_answer_matches_duckdb(*con,
+                                  std::string{"SELECT q.id, x.id, x.sid FROM "} + probe + " q, " +
+                                    corpus + " x WHERE array_distance(q.vec, x.vec) <= 1.2;");
+  }
+}
