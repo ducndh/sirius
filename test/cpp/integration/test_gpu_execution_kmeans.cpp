@@ -4417,17 +4417,24 @@ std::size_t distance_mismatches(std::vector<std::pair<std::string, long long>> c
 
 // A corpus of @p n 128-wide rows whose values are multiples of 1/256, which half precision holds
 // exactly (by default; see half_exact), clustered by the join's own scan (512 centroids fit on a 5%
-// sample), and a probe table of n / 2 such rows: the shape of a disk-tier join.
+// sample), and a probe table of n / 2 such rows: the shape of a disk-tier join. The rows lie in
+// 2048 tight groups, so a row's neighbours share its cluster; not @p grouped, they are uniform, and
+// its neighbours lie in every cluster it probes.
 void create_scanned_join_tables(duckdb::Connection& con,
                                 std::string const& prefix,
                                 int n,
                                 int n_clusters                 = 512,
-                                std::optional<bool> half_exact = std::nullopt)
+                                std::optional<bool> half_exact = std::nullopt,
+                                bool grouped                   = true)
 {
   // By default exact in half precision, except in RUN_IN_EACH_TIER()'s general run.
   bool const exact_in_half = half_exact.value_or(!general_tier_run());
   // Not half-exact: thousandths, which half precision rounds.
   auto const gen = [&](std::string const& seed) -> std::string {
+    if (!grouped) {
+      return "list_transform(range(128), lambda d: (hash(i * 131 + d + " + seed + ") % " +
+             (exact_in_half ? "256)::FLOAT / 256.0" : "1000)::FLOAT / 1000.0") + ")::FLOAT[128]";
+    }
     return exact_in_half
              ? "list_transform(range(128), lambda d: ((hash((i % 2048) * 1000 + d) % 192) + "
                "(hash(i * 131 + d + " +
@@ -5555,8 +5562,8 @@ TEST_CASE("a scanned join that reads ahead into the next sweep gives DuckDB's an
   auto con = env.make_connection();
   ok_rows(con, "ATTACH " + scratch.file_literal("read_across.db") + " AS rac;");
   ok_rows(con, "USE rac;");
-  // Enough rows for the scan to give the corpus several chunks.
-  create_scanned_join_tables(con, "rac", 600000);
+  // Enough rows for the scan to give the corpus several chunks, each with some of a row's answer.
+  create_scanned_join_tables(con, "rac", 600000, 512, std::nullopt, /*grouped=*/false);
   struct unset_on_exit {
     ~unset_on_exit()
     {
