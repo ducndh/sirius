@@ -54,10 +54,7 @@
 #include <cucascade/memory/memory_space.hpp>
 
 #include <algorithm>
-#include <atomic>
-#include <chrono>
 #include <cstdint>
-#include <cstdio>
 #include <cstdlib>
 #include <deque>
 #include <functional>
@@ -228,20 +225,10 @@ std::vector<late_mat::unique_verdict> materialize_pin_batches(
 
   auto coalescer = ingestible.create_batch_coalescer();
 
-  // SIRIUS_PIN_PHASE_DEBUG prints where a pin's time went; it synchronizes after each decode,
-  // so only for attribution.
-  bool const timing     = std::getenv("SIRIUS_PIN_PHASE_DEBUG") != nullptr;
-  auto const* depth_env = std::getenv("SIRIUS_PIN_OVERLAP");
-  std::size_t depth     = depth_env == nullptr
-                            ? std::size_t{2}
-                            : static_cast<std::size_t>(std::strtoull(depth_env, nullptr, 10));
   // With a budget, the depth follows the first batch's size: each batch ahead holds its staging
   // and its decoded table, about twice its decoded bytes.
-  bool depth_sized  = depth_env != nullptr || options.in_flight_budget_bytes == 0;
-  auto const pin_t0 = std::chrono::steady_clock::now();
-  std::atomic<std::int64_t> decode_ns{0};
-  double finish_s = 0, wait_s = 0;
-  std::size_t batches = 0;
+  std::size_t depth = 2;
+  bool depth_sized  = options.in_flight_budget_bytes == 0;
 
   // Rows materialized so far, in emission order — feeds the chunk-contiguity
   // validation (duckdb-native pins only).
@@ -343,7 +330,6 @@ std::vector<late_mat::unique_verdict> materialize_pin_batches(
     std::unique_ptr<cudf::table> tbl;
     try {
       tbl = decode_table(*batch, *target, stream);
-      if (timing) { stream.sync(); }
     } catch (std::bad_alloc const&) {
       // The optional uniqueness copies belong to the thread finishing batches; it gives them back
       // and decodes this batch again. A decode stores nothing when it fails.
@@ -551,35 +537,16 @@ std::vector<late_mat::unique_verdict> materialize_pin_batches(
 
   // Up to `depth` batches are read and decoded on workers while this thread finishes the oldest
   // one, so file reads, both transfers and the decode of neighbouring batches overlap; batches are
-  // still finished in emission order. SIRIUS_PIN_OVERLAP sets the depth (a 38 GB pin on an RTX
-  // A5000 took 13.8 / 9.4 / 7.9 / 7.3 s at 0 / 1 / 2 / 3); 0 does each batch start to finish.
-  // Without it the depth fits the caller's budget, between 2 and 16: the reads only spread over
+  // still finished in emission order (a 38 GB pin on an RTX A5000 took 13.8 / 9.4 / 7.9 / 7.3 s at
+  // depth 0 / 1 / 2 / 3); 0, once memory has run out, does each batch start to finish. The depth
+  // fits the caller's budget, between 2 and 16: the reads only spread over
   // the ioctx's reactors when enough batches are in flight (Deep10M on the GPU, 4 reactors: 2
   // batches 0.47 s, 16 batches 0.23 s). Whatever the depth, a batch is read ahead only while the
   // GPU has free memory for it beside the others.
-  auto const since = [](auto t0) {
-    return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-  };
-  auto const timed_decode = [&](std::unique_ptr<op::scan::scan_info> b, int const gpu_id) {
-    auto const t0 = std::chrono::steady_clock::now();
-    auto decoded  = decode_batch(std::move(b), gpu_id);
-    decode_ns +=
-      std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0)
-        .count();
-    return decoded;
-  };
-  auto const timed_finish = [&](decoded_batch decoded) {
-    auto const t0 = std::chrono::steady_clock::now();
-    finish_batch(std::move(decoded));
-    finish_s += since(t0);
-    ++batches;
-  };
   std::deque<std::future<decoded_batch>> in_flight;
   auto const take_oldest = [&] {
-    auto const t0 = std::chrono::steady_clock::now();
-    auto decoded  = in_flight.front().get();
+    auto decoded = in_flight.front().get();
     in_flight.pop_front();
-    wait_s += since(t0);
     return decoded;
   };
   // Finishes the oldest batch. If its decode ran out of memory, the batches ahead of it may be what
@@ -602,9 +569,9 @@ std::vector<late_mat::unique_verdict> materialize_pin_batches(
       }
       depth = 0;
     }
-    timed_finish(std::move(oldest));
+    finish_batch(std::move(oldest));
     for (auto& dropped : ahead) {
-      timed_finish(std::move(dropped));
+      finish_batch(std::move(dropped));
     }
   };
   auto drain = [&] {
@@ -633,14 +600,14 @@ std::vector<late_mat::unique_verdict> materialize_pin_batches(
     if (depth == 0 || (ready && !ready->tbl) || free_bytes / per_batch < in_flight.size() + 2) {
       if (ready) { finish_oldest(std::move(*ready)); }
       drain();
-      timed_finish(timed_decode(std::move(batch), gpu_id));
+      finish_batch(decode_batch(std::move(batch), gpu_id));
       return;
     }
     in_flight.push_back(
-      std::async(std::launch::async, [&timed_decode, gpu_id, b = std::move(batch)]() mutable {
-        return timed_decode(std::move(b), gpu_id);
+      std::async(std::launch::async, [&decode_batch, gpu_id, b = std::move(batch)]() mutable {
+        return decode_batch(std::move(b), gpu_id);
       }));
-    if (ready) { timed_finish(std::move(*ready)); }
+    if (ready) { finish_batch(std::move(*ready)); }
   };
 
   while (!ingestible.has_processed_all_metadata()) {
@@ -657,17 +624,6 @@ std::vector<late_mat::unique_verdict> materialize_pin_batches(
     handle_batch(std::move(b));
   }
   drain();
-  if (timing) {
-    std::fprintf(stderr,
-                 "[pin-phases] %zu batches, %zu decodes in flight: decode %.3f s, finish %.3f s, "
-                 "waited for decode %.3f s, wall %.3f s\n",
-                 batches,
-                 depth,
-                 static_cast<double>(decode_ns.load()) * 1e-9,
-                 finish_s,
-                 wait_s,
-                 std::chrono::duration<double>(std::chrono::steady_clock::now() - pin_t0).count());
-  }
 
   if (std::any_of(options.probe_unique_columns.begin(),
                   options.probe_unique_columns.end(),

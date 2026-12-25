@@ -41,6 +41,7 @@
 #include "vss/pinned_column.hpp"
 #include "vss/settle_spares.hpp"
 #include "vss/sirius_physical_vector_join_stream.hpp"
+#include "vss/test_hooks.hpp"
 #include "vss/vector_join.hpp"
 #include "vss/vector_join_materialized_side.hpp"
 
@@ -155,8 +156,7 @@ void sirius_physical_vector_join_stream::ensure_initialized_locked()
   // task's destructor re-evaluates the pipeline through them). A failure is kept instead, and the
   // one task scheduled for it throws it, which fails the query the way any task's error does.
   try {
-    // SIRIUS_VSS_TEST_SETUP_OOM=1 (tests only): what the setup allocates does not fit.
-    if (auto const* v = std::getenv("SIRIUS_VSS_TEST_SETUP_OOM"); v != nullptr && *v == '1') {
+    if (vss::hooks::setup_oom.is("1")) {
       throw rmm::out_of_memory("injected vector join setup shortage");
     }
     initialize_locked();
@@ -642,7 +642,7 @@ void sirius_physical_vector_join_stream::build_statement_lists()
   vector_join_debug_wall_time const wall{"statement lists"};
   vss::statement_lists built;
   try {
-    if (auto const* v = std::getenv("SIRIUS_VSS_TEST_LISTS_DECLINE"); v != nullptr && *v == '1') {
+    if (vss::hooks::lists_decline.is("1")) {
       throw std::runtime_error("SIRIUS_VSS_TEST_LISTS_DECLINE=1");
     }
     built = vss::build_statement_lists(

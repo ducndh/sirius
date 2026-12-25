@@ -140,7 +140,6 @@ struct block_shape {
   std::size_t probe_read_bytes{0};
   std::size_t planned_blocks{0};
   std::int64_t widest_block_rows{0};
-  bool gemm_search{true};
   bool scan_bounded{true};
   bool settle_off_walk{true};
   /// Corpus chunks read ahead of the walk, 0 when it reads none ahead.

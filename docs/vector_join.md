@@ -60,7 +60,7 @@ distance to its neighbours. On rows far from the origin and close to each other 
 FP32 rows. `SIRIUS_VSS_HALF_EXACT_DISTANCES=1` reports FP32 distances instead, at the cost of
 reading the FP32 rows of every reported pair at the end of each probe block (measured on 32.2M
 rows on a SATA drive: 4,660 s against 2,983 s).
-`SIRIUS_VSS_TIER_HALF=0` (or `SIRIUS_VSS_PRESET=fp32-tier`) keeps the corpus in FP32. Every other
+`SIRIUS_VSS_TIER_HALF=0` keeps the corpus in FP32. Every other
 join (inner product, cosine, a best-match threshold join, a pinned corpus) computes its distances
 from the FP32 rows.
 

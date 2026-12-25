@@ -32,6 +32,7 @@
 #include "vss/cluster_lists.hpp"
 #include "vss/sirius_physical_vector_join_stream.hpp"
 #include "vss/staging_shortfall.hpp"
+#include "vss/test_hooks.hpp"
 #include "vss/vector_join_materialized_side.hpp"
 
 #include <cudf/column/column_view.hpp>
@@ -58,7 +59,6 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <deque>
 #include <exception>
 #include <functional>
@@ -69,7 +69,6 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
-#include <string_view>
 #include <system_error>
 #include <thread>
 #include <utility>
@@ -82,10 +81,8 @@ namespace sirius::op {
 cucascade::host_data_representation const& uncompressed_host_chunk(
   cucascade::idata_representation const& chunk);
 
-/// Chunks whose reads may be queued at once (SIRIUS_VSS_READ_AHEAD_DEPTH; 1 = only the next), and
-/// whether a thread of the task's reads them (SIRIUS_VSS_READ_AHEAD).
+/// Chunks whose reads may be queued at once (SIRIUS_VSS_READ_AHEAD_DEPTH; 1 = only the next).
 std::size_t chunk_read_ahead_depth();
-bool chunk_read_ahead_on();
 
 /// HOST-tier pin: each chunk is copied device-side on demand through the same converter
 /// the scan path uses, and freed when the caller drops the returned owner. Peak device
@@ -275,9 +272,7 @@ class source_chunk_source : public vector_chunk_source {
                            cucascade::memory::memory_space& space,
                            ::cuda::stream_ref stream)
   {
-    // SIRIUS_VSS_TEST_PROBE_READ_OOM=1 (tests only): every split read runs out of device memory.
-    if (auto const* oom = std::getenv("SIRIUS_VSS_TEST_PROBE_READ_OOM");
-        oom != nullptr && std::string_view{oom} == "1") {
+    if (vss::hooks::probe_read_oom.is("1")) {
       throw rmm::out_of_memory("injected out of memory reading a probe split");
     }
     auto const start  = std::chrono::steady_clock::now();
@@ -549,13 +544,11 @@ class chunk_read_ahead {
 
   /// Queues @p read and returns the ticket wait() takes for it. When it throws (no thread to be
   /// had, no memory to queue the read), nothing is queued and no ticket is taken, so wait() does
-  /// not wait for the read. SIRIUS_VSS_TEST_READER_THREAD_FAILS=1 (tests): the thread cannot be
-  /// made.
+  /// not wait for the read.
   std::uint64_t start(std::function<void()> read)
   {
     if (!_thread.joinable()) {
-      if (auto const* v = std::getenv("SIRIUS_VSS_TEST_READER_THREAD_FAILS");
-          v != nullptr && std::string_view{v} == "1") {
+      if (vss::hooks::reader_thread_fails.is("1")) {
         throw std::system_error(std::make_error_code(std::errc::resource_unavailable_try_again),
                                 "[sirius_physical_vector_join_stream] no reader thread");
       }

@@ -16,6 +16,8 @@
 
 #include "vss/raft_handles.hpp"
 
+#include "vss/test_hooks.hpp"
+
 #include <cudf/utilities/error.hpp>
 
 #include <raft/core/resource/cuda_stream.hpp>
@@ -51,7 +53,7 @@ bool planted_failure(char const* where)
   static std::mutex mutex;
   static std::string armed;
   static std::map<std::string, long long> left;
-  auto const* v = std::getenv("SIRIUS_VSS_TEST_HANDLE_FAILS");
+  auto const* v = hooks::handle_fails.value();
   std::lock_guard<std::mutex> const lock(mutex);
   if (v == nullptr) {
     armed.clear();

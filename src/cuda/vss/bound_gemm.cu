@@ -18,6 +18,7 @@
 #include "vss/bound_gemm.hpp"
 #include "vss/bound_gemm_cutlass.hpp"
 #include "vss/device_copy.hpp"
+#include "vss/test_hooks.hpp"
 
 #include <cudf/utilities/error.hpp>
 
@@ -42,7 +43,6 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
-#include <string_view>
 #include <type_traits>
 
 namespace sirius::vss {
@@ -838,15 +838,8 @@ int group_walk(int64_t row_bytes, int blocks_per_sm)
            : 1;
 }
 
-/// Probe-row counts up to this go to bound_filter_small_kernel (SIRIUS_VSS_SMALL_M overrides).
-int small_m_limit()
-{
-  static int const limit = [] {
-    auto const* v = std::getenv("SIRIUS_VSS_SMALL_M");
-    return v == nullptr ? 16 : std::clamp(std::atoi(v), 0, 16);
-  }();
-  return limit;
-}
+/// Probe-row counts up to this go to bound_filter_small_kernel.
+constexpr int kSmallM = 16;
 
 template <class T>
 bool launch_small(T const* x,
@@ -863,7 +856,7 @@ bool launch_small(T const* x,
                   bound_candidates& out,
                   ::cuda::stream_ref stream)
 {
-  if (m > small_m_limit() || dim > kSmallMaxDim) { return false; }
+  if (m > kSmallM || dim > kSmallMaxDim) { return false; }
   auto const grid = static_cast<unsigned>(grid_for(n, kSmallThreads));
   auto go         = [&](auto kernel) {
     kernel<<<grid, kSmallThreads, 0, stream.get()>>>(
@@ -1307,7 +1300,7 @@ void bound_filter_group(std::vector<bound_slice> const& slices,
   for (auto const& sl : slices) {
     if (sl.n == 0 || sl.m == 0) { continue; }
     std::size_t c = 5;
-    if (small_ok && sl.m <= small_m_limit()) {
+    if (small_ok && sl.m <= kSmallM) {
       c = sl.m <= 1 ? 0 : sl.m <= 2 ? 1 : sl.m <= 4 ? 2 : sl.m <= 8 ? 3 : 4;
     }
     classes[c].push_back(sl);
@@ -1452,16 +1445,14 @@ int bound_filter_compiled_generation()
 
 bool bound_filter_f16_uses_cutlass(int64_t dim)
 {
-  static std::string_view const impl = [] {
-    auto const* v = std::getenv("SIRIUS_VSS_BOUND_IMPL");
-    return v == nullptr ? std::string_view{} : std::string_view{v};
-  }();
+  static bool const fused   = hooks::bound_impl.is("fused");
+  static bool const cutlass = hooks::bound_impl.is("cutlass");
   // CUTLASS's mainloop steps 32 components and leaves what an access past the row would load
   // stale (its kNone clear option): a tail of 16 would be multiplied in as garbage.
-  if (impl == "fused" || dim % 32 != 0) { return false; }
+  if (fused || dim % 32 != 0) { return false; }
   // The kernel's body is empty in code compiled for an older generation.
   if (bound_filter_compiled_generation() < 8) { return false; }
-  if (impl == "cutlass") { return true; }
+  if (cutlass) { return true; }
   int device = 0, major = 0;
   CUDF_CUDA_TRY(cudaGetDevice(&device));
   CUDF_CUDA_TRY(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device));

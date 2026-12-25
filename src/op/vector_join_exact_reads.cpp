@@ -36,6 +36,7 @@
 #include "vss/host_lanes.hpp"
 #include "vss/settle_spares.hpp"
 #include "vss/sirius_physical_vector_join_stream.hpp"
+#include "vss/test_hooks.hpp"
 
 #include <cudf/utilities/error.hpp>
 
@@ -76,11 +77,9 @@ namespace sirius::op {
 /// A settle group holds up to this many distinct corpus rows and a piece as many distinct probe
 /// rows (128 MiB of each), and up to settle_piece_pairs() pairs: rows near duplicates of each
 /// other give many pairs over few rows, which would otherwise take a piece each few rows.
-/// SIRIUS_VSS_SETTLE_PIECE_ROWS=n (tests): n, for many groups and pieces.
 std::size_t sirius_physical_vector_join_stream::clustered_search::settle_piece_rows() const
 {
-  if (auto const* v = std::getenv("SIRIUS_VSS_SETTLE_PIECE_ROWS");
-      v != nullptr && std::atoll(v) > 0) {
+  if (auto const* v = vss::hooks::settle_piece_rows.value(); v != nullptr && std::atoll(v) > 0) {
     return static_cast<std::size_t>(std::atoll(v));
   }
   return std::max<std::size_t>(
@@ -88,11 +87,9 @@ std::size_t sirius_physical_vector_join_stream::clustered_search::settle_piece_r
 }
 
 /// The pairs' own device arrays (16 bytes a pair) stay at 16 MiB.
-/// SIRIUS_VSS_SETTLE_PIECE_PAIRS=n (tests): n.
 std::size_t sirius_physical_vector_join_stream::clustered_search::settle_piece_pairs() const
 {
-  if (auto const* v = std::getenv("SIRIUS_VSS_SETTLE_PIECE_PAIRS");
-      v != nullptr && std::atoll(v) > 0) {
+  if (auto const* v = vss::hooks::settle_piece_pairs.value(); v != nullptr && std::atoll(v) > 0) {
     return static_cast<std::size_t>(std::atoll(v));
   }
   return std::max(settle_piece_rows(), std::size_t{1} << 20);

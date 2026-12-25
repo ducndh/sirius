@@ -129,6 +129,7 @@
 #endif
 #include "telemetry/data_batch_probe.hpp"
 #include "util/segfault_backtrace.hpp"
+#include "util/test_options.hpp"
 #include "vss/cagra_join_index.hpp"
 #include "vss/cagra_partitions.hpp"
 #include "vss/cluster_lists.hpp"
@@ -136,7 +137,7 @@
 #include "vss/distance_metric.hpp"
 #include "vss/kmeans_functions.hpp"
 #include "vss/pinned_column.hpp"
-#include "vss/run_preset.hpp"
+#include "vss/test_hooks.hpp"
 #include "vss/vector_join_binding.hpp"
 #include "vss/vector_join_rewrite.hpp"
 #include "vss/vector_search.hpp"
@@ -165,12 +166,6 @@ constexpr char ENABLE_OPTIMIZER_PARAM_KEY[] = "enable_optimizer";
 
 namespace {
 
-bool test_options_enabled() noexcept
-{
-  auto const* value = std::getenv("SIRIUS_ENABLE_TEST_OPTIONS");
-  return value != nullptr && std::string_view{value} == "1";
-}
-
 /// Whether this build registers the settings and functions of distributed execution. A released
 /// extension (SIRIUS_DISTRIBUTION_DEFAULTS) does not: distributed Sirius runs from a source build.
 bool distributed_options_enabled() noexcept
@@ -187,7 +182,7 @@ void add_sirius_option(DBConfig& config,
                        std::string description,
                        Args&&... args)
 {
-  if (visibility == option_visibility::internal && !test_options_enabled()) { return; }
+  if (visibility == option_visibility::internal && !sirius::test_options_enabled()) { return; }
   if (visibility == option_visibility::distributed && !distributed_options_enabled()) { return; }
   if (visibility == option_visibility::internal) { description = "TEST ONLY: " + description; }
   config.AddExtensionOption(Identifier(name), description, std::forward<Args>(args)...);
@@ -6254,11 +6249,6 @@ static void LoadInternal(ExtensionLoader& loader)
 {
   logging_load_transaction logging_transaction;
   sirius::util::install_segfault_backtrace_handler();
-  try {
-    sirius::vss::apply_preset_from_env();
-  } catch (std::invalid_argument const& e) {
-    throw InvalidInputException(e.what());
-  }
 
   auto& db     = loader.GetDatabaseInstance();
   auto& config = DBConfig::GetConfig(db);
@@ -6334,6 +6324,16 @@ static void LoadInternal(ExtensionLoader& loader)
   if (!sirius_disabled) {
     publish_transparent_optimizer_mask(config);
     db.GetObjectCache().Put(SiriusRuntimeReady::KEY, make_shared_ptr<SiriusRuntimeReady>());
+  }
+  if (!sirius::test_options_enabled()) {
+    for (auto const& hook : sirius::vss::hooks::all) {
+      if (std::getenv(hook.name()) != nullptr) {
+        SIRIUS_LOG_WARN(
+          "{} is set and does nothing: it is a test hook, read only with "
+          "SIRIUS_ENABLE_TEST_OPTIONS=1",
+          hook.name());
+      }
+    }
   }
   logging_transaction.commit();
 }

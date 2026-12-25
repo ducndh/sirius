@@ -16,18 +16,18 @@
 
 #pragma once
 
+#include "vss/test_hooks.hpp"
+
 #include <cucascade/data/data_batch.hpp>
 #include <cucascade/data/data_repository.hpp>
 
 #include <algorithm>
 #include <cstdint>
-#include <cstdlib>
 #include <limits>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <string>
-#include <string_view>
 #include <vector>
 
 namespace sirius::vss {
@@ -108,12 +108,11 @@ class materialized_side_buffer {
       _repo      = &repo;
       _batch_ids = repo.get_batch_ids(/*partition_idx=*/0);
       // Any order is a correct corpus order -- what matters is that every stage uses the same
-      // one -- so reversing it must not change a single output row. That makes this switch a
+      // one -- so reversing it must not change a single output row. That makes this hook a
       // deterministic test for the property: whether the batches arrive in the table's order
       // is a race, so a test that waits for them to disagree passes for the wrong reason on
       // most runs. Reversing forces the disagreement that the race only sometimes produces.
-      const char* reverse = std::getenv("SIRIUS_VECTOR_JOIN_REVERSE_BUILD_ORDER");
-      if (reverse != nullptr && std::string_view{reverse} == "1") {
+      if (hooks::reverse_build_order.is("1")) {
         std::reverse(_batch_ids.begin(), _batch_ids.end());
       }
       _taken = true;

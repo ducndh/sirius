@@ -37,6 +37,7 @@
 #include "vss/pair_schedule.hpp"
 #include "vss/sirius_physical_vector_join_stream.hpp"
 #include "vss/size_limits.hpp"
+#include "vss/test_hooks.hpp"
 #include "vss/vector_join.hpp"
 #include "vss/vector_join_materialized_side.hpp"
 
@@ -159,15 +160,8 @@ std::size_t answer_columns_bytes(vss::materialized_side_buffer const& side,
 
 std::size_t host_memory_available()
 {
-  if (auto const* v = std::getenv("SIRIUS_VSS_TEST_HOST_FREE_BYTES"); v != nullptr) {
-    // A count of bytes, in any form strtod takes (1e9 as well as 1000000000).
-    char* end      = nullptr;
-    double const b = std::strtod(v, &end);
-    if (end == v || *end != '\0' || !(b >= 0.0) || !(b < 1.8e19)) {
-      throw std::invalid_argument(std::string("SIRIUS_VSS_TEST_HOST_FREE_BYTES='") + v +
-                                  "' is not a count of bytes");
-    }
-    return static_cast<std::size_t>(b);
+  if (auto const* v = vss::hooks::host_free_bytes.value(); v != nullptr) {
+    return static_cast<std::size_t>(std::strtod(v, nullptr));
   }
   std::size_t avail = std::numeric_limits<std::size_t>::max();
   auto const field  = [](char const* path, char const* format) -> std::optional<std::size_t> {
@@ -198,16 +192,6 @@ std::size_t host_memory_available()
   return avail;
 }
 
-namespace {
-
-bool topk_settle_overlap_enabled()
-{
-  auto const* v = std::getenv("SIRIUS_VSS_TOPK_SETTLE_OVERLAP");
-  return v == nullptr || std::string_view{v} != "0";
-}
-
-}  // namespace
-
 void sirius_physical_vector_join_stream::plan_probe_blocks_locked()
 {
   _blocks.clear();
@@ -226,12 +210,8 @@ void sirius_physical_vector_join_stream::plan_probe_blocks_locked()
   // slice (a GEMM and a selection, or a seed and its stretches), so pin-chunk tasks spread a large
   // probe side thin, and fewer, larger tasks run faster. A probe side of more than one chunk is
   // cut into blocks there too, sized to the room beside the lists (below).
-  // SIRIUS_VSS_DEVICE_BLOCKS=0 keeps one task per probe chunk.
   bool const device_lists = _lists != nullptr && _lists->tier == cucascade::memory::Tier::GPU &&
-                            _lists->offsets.size() > 2 && _num_left > 1 && [] {
-                              auto const* v = std::getenv("SIRIUS_VSS_DEVICE_BLOCKS");
-                              return v == nullptr || std::string_view{v} != "0";
-                            }();
+                            _lists->offsets.size() > 2 && _num_left > 1;
   // A threshold join holds no [n x k] answer per block, so blocks go where pair tasks do: its pairs
   // then leave as each pair task ends, split by probe chunk, instead of being kept to the block's
   // end.
@@ -364,16 +344,9 @@ void sirius_physical_vector_join_stream::plan_probe_blocks_locked()
       auto const room = static_cast<double>(
         spills ? hosts.front()->get_max_memory()
                : std::min(hosts.front()->get_max_memory(), hosts.front()->get_available_memory()));
-      auto const share_from_env = [](char const* name, double fallback) {
-        auto const* v = std::getenv(name);
-        return v != nullptr ? std::clamp(std::atof(v), 0.0, 0.85) : fallback;
-      };
-      auto const rows_share =
-        share_from_env("SIRIUS_VSS_BLOCK_ROWS_HOST_SHARE",
-                       _route_column ? kCarriedBlockRowsHostShare : kBlockRowsHostShare);
+      auto const rows_share = _route_column ? kCarriedBlockRowsHostShare : kBlockRowsHostShare;
       auto const cache_share =
-        _route_column ? share_from_env("SIRIUS_VSS_SETTLE_CACHE_HOST_SHARE", kSettleCacheHostShare)
-                      : 0.0;
+        _route_column && !vss::hooks::no_settle_cache.is("1") ? kSettleCacheHostShare : 0.0;
       // As many blocks hold their parts at once as walk, and one more that settles beside the next
       // walk.
       auto const live     = static_cast<double>(scanned_block_tasks() + 1);
@@ -480,9 +453,7 @@ bool sirius_physical_vector_join_stream::pair_tasks_wanted() const
   // then costs more than the reads it saves: Deep10M over host lists with 1M probes took 0.67 s in
   // one task per probe chunk, 0.90 s in pair tasks. Lists the host cannot keep come back from disk,
   // which is what pair tasks are for. SIRIUS_VSS_LIST_PAIR_TASKS=1 or 0 decides either way.
-  if (auto const* v = std::getenv("SIRIUS_VSS_LIST_PAIR_TASKS")) {
-    return std::string_view{v} != "0";
-  }
+  if (auto const* v = vss::hooks::list_pair_tasks.value()) { return std::string_view{v} != "0"; }
   if (_sirius_ctx == nullptr) { return true; }
   auto const hosts =
     _sirius_ctx->get_memory_manager().get_memory_spaces_for_tier(cucascade::memory::Tier::HOST);
@@ -642,10 +613,10 @@ bool sirius_physical_vector_join_stream::topk_settle_overlap_planned() const
 
 bool sirius_physical_vector_join_stream::topk_settle_overlap_possible() const
 {
-  return topk_settle_overlap_enabled() && _request.mode != vss::vector_join_mode::threshold &&
-         _lists == nullptr && _centroids != nullptr && _build_side != nullptr &&
-         _half_error_column.has_value() && _half_position_column.has_value() &&
-         _request.earlier_by.empty() && !_request.probe_scalar;
+  return !vss::hooks::topk_settle_overlap.is("0") &&
+         _request.mode != vss::vector_join_mode::threshold && _lists == nullptr &&
+         _centroids != nullptr && _build_side != nullptr && _half_error_column.has_value() &&
+         _half_position_column.has_value() && _request.earlier_by.empty() && !_request.probe_scalar;
 }
 
 std::size_t sirius_physical_vector_join_stream::topk_settle_bytes(std::size_t rows,
@@ -676,7 +647,7 @@ std::size_t sirius_physical_vector_join_stream::per_left_batch_estimate(std::siz
 
 std::size_t sirius_physical_vector_join_stream::host_pair_budget() const
 {
-  if (auto const* v = std::getenv("SIRIUS_VSS_PAIRS_TO_HOST_BUDGET"); v != nullptr) {
+  if (auto const* v = vss::hooks::pairs_to_host_budget.value(); v != nullptr) {
     return static_cast<std::size_t>(std::strtoull(v, nullptr, 10));
   }
   if (_sirius_ctx == nullptr) { return 0; }
@@ -697,11 +668,9 @@ std::size_t sirius_physical_vector_join_stream::host_pair_budget() const
 bool sirius_physical_vector_join_stream::scanned_search_reads_half(
   const vss::vector_join_request& request, std::int64_t n_clusters)
 {
-  auto const* bounded = std::getenv("SIRIUS_VSS_BOUND_GEMM");
   return (std::min<std::int64_t>(request.n_probes, n_clusters) > 1 ||
           request.mode == vss::vector_join_mode::threshold) &&
-         request.earlier_by.empty() && gemm_search_enabled() && scan_bounded_enabled() &&
-         (bounded == nullptr || std::strcmp(bounded, "0") != 0) &&
+         request.earlier_by.empty() && scan_bounded_enabled() &&
          vss::bound_filter_f16_supports(request.dim);
 }
 
@@ -730,10 +699,9 @@ block_planner sirius_physical_vector_join_stream::planner() const
   shape.probe_read_bytes = _probe_read_bytes;
   shape.planned_blocks   = _planned_blocks;
   shape.widest_block_rows = _widest_block_rows;
-  shape.gemm_search       = gemm_search_enabled();
   shape.scan_bounded      = scan_bounded();
-  shape.settle_off_walk   = settle_off_walk_enabled();
-  shape.read_ahead_depth  = chunk_read_ahead_on() ? chunk_read_ahead_depth() : 0;
+  shape.settle_off_walk   = !vss::hooks::settle_off_walk.is("0");
+  shape.read_ahead_depth  = chunk_read_ahead_depth();
   shape.block_tasks       = scanned_block_tasks();
   shape.pair_call_rows    = pair_call_rows(_request.dim);
   return block_planner{_request, shape};

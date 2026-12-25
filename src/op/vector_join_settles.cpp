@@ -41,6 +41,7 @@
 #include "vss/settle_spares.hpp"
 #include "vss/sirius_physical_vector_join_stream.hpp"
 #include "vss/table_rows.hpp"
+#include "vss/test_hooks.hpp"
 
 #include <cudf/column/column.hpp>
 #include <cudf/null_mask.hpp>
@@ -77,22 +78,10 @@
 
 namespace sirius::op {
 
-namespace {
-
-/// For tests: SIRIUS_VSS_TEST_SETTLE_RESERVATION_SHORT=1 finds the settle's reservation never free
-/// in full, so each block settles in its place on the room its walk had left.
-bool settle_reservation_short()
-{
-  auto const* v = std::getenv("SIRIUS_VSS_TEST_SETTLE_RESERVATION_SHORT");
-  return v != nullptr && std::string_view{v} == "1";
-}
-
-}  // namespace
-
-/// kHalfRadiusLogPairs, or SIRIUS_VSS_HALF_RADIUS_LOG_PAIRS (tests: a small log settles often).
+/// kHalfRadiusLogPairs, or the hook half_radius_log_pairs.
 std::size_t sirius_physical_vector_join_stream::clustered_search::read_half_radius_log_pairs()
 {
-  auto const* v = std::getenv("SIRIUS_VSS_HALF_RADIUS_LOG_PAIRS");
+  auto const* v = vss::hooks::half_radius_log_pairs.value();
   return v != nullptr ? std::max<std::size_t>(2, std::strtoull(v, nullptr, 10))
                       : kHalfRadiusLogPairs;
 }
@@ -628,7 +617,6 @@ void sirius_physical_vector_join_stream::clustered_search::settle_beside_next_wa
         stderr, "[vecjoin-phase] block %lld settles beside the next block's walk\n", block_number);
     }
   }
-  inject_test_oom("SIRIUS_VSS_TEST_SETTLE_OOM_ONE_IN", "in a k-NN block's settle");
 }
 
 bool sirius_physical_vector_join_stream::settle_beside_next_walk(
@@ -657,7 +645,8 @@ bool sirius_physical_vector_join_stream::settle_beside_next_walk(
   auto const held = topk_settle_held(static_cast<std::size_t>(rows), rows_on_device);
   auto const need = topk_settle_bytes(static_cast<std::size_t>(rows), rows_on_device) - held;
   gpu->reset_stream_reservation(stream);
-  auto reservation = settle_reservation_short() ? nullptr : space.make_reservation_or_null(need);
+  auto reservation =
+    vss::hooks::settle_reservation_short.is("1") ? nullptr : space.make_reservation_or_null(need);
   bool const whole = reservation != nullptr;
   if (!whole) {
     auto const walk_room = walk.stream_reservation > walk.stream_allocated

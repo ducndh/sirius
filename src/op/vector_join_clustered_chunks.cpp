@@ -113,7 +113,7 @@ vss::knn_result sirius_physical_vector_join_stream::clustered_search::rank_fp32(
   std::int64_t k,
   cuvs::distance::DistanceType metric)
 {
-  return gemm_search_enabled() && vss::gemm_search_supports(metric)
+  return vss::gemm_search_supports(metric)
            ? vss::gemm_topk(res, slice_view, queries, k, metric, mr)
            : vss::brute_force_knn_untrimmed(
                res, vss::brute_force_build(res, slice_view, metric), queries, k, mr);
@@ -300,9 +300,6 @@ void sirius_physical_vector_join_stream::clustered_search::search_chunk(std::siz
   // one end first.
   sync_stream_on_throw const staged_in_use{stream};
   read_further(ci);
-  if (pair_step == nullptr && block != nullptr) {
-    inject_test_oom("SIRIUS_VSS_TEST_WALK_OOM_ONE_IN", "in a block's walk");
-  }
   // Only sweep 1's filter over a scanned corpus reads the rows as stored.
   if (staged.half && !(plan.scan_f16 && sweep == 1 && !plan.direct_cosine)) {
     staged.half->set_stream(stream);
@@ -758,7 +755,7 @@ void sirius_physical_vector_join_stream::clustered_search::search_ranked_slice(
   auto const& slice_view   = rs.slice_view;
   auto const& queries_view = rs.queries_view;
   if (!plan.rescore && !plan.int8_search && !plan.f16_sweep0) { ++w.plain_slices; }
-  if (!plan.rescore && !plan.int8_search && gemm_search_enabled() && w.slices_screen.open() &&
+  if (!plan.rescore && !plan.int8_search && w.slices_screen.open() &&
       vss::exact_screen_applies(plan.ranked_metric, m, slice_rows)) {
     bool worthwhile = true;
     vss::screened_topk_fold(res,

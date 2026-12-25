@@ -16,10 +16,11 @@
 
 #include "vss/settle_spares.hpp"
 
+#include "vss/test_hooks.hpp"
+
 #include <cuda_runtime_api.h>
 
 #include <cstdlib>
-#include <string_view>
 #include <utility>
 
 namespace sirius::vss {
@@ -102,10 +103,7 @@ std::shared_ptr<void> settle_spares::take_pinned(std::size_t bytes)
 
 std::shared_ptr<void> settle_spares::take_ahead(std::size_t bytes)
 {
-  if (auto const* v = std::getenv("SIRIUS_VSS_TEST_SETTLE_AHEAD_FAILS");
-      v != nullptr && std::string_view{v} == "1") {
-    return nullptr;
-  }
+  if (hooks::settle_ahead_fails.is("1")) { return nullptr; }
   if (auto buffer = take_ahead()) { return buffer; }
   void* raw = nullptr;
   if (cudaMallocHost(&raw, bytes) != cudaSuccess) {

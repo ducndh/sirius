@@ -21,11 +21,11 @@
 #include "op/vector_join_switches.hpp"
 
 #include "cuda/vss/brute_force_search.hpp"
+#include "vss/test_hooks.hpp"
 
 #include <rmm/error.hpp>
 
 #include <algorithm>
-#include <atomic>
 #include <cstdint>
 #include <cstdlib>
 #include <string>
@@ -55,7 +55,7 @@ std::size_t scanned_block_tasks()
 /// it.
 std::int64_t pair_call_rows(std::int64_t dim)
 {
-  if (auto const* v = std::getenv("SIRIUS_VSS_PAIR_CALL_ROWS"); v != nullptr) {
+  if (auto const* v = vss::hooks::pair_call_rows.value(); v != nullptr) {
     return std::max<std::int64_t>(1, std::atoll(v));
   }
   return std::max<std::int64_t>(
@@ -64,47 +64,12 @@ std::int64_t pair_call_rows(std::int64_t dim)
                               (static_cast<std::size_t>(dim + 4) * sizeof(float))));
 }
 
-/// Whether the GEMM-ranked kernels replace cuVS where they can; SIRIUS_VSS_GEMM_TOPK=0 is the
-/// A/B switch back to cuVS for both the top-k and the threshold searches.
-bool gemm_search_enabled()
-{
-  static bool const enabled = [] {
-    auto const* v = std::getenv("SIRIUS_VSS_GEMM_TOPK");
-    return v == nullptr || std::string_view{v} != "0";
-  }();
-  return enabled;
-}
-
 /// Whether a clustered top-k join over a scanned corpus (no cluster lists) codes each staged chunk
 /// to FLOAT16 and runs the bounded search over it. SIRIUS_VSS_SCAN_BOUNDED=0 keeps the FP32 ranked
 /// search for every slice.
 bool scan_bounded_enabled()
 {
   auto const* v = std::getenv("SIRIUS_VSS_SCAN_BOUNDED");
-  return v == nullptr || std::string_view{v} != "0";
-}
-
-/// For tests: under @p var=n one call in about n throws as a shortage would, on a counter shared
-/// by every such call in the process.
-void inject_test_oom(char const* var, char const* where)
-{
-  auto const* v = std::getenv(var);
-  if (v == nullptr) { return; }
-  auto const one_in = std::strtoull(v, nullptr, 10);
-  if (one_in == 0) { return; }
-  static std::atomic<std::uint64_t> draws{0};
-  auto x = (draws.fetch_add(1) + 1) * 0x9E3779B97F4A7C15ull;
-  x      = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
-  x      = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
-  x ^= x >> 31;
-  if (x % one_in == 0) { throw rmm::out_of_memory(std::string("injected shortage ") + where); }
-}
-
-/// SIRIUS_VSS_SETTLE_OFF_WALK=0: a threshold pair task settles each full log of open pairs on its
-/// own thread, inside the walk, instead of on a thread beside it.
-bool settle_off_walk_enabled()
-{
-  auto const* v = std::getenv("SIRIUS_VSS_SETTLE_OFF_WALK");
   return v == nullptr || std::string_view{v} != "0";
 }
 

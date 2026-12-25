@@ -34,6 +34,7 @@
 #include "vss/device_copy.hpp"
 #include "vss/host_lanes.hpp"
 #include "vss/sirius_physical_vector_join_stream.hpp"
+#include "vss/test_hooks.hpp"
 #include "vss/vector_join.hpp"
 
 #include <cudf/utilities/error.hpp>
@@ -67,7 +68,6 @@
 #include <mutex>
 #include <set>
 #include <stdexcept>
-#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -119,12 +119,9 @@ void sirius_physical_vector_join_stream::block_task::load_rows()
       block->rows,
       dim,
       stream);
-    // SIRIUS_VSS_TEST_NO_HOST_ROOM=1 (tests only): the pool has no room for the block's rows.
-    auto const* no_room     = std::getenv("SIRIUS_VSS_TEST_NO_HOST_ROOM");
-    bool const test_no_room = no_room != nullptr && std::string_view{no_room} == "1";
-    st.probe_rows_on_host   = !test_no_room && st.host_rows->make_room_for_rows();
-    auto const room_end     = std::chrono::steady_clock::now();
-    std::size_t reading     = 0;
+    st.probe_rows_on_host = !vss::hooks::no_host_room.is("1") && st.host_rows->make_room_for_rows();
+    auto const room_end   = std::chrono::steady_clock::now();
+    std::size_t reading   = 0;
     double read_s = 0.0, append_s = 0.0;
     try {
       if (st.probe_rows_on_host) {
@@ -316,29 +313,17 @@ bool sirius_physical_vector_join_stream::block_task::load_pieces_concurrently(
       } const detach{gpu, ::cuda::stream_ref{stream.get()}, charged, &left_on_readers};
       auto const t0 = std::chrono::steady_clock::now();
       try {
-        // SIRIUS_VSS_TEST_PROBE_READER_DELAY_MS (tests only): a thread waits this long before it
-        // reads an odd piece of the block, so the piece after it comes in first.
-        if (auto const* delay = std::getenv("SIRIUS_VSS_TEST_PROBE_READER_DELAY_MS");
+        if (auto const* delay = vss::hooks::probe_reader_delay_ms.value();
             delay != nullptr && i % 2 == 1) {
           std::this_thread::sleep_for(std::chrono::milliseconds(std::strtoll(delay, nullptr, 10)));
         }
-        // SIRIUS_VSS_TEST_PROBE_READER_OOM=1 (tests only): every read on a thread runs out of
-        // device memory.
-        if (auto const* oom = std::getenv("SIRIUS_VSS_TEST_PROBE_READER_OOM");
-            oom != nullptr && std::string_view{oom} == "1") {
+        if (vss::hooks::probe_reader_oom.is("1")) {
           throw rmm::out_of_memory("injected out of memory reading a probe split on a thread");
         }
-        // SIRIUS_VSS_TEST_PROBE_READER_ERROR=1 (tests only): a thread's read of an odd piece
-        // fails with an error other than out of memory.
-        if (auto const* fail = std::getenv("SIRIUS_VSS_TEST_PROBE_READER_ERROR");
-            fail != nullptr && std::string_view{fail} == "1" && i % 2 == 1) {
+        if (i % 2 == 1 && vss::hooks::probe_reader_error.is("1")) {
           throw std::runtime_error("injected error reading a probe split on a thread");
         }
-        // SIRIUS_VSS_TEST_PROBE_READER_HOST_WAIT=1 (tests only): a thread's read of an even piece
-        // first holds 2 MiB of a HOST space and waits for more than the rest, which only a stop
-        // ends, or 60 s.
-        if (auto const* wait = std::getenv("SIRIUS_VSS_TEST_PROBE_READER_HOST_WAIT");
-            wait != nullptr && std::string_view{wait} == "1" && i % 2 == 0 && ctx != nullptr) {
+        if (ctx != nullptr && i % 2 == 0 && vss::hooks::probe_reader_host_wait.is("1")) {
           auto& memory = ctx->get_memory_manager();
           auto* host   = const_cast<cucascade::memory::memory_space*>(
             memory.get_memory_spaces_for_tier(cucascade::memory::Tier::HOST).front());

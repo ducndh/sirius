@@ -55,11 +55,12 @@
 #include "vss/join_result_shaping.hpp"
 #include "vss/pinned_column.hpp"
 #include "vss/routed_edges.hpp"
-#include "vss/run_preset.hpp"
 #include "vss/sirius_physical_vector_join_stream.hpp"
 #include "vss/size_limits.hpp"
 #include "vss/spilled_read.hpp"
 #include "vss/staging_shortfall.hpp"
+#include "vss/test_hooks.hpp"
+#include "vss/tier_switches.hpp"
 #include "vss/vector_clustering.hpp"
 
 #include <cudf/binaryop.hpp>
@@ -120,7 +121,6 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
-#include <string_view>
 #include <thread>
 #include <typeinfo>
 #include <utility>
@@ -417,27 +417,21 @@ cudf::column_view widened_chunk_view(rmm::device_buffer const& buffer,
                            {offsets_view, values_view}};
 }
 
-/// How single rows of a spilled batch are read: on @c threads threads, each read covering rows
-/// up to @c gap_rows apart and spanning fewer than @c span_rows rows. A drive serves many small
-/// reads in flight and a read of a few blocks in about the time of one.
-/// SIRIUS_VSS_ROW_READ_THREADS / _GAP / _SPAN override them; THREADS=16 GAP=0 reads one row a
-/// read on 16 threads.
+/// How single rows of a spilled batch are read: on @c threads threads
+/// (SIRIUS_VSS_ROW_READ_THREADS), each read covering rows up to @c gap_rows apart and spanning
+/// fewer than @c span_rows rows. A drive serves many small reads in flight and a read of a few
+/// blocks in about the time of one.
 struct row_read_shape {
   std::size_t threads{64};
-  std::int64_t gap_rows{4};
-  std::int64_t span_rows{64};
+  static constexpr std::int64_t gap_rows{4};
+  static constexpr std::int64_t span_rows{64};
 
   static row_read_shape from_env()
   {
     row_read_shape s;
-    auto const number = [](char const* name, std::int64_t fallback) {
-      auto const* v = std::getenv(name);
-      return v != nullptr && *v != '\0' ? std::strtoll(v, nullptr, 10) : fallback;
-    };
-    s.threads   = static_cast<std::size_t>(std::max<std::int64_t>(
-      1, number("SIRIUS_VSS_ROW_READ_THREADS", static_cast<std::int64_t>(s.threads))));
-    s.gap_rows  = std::max<std::int64_t>(0, number("SIRIUS_VSS_ROW_READ_GAP", s.gap_rows));
-    s.span_rows = std::max<std::int64_t>(1, number("SIRIUS_VSS_ROW_READ_SPAN", s.span_rows));
+    if (auto const* v = std::getenv("SIRIUS_VSS_ROW_READ_THREADS"); v != nullptr && *v != '\0') {
+      s.threads = static_cast<std::size_t>(std::max(1LL, std::strtoll(v, nullptr, 10)));
+    }
     return s;
   }
 };
@@ -466,8 +460,7 @@ class materialized_chunk_source : public vector_chunk_source {
       auto spaces =
         _ctx->get_memory_manager().get_memory_spaces_for_tier(cucascade::memory::Tier::HOST);
       if (!spaces.empty()) { _host_space = spaces.front(); }
-      auto const* to_disk = std::getenv("SIRIUS_VSS_TEST_CORPUS_TO_DISK");
-      _to_disk_first      = to_disk != nullptr && std::string_view{to_disk} == "1";
+      _to_disk_first = vss::hooks::corpus_to_disk.is("1");
     }
     if (_repo == nullptr) {
       throw std::runtime_error(
@@ -1118,12 +1111,6 @@ std::size_t chunk_read_ahead_depth()
 {
   auto const* v = std::getenv("SIRIUS_VSS_READ_AHEAD_DEPTH");
   return v != nullptr ? std::max<std::size_t>(1, std::strtoull(v, nullptr, 10)) : std::size_t{3};
-}
-
-bool chunk_read_ahead_on()
-{
-  auto const* v = std::getenv("SIRIUS_VSS_READ_AHEAD");
-  return v == nullptr || std::string_view{v} != "0";
 }
 
 std::size_t split_read_bytes(op::scan::deferred_splits::split const& split, std::int64_t dim)

@@ -117,14 +117,9 @@ struct lists_shape {
 
 /// codes_int8 and int8_search before the byte check of the probe: whether the search reads INT8
 /// codes, and whether the INT8 tensor-core search takes byte or INT8 lists. Throws for INT8 lists
-/// it cannot answer. @p gemm_search: SIRIUS_VSS_GEMM_TOPK; @p bound_gemm: SIRIUS_VSS_BOUND_GEMM.
-void plan_coded_search(search_plan& plan,
-                       lists_shape const& lists,
-                       std::int64_t dim,
-                       bool l2,
-                       bool radius_join,
-                       bool gemm_search,
-                       bool bound_gemm);
+/// it cannot answer.
+void plan_coded_search(
+  search_plan& plan, lists_shape const& lists, std::int64_t dim, bool l2, bool radius_join);
 
 /// What the bounded INT8 search's schedule is chosen from beside the plan and the lists.
 struct int8_bound_inputs {
@@ -134,10 +129,7 @@ struct int8_bound_inputs {
   bool radius_join{false};
   bool inner_product{false};
   bool cut_by_earlier{false};
-  bool bound_gemm{false};
   char const* seed_setting{nullptr};
-  char const* running_bound_setting{nullptr};
-  char const* int8_no_seed_setting{nullptr};
   char const* f16_no_seed_setting{nullptr};
   /// The device bytes free now; asked only when the rest allows a single list without a seed.
   std::function<std::size_t()> available_device_bytes;
@@ -157,8 +149,6 @@ struct f16_bound_inputs {
   /// A radius join over a corpus stored in half precision, which allows for the rows' rounding.
   bool half_radius{false};
   bool cut_by_earlier{false};
-  bool gemm_search{false};
-  bool bound_gemm{false};
   /// SIRIUS_VSS_SCAN_BOUNDED.
   bool scan_bounded{false};
   /// Each scanned chunk's largest rounding error in half precision; infinite for a row past
@@ -189,14 +179,13 @@ struct sweep0_rule {
 };
 /// Whether sweep 0 ranks each row's nearest cluster rather than seeding it, from the probe rows
 /// each list is nearest to (@p nearest_rows) and the lists' @p offsets. @p how is
-/// SIRIUS_VSS_SWEEP0 (null for auto), @p threshold_setting SIRIUS_VSS_SWEEP0_SLICE_MACS.
+/// SIRIUS_VSS_SWEEP0 (null for auto).
 [[nodiscard]] sweep0_rule rank_sweep0(std::span<std::int64_t const> offsets,
                                       std::span<std::int64_t const> nearest_rows,
                                       std::int64_t k,
                                       std::int64_t dim,
                                       char const* how,
-                                      char const* threshold_setting,
-                                      double default_threshold);
+                                      double threshold);
 
 /// What sweep 0's form is chosen from beside the plan and the lists.
 struct sweep0_inputs {
@@ -205,8 +194,6 @@ struct sweep0_inputs {
   bool seed_enabled{false};
   /// The INT8 search's sweep 0 may be seeded (plan_int8_bound()).
   bool int8_seedable{false};
-  char const* f16_gemm_setting{nullptr};
-  char const* code_bound_setting{nullptr};
 };
 /// seed, f16_sweep0 and sweep0_bound_from_codes, from f16_bounded, scan_f16, bounded,
 /// running_bound_rows and ranked_sweep0.
@@ -217,7 +204,7 @@ void plan_rescore(
   search_plan& plan, bool radius_join, bool score_read, bool best_only, bool inner_product);
 
 /// sqrt_at_end, radius_bound and gap_rescore, from any_bounded, rescore and the metric and radius.
-void plan_bound_checks(search_plan& plan, bool radius_join, char const* gap_rescore_setting);
+void plan_bound_checks(search_plan& plan, bool radius_join);
 
 /// What the grouped launches need to know of the lists and the kernel.
 struct grouping_inputs {
@@ -229,8 +216,6 @@ struct grouping_inputs {
   /// cutlass_tiles).
   std::int64_t group_slice_bytes{0};
   std::int64_t dim{0};
-  char const* m_max_setting{nullptr};
-  char const* work_max_setting{nullptr};
 };
 /// group_launch, bounded_group, group_m_max, group_work_max and group_slice_rows, from scan_f16.
 void plan_grouping(search_plan& plan, grouping_inputs const& in);
@@ -248,10 +233,6 @@ void plan_host_pairs(search_plan& plan,
 /// lists_on_host, keep_chunks and stretch_sweep0, from any_bounded, seed and running_bound_rows.
 /// @p lists_in_host_memory: the lists' tier is the host's; @p may_keep: the block is the join's
 /// only one and small next to the device, or not a planned block.
-void plan_chunks(search_plan& plan,
-                 bool lists_in_host_memory,
-                 bool radius_join,
-                 bool may_keep,
-                 char const* seed_tighten_setting);
+void plan_chunks(search_plan& plan, bool lists_in_host_memory, bool radius_join, bool may_keep);
 
 }  // namespace sirius::op

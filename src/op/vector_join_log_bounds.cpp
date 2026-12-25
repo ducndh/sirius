@@ -29,9 +29,10 @@
 #include "vss/contender_log.hpp"
 #include "vss/device_copy.hpp"
 #include "vss/half_tier.hpp"
-#include "vss/run_preset.hpp"
 #include "vss/settle_spares.hpp"
 #include "vss/sirius_physical_vector_join_stream.hpp"
+#include "vss/test_hooks.hpp"
+#include "vss/tier_switches.hpp"
 
 #include <cudf/utilities/error.hpp>
 
@@ -277,7 +278,7 @@ void sirius_physical_vector_join_stream::clustered_search::keep_half_contenders(
 /// settled then (settle_crowded_tail()); 16 when unset, 0 turns the caps off.
 std::size_t sirius_physical_vector_join_stream::clustered_search::row_cap_multiple() const
 {
-  auto const* v = vss::switch_value("SIRIUS_VSS_HALF_ROW_CAP");
+  auto const* v = vss::hooks::half_row_cap.value();
   return v == nullptr ? 16 : static_cast<std::size_t>(std::strtoull(v, nullptr, 10));
 }
 
@@ -286,7 +287,7 @@ std::size_t sirius_physical_vector_join_stream::clustered_search::row_cap_multip
 /// row past c k pairs whatever it removes.
 bool sirius_physical_vector_join_stream::clustered_search::row_cap_adapts()
 {
-  return vss::switch_value("SIRIUS_VSS_HALF_ROW_CAP") == nullptr;
+  return vss::hooks::half_row_cap.value() == nullptr;
 }
 
 void sirius_physical_vector_join_stream::clustered_search::ensure_half_caps()

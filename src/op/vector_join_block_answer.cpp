@@ -39,6 +39,7 @@
 #include "vss/raft_handles.hpp"
 #include "vss/sirius_physical_vector_join_stream.hpp"
 #include "vss/size_limits.hpp"
+#include "vss/test_hooks.hpp"
 #include "vss/vector_join.hpp"
 
 #include <cudf/binaryop.hpp>
@@ -81,26 +82,10 @@
 #include <new>
 #include <stdexcept>
 #include <string>
-#include <string_view>
 #include <utility>
 #include <vector>
 
 namespace sirius::op {
-
-namespace {
-
-/// SIRIUS_VSS_PAIR_HOST_BOUND=0 turns the bound off: the host pool's out-of-memory goes to the
-/// engine as it is.
-bool pair_host_bound_enabled()
-{
-  static bool const on = [] {
-    auto const* v = std::getenv("SIRIUS_VSS_PAIR_HOST_BOUND");
-    return v == nullptr || std::string_view{v} != "0";
-  }();
-  return on;
-}
-
-}  // namespace
 
 sirius_physical_vector_join_stream::block_task::block_task(sirius_physical_vector_join_stream& op,
                                                            block_state& state,
@@ -203,12 +188,6 @@ void sirius_physical_vector_join_stream::block_task::refuse_what_cannot_run()
         " GiB); ask for a smaller k or join fewer probe rows at a time");
     }
   }
-
-  if (ip && !gemm_search_enabled()) {
-    throw std::runtime_error(
-      "[sirius_physical_vector_join_stream] an inner-product join runs only through the GEMM "
-      "search, which SIRIUS_VSS_GEMM_TOPK=0 turns off");
-  }
 }
 
 /// Sets up what a threshold join's pairs go through, and a keyed join's keys.
@@ -225,7 +204,7 @@ void sirius_physical_vector_join_stream::block_task::prepare_answer()
   // Pairs stay on the device while closing them (a concatenate, as much again) and the next
   // search still fit in what this task can allocate; past that they move to host. A fixed share
   // of the device would move answers that fit, which costs a copy each way.
-  if (auto const* env = std::getenv("SIRIUS_VSS_RADIUS_FLUSH_PAIRS")) {
+  if (auto const* env = vss::hooks::radius_flush_pairs.value()) {
     flush_pairs = std::max<std::int64_t>(1, std::atoll(env));
   } else if (bound_pairs && host_space != nullptr) {
     flush_is_bound = true;
@@ -586,7 +565,6 @@ void sirius_physical_vector_join_stream::block_task::flush_radius()
         piece->to_mutable().convert_to<cucascade::host_data_representation>(
           sirius::converter_registry::get(), host_space, stream);
       } catch (std::bad_alloc const& e) {
-        if (!pair_host_bound_enabled()) { throw; }
         throw pair_host_shortfall(e.what());
       }
       found.offloaded.push_back(std::move(piece));
