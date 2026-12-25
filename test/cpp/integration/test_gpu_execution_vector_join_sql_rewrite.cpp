@@ -2866,6 +2866,137 @@ TEST_CASE_METHOD(SqlRewriteFixture,
 }
 
 TEST_CASE_METHOD(SqlRewriteFixture,
+                 "a prepared vector join holds nothing of a table once it is unpinned",
+                 "[integration][gpu_execution][array][vss][vector_join][sql_rewrite]")
+{
+  create_dedup_table(*this, "sr_kept", "INTEGER");
+  auto const ctx = con->context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
+  REQUIRE(ctx);
+  auto const gpu_spaces =
+    ctx->get_memory_manager().get_memory_spaces_for_tier(cucascade::memory::Tier::GPU);
+  REQUIRE_FALSE(gpu_spaces.empty());
+  auto const& space = *gpu_spaces.front();
+  auto const pin    = [&] {
+    run_ok("SELECT * FROM pin_table(name => 'sr_kept', tier => 'gpu', format => 'duckdb');");
+  };
+  run_ok("SET gpu_execution = false;");
+  auto const expected = sorted_rows(*con, lateral_topk("sr_kept", "sr_kept") + ";");
+  run_ok("SET gpu_execution = true;");
+  REQUIRE(expected.size() == 900 * 3);
+
+  // Every cluster is probed, so that each form's answer is the nearest rows.
+  struct form {
+    char const* label;
+    char const* arguments;
+    bool named;
+    bool lists;
+  };
+  auto const [label, arguments, named, lists] = GENERATE(
+    values<form>({{"brute force", "", false, false},
+                  {"lists of a named clustering",
+                   ", search_mode => 'approx', clustering => 'sr_kept_c', n_probes => 4",
+                   true,
+                   true},
+                  {"lists the join builds", ", n_clusters => 4, n_probes => 4", false, true}}));
+  bool const by_client = GENERATE(false, true);
+  INFO(label << (by_client ? ", prepared by the client" : ", PREPARE"));
+  std::string const topk =
+    std::string{
+      "SELECT left_id, right_id FROM sirius_knn_join('sr_kept', 'vec', 'sr_kept', 'vec', k => 3"} +
+    arguments + ")";
+  pin();
+  if (named) {
+    run_ok(
+      "SELECT * FROM sirius_kmeans_fit('sr_kept', 'vec', name => 'sr_kept_c', n_clusters => 4);");
+    run_ok("SELECT * FROM sirius_kmeans_build_lists('sr_kept', 'vec', 'sr_kept_c');");
+  }
+  std::vector<std::weak_ptr<void const>> held;
+  auto const watch = [&] {
+    auto const entry = ctx->get_scan_manager().find_pinned_entry("sr_kept");
+    REQUIRE(entry);
+    held.push_back(entry);
+    for (auto const& name : cached_lists(*this, "main", "sr_kept")) {
+      held.push_back(ctx->get_cuvs_index_cache().find(name + "::lists"));
+    }
+  };
+  duckdb::unique_ptr<duckdb::PreparedStatement> client;
+  if (by_client) {
+    client = con->Prepare(topk);
+    REQUIRE(client);
+    INFO(client->GetError());
+    REQUIRE_FALSE(client->HasError());
+  } else {
+    run_ok("PREPARE sr_kept_join AS " + topk + ";");
+  }
+  watch();
+  // Other connections' statements are counted too, so only the runs on the GPU are looked at.
+  auto const answer = [&] {
+    auto const before = sirius::test::get_transparent_execution_stats(*con);
+    std::vector<std::vector<std::string>> rows;
+    if (by_client) {
+      duckdb::vector<duckdb::Value> none;
+      auto const result = client->Execute(none);
+      REQUIRE_FALSE(result->HasError());
+      rows = collect_rows(*result, /*sort=*/true);
+    } else {
+      rows = sorted_rows(*con, "EXECUTE sr_kept_join;");
+    }
+    auto const after = sirius::test::get_transparent_execution_stats(*con);
+    CHECK(after.executions == before.executions + 1);
+    CHECK(after.runtime_fallbacks == before.runtime_fallbacks);
+    return rows;
+  };
+  auto const unpin = [&] {
+    run_ok("SELECT * FROM unpin_table('sr_kept');");
+    for (auto const& one : held) {
+      CHECK(one.expired());
+    }
+    held.clear();
+  };
+  // Never executed, then executed over a later pin.
+  unpin();
+  pin();
+  if (named) { run_ok("SELECT * FROM sirius_kmeans_build_lists('sr_kept', 'vec', 'sr_kept_c');"); }
+  CHECK(answer() == expected);
+  watch();
+  CHECK((held.size() > 1) == lists);
+
+  // Another connection unpins the table from within the statement's execution window.
+  duckdb::Connection other(*con->context->db);
+  REQUIRE_FALSE(other.Query("USE " + attach_alias + ";")->HasError());
+  std::string failed;
+  std::jthread unpinning;
+  {
+    sirius::test::vector_join::scoped_env slow;
+    slow.set("SIRIUS_VSS_CHUNK_SLOW_MS", "200");
+    sirius::test::scoped_recording_log_sink const restores_the_sink{"info"};
+    auto const sink =
+      std::make_shared<acting_log_sink>("reusing finalize-validated Sirius plan", [&] {
+        unpinning = std::jthread([&] {
+          auto const result = other.Query("SELECT * FROM unpin_table('sr_kept');");
+          if (result->HasError()) { failed = result->GetError(); }
+        });
+      });
+    sirius::log::set_sink(sink, sirius::log::level::info);
+    auto const rows = answer();
+    REQUIRE(sink->acted());
+    unpinning.join();
+    CHECK(rows == expected);
+  }
+  CHECK(failed == "");
+  for (auto const& one : held) {
+    CHECK(one.expired());
+  }
+  auto const free_before = space.get_available_memory();
+  if (by_client) {
+    client.reset();
+  } else {
+    run_ok("DEALLOCATE sr_kept_join;");
+  }
+  CHECK(space.get_available_memory() == free_before);
+}
+
+TEST_CASE_METHOD(SqlRewriteFixture,
                  "a cancelled build of lists leaves no clustering behind",
                  "[integration][gpu_execution][array][vss][vector_join][sql_rewrite]")
 {

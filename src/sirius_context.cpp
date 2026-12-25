@@ -3105,6 +3105,10 @@ RebindQueryInfo SiriusContext::OnFinalizePrepare(ClientContext& context,
       }
       throw InterruptException();
     }
+    // Each EXECUTE plans the statement again (OnRebindPreparedStatement), so a PREPARE's plan was
+    // only checked. Kept, a vector join's would hold its cluster lists, and the pinned vectors they
+    // index, until DEALLOCATE.
+    if (target != &statement) { validated.plan.reset(); }
 
     // Stash DuckDB's CPU plan before overwriting it, wrapped in a minimal
     // PreparedStatementData. On a runtime GPU failure PhysicalSiriusExecution runs
