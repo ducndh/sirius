@@ -534,6 +534,18 @@ void sirius_physical_vector_join_stream::stop_if_query_ended() const
 }
 
 std::unique_ptr<operator_data> sirius_physical_vector_join_stream::execute(
+  const operator_data& input_data, ::cuda::stream_ref stream)
+{
+  try {
+    return execute_once(input_data, stream);
+  } catch (row_past_half_range const& e) {
+    SIRIUS_LOG_INFO("{}", e.what());
+  }
+  stream.sync();
+  return execute_once(input_data, stream);
+}
+
+std::unique_ptr<operator_data> sirius_physical_vector_join_stream::execute_once(
   const operator_data& input_data, ::cuda::stream_ref stream_ref)
 {
   auto const* join_in = dynamic_cast<const vector_join_stream_input*>(&input_data);

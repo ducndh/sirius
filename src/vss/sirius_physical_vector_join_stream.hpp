@@ -607,8 +607,16 @@ class sirius_physical_vector_join_stream : public sirius_physical_partition_cons
   /// returns the finished `[n_left * k]` result.
   std::unique_ptr<operator_data> execute(const operator_data& input_data,
                                          ::cuda::stream_ref stream) override;
-  /// execute()'s work; execute() adds a probe block's admission and what its running out of
-  /// memory changes.
+  /// Thrown by a search that filters in half precision at a corpus row past half's range, with
+  /// _searches_fp32 set: execute() runs the task again.
+  struct row_past_half_range : std::runtime_error {
+    using std::runtime_error::runtime_error;
+  };
+  /// One run of execute().
+  std::unique_ptr<operator_data> execute_once(const operator_data& input_data,
+                                              ::cuda::stream_ref stream);
+  /// execute_once()'s work; execute_once() adds a probe block's admission and what its running out
+  /// of memory changes.
   std::unique_ptr<operator_data> execute_task(const operator_data& input_data,
                                               ::cuda::stream_ref stream);
   /// execute() for a pair task: execute_task(), then note_pair_out_of_memory() where it ran out.
@@ -1018,6 +1026,9 @@ class sirius_physical_vector_join_stream : public sirius_physical_partition_cons
   std::vector<float> _half_row_error;
   std::vector<float> _half_chunk_error;
   std::shared_ptr<std::atomic<bool> const> _rows_past_half_range;
+  /// A row past half's range that a search met, where nothing looked at the rows before the
+  /// blocks were planned. The blocks keep the shape of their plan; their searches read FP32 rows.
+  std::atomic<bool> _searches_fp32{false};
   /// scan_bounded_enabled(), for a corpus without a row past half's range.
   [[nodiscard]] bool scan_bounded() const;
   /// Set by half_corpus_side(); with them, where each corpus row's FP32 row is in the side

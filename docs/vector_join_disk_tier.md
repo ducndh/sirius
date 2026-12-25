@@ -268,7 +268,8 @@ A probe row gets no pair for a slot no corpus row fills: fewer than k pairs wher
 A top-k join on the FP32 tier also filters in half precision, which holds neither a NaN nor a norm
 of 65,504 or more. With such a corpus row the join searches the corpus in FP32 instead: slower, to
 the same answer. A join over a table that passes its `cluster_column` learns of the row only when it
-reads it and fails with an error that says so; `SIRIUS_VSS_SCAN_BOUNDED=0` runs that join in FP32.
+reads it: each probe block under way then starts over. `SIRIUS_VSS_SCAN_BOUNDED=0` has the join
+search in FP32 from the start.
 
 To keep the pairs, write them out (`COPY (SELECT ...) TO 'pairs.parquet'`) instead of aggregating.
 A `WHERE` on the join's output does not run; to look at part of the answer, write it out and

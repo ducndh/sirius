@@ -593,12 +593,13 @@ void sirius_physical_vector_join_stream::clustered_search::code_scanned_chunk(
                                     stream.get()));
     }
     if (!(row_norm_max < 65504.f)) {
-      throw std::runtime_error(
+      _op._searches_fp32.store(true);
+      throw row_past_half_range(
         "[sirius_physical_vector_join_stream] a corpus row has a NaN component or a norm of 65504 "
         "or more (the largest is " +
         std::to_string(row_norm_max) +
-        "), which the half-precision filter over a scanned corpus does not hold; "
-        "SIRIUS_VSS_SCAN_BOUNDED=0 searches the corpus in FP32");
+        "), which the half-precision filter over a scanned corpus does not hold: the join searches "
+        "the corpus in FP32");
     }
     refresh_code_limit(s.probe.bound->data());
     rows.compact = reinterpret_cast<std::byte const*>(half_rows);

@@ -10771,11 +10771,20 @@ TEST_CASE("a top-k join over a corpus in FP32 takes a row outside half precision
   auto probe       = rotated_rows(2000, dim, 734, 1000000, &corpus);
   auto const cents = spaced_rows(corpus, 16);
   auto* const row  = corpus.values.data() + odd * dim;
-  bool has_nan     = false;
+  bool unreachable = false;
+  // Labelled by the join as it scans them, or in the table, where the join sees no row before it
+  // searches.
+  auto const labelled = GENERATE(false, true);
+  INFO((labelled ? "cluster_column given" : "labelled by the join"));
   SECTION("a NaN component")
   {
-    row[3]  = std::numeric_limits<float>::quiet_NaN();
-    has_nan = true;
+    row[3]      = std::numeric_limits<float>::quiet_NaN();
+    unreachable = true;
+  }
+  SECTION("an infinite component")
+  {
+    row[3]      = -std::numeric_limits<float>::infinity();
+    unreachable = true;
   }
   SECTION("a norm of 72,000, and a probe row nearest to it")
   {
@@ -10787,16 +10796,51 @@ TEST_CASE("a top-k join over a corpus in FP32 takes a row outside half precision
   write_rows_table(con, scratch, "fph_corpus", corpus);
   write_rows_table(con, scratch, "fph_probe", probe);
   fit_clustering(con, scratch, "fph", cents);
+  if (labelled) {
+    auto const file = scratch.path() / "labels.csv";
+    {
+      std::ofstream f(file);
+      f << "id,cluster_id\n";
+      for (std::size_t i = 0; i < corpus.size(); ++i) {
+        std::size_t nearest = 0;
+        double least        = std::numeric_limits<double>::infinity();
+        for (std::size_t c = 0; c < cents.size(); ++c) {
+          double sum = 0;
+          for (int d = 0; d < dim; ++d) {
+            double const gap = double(corpus.row(i)[d]) - double(cents.row(c)[d]);
+            sum += gap * gap;
+          }
+          if (sum < least) {
+            least   = sum;
+            nearest = c;
+          }
+        }
+        f << corpus.ids[i] << ',' << nearest << '\n';
+      }
+    }
+    ok_rows(con,
+            "CREATE TABLE fph_labelled AS SELECT c.id, c.vec, l.cluster_id FROM fph_corpus c JOIN "
+            "read_csv('" +
+              file.string() +
+              "', header = true, columns = {'id': 'BIGINT', 'cluster_id': 'INTEGER'}) l ON c.id = "
+              "l.id ORDER BY l.cluster_id, c.id;");
+    ok_rows(con, "CHECKPOINT;");
+    // Several blocks: some searched before the row is met, some after.
+    vars.set("SIRIUS_VSS_PROBE_BLOCK_ROWS", "500");
+  }
   auto const answer =
     run_with_log(con,
-                 "SELECT left_id, right_id, distance FROM sirius_knn_join('fph_probe','vec',"
-                 "'fph_corpus','vec', probe_source => 'scan', build_source => 'scan', search_mode "
-                 "=> 'approx', metric => 'l2', clustering => 'fph_c', n_probes => 16, k => 10, "
-                 "left_output_columns => ['id'], right_output_columns => ['id']);");
-  CHECK(answer.tier() == "FP32: SIRIUS_VSS_TIER_HALF=0");
-  // No distance reaches a NaN row.
+                 std::string("SELECT left_id, right_id, distance FROM sirius_knn_join('fph_probe',"
+                             "'vec','") +
+                   (labelled ? "fph_labelled" : "fph_corpus") +
+                   "','vec', probe_source => 'scan', build_source => 'scan', search_mode => "
+                   "'approx', metric => 'l2', clustering => 'fph_c', n_probes => 16, k => 10, "
+                   "left_output_columns => ['id'], right_output_columns => ['id']" +
+                   (labelled ? ", cluster_column => 'cluster_id'" : "") + ");");
+  if (!labelled) { CHECK(answer.tier() == "FP32: SIRIUS_VSS_TIER_HALF=0"); }
+  // No distance reaches such a row.
   auto finite = corpus;
-  if (has_nan) {
+  if (unreachable) {
     finite.values.erase(finite.values.begin() + odd * dim, finite.values.begin() + (odd + 1) * dim);
     finite.ids.erase(finite.ids.begin() + odd);
   }

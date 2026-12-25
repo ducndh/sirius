@@ -542,7 +542,7 @@ void sirius_physical_vector_join_stream::clustered_search::plan_search()
   f16_bound.cut_by_earlier   = st.earlier_cut != nullptr;
   f16_bound.gemm_search      = gemm_search_enabled();
   f16_bound.bound_gemm       = bound_gemm_enabled;
-  f16_bound.scan_bounded     = _op.scan_bounded();
+  f16_bound.scan_bounded     = _op.scan_bounded() && !_op._searches_fp32.load();
   f16_bound.chunk_errors     = _op._half_chunk_error;
   auto const f16_shapes      = plan_f16_shapes(plan, lists, f16_bound);
   bool const scan_f16_shape  = f16_shapes.scan;
