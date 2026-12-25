@@ -193,6 +193,17 @@ class downgrade_executor {
    */
   bool has_disk_tier() const;
 
+  /// When a reservation's wait that asked this executor for room last ended,
+  /// kept here for the waits after it (memory_room::wait_request).
+  [[nodiscard]] std::chrono::steady_clock::time_point room_wait_ended_at() const noexcept
+  {
+    return _room_wait_ended_at.load(std::memory_order_relaxed);
+  }
+  void room_wait_ended_at(std::chrono::steady_clock::time_point when) noexcept
+  {
+    _room_wait_ended_at.store(when, std::memory_order_relaxed);
+  }
+
   /// Whether every tier this space spills to is paused after failed conversions; requests are
   /// answered at once meanwhile.
   [[nodiscard]] bool spill_paused() const noexcept;
@@ -257,6 +268,7 @@ class downgrade_executor {
   std::thread _processing_thread;
   std::thread _monitor_thread;
   std::atomic<bool> _monitor_request_enqueued{false};
+  std::atomic<std::chrono::steady_clock::time_point> _room_wait_ended_at{};
   /// A tier this space spills to. Many conversions into it failing in a row mean that it cannot be
   /// written, as a full or unwritable disk cannot, and it is left out of the targets for a while.
   struct spill_tier {

@@ -422,6 +422,47 @@ TEST_CASE("a host reservation gives a holder a moment before data is spilled for
   CHECK(f.host->get_available_memory() == free_before + 16 * kMiB - reservation->size());
 }
 
+// A query that needs room for many reservations gives the holders that moment once, not before each
+// of them, and again only once no room was needed for a while.
+TEST_CASE("the host reservations of one shortage wait for holders once", "[memory_room]")
+{
+  host_fixture f(/*disk=*/true, 16 * kMiB, 4 * kMiB, 256 * kMiB);
+  sirius::parallel::memory_room const room{&f.executors};
+  auto const reserve = [&](std::size_t bytes) {
+    auto pending = std::async(std::launch::async, [&, bytes] {
+      return sirius::memory::reserve_host_memory(*f.manager, host_request, bytes, {}, room);
+    });
+    if (pending.wait_for(20s) != std::future_status::ready) { f.executors.front()->stop(); }
+    return pending.get();
+  };
+  constexpr int kReservations = 30;
+  std::vector<std::unique_ptr<ccm::reservation>> kept;
+  clock::time_point begun;
+  for (int i = 0; i <= kReservations; ++i) {
+    // From the second on: the first one's room also takes the setup of the first spill.
+    if (i == 1) { begun = clock::now(); }
+    kept.push_back(reserve(4 * kMiB));
+    REQUIRE(kept.back() != nullptr);
+    REQUIRE(kept.back()->size() >= 4 * kMiB);
+  }
+  // A moment each would be 3 s.
+  CHECK(clock::now() - begun < 1500ms);
+
+  std::this_thread::sleep_for(1100ms);
+  auto const free_before = f.host->get_available_memory();
+  auto pending           = std::async(std::launch::async, [&] {
+    return sirius::memory::reserve_host_memory(
+      *f.manager, host_request, free_before + 8 * kMiB, {}, room);
+  });
+  std::this_thread::sleep_for(20ms);
+  f.hold.reset();
+  REQUIRE(pending.wait_for(20s) == std::future_status::ready);
+  auto const last = pending.get();
+  REQUIRE(last != nullptr);
+  f.executors.front()->request_downgrade([] { return true; }).get();
+  CHECK(f.host->get_available_memory() == free_before + 16 * kMiB - last->size());
+}
+
 // With no reservation outstanding the allocator would settle for what is free. Data the executor
 // can move is moved first, so the reservation comes back whole.
 TEST_CASE("a host reservation in an idle space spills before it settles for less", "[memory_room]")

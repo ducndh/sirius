@@ -42,6 +42,10 @@ constexpr std::chrono::seconds kAskAgain{1};
 /// most give them back within milliseconds, and what a request moves out is read back later.
 constexpr std::chrono::milliseconds kBeforeFirstAsk{100};
 
+/// A wait that begins this soon after another that had to ask is in the same shortage and asks at
+/// once: no release sufficed then, and a query's reservations one after another would each wait.
+constexpr std::chrono::seconds kSameShortage{1};
+
 std::string mib(std::size_t bytes) { return std::to_string((bytes + (1 << 20) - 1) >> 20); }
 
 char const* tier_name(cucascade::memory::Tier tier)
@@ -182,6 +186,7 @@ memory_room::wait_request::wait_request(memory_room const& room,
 memory_room::wait_request::~wait_request()
 {
   if (!_asked) { return; }
+  _executor->room_wait_ended_at(std::chrono::steady_clock::now());
   std::lock_guard<std::mutex> const lock(_asked->mutex);
   _asked->left = true;
   _asked->got.reset();
@@ -205,8 +210,9 @@ std::unique_ptr<cucascade::memory::reservation> memory_room::wait_request::step(
   }
   if (_executor == nullptr) { return nullptr; }
   if (!_answer.valid()) {
-    bool const nobody_to_wait_for = !_asked && _space.get_active_reservation_count() == 0;
-    if (now < _next_ask && !nobody_to_wait_for) { return nullptr; }
+    bool const ask_at_once = !_asked && (_space.get_active_reservation_count() == 0 ||
+                                         now - _executor->room_wait_ended_at() < kSameShortage);
+    if (now < _next_ask && !ask_at_once) { return nullptr; }
     _asked = std::make_shared<shared_state>();
     // What is free counts from the capacity and a reservation is held to the limit below it, so
     // the bytes can be free without fitting: then up to all of them have to be moved.
