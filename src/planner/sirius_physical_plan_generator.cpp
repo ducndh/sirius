@@ -1127,7 +1127,11 @@ build_duckdb_native_table_info(sirius::op::sirius_physical_table_scan& scan_op,
     auto const& col_idx = scan_op.column_ids[pid];
     sirius::op::scan::projected_column pc;
     pc.is_rowid = col_idx.IsRowIdColumn();
-    if (!pc.is_rowid) { pc.storage_idx = duckdb::StorageIndex(col_idx.GetPrimaryIndex()); }
+    if (!pc.is_rowid) {
+      // Column ids count generated columns; storage does not hold them.
+      pc.storage_idx =
+        duckdb::StorageIndex(table.GetColumns().LogicalToPhysical(col_idx.ToLogical()).index);
+    }
     info->projected_cols.push_back(pc);
 
     sirius::logical_type t;

@@ -4492,7 +4492,8 @@ bool pinned_native_types_match_scan(pinned_entry const& entry,
   for (std::size_t ci = 0; ci < info.projected_cols.size(); ++ci) {
     auto const& pc = info.projected_cols[ci];
     if (pc.is_rowid) { continue; }
-    auto const it = entry_pos_by_primary.find(pc.storage_idx.GetPrimaryIndex());
+    auto const source = info.projection_ids.empty() ? ci : info.projection_ids[ci];
+    auto const it     = entry_pos_by_primary.find(info.column_ids[source].GetPrimaryIndex());
     if (it == entry_pos_by_primary.end()) { return false; }
     std::optional<cudf::data_type> native;
     if (ci < info.projected_types.size()) {

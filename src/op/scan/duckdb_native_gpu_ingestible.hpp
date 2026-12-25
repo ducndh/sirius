@@ -250,6 +250,9 @@ class duckdb_native_gpu_ingestible : public op::scan::gpu_ingestible {
 
   std::unique_ptr<op::scan::duckdb_native_ingestible_table_info> _info;
   scan_column_layout _column_layout;
+  /// Storage column behind each @c column_ids position, for the walk's statistics pruning. A column
+  /// the scan does not project holds the row id, which is never pruned on.
+  duckdb::vector<duckdb::ColumnIndex> _filter_storage_ids;
   duckdb_native_walk_plan _plan;
   std::shared_ptr<duckdb::Expression> _filter_expression;
   duckdb::SingleFileBlockManager const* _block_manager = nullptr;

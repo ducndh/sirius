@@ -922,7 +922,22 @@ std::unique_ptr<sirius::op::scan::duckdb_native_ingestible_table_info> build_duc
   auto schema_names   = columns.GetColumnNames();  // logical order
   auto schema_types   = columns.GetColumnTypes();  // logical order
 
-  auto keep            = resolve_pin_kept_indices(schema_names, cols);
+  auto keep               = resolve_pin_kept_indices(schema_names, cols);
+  auto const is_generated = [&columns](std::size_t col) {
+    return columns.GetColumn(duckdb::LogicalIndex(col)).Generated();
+  };
+  if (cols && !cols->empty()) {
+    auto const generated = std::ranges::find_if(keep, is_generated);
+    if (generated != keep.end()) {
+      throw InvalidInputException(
+        "pin_table: column '%s' of table '%s' is generated and has no stored data; pin the columns "
+        "it is computed from",
+        schema_names[*generated],
+        table_ref);
+    }
+  } else {
+    std::erase_if(keep, is_generated);
+  }
   auto const canonical = storage.GetAttached().GetStorageManager().GetDBPath();
 
   // Fixed-size ARRAY columns pin only when their child is a fixed-width scalar.
@@ -949,7 +964,11 @@ std::unique_ptr<sirius::op::scan::duckdb_native_ingestible_table_info> build_duc
   // chains are folded away. Refuse; CHECKPOINT folds the chains into the
   // base data.
   {
-    std::vector<duckdb::storage_t> pinned_storage_cols(keep.begin(), keep.end());
+    std::vector<duckdb::storage_t> pinned_storage_cols;
+    pinned_storage_cols.reserve(keep.size());
+    for (auto col : keep) {
+      pinned_storage_cols.push_back(columns.LogicalToPhysical(duckdb::LogicalIndex(col)).index);
+    }
     if (sirius::op::scan::any_update_chains(
           storage, pinned_storage_cols, static_cast<std::size_t>(storage.GetTotalRows()))) {
       throw InvalidInputException(
@@ -987,8 +1006,9 @@ std::unique_ptr<sirius::op::scan::duckdb_native_ingestible_table_info> build_duc
     // Exact pin-time DuckDB type per pinned column (see build_parquet_pin_info).
     pinned_column_types.push_back(schema_types[col]);
     sirius::op::scan::projected_column pc;
-    pc.is_rowid    = false;
-    pc.storage_idx = duckdb::StorageIndex(static_cast<duckdb::idx_t>(col));
+    pc.is_rowid = false;
+    pc.storage_idx =
+      duckdb::StorageIndex(columns.LogicalToPhysical(duckdb::LogicalIndex(col)).index);
     info->projected_cols.push_back(pc);
     auto t = sirius::from_duckdb(schema_types[col]);
     info->projected_types.push_back(t);
