@@ -19,8 +19,9 @@
  * @brief GPU math functions on FLOAT and DOUBLE match DuckDB.
  *
  * Covers NULL, NaN, infinities, signed zeros, subnormals, negative values, values next to an
- * integer and values too large to have a fraction. Results are compared as DuckDB's shortest
- * round-trip strings, so a one-ulp difference fails.
+ * integer and values too large to have a fraction. sqrt, floor and ceil are compared as DuckDB's
+ * shortest round-trip strings, so a one-ulp difference fails. exp, ln and pow come from another
+ * math library than DuckDB's and are compared within a few ulp.
  */
 
 #include <catch.hpp>
@@ -47,6 +48,9 @@ void create_math_table(MathFixture& fx)
     " FROM range(5000) t(i));");
   fx.run_ok("CHECKPOINT;");
 }
+
+/// The sign of a NaN depends on the math library, and DuckDB prints it.
+std::string drop_nan_sign(std::string cell) { return cell == "-nan" ? "nan" : cell; }
 
 }  // namespace
 
@@ -76,6 +80,34 @@ TEST_CASE_METHOD(MathFixture,
 }
 
 TEST_CASE_METHOD(MathFixture,
+                 "gpu_execution exp, ln and pow match DuckDB within a few ulp",
+                 "[integration][gpu_execution][projection][math]")
+{
+  create_math_table(*this);
+  auto const strategy = GENERATE(sirius::test::each_expression_evaluator_strategy());
+  CAPTURE(strategy);
+  sirius::test::scoped_expression_evaluator_strategy strategy_guard{*con, strategy};
+  for (std::string const column : {"d", "f"}) {
+    for (std::string const call : {"exp(" + column + ")",
+                                   "ln(" + column + ")",
+                                   "pow(" + column + ", 2)",
+                                   "power(" + column + ", 0.5)",
+                                   "pow(" + column + ", 0)",
+                                   "pow(" + column + ", 3)",
+                                   "pow(" + column + ", -1)",
+                                   "pow(1, " + column + ")",
+                                   "pow(0, " + column + ")",
+                                   "pow(2, " + column + ")",
+                                   "pow(d, " + column + ")",
+                                   column + " ^ 2",
+                                   column + " ** 2"}) {
+      compare_gpu_vs_cpu_approx(
+        "SELECT id, " + call + " AS r FROM math_t", {1}, 1e-15, drop_nan_sign);
+    }
+  }
+}
+
+TEST_CASE_METHOD(MathFixture,
                  "gpu_execution floor and ceil of DECIMAL fall back at plan time",
                  "[integration][gpu_execution][projection][math]")
 {
@@ -96,7 +128,10 @@ TEST_CASE_METHOD(MathFixture,
                                   "SELECT id FROM math_t WHERE sqrt(d) > 2",
                                   "SELECT id FROM math_t WHERE sqrt(d) > f",
                                   "SELECT sum(sqrt(d)) FROM math_t",
-                                  "SELECT id FROM math_t ORDER BY sqrt(d)"}) {
+                                  "SELECT id FROM math_t ORDER BY sqrt(d)",
+                                  "SELECT ln(d) FROM math_t",
+                                  "SELECT ln(d) FROM math_t WHERE d = 0",
+                                  "SELECT pow(d, -1) FROM math_t"}) {
     expect_error_matches_cpu(query, sirius::test::execution_path::plan_time_fallback);
   }
   // Without such a call the setting keeps the query on the GPU.

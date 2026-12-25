@@ -47,7 +47,7 @@ static_assert(static_cast<uint16_t>(function_id::negate) == 34,
               "Existing function id values remain ABI-stable.");
 static_assert(static_cast<uint16_t>(function_id::array_extract) == 38,
               "Existing function id values remain ABI-stable.");
-static_assert(static_cast<uint16_t>(function_id::ceil) + 1 == 42);
+static_assert(static_cast<uint16_t>(function_id::pow) + 1 == 45);
 
 // ============================================================================
 // Round-trip every function_id entry through the name mappers
@@ -442,7 +442,7 @@ TEST_CASE("ast_function_id - argument counts follow the GPU handlers", "[ast_fun
   REQUIRE_FALSE(sirius::accepts_argument_count(function_id::negate, 2));
   REQUIRE(sirius::accepts_argument_count(function_id::abs, 1));
   REQUIRE(sirius::accepts_argument_count(function_id::concat, 5));
-  for (uint16_t raw = 0; raw <= static_cast<uint16_t>(function_id::ceil); ++raw) {
+  for (uint16_t raw = 0; raw <= static_cast<uint16_t>(function_id::pow); ++raw) {
     auto const id = static_cast<function_id>(raw);
     CAPTURE(to_duckdb_function_name(id));
     REQUIRE_FALSE(sirius::accepts_argument_count(id, 0));
@@ -452,7 +452,7 @@ TEST_CASE("ast_function_id - argument counts follow the GPU handlers", "[ast_fun
 TEST_CASE("ast_function_id - to_duckdb_function_name rejects an id outside the enum",
           "[ast_function_id]")
 {
-  auto const past_end = static_cast<function_id>(static_cast<uint16_t>(function_id::ceil) + 1);
+  auto const past_end = static_cast<function_id>(static_cast<uint16_t>(function_id::pow) + 1);
   REQUIRE_THROWS_AS(to_duckdb_function_name(past_end), sirius::internal_exception);
 }
 
@@ -460,10 +460,16 @@ TEST_CASE("ast_function_id - math function names map both ways", "[ast_function_
 {
   for (auto const& [id, name, arguments] : {std::tuple{function_id::sqrt, "sqrt", 1},
                                             std::tuple{function_id::floor, "floor", 1},
-                                            std::tuple{function_id::ceil, "ceil", 1}}) {
+                                            std::tuple{function_id::ceil, "ceil", 1},
+                                            std::tuple{function_id::exp, "exp", 1},
+                                            std::tuple{function_id::ln, "ln", 1},
+                                            std::tuple{function_id::pow, "pow", 2}}) {
     CAPTURE(name);
     CHECK(to_duckdb_function_name(id) == name);
     CHECK(from_duckdb_function_name(name, arguments) == id);
   }
   CHECK(from_duckdb_function_name("ceiling", 1) == function_id::ceil);
+  for (auto const* alias : {"power", "^", "**"}) {
+    CHECK(from_duckdb_function_name(alias, 2) == function_id::pow);
+  }
 }

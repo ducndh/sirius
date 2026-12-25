@@ -2852,7 +2852,7 @@ bool calls_checked_math_function(duckdb::Expression const& expression)
     auto const& call = expression.Cast<duckdb::BoundFunctionExpression>();
     auto const id = sirius::from_duckdb_function_name(call.Function().GetName().GetIdentifierName(),
                                                       call.GetChildren().size());
-    if (id == function_id::sqrt) { return true; }
+    if (id == function_id::sqrt || id == function_id::ln || id == function_id::pow) { return true; }
   }
   bool found = false;
   duckdb::ExpressionIterator::EnumerateChildren(
@@ -2908,7 +2908,7 @@ sirius_physical_plan_generator::create_plan(duckdb::unique_ptr<duckdb::LogicalOp
   if (!duckdb::Settings::Get<duckdb::IeeeFloatingPointOpsSetting>(context) &&
       calls_checked_math_function(*op)) {
     throw duckdb::NotImplementedException(
-      "sqrt runs on the GPU only with ieee_floating_point_ops = true, DuckDB's default");
+      "sqrt, ln and pow run on the GPU only with ieee_floating_point_ops = true, DuckDB's default");
   }
 
   auto& profiler = duckdb::QueryProfiler::Get(context);

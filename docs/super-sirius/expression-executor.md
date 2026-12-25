@@ -691,11 +691,15 @@ DECIMAL and integer inputs and a column precision fall back to the CPU at plan t
 
 ### Math functions
 
-`sqrt` on DOUBLE and `floor` and `ceil` on FLOAT and DOUBLE map to the function ids of the same
-names and run `cudf::unary_operation`. They are AST breakers and the results are bit identical to
-DuckDB's. `floor` and `ceil` of a DECIMAL fall back at plan time. `sqrt` of a negative number is
-NaN, as in DuckDB with `ieee_floating_point_ops` on, its default; with the setting off DuckDB raises
-an error instead, so a query that calls `sqrt` then falls back at plan time. Tests are tagged
+`sqrt`, `exp`, `ln` and `pow` on DOUBLE and `floor` and `ceil` on FLOAT and DOUBLE map to the
+function ids of the same names. `pow` runs `cudf::binary_operation` and the others
+`cudf::unary_operation`. They are AST breakers. `sqrt`, `floor` and `ceil` are bit identical to
+DuckDB; `exp`, `ln` and `pow` come from CUDA's math library instead of the host's, so their last
+bits can differ. `floor` and `ceil` of a DECIMAL fall back at plan time.
+
+`sqrt` and `ln` of a negative number are NaN, and `ln(0)` and `pow(0, -1)` are infinite, as in
+DuckDB with `ieee_floating_point_ops` on, its default. With the setting off DuckDB raises an error
+instead, so a query that calls `sqrt`, `ln` or `pow` then falls back at plan time. Tests are tagged
 `[math]`.
 
 ### Logical AND/OR NULL semantics
