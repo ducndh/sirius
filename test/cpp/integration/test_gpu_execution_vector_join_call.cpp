@@ -247,7 +247,10 @@ TEST_CASE_METHOD(VectorJoinCallFixture,
 {
   run_ok("CREATE TABLE vc_none AS SELECT * FROM vc_right LIMIT 0;");
   run_ok("CHECKPOINT;");
-  pin("vc_none");
+  // A scan refuses a pin made before the checkpoint.
+  for (std::string const table : {"vc_left", "vc_right", "vc_none"}) {
+    pin(table);
+  }
   // 100 probe rows of this many neighbours each pass a column's row limit.
   std::string const many = "k => 100000000";
   for (std::string const source : {"'pin'", "'scan'"}) {
