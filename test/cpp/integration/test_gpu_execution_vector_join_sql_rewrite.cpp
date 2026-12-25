@@ -45,6 +45,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -2862,6 +2863,68 @@ TEST_CASE_METHOD(SqlRewriteFixture,
   require_gpu_matches_duckdb(*con, lateral_topk("sr_again", "sr_again") + ";");
   run_ok("SELECT * FROM unpin_table('sr_again');");
   CHECK(cached_lists(*this, "main", "sr_again").empty());
+}
+
+TEST_CASE_METHOD(SqlRewriteFixture,
+                 "a cancelled build of lists leaves no clustering behind",
+                 "[integration][gpu_execution][array][vss][vector_join][sql_rewrite]")
+{
+  using namespace std::chrono;
+  create_dedup_table(*this, "sr_stopped", "INTEGER");
+  run_ok("SET gpu_execution = true;");
+  std::string const topk =
+    "SELECT left_id, right_id FROM sirius_knn_join('sr_stopped', 'vec', 'sr_stopped', 'vec', "
+    "k => 3, n_clusters => 64);";
+  auto const ctx = con->context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
+  REQUIRE(ctx);
+  // Finds by halving a delay at which the cancel arrives during the fit: sooner no centroids are
+  // cached, and later their lists are built.
+  microseconds sooner{0};
+  microseconds later{4000000};
+  bool cancelled_in_the_fit = false;
+  for (int attempt = 0; attempt < 40 && !cancelled_in_the_fit; ++attempt) {
+    run_ok("SELECT * FROM pin_table(name => 'sr_stopped', tier => 'gpu', format => 'duckdb');");
+    auto const delay = (sooner + later) / 2;
+    std::atomic<bool> done{false};
+    std::atomic<bool> fitted{false};
+    auto const start = steady_clock::now();
+    std::thread watch([&] {
+      bool cancelled = false;
+      while (!done && !(cancelled && fitted)) {
+        if (!cancelled && steady_clock::now() - start >= delay) {
+          con->Interrupt();
+          cancelled = true;
+        }
+        if (!ctx->get_cuvs_index_cache()
+               .names_on_column(attach_alias,
+                                "main",
+                                "sr_stopped",
+                                "vec",
+                                sirius::vss::index_kind::kmeans_centroids)
+               .empty()) {
+          fitted = true;
+        }
+      }
+    });
+    auto const result = con->Query(topk);
+    done              = true;
+    watch.join();
+    auto const lists = cached_lists(*this, "main", "sr_stopped");
+    INFO("attempt " << attempt << ", cancelled after " << delay.count()
+                    << " us: " << (result->HasError() ? result->GetError() : "answered"));
+    CHECK(cached_clusterings(*this, "main", "sr_stopped") == lists);
+    if (!lists.empty()) {
+      later = delay;
+    } else if (!fitted) {
+      sooner = delay;
+    } else {
+      cancelled_in_the_fit = true;
+      CHECK(result->HasError());
+    }
+    run_ok("SELECT * FROM unpin_table('sr_stopped');");
+    CHECK(cached_clusterings(*this, "main", "sr_stopped").empty());
+  }
+  CHECK(cancelled_in_the_fit);
 }
 
 TEST_CASE_METHOD(SqlRewriteFixture,

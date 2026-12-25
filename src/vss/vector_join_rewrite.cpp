@@ -1175,16 +1175,17 @@ class corpus_lists_chooser {
         false,
         cosine,
         int8);
-      stop_if_interrupted();
     } catch (std::exception const& e) {
+      // An interrupt leaves by rethrow_or_warn, and centroids without lists are freed by no unpin.
+      erase_cluster_lists(ctx, name);
+      ctx.get_cuvs_index_cache().erase(name);
       if (!rethrow_or_warn(e, "searching '" + table + "' without lists")) {
         SIRIUS_LOG_INFO(
           "[vector_join_rewrite] building lists for '{}' declined: {}", table, e.what());
       }
-      erase_cluster_lists(ctx, name);
-      ctx.get_cuvs_index_cache().erase(name);
       return std::nullopt;
     }
+    stop_if_interrupted();
     SIRIUS_LOG_INFO(
       "[vector_join_rewrite] built lists '{}' ({} clusters) for '{}' inside the query",
       name,
