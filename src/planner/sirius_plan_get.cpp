@@ -2299,6 +2299,11 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
           label_ptr->types = types;
         }
       }
+      if (stored_value_bytes == sizeof(float)) {
+        auto past_half_range = std::make_shared<std::atomic<bool>>(false);
+        stream_op->rows_past_half_range(past_half_range);
+        label_ptr->note_rows_past_half_range(std::move(past_half_range));
+      }
       // Planned more than once a query, printed once. Query numbers restart with each database,
       // so the transaction's start time tells two databases' queries apart.
       static std::mutex tier_printed_lock;

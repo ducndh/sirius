@@ -685,6 +685,14 @@ class sirius_physical_vector_join_stream : public sirius_physical_partition_cons
     _half_error_column = error_column;
   }
 
+  /// The corpus is scanned in full precision, and @p seen is set, before the join plans its blocks,
+  /// when one of its rows has a NaN component or a norm half precision does not hold: the join
+  /// then searches it in FP32, as SIRIUS_VSS_SCAN_BOUNDED=0 has it do.
+  void rows_past_half_range(std::shared_ptr<std::atomic<bool> const> seen)
+  {
+    _rows_past_half_range = std::move(seen);
+  }
+
   /// Whether, as far as the plan can tell, the bounded half-precision search answers an L2 join
   /// of @p request over a scanned corpus of @p n_clusters clusters: a threshold join, or a top-k
   /// join probing more than one cluster; a width its filter takes, no earlier_by cut, and none of
@@ -992,6 +1000,9 @@ class sirius_physical_vector_join_stream : public sirius_physical_partition_cons
   std::optional<std::size_t> _half_error_column;
   std::vector<float> _half_row_error;
   std::vector<float> _half_chunk_error;
+  std::shared_ptr<std::atomic<bool> const> _rows_past_half_range;
+  /// scan_bounded_enabled(), for a corpus without a row past half's range.
+  [[nodiscard]] bool scan_bounded() const;
   /// Set by half_corpus_side(); with them, where each corpus row's FP32 row is in the side
   /// (in corpus row order, read with the cluster index), the side's batches as a chunk source,
   /// and the chunk each of its batch numbers is there (-1 for a number without a batch).

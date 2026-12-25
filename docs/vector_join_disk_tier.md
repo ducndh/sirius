@@ -263,6 +263,11 @@ selects the one-pass build; a table already written in cluster order can pass
 
 A probe row gets no pair for a slot no corpus row fills: fewer than k pairs where its probed clusters hold fewer than k rows with a distance (a row with a NaN component has none), and none for a NaN probe row; DuckDB on the CPU fills those slots with rows at a NaN distance. A pair whose FP32 squared distance overflows, which coordinates near 1.8e19 and above can cause, has no distance either and is not returned, where DuckDB returns it at an infinite distance. Under `LEFT JOIN LATERAL` a probe row with no pair still appears once, with NULL right columns. These rules are those of the joins Sirius runs; a plain-SQL statement that falls back to the CPU (an inner-product `LATERAL`, NULL vectors, a cosine row of zero norm) returns DuckDB's rows. An explicit `sirius_knn_join` has no CPU form: over a vector column with NULL rows it fails with "a vector column of the join contains NULL rows"; filter them out (`WHERE vec IS NOT NULL` in a table or a CTAS the join reads) before it.
 
+A top-k join on the FP32 tier also filters in half precision, which holds neither a NaN nor a norm
+of 65,504 or more. With such a corpus row the join searches the corpus in FP32 instead: slower, to
+the same answer. A join over a table that passes its `cluster_column` learns of the row only when it
+reads it and fails with an error that says so; `SIRIUS_VSS_SCAN_BOUNDED=0` runs that join in FP32.
+
 To keep the pairs, write them out (`COPY (SELECT ...) TO 'pairs.parquet'`) instead of aggregating.
 A `WHERE` on the join's output does not run; to look at part of the answer, write it out and
 filter the file.

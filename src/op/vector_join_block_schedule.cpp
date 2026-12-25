@@ -709,6 +709,11 @@ bool sirius_physical_vector_join_stream::scanned_search_reads_half(
          vss::bound_filter_f16_supports(request.dim);
 }
 
+bool sirius_physical_vector_join_stream::scan_bounded() const
+{
+  return scan_bounded_enabled() && !(_rows_past_half_range && _rows_past_half_range->load());
+}
+
 block_planner sirius_physical_vector_join_stream::planner() const
 {
   block_shape shape;
@@ -730,7 +735,7 @@ block_planner sirius_physical_vector_join_stream::planner() const
   shape.planned_blocks   = _planned_blocks;
   shape.widest_block_rows = _widest_block_rows;
   shape.gemm_search       = gemm_search_enabled();
-  shape.scan_bounded      = scan_bounded_enabled();
+  shape.scan_bounded      = scan_bounded();
   shape.settle_off_walk   = settle_off_walk_enabled();
   shape.read_ahead_depth  = chunk_read_ahead_on() ? chunk_read_ahead_depth() : 0;
   shape.block_tasks       = scanned_block_tasks();

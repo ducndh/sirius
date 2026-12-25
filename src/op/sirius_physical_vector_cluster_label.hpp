@@ -24,6 +24,7 @@
 
 #include <cuvs/distance/distance.hpp>
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -129,6 +130,14 @@ class sirius_physical_vector_cluster_label : public sirius_physical_operator {
   /// route them.
   void carry_routes(std::int64_t probes) { _route_probes = probes; }
 
+  /// Sets @p seen once a row comes with a NaN component or a norm too large for half precision. The
+  /// join over the rows as they are reads it before its first search
+  /// (sirius_physical_vector_join_stream::rows_past_half_range()).
+  void note_rows_past_half_range(std::shared_ptr<std::atomic<bool>> seen)
+  {
+    _rows_past_half_range = std::move(seen);
+  }
+
   /// The labeler holds a half-precision copy of a batch's vectors and the candidates of its rows;
   /// the sorted batch is a second copy of it while the input is still held. A batch that keeps its
   /// FP32 rows beside their half copy is half as large again, and so is its sorted copy.
@@ -153,6 +162,7 @@ class sirius_physical_vector_cluster_label : public sirius_physical_operator {
   std::shared_ptr<vss::table_rows> _table_rows;
   std::optional<std::size_t> _rowid_column;
   std::int64_t _route_probes{0};
+  std::shared_ptr<std::atomic<bool>> _rows_past_half_range;
 };
 
 }  // namespace op

@@ -10698,6 +10698,57 @@ TEST_CASE("a join over a scanned corpus sorts it in ranges that fit with a wide 
   CHECK(scalar_i64(con, "SELECT count(*) FROM wtx_out WHERE left_id = right_id;") == 1000);
 }
 
+TEST_CASE("a top-k join over a corpus in FP32 takes a row outside half precision's range",
+          "[vss][kmeans][approx][scan_bounded][isolated_context]")
+{
+  // The probe rows are all in range, so nothing but the corpus row itself keeps the join from
+  // filtering in half precision.
+  constexpr int k = 10, dim = 64;
+  constexpr long odd = 7001;
+  scoped_env vars;
+  vars.set("SIRIUS_VECTOR_JOIN_PHASE_DEBUG", "1");
+  vars.set("SIRIUS_VSS_TIER_HALF", "0");
+  sirius::test::scratch_dir scratch{"fp32_past_half"};
+  sirius::test::shared_test_env env(write_block_rows_yaml(scratch, 4000000000, 4000000000, ""));
+  auto con = env.make_connection();
+  ok_rows(con, "ATTACH " + scratch.file_literal("fp32_past_half.db") + " AS fph;");
+  ok_rows(con, "USE fph;");
+  auto corpus      = rotated_rows(20000, dim, 733);
+  auto probe       = rotated_rows(2000, dim, 734, 1000000, &corpus);
+  auto const cents = spaced_rows(corpus, 16);
+  auto* const row  = corpus.values.data() + odd * dim;
+  bool has_nan     = false;
+  SECTION("a NaN component")
+  {
+    row[3]  = std::numeric_limits<float>::quiet_NaN();
+    has_nan = true;
+  }
+  SECTION("a norm of 72,000, and a probe row nearest to it")
+  {
+    std::fill(row, row + dim, 9000.f);
+    std::fill(probe.values.begin(), probe.values.begin() + dim, 5000.f);
+  }
+  SECTION("a component of 70,000") { row[0] = 70000.f; }
+  SECTION("no such row") {}
+  write_rows_table(con, scratch, "fph_corpus", corpus);
+  write_rows_table(con, scratch, "fph_probe", probe);
+  fit_clustering(con, scratch, "fph", cents);
+  auto const answer =
+    run_with_log(con,
+                 "SELECT left_id, right_id, distance FROM sirius_knn_join('fph_probe','vec',"
+                 "'fph_corpus','vec', probe_source => 'scan', build_source => 'scan', search_mode "
+                 "=> 'approx', metric => 'l2', clustering => 'fph_c', n_probes => 16, k => 10, "
+                 "left_output_columns => ['id'], right_output_columns => ['id']);");
+  CHECK(answer.tier() == "FP32: SIRIUS_VSS_TIER_HALF=0");
+  // No distance reaches a NaN row.
+  auto finite = corpus;
+  if (has_nan) {
+    finite.values.erase(finite.values.begin() + odd * dim, finite.values.begin() + (odd + 1) * dim);
+    finite.ids.erase(finite.ids.begin() + odd);
+  }
+  CHECK(rows_not_nearest(answer.rows, finite, probe, reference_kth(finite, probe, k), k) == 0);
+}
+
 TEST_CASE(
   "a k-NN row with fewer than k usable neighbours gets only those; a NaN probe row gets none",
   "[vss][kmeans][approx][scan_bounded][isolated_context]")
