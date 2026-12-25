@@ -233,8 +233,8 @@ TEST_CASE("block_planner's pair task bytes", "[vss][vector_join][block_planner]"
         shape.max_chunk_bytes + 1000 * row + std::max(cuvs, gemm + 1000 * prepared) + edges);
 
   // Over half-rounded rows a task also holds the filter's waiting pairs and, settling beside the
-  // walk, a settle piece: 128 MiB of corpus rows (and as many probe rows under carried routes) and
-  // 2^20 pairs.
+  // walk, a settle piece: 128 MiB of corpus rows (and as many probe rows in cluster-ordered mode)
+  // and 2^20 pairs.
   shape.half_intervals = true;
   auto const waiting =
     (std::size_t{1} << 22) * 16 + (std::size_t{1} << 20) * 41 + 100000 * (row + 8);

@@ -507,21 +507,33 @@ class vector_join_stream_block_output : public partitioned_operator_data {
 };
 
 /**
- * @brief Streaming exact k-nearest-neighbor vector join: search and merge fused.
+ * @brief The search of a vector join: for each probe row, its k nearest corpus rows or every corpus
+ * row within eps, over every corpus row or over the clusters nearest the probe row.
  *
- * Each task takes one left (query) batch, keeps an `[n_left x k]` top-k accumulator, and folds
- * every right batch into it as it is searched, releasing each right batch's partial immediately.
- * The fold reuses cuVS `knn_merge_parts` with `n_parts = 2` (accumulator
- * + the batch just searched), so no new kernel is needed.
+ * docs/vector_join.md defines the terms used here (block, chunk, slice, sweep, bound, settle,
+ * general mode, cluster-ordered mode).
  *
- * Why this shape: emitting one `[n_left x k]` partial per (left batch, right batch) pair
- * would make intermediate data `n_right_batches` times the final answer, and a separate
- * merge stage would have to hold all of a partition's partials at once. Folding in place
- * makes device memory independent of the number of right batches, which is what makes the
- * operator out-of-core.
+ * Setup, once a join (vector_join_setup.cpp): opens the two sides, each a pinned table, cluster
+ * lists or the batches of a scan, builds the lists of a scanned corpus where the plan asks for them
+ * (a task of its own), and cuts the probe into blocks sized to the device.
  *
- * Parallelism is across left batches: each task owns its own accumulator, so there is
- * no shared state and no lock on the hot path.
+ * A top-k task takes one block, or one probe batch of a join not cut into blocks, keeps the k
+ * nearest so far of each of its rows, and folds one corpus chunk after another into them, so its
+ * device memory does not grow with the corpus. A threshold join instead runs as pair tasks where
+ * the request allows it: one block's rows against a run of chunks, stopping and going on where it
+ * stopped once it holds as many pairs as it may. Without clusters a task searches every chunk
+ * (vector_join_exhaustive_search.cpp); with them, the slices of the clusters its rows are routed to
+ * (clustered_search, vector_join_block_task.hpp).
+ *
+ * A clustered search filters in half precision or INT8 under each row's bound and scores what
+ * passes from the FP32 rows. In the general mode the corpus itself is in half precision: the filter
+ * and the scores give intervals, a contender log keeps the pairs they leave open, and a settle
+ * reads those pairs' FP32 rows.
+ *
+ * Every task owns its results; what tasks share (the blocks, the setup, the spare buffers) is under
+ * _op_mutex or a lock of its own. An attempt that runs out of device memory leaves no result, and
+ * the engine runs its input again: the block whole, cut in two, or refused (admit_block(),
+ * note_block_out_of_memory(), note_pair_out_of_memory()).
  *
  * Output is `[left_row INT32, neighbor_id INT64, distance FLOAT32]` (or one BIGINT pair count
  * under a pushed-down count), partitioned by left batch index, which is what the materialize
@@ -727,8 +739,9 @@ class sirius_physical_vector_join_stream : public sirius_physical_partition_cons
   {
     _half_table = std::move(rows);
   }
-  /// A self-join whose probe reads the corpus scan's half-precision batches with the FP32 rows
-  /// beside them (half_corpus_side()): each batch carries in @p route_column each row's
+  /// Cluster-ordered mode: a self-join whose probe reads the corpus scan's half-precision batches
+  /// with the FP32 rows beside them (half_corpus_side()). Each batch carries in @p route_column
+  /// each row's
   /// @p probes nearest centroids, ranked from its FP32 row (see
   /// sirius_physical_vector_cluster_label::carry_routes()). Every probe block then takes its rows'
   /// routing from there, its rows are their half copies with their recorded rounding errors, and
@@ -1065,7 +1078,7 @@ class sirius_physical_vector_join_stream : public sirius_physical_partition_cons
   /// after it bounds the pairs it holds between stop checks (block_task::prepare_answer()).
   std::atomic<bool> _pairs_bounded{false};
   std::int64_t _widest_block_rows{0};
-  /// Planned with the blocks: the host pool bytes each block of carried routes may keep its
+  /// Planned with the blocks: the host pool bytes each block of cluster-ordered mode may keep its
   /// settles' FP32 rows in (settle_row_cache), and the pool bytes all such caches hold now.
   std::size_t _settle_cache_bytes{0};
   std::atomic<std::size_t> _settle_cache_live{0};

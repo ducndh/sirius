@@ -5741,7 +5741,7 @@ TEST_CASE("a self-join carries its routing once its FP32 rows outgrow the GPU me
   ok_rows(con, "INSERT INTO rrl_corpus " + rows("389000, 391000") + ";");
   ok_rows(con, "CHECKPOINT;");
   check_at(true);
-  // A threshold join without pair tasks has no probe blocks, which carried routing needs.
+  // A threshold join without pair tasks has no probe blocks, which cluster-ordered mode needs.
   ok_rows(con, "SET vector_join_pair_tasks = false;");
   CHECK_FALSE(carries("rrl_corpus", threshold));
   CHECK(carries("rrl_corpus", top_k));
@@ -11588,9 +11588,10 @@ TEST_CASE("a routed threshold self-join over few deleted or NULL rows gives the 
 TEST_CASE("the general+routes preset runs a join it does not serve as the general mode",
           "[vss][kmeans][approx][scan_bounded][isolated_context]")
 {
-  // Carried routing serves a threshold or top-k L2 self-join over one scanned table. A two-table
-  // threshold join, a two-table top-k join, a cosine self-join and a self-join whose probe is a
-  // filtered relation run as without it: the same tier and the same answer as the general preset.
+  // Cluster-ordered mode serves a threshold or top-k L2 self-join over one scanned table. A
+  // two-table threshold join, a two-table top-k join, a cosine self-join and a self-join whose
+  // probe is a filtered relation run as without it: the same tier and the same answer as the
+  // general preset.
   scoped_env vars;
   vars.set("SIRIUS_VECTOR_JOIN_PHASE_DEBUG", "1");
   sirius::test::scratch_dir scratch{"routes_unserved"};

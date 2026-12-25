@@ -127,8 +127,8 @@ std::unique_ptr<operator_data> sirius_physical_vector_cluster_label::execute(
   raft::device_resources res{task_stream};
   bool handles = false;
   std::optional<vss::centroid_labeler> labeler;
-  // Carried routes put each row's own cluster first, so the labeler ranks the routes and its
-  // label is their first.
+  // The routes of cluster-ordered mode put each row's own cluster first, so the labeler ranks the
+  // routes and its label is their first.
   bool const routes_label = _route_probes > 0 && vss::routes_lead_with_label(_metric);
 
   std::vector<std::shared_ptr<cucascade::data_batch>> output_batches;

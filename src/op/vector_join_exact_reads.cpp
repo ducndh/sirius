@@ -114,8 +114,8 @@ void sirius_physical_vector_join_stream::clustered_search::read_exact(
   read_exact_on(pairs, w.log.vectors(), stream, nullptr);
 }
 
-/// Where this block's FP32 probe rows are for its settles. A block of carried routes reads them
-/// as corpus rows, on the walk's stream.
+/// Where this block's FP32 probe rows are for its settles. A block of cluster-ordered mode reads
+/// them as corpus rows, on the walk's stream.
 probe_row_source sirius_physical_vector_join_stream::clustered_search::settle_probe()
 {
   probe_row_source probe;

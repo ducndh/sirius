@@ -149,7 +149,7 @@ std::vector<std::int64_t> sirius_physical_vector_join_stream::clustered_search::
   out.reserve(static_cast<std::size_t>(n_left));
   if (block == nullptr) {
     throw std::logic_error(
-      "[sirius_physical_vector_join_stream] carried routing needs the probe in blocks");
+      "[sirius_physical_vector_join_stream] cluster-ordered mode needs the probe in blocks");
   }
   for (auto const& piece : block->pieces) {
     for (auto r = piece.begin; r < piece.end; ++r) {

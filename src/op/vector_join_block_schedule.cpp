@@ -81,10 +81,10 @@ constexpr double kListsHostShare = 0.8;
 /// which the host's downgrade monitor stops by default, so they do not spill themselves.
 constexpr double kBlockRowsHostShare = 0.6;
 
-/// A block of carried routes reads the FP32 rows its settles need from the table and keeps them
-/// (settle_row_cache); top-k needs about as many as the block's own rows. So the blocks in flight
-/// plan their rows and those caches on equal shares of the host pool, together at the 80 % the
-/// downgrade monitor stops at.
+/// A block of cluster-ordered mode reads the FP32 rows its settles need from the table and keeps
+/// them (settle_row_cache); top-k needs about as many as the block's own rows. So the blocks in
+/// flight plan their rows and those caches on equal shares of the host pool, together at the 80 %
+/// the downgrade monitor stops at.
 constexpr double kCarriedBlockRowsHostShare = 0.4;
 constexpr double kSettleCacheHostShare      = 0.4;
 

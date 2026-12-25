@@ -9,6 +9,35 @@ cosine, exact or approximate over a k-means clustering (`search_mode => 'approx'
 (`probe_source`, `build_source => 'scan'`). A corpus larger than memory is covered in
 [vector_join_disk_tier.md](vector_join_disk_tier.md).
 
+## Terms
+
+The words the docs, the log lines and the code's comments use:
+
+- **Probe**, **corpus**: the two sides. Each probe row (`left_id`) gets its nearest corpus rows
+  (`right_id`).
+- **Batch**: a table of rows the engine holds on one tier (device, host pool or disk) and moves
+  between tiers as a whole.
+- **Chunk**: the vectors of one batch as the join reads them, brought to the device together. Cluster
+  lists are cut into chunks of a fixed number of rows instead.
+- **Block**: the probe rows one search takes at once, sized to the device. Each block reads the
+  corpus chunks it needs once or twice, however many batches its rows come from.
+- **Piece**: the part of something too large to handle at once that is handled at once: a block's
+  rows from one probe chunk, or the pairs a settle scores together.
+- **Slice**: one cluster's rows within one chunk, searched against the block's rows routed to that
+  cluster.
+- **Sweep**: one pass of a block over chunks. Sweep 0 searches each row's nearest cluster, which
+  gives the row its first bound; sweep 1 searches the row's other clusters under that bound.
+- **Bound**: the distance past which a pair cannot be in the answer: eps in a threshold join, the
+  k-th nearest so far in a top-k join.
+- **General mode**: the corpus stored in half precision with each row's rounding error, so that a
+  distance is known to within an interval. **FP32 tier**: the corpus stored as it is.
+- **Settle**: the general mode's last step, which reads the FP32 rows of the pairs whose intervals
+  leave them undecided and decides those pairs.
+- **Cluster-ordered mode**: the general mode of a self-join whose probe blocks are the corpus's own
+  half-precision rows, in cluster order, each row carrying the ids of the clusters it is routed to.
+  A block then reads only the chunks near its rows. The switch `SIRIUS_VSS_HALF_ROUTES` and the
+  preset `general+routes` select it.
+
 ## Reported distances
 
 By default, an approximate top-k or threshold L2 join over a scanned corpus (`build_source => 'scan'`, a

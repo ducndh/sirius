@@ -36,8 +36,9 @@ constexpr std::string_view kFp32Name = "fp32-tier";
 
 // "general": the corpus on the tier in half precision with its rounding error, the FP32 rows read
 // back from the stored table for the pairs half precision leaves open, and a self-join's probe read
-// by a scan of its own. "general+routes": the same with one scan for both sides of a self-join, the
-// rows carrying their routing. "fp32-tier": the corpus in FP32, the reference for answers.
+// by a scan of its own. "general+routes": a self-join in cluster-ordered mode
+// (sirius_physical_vector_join_stream::carried_routes()). "fp32-tier": the corpus in FP32, the
+// reference for answers.
 std::vector<preset> const& presets()
 {
   static std::vector<preset> const all = [] {

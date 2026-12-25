@@ -176,7 +176,7 @@ struct settle_buffers {
 };
 /// Where a block's FP32 probe rows are for its settles: on the device as the search's queries, in
 /// host memory (the block holds its probe rows there), or, for a block that holds its rows' half
-/// copies (carried routes), as corpus rows read again by id.
+/// copies (cluster-ordered mode), as corpus rows read again by id.
 struct probe_row_source {
   /// Probe rows in the block.
   std::size_t n{0};
@@ -185,8 +185,8 @@ struct probe_row_source {
   /// The block's probe rows are in host memory, @c host.
   bool on_host{false};
   vss::block_host_rows* host{nullptr};
-  /// With carried routes: each probe row's corpus row, and a read of corpus rows' FP32 rows by id
-  /// into @p out, returning the seconds it took.
+  /// In cluster-ordered mode: each probe row's corpus row, and a read of corpus rows' FP32 rows by
+  /// id into @p out, returning the seconds it took.
   std::vector<std::int64_t> const* corpus_ids{nullptr};
   std::function<double(std::vector<std::int64_t> const&, float*)> read;
 

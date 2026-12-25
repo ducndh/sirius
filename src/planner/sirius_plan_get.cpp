@@ -1878,8 +1878,8 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
   // its half-rounded batches only when the probe does not read those batches
   // (general_half_beside()). A shared probe does, so the FP32 rows would ride through the corpus's
   // sort, partition and spill with it, three times the half rows' bytes. A self-join in that mode
-  // takes one of two forms that do not move the FP32 rows through the build: its rows carry their
-  // routing (carry_routes below) and the probe blocks need only the half rows, or it gets its own
+  // takes one of two forms that do not move the FP32 rows through the build: cluster-ordered mode
+  // (carry_routes below), whose probe blocks need only the half rows, or it gets its own
   // probe scan when the join reads that probe's blocks from the table. With SIRIUS_VSS_TIER_HALF
   // unset, a corpus the beside form does not take stays in FP32.
   auto const tier_half = sirius::vss::tier_half();
@@ -1930,7 +1930,7 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
     !req.right.is_view && req.left.catalog == req.right.catalog &&
     req.left.schema == req.right.schema && req.left.table == req.right.table &&
     req.left.column == req.right.column;
-  // Carried routing lets a probe block skip the corpus chunks far from its rows, and makes the
+  // Cluster-ordered mode lets a probe block skip the corpus chunks far from its rows, and makes the
   // settle read the open probe rows' FP32 values as well. A corpus whose FP32 rows fit on the
   // device is searched in so few blocks that there is little to skip, and those reads cost more.
   // SIRIUS_VSS_HALF_ROUTES, or else SIRIUS_VSS_SELF_JOIN_SHARE, decides it when set. It needs the
