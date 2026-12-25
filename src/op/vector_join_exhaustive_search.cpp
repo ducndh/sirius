@@ -27,6 +27,7 @@
 #include "expression/value.hpp"
 #include "expression_evaluator/expression_evaluator.hpp"
 #include "helper/type_conversions.hpp"
+#include "memory/out_of_memory.hpp"
 #include "op/vector_join_block_task.hpp"
 #include "op/vector_join_chunk_sources.hpp"
 #include "op/vector_join_chunk_walk.hpp"
@@ -89,7 +90,7 @@ namespace sirius::op {
 /// Whether a threshold search that threw would fit over fewer probe rows.
 bool search_can_shrink(std::exception const& thrown)
 {
-  return dynamic_cast<rmm::out_of_memory const*>(&thrown) != nullptr ||
+  return memory::is_out_of_memory(thrown) ||
          dynamic_cast<vss::threshold_pairs_exceed_device const*>(&thrown) != nullptr ||
          dynamic_cast<std::overflow_error const*>(&thrown) != nullptr;
 }
@@ -385,6 +386,7 @@ void sirius_physical_vector_join_stream::block_task::search_corpus()
   std::size_t last_edge_bytes = 0;
   screen_gate screen;
   for (std::size_t j = 0; j < n_chunks; ++j) {
+    _op.stop_if_query_ended();
     // Held for this iteration only; released at the bottom once its compute is ordered,
     // which is what keeps device memory bounded by the chunks in flight, not the corpus.
     auto staged           = std::move(prefetched);

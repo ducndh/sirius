@@ -28,6 +28,7 @@
 #include "duckdb/common/exception.hpp"
 #include "memory/defragmenter_oom_policy.hpp"
 #include "memory/device_transfer.hpp"
+#include "memory/out_of_memory.hpp"
 #include "memory/sirius_memory_reservation_manager.hpp"
 #include "op/scan/duckdb_native_gpu_ingestible.hpp"
 #include "op/scan/sirius_gpu_scan_operator.hpp"
@@ -754,15 +755,8 @@ class materialized_chunk_source : public vector_chunk_source {
         }
         std::free(raw);
       };
-      std::vector<std::thread> readers;
-      for (std::size_t t = 1; t < std::min<std::size_t>(shape.threads, (reads.size() + 63) / 64);
-           ++t) {
-        readers.emplace_back(read_some);
-      }
-      read_some();
-      for (auto& reader : readers) {
-        reader.join();
-      }
+      vss::run_lanes(std::min<std::size_t>(shape.threads, (reads.size() + 63) / 64),
+                     [&](std::size_t) { read_some(); });
       if (failed) {
         throw std::runtime_error(
           "[sirius_physical_vector_join_stream] reading single rows of a spilled batch failed");
@@ -1197,7 +1191,8 @@ staged_vector_chunk stage_for_fold(vector_chunk_source& source,
 {
   try {
     return source.stage(j, space, stage_on);
-  } catch (rmm::out_of_memory const&) {
+  } catch (std::exception const& e) {
+    if (!memory::is_out_of_memory(e)) { throw; }
     return source.stage_for_task(j, space, stream);
   }
 }

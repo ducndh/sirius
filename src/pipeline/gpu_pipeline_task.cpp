@@ -24,6 +24,7 @@
 #include "log/logging.hpp"
 #include "memory/defragmenter_oom_policy.hpp"
 #include "memory/device_transfer.hpp"
+#include "memory/out_of_memory.hpp"
 #include "memory/size_arithmetic.hpp"
 #include "op/scan/sirius_gpu_scan_operator.hpp"
 #include "op/scan/sirius_gpu_scan_operator_data.hpp"
@@ -361,11 +362,13 @@ std::unique_ptr<op::operator_data> run_one_operator(
     // original exception, so the retry runs without a requested-bytes hint.
     try {
       std::rethrow_exception(error);
-    } catch (cudf::cuda_error const& cuda_err) {
-      if (cuda_err.error_code() == cudaErrorMemoryAllocation) {
+    } catch (rmm::out_of_memory const&) {
+      throw;
+    } catch (std::exception const& cuda_err) {
+      if (memory::is_out_of_memory(cuda_err)) {
         log::log_noexcept([&] {
           SIRIUS_LOG_WARN(
-            "Pipeline {}: {} (id={}) failed a libcudf temporary allocation as a cuda_error; "
+            "Pipeline {}: {} (id={}) failed a library's temporary allocation as a cuda_error; "
             "retrying it as an out-of-memory",
             pipeline->get_pipeline_id(),
             op.get_name(),
@@ -677,7 +680,7 @@ std::unique_ptr<op::operator_data> gpu_pipeline_task::compute_task(::cuda::strea
       throw oom_reschedule_exception(
         std::move(operator_input_output_data),
         i,
-        "OOM at operator " + op.get_name() + " (index " + std::to_string(i) + ")");
+        "OOM at operator " + op.get_name() + " (index " + std::to_string(i) + "): " + oom.what());
     } catch (const thrust::system_error& cuda_err) {
       auto err = static_cast<cudaError_t>(cuda_err.code().value());
       if (is_retryable_launch_error(err)) {
@@ -947,7 +950,8 @@ void gpu_pipeline_task::execute(::cuda::stream_ref stream)
       // some of them, and replaying the whole sink input would emit those rows twice. The
       // reschedule window therefore closes before sink() is entered; an OOM there propagates.
       try {
-        materialized = materialize_sink_input(*output_data, stream);
+        materialized = memory::reporting_out_of_memory(
+          [&] { return materialize_sink_input(*output_data, stream); });
       } catch (const memory::host_staging_out_of_memory& oom) {
         if (auto failure = failure_after_gpu_work(std::current_exception(), stream)) {
           throw_unjoined(std::current_exception(), *failure);

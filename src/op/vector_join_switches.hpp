@@ -30,6 +30,13 @@ extern thread_local bool tl_probe_split_read_failed;
 
 std::size_t scanned_block_tasks();
 
+/// Host memory the page cache could hold now: /proc/meminfo's MemAvailable, which counts
+/// reclaimable cache as free, and within a cgroup v2 limit, the limit less what the cgroup holds
+/// other than its file cache (memory.current counts the cache, memory.stat's active_file and
+/// inactive_file are it; tmpfs pages are not among them). The largest value when neither can be
+/// read; SIRIUS_VSS_TEST_HOST_FREE_BYTES in its place for tests.
+std::size_t host_memory_available();
+
 std::int64_t pair_call_rows(std::int64_t dim);
 
 bool gemm_search_enabled();

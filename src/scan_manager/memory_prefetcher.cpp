@@ -19,6 +19,7 @@
 #include "data/data_batch_utils.hpp"
 #include "data/sirius_converter_registry.hpp"
 #include "log/logging.hpp"
+#include "memory/out_of_memory.hpp"
 #include "memory/runtime_stream_pool.hpp"
 
 #include <rmm/cuda_device.hpp>
@@ -266,11 +267,12 @@ std::size_t memory_prefetcher::sweep(::cuda::stream_ref stream,
 
       try {
         mut->convert_to<cucascade::gpu_table_representation>(registry, gpu_space, stream);
-      } catch (const rmm::out_of_memory&) {
-        SIRIUS_LOG_DEBUG("[memory_prefetcher] OOM converting batch {}; backing off",
-                         mut->get_batch_id());
-        return converted;
       } catch (const std::exception& e) {
+        if (memory::is_out_of_memory(e)) {
+          SIRIUS_LOG_DEBUG("[memory_prefetcher] OOM converting batch {}; backing off",
+                           mut->get_batch_id());
+          return converted;
+        }
         handle_error(std::current_exception());
         // Conversion is more than data movement (compressed batches decode
         // here), so non-OOM failures are possible. Skip the batch: the scan

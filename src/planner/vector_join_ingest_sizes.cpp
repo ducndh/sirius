@@ -29,13 +29,13 @@ constexpr std::uint64_t kListColumnValues    = std::uint64_t{1} << 31;
 
 }  // namespace
 
-std::uint64_t ingest_row::scanned_bytes() const { return dim * sizeof(float) + 16; }
+std::uint64_t ingest_row::scanned_bytes() const { return dim * sizeof(float) + 16 + output_bytes; }
 
 std::uint64_t ingest_row::routing_bytes() const { return routes * sizeof(float); }
 
 std::uint64_t ingest_row::stored_bytes() const
 {
-  return dim * stored_value_bytes + 32 + routing_bytes();
+  return dim * stored_value_bytes + 32 + output_bytes + routing_bytes();
 }
 
 std::uint64_t ingest_ranges(std::uint64_t rows,

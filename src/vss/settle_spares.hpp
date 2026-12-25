@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <utility>
 #include <vector>
 
 namespace sirius::vss {
@@ -32,7 +33,10 @@ struct half_host_bytes {
   std::atomic<std::size_t> spares_bytes{0};
   std::atomic<std::size_t> spares_peak{0};
   std::atomic<std::size_t> spares_peak_count{0};
-  std::atomic<std::size_t> crowded_peak{0};
+  std::atomic<std::size_t> settle_live{0};
+  std::atomic<std::size_t> settle_peak{0};
+  /// The arrays of a value a corpus row the join keeps from its cluster index on.
+  std::atomic<std::size_t> corpus_rows{0};
   std::atomic<std::size_t> pinned_live{0};
   std::atomic<std::size_t> pinned_peak{0};
   std::atomic<std::size_t> pinned_each{0};
@@ -50,6 +54,33 @@ void free_storage(std::vector<T>& v)
 
 /// Raises @p most to @p value when it is below it.
 void raise_to(std::atomic<std::size_t>& most, std::size_t value);
+
+/// What one step of a settle holds in vectors of its own, counted in half_host_bytes until it ends.
+class settle_host_bytes {
+ public:
+  explicit settle_host_bytes(half_host_bytes& host) : _host(host) {}
+  settle_host_bytes(settle_host_bytes const&)            = delete;
+  settle_host_bytes& operator=(settle_host_bytes const&) = delete;
+  ~settle_host_bytes() { _host.settle_live -= _held; }
+
+  /// Holds @p bytes from now on, in place of what it held.
+  void hold(std::size_t bytes)
+  {
+    _host.settle_live -= std::exchange(_held, bytes);
+    raise_to(_host.settle_peak, _host.settle_live += bytes);
+  }
+
+ private:
+  half_host_bytes& _host;
+  std::size_t _held{0};
+};
+
+/// The bytes the capacities of @p vectors hold.
+template <typename... T>
+std::size_t capacity_bytes(std::vector<T> const&... vectors)
+{
+  return (std::size_t{0} + ... + (vectors.capacity() * sizeof(T)));
+}
 
 /// The four arrays of a contender log, by reference.
 struct log_vectors {

@@ -81,10 +81,10 @@ constexpr double kListsHostShare = 0.8;
 /// which the host's downgrade monitor stops by default, so they do not spill themselves.
 constexpr double kBlockRowsHostShare = 0.6;
 
-/// A block of carried routes reads the FP32 rows its settles need from the table and keeps them
-/// (settle_row_cache); top-k needs about as many as the block's own rows. So the blocks in flight
-/// plan their rows and those caches on equal shares of the host pool, together at the 80 % the
-/// downgrade monitor stops at.
+/// A block of cluster-ordered mode reads the FP32 rows its settles need from the table and keeps
+/// them (settle_row_cache); top-k needs about as many as the block's own rows. So the blocks in
+/// flight plan their rows and those caches on equal shares of the host pool, together at the 80 %
+/// the downgrade monitor stops at.
 constexpr double kCarriedBlockRowsHostShare = 0.4;
 constexpr double kSettleCacheHostShare      = 0.4;
 
@@ -155,11 +155,8 @@ std::size_t answer_columns_bytes(vss::materialized_side_buffer const& side,
          n_out * 256;
 }
 
-/// Host memory the page cache could hold now: /proc/meminfo's MemAvailable, which counts
-/// reclaimable cache as free, and within a cgroup v2 limit, the limit less what the cgroup holds
-/// other than its file cache (memory.current counts the cache, memory.stat's active_file and
-/// inactive_file are it; tmpfs pages are not among them). The largest value when neither can be
-/// read; SIRIUS_VSS_TEST_HOST_FREE_BYTES in its place for tests.
+}  // namespace
+
 std::size_t host_memory_available()
 {
   if (auto const* v = std::getenv("SIRIUS_VSS_TEST_HOST_FREE_BYTES"); v != nullptr) {
@@ -200,6 +197,8 @@ std::size_t host_memory_available()
   }
   return avail;
 }
+
+namespace {
 
 bool topk_settle_overlap_enabled()
 {
@@ -525,6 +524,9 @@ std::optional<task_creation_hint> sirius_physical_vector_join_stream::get_next_t
     if (_init_error_task_issued) { return std::nullopt; }
     return task_creation_hint{TaskCreationHint::READY, this};
   }
+  if (_setup == setup_stage::lists) { return task_creation_hint{TaskCreationHint::READY, this}; }
+  // The release of the task that builds the lists re-arms this operator.
+  if (_setup == setup_stage::building_lists) { return std::nullopt; }
   if (_pair_schedule) {
     // A task's release re-arms this operator, so nothing waits here that a running task will not
     // wake: a build about to publish, a block's last pair, or a free place under the cap.
@@ -554,6 +556,8 @@ bool sirius_physical_vector_join_stream::all_ports_empty()
   ensure_initialized_locked();
   // Not empty until the task carrying the error has failed the query.
   if (_init_error) { return false; }
+  // Nor until the task that builds the lists has planned the join's own.
+  if (_setup != setup_stage::done) { return false; }
   if (_pair_schedule) { return _pair_schedule->exhausted(); }
   return _next_left >= num_tasks();
 }
@@ -568,6 +572,11 @@ std::unique_ptr<operator_data> sirius_physical_vector_join_stream::get_next_task
     _init_error_task_issued = true;
     return std::make_unique<vector_join_stream_input>(0, 0);
   }
+  if (_setup == setup_stage::lists) {
+    _setup = setup_stage::building_lists;
+    return lists_task_input_locked();
+  }
+  if (_setup == setup_stage::building_lists) { return nullptr; }
   if (_pair_schedule) { return next_pair_step_locked(); }
   if (_next_left >= num_tasks()) { return nullptr; }
 
@@ -696,6 +705,11 @@ bool sirius_physical_vector_join_stream::scanned_search_reads_half(
          vss::bound_filter_f16_supports(request.dim);
 }
 
+bool sirius_physical_vector_join_stream::scan_bounded() const
+{
+  return scan_bounded_enabled() && !(_rows_past_half_range && _rows_past_half_range->load());
+}
+
 block_planner sirius_physical_vector_join_stream::planner() const
 {
   block_shape shape;
@@ -717,7 +731,7 @@ block_planner sirius_physical_vector_join_stream::planner() const
   shape.planned_blocks   = _planned_blocks;
   shape.widest_block_rows = _widest_block_rows;
   shape.gemm_search       = gemm_search_enabled();
-  shape.scan_bounded      = scan_bounded_enabled();
+  shape.scan_bounded      = scan_bounded();
   shape.settle_off_walk   = settle_off_walk_enabled();
   shape.read_ahead_depth  = chunk_read_ahead_on() ? chunk_read_ahead_depth() : 0;
   shape.block_tasks       = scanned_block_tasks();

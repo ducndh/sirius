@@ -18,6 +18,7 @@
 
 #include "duckdb/common/exception.hpp"
 #include "memory/device_transfer.hpp"
+#include "memory/out_of_memory.hpp"
 #include "op/scan/sirius_gpu_scan_operator.hpp"
 #include "op/sirius_physical_partition_consumer_operator.hpp"
 #include "op/vector_join_account.hpp"
@@ -35,6 +36,7 @@
 #include "vss/routed_edges.hpp"
 
 #include <cudf/column/column.hpp>
+#include <cudf/utilities/error.hpp>
 
 #include <rmm/device_buffer.hpp>
 
@@ -218,7 +220,8 @@ sirius_physical_vector_join_stream::clustered_search::run_pair()
 }
 
 /// SIRIUS_VSS_TEST_BLOCK_OOM_ROWS=<rows> (tests only): every attempt at a probe block of more
-/// rows runs out of memory once its search is done, as one whose answer does not fit would.
+/// rows runs out of memory once its search is done, as one whose answer does not fit would; with
+/// SIRIUS_VSS_TEST_BLOCK_OOM_CUDA=1 as libcudf reports a temporary that does not fit.
 /// SIRIUS_VSS_TEST_BLOCK_OOM_PARTIAL=1 (tests only): a block's first attempt does, if it holds
 /// less than all the device it could be given.
 void sirius_physical_vector_join_stream::clustered_search::test_block_out_of_memory() const
@@ -226,6 +229,10 @@ void sirius_physical_vector_join_stream::clustered_search::test_block_out_of_mem
   auto const* v    = std::getenv("SIRIUS_VSS_TEST_BLOCK_OOM_ROWS");
   auto const limit = v != nullptr ? std::atoll(v) : 0LL;
   if (limit > 0 && block != nullptr && block->rows > limit) {
+    if (std::getenv("SIRIUS_VSS_TEST_BLOCK_OOM_CUDA") != nullptr) {
+      throw cudf::cuda_error("probe block test: a temporary does not fit",
+                             cudaErrorMemoryAllocation);
+    }
     throw rmm::out_of_memory("probe block test: out of memory after the block's search");
   }
   auto const* partial = std::getenv("SIRIUS_VSS_TEST_BLOCK_OOM_PARTIAL");
@@ -470,8 +477,8 @@ std::unique_ptr<operator_data> sirius_physical_vector_join_stream::run_pair_step
         "[sirius_physical_vector_join_stream] no room in the host pool for a bounded pair task's "
         "threshold pairs ({}): a larger host pool or a tighter threshold leaves more",
         e.what()));
-    } catch (rmm::out_of_memory const&) {
-      read_ahead_off_if_held();
+    } catch (std::exception const& e) {
+      if (memory::is_out_of_memory(e)) { read_ahead_off_if_held(); }
       throw;
     }
   }
@@ -522,14 +529,26 @@ void sirius_physical_vector_join_stream::stop_if_query_ended() const
 }
 
 std::unique_ptr<operator_data> sirius_physical_vector_join_stream::execute(
+  const operator_data& input_data, ::cuda::stream_ref stream)
+{
+  try {
+    return execute_once(input_data, stream);
+  } catch (row_past_half_range const& e) {
+    SIRIUS_LOG_INFO("{}", e.what());
+  }
+  stream.sync();
+  return execute_once(input_data, stream);
+}
+
+std::unique_ptr<operator_data> sirius_physical_vector_join_stream::execute_once(
   const operator_data& input_data, ::cuda::stream_ref stream_ref)
 {
   auto const* join_in = dynamic_cast<const vector_join_stream_input*>(&input_data);
-  if (join_in == nullptr || !join_in->block() || join_in->pair_step() ||
-      join_in->get_gpu_memory_space() == nullptr) {
+  if (join_in == nullptr || !join_in->block() || join_in->get_gpu_memory_space() == nullptr) {
     return execute_task(input_data, stream_ref);
   }
   auto& space = *join_in->get_gpu_memory_space();
+  if (join_in->pair_step()) { return execute_pair_step(*join_in, space, stream_ref); }
   if (auto* ticket = ticket_of(join_in->ticket())) { ticket->rejoin(); }
   auto const admitted        = admit_block(*join_in, space, stream_ref);
   tl_block_whole_device      = admitted.whole_device;
@@ -548,13 +567,45 @@ std::unique_ptr<operator_data> sirius_physical_vector_join_stream::execute(
     std::lock_guard<std::mutex> lg(_op_mutex);
     if (*join_in->block() < _blocks.size()) { _blocks[*join_in->block()].read_ahead_held = false; }
     return out;
-  } catch (rmm::out_of_memory const&) {
-    if (tl_block_cut_in_task) { throw; }
+  } catch (std::exception const& e) {
+    if (tl_block_cut_in_task || !memory::is_out_of_memory(e)) { throw; }
     vss::audit_device_accounting(
       "out of memory", static_cast<long long>(*join_in->block()), space, stream_ref);
     note_block_out_of_memory(
       *join_in, admitted, space, stream_ref, std::exchange(tl_probe_split_read_failed, false));
     throw;
+  }
+}
+
+std::unique_ptr<operator_data> sirius_physical_vector_join_stream::execute_pair_step(
+  vector_join_stream_input const& input,
+  ::cucascade::memory::memory_space& space,
+  ::cuda::stream_ref stream)
+{
+  auto const admitted      = read_admission(space, stream);
+  auto const reading_ahead = [&] {
+    std::lock_guard<std::mutex> lg(_op_mutex);
+    return !_blocks[*input.block()].read_ahead_off;
+  };
+  bool const read_ahead = reading_ahead();
+  try {
+    return execute_task(input, stream);
+  } catch (memory::host_staging_out_of_memory const&) {
+    throw;
+  } catch (std::exception const& e) {
+    // An attempt that ran short reading ahead runs again without.
+    if (!memory::is_out_of_memory(e) || read_ahead != reading_ahead()) { throw; }
+    auto const what =
+      note_pair_out_of_memory(input, admitted, space.get_max_memory()) + " (" + e.what() + ")";
+    // The engine sizes the retry's reservation by what was refused.
+    if (auto const* refused = dynamic_cast<cucascade::memory::cucascade_out_of_memory const*>(&e)) {
+      throw cucascade::memory::cucascade_out_of_memory(what,
+                                                       refused->error_kind,
+                                                       refused->requested_bytes,
+                                                       refused->global_usage,
+                                                       refused->pool_handle);
+    }
+    throw rmm::out_of_memory(what);
   }
 }
 
@@ -582,6 +633,8 @@ std::unique_ptr<operator_data> sirius_physical_vector_join_stream::execute_task(
       "[sirius_physical_vector_join_stream::execute] no memory space set; prepare_for_processing "
       "was not called");
   }
+
+  if (join_in->builds_lists()) { return run_lists_task(*join_in); }
 
   if (_request.probe_scalar && _scalar_probe_rows != 1) {
     throw std::runtime_error(

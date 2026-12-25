@@ -110,6 +110,11 @@ void bound_filter_group(std::vector<bound_slice> const& slices,
 /// True when bound_filter_f16 can search vectors of this width.
 bool bound_filter_f16_supports(int64_t dim);
 
+/// The major compute capability the bounded searches' kernels for the current device were compiled
+/// for, which chose their bodies (__CUDA_ARCH__): 8 for sm_80 and sm_86. A device also runs code of
+/// an older generation than its own, so a launch follows this and not the device.
+[[nodiscard]] int bound_filter_compiled_generation();
+
 /**
  * @brief Whether bound_filter_f16 and bound_filter_group run their FP16 tiles on the CUTLASS kernel
  * (bound_gemm_cutlass.hpp) at this width, rather than the fused one; same contract either way. By

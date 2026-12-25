@@ -62,6 +62,7 @@
 #include <mutex>
 #include <optional>
 #include <stdexcept>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -115,8 +116,8 @@ void sirius_physical_vector_join_stream::clustered_search::read_exact(
   read_exact_on(pairs, w.log.vectors(), stream, nullptr);
 }
 
-/// Where this block's FP32 probe rows are for its settles. A block of carried routes reads them
-/// as corpus rows, on the walk's stream.
+/// Where this block's FP32 probe rows are for its settles. A block of cluster-ordered mode reads
+/// them as corpus rows, on the walk's stream.
 probe_row_source sirius_physical_vector_join_stream::clustered_search::settle_probe()
 {
   probe_row_source probe;
@@ -234,6 +235,7 @@ void sirius_physical_vector_join_stream::clustered_search::read_exact_on(
   auto const reader     = _op.fp32_rows();
   auto const place      = [&](std::uint32_t i) { return reader.place(ids[i]); };
   auto const sort_start = std::chrono::steady_clock::now();
+  vss::settle_host_bytes holds{_op._half_host};
   {
     // Sorted by keys laid out together: a comparison through the log's arrays and the row
     // sources is a few cache misses, and logs run to millions of pairs.
@@ -243,6 +245,7 @@ void sirius_physical_vector_join_stream::clustered_search::read_exact_on(
       std::uint32_t pair;
     };
     std::vector<keyed> keys(pairs.size());
+    holds.hold(vss::capacity_bytes(keys));
     for (std::size_t i = 0; i < pairs.size(); ++i) {
       keys[i] = {place(pairs[i]), rows[pairs[i]], pairs[i]};
     }
@@ -271,6 +274,7 @@ void sirius_physical_vector_join_stream::clustered_search::read_exact_on(
       pairs[i] = keys[i].pair;
     }
   }
+  holds.hold(0);
   if (half_times()) { w.reads.sort_seconds += since(sort_start); }
   auto const row_floats = static_cast<std::size_t>(dim);
   // A group holds up to piece_rows distinct corpus rows and a piece up to as many distinct probe
@@ -308,7 +312,8 @@ void sirius_physical_vector_join_stream::clustered_search::read_exact_on(
   // operator's spares; pageable vectors where pinned memory cannot be had.
   auto const pinned_floats     = piece_rows * row_floats;
   std::shared_ptr<void> pinned = _op._settle_spares.take_pinned(2 * pinned_floats * sizeof(float));
-  // Every piece ends in a on sync, so no copy reads the buffers once they go back.
+  // No copy reads the buffers once they go back: every piece ends in an on sync, and so does a
+  // settle left early (synced_when_left below).
   struct pinned_return {
     sirius_physical_vector_join_stream& op;
     std::shared_ptr<void>& buffer;
@@ -326,9 +331,10 @@ void sirius_physical_vector_join_stream::clustered_search::read_exact_on(
   std::vector<std::int32_t> probe_slot, distinct_probe;
   // The probe rows the cache lacks, each read once for all the pairs here, in the order they
   // are stored: the pairs come by corpus row, and a probe row recurs across their pieces. They
-  // go to the cache while it takes them, and the rest, up to 4 GiB, to this settle alone; only
-  // probe rows past both are read again, piece by piece.
-  std::vector<float> local_rows;
+  // go to the cache while it takes them, and the rest to this settle alone, in ordinary host
+  // memory: up to 4 GiB and a quarter of what is free. Only probe rows past both are read again,
+  // piece by piece.
+  std::vector<std::vector<float>> local_rows;
   // With the cache: where each probe row of these pairs is held, in the cache or in local_rows,
   // found once here for every piece; null where neither holds it.
   std::vector<float const*> probe_row_at;
@@ -357,11 +363,12 @@ void sirius_physical_vector_join_stream::clustered_search::read_exact_on(
       missing[m] = missing_at[m].second;
     }
     vss::free_storage(missing_at);
-    auto const local_cap = (std::size_t{4} << 30) / (row_floats * sizeof(float));
+    auto const local_cap =
+      std::min(std::size_t{4} << 30, host_memory_available() / 4) / (row_floats * sizeof(float));
     missing.resize(std::min(missing.size(), cache->room_rows() + local_cap));
     std::vector<float> read_rows(std::min(missing.size(), piece_rows) * row_floats);
     std::vector<std::int64_t> part;
-    std::vector<std::pair<std::int32_t, std::size_t>> local_of;
+    std::size_t local_held = 0;
     std::vector<float const*> kept;
     nvtx_scoped_range const range{"vj exact read"};
     if (half_times()) { w.reads.first_list_seconds += since(m0); }
@@ -386,21 +393,27 @@ void sirius_physical_vector_join_stream::clustered_search::read_exact_on(
       } const timed_keep{w.reads, q1};
       kept.resize(n);
       cache->keep_rows(part.data(), read_rows.data(), n, kept.data());
-      for (std::size_t p = 0; p < n; ++p) {
+      auto const refused = static_cast<std::size_t>(std::count(kept.begin(), kept.end(), nullptr));
+      auto const taken   = std::min(refused, local_cap - local_held);
+      float* to          = nullptr;
+      if (taken > 0) {
+        to = local_rows.emplace_back(taken * row_floats).data();
+        local_held += taken;
+      }
+      holds.hold(vss::capacity_bytes(probe_row_at, missing, read_rows) +
+                 local_held * row_floats * sizeof(float));
+      for (std::size_t p = 0, local = 0; p < n; ++p) {
         auto const* row = read_rows.data() + p * row_floats;
         auto const r    = static_cast<std::size_t>(missing[at + p]);
         if (kept[p] != nullptr) {
           probe_row_at[r] = kept[p];
           continue;
         }
-        if (local_rows.size() / row_floats >= local_cap) { continue; }
-        local_of.emplace_back(missing[at + p], local_rows.size());
-        local_rows.insert(local_rows.end(), row, row + row_floats);
+        if (local == taken) { continue; }
+        auto* const at_local = to + local++ * row_floats;
+        std::copy(row, row + row_floats, at_local);
+        probe_row_at[r] = at_local;
       }
-    }
-    // local_rows grows no more.
-    for (auto const& [r, at] : local_of) {
-      probe_row_at[static_cast<std::size_t>(r)] = local_rows.data() + at;
     }
   }
   // Reads go by group: the pairs of up to piece_rows distinct corpus rows, whatever their probe
@@ -421,6 +434,11 @@ void sirius_physical_vector_join_stream::clustered_search::read_exact_on(
       // As many as probe blocks run at once, at most 4, as for the settle's staging.
       op._settle_spares.give_ahead(b, std::min<std::size_t>(4, scanned_block_tasks()));
     });
+  // Declared after all that a copy or a kernel on `on` reads or writes, so that it goes first.
+  struct on_sync {
+    ::cuda::stream_ref on;
+    ~on_sync() { std::ignore = cudaStreamSynchronize(on.get()); }
+  } const synced_when_left{on};
   using group_read = settle_group_reads::group;
   // Group @p i from pair @p at: its pairs, which rows it reads, and each pair's corpus slot.
   auto const prepare = [&](std::size_t i, std::size_t at) {

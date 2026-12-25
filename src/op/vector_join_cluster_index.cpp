@@ -182,6 +182,7 @@ void sirius_physical_vector_join_stream::ensure_cluster_index(
     build_errors = make_materialized_chunk_source(
       *_build_side, *_half_error_column, /*dim=*/1, batch_telemetry(), _sirius_ctx);
     _half_row_error.clear();
+    _half_row_error.reserve(static_cast<std::size_t>(_right_total_rows));
     _half_chunk_error.assign(_corpus->num_chunks(), 0.f);
   }
   // And where each row's FP32 row is, when those are kept beside the corpus: eight bytes a row.
@@ -190,6 +191,7 @@ void sirius_physical_vector_join_stream::ensure_cluster_index(
     build_positions = make_materialized_chunk_source(
       *_build_side, *_half_position_column, /*dim=*/2, batch_telemetry(), _sirius_ctx);
     _half_row_source.clear();
+    _half_row_source.reserve(static_cast<std::size_t>(_right_total_rows));
   }
 
   // And each row's routing, when the rows carry it: probes ids a row, two bytes each up to
@@ -200,6 +202,12 @@ void sirius_physical_vector_join_stream::ensure_cluster_index(
       *_build_side, *_route_column, _route_probes, batch_telemetry(), _sirius_ctx);
     _carried_route16.clear();
     _carried_route32.clear();
+    auto const routes = static_cast<std::size_t>(_right_total_rows * _route_probes);
+    if (_n_clusters <= 65536) {
+      _carried_route16.reserve(routes);
+    } else {
+      _carried_route32.reserve(routes);
+    }
   }
 
   auto const n_chunks = build_labels
@@ -378,6 +386,8 @@ void sirius_physical_vector_join_stream::ensure_cluster_index(
                              "; both must come from the same pin");
   }
 
+  _half_host.corpus_rows =
+    vss::capacity_bytes(_half_row_error, _half_row_source, _carried_route16, _carried_route32);
   _cluster_index_built = true;
   if (std::getenv("SIRIUS_VECTOR_JOIN_PHASE_DEBUG") != nullptr) {
     std::fprintf(stderr,

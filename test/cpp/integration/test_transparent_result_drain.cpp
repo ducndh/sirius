@@ -1,9 +1,12 @@
 // Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
 #include "utils/loadable_extension.hpp"
+#include "utils/parquet_fixture_utils.hpp"
 #include "utils/result_drain_test_utils.hpp"
 #include "utils/sirius_test_env.hpp"
+#include "utils/transparent_execution_test_utils.hpp"
 
 #include <catch.hpp>
+#include <duckdb/common/arrow/arrow_format.hpp>
 #include <signal.h>
 #include <spawn.h>
 #include <sys/wait.h>
@@ -12,8 +15,11 @@
 
 #include <cerrno>
 #include <chrono>
+#include <cstdint>
 #include <filesystem>
+#include <string>
 #include <thread>
+#include <vector>
 
 TEST_CASE("Transparent result scans preserve ownership in the integration fixture",
           "[integration][transparent][result_drain]")
@@ -24,6 +30,42 @@ TEST_CASE("Transparent result scans preserve ownership in the integration fixtur
   REQUIRE(sirius::test::g_integration_env->is_active());
   auto connection = sirius::test::g_integration_env->make_connection();
   sirius::test::check_result_drain_ownership(connection, mode, replay);
+}
+
+TEST_CASE("A SELECT on the GPU fills Arrow batches past one vector",
+          "[integration][transparent][result_drain]")
+{
+  REQUIRE(sirius::test::g_integration_env);
+  REQUIRE(sirius::test::g_integration_env->is_active());
+  auto con = sirius::test::g_integration_env->make_connection();
+  sirius::test::scoped_sirius_setting gpu(con, "gpu_execution", true);
+  sirius::test::scoped_sirius_setting fallback(con, "enable_duckdb_fallback", false);
+  sirius::test::scoped_sirius_setting threads(con, "threads", std::uint64_t{4});
+  sirius::test::scratch_dir files("arrow_batches");
+  auto const run = [&](std::string const& sql) {
+    auto const done = con.Query(sql);
+    INFO(sql << ": " << (done->HasError() ? done->GetError() : "success"));
+    REQUIRE_FALSE(done->HasError());
+  };
+  run("ATTACH " + files.file_literal("rows.db") + " AS arrow_batches;");
+  run("CREATE TABLE arrow_batches.rows AS SELECT i::BIGINT AS id FROM range(20000) t(i);");
+  run("CHECKPOINT arrow_batches;");
+
+  constexpr duckdb::idx_t kBatchRows = 8192;
+  auto const before                  = sirius::test::get_transparent_execution_stats(con);
+  auto result                        = con.context->Query(
+    "SELECT id + 1 AS id FROM arrow_batches.rows",
+    duckdb::QueryParameters(duckdb::make_shared_ptr<duckdb::ArrowFormat>(kBatchRows)));
+  INFO((result->HasError() ? result->GetError() : "success"));
+  REQUIRE_FALSE(result->HasError());
+  std::vector<std::int64_t> lengths;
+  for (auto const& array : result->Collection<duckdb::ArrowFormat>()) {
+    lengths.push_back(array->arrow_array.length);
+  }
+  auto const after = sirius::test::get_transparent_execution_stats(con);
+  REQUIRE(after.executions == before.executions + 1);
+  CHECK(lengths == std::vector<std::int64_t>{8192, 8192, 20000 - 2 * 8192});
+  run("DETACH arrow_batches;");
 }
 
 TEST_CASE("Transparent result scans preserve public chunk ownership",

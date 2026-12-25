@@ -177,9 +177,13 @@ class downgrade_executor {
    * are exhausted. In-flight batches finish naturally.
    *
    * @param predicate Callable returning true when the caller's condition is met
+   * @param target_bytes How much to free at most, to within a batch; the request ends there with
+   *        its predicate unmet. Without one an unmet predicate empties the space, its file cache
+   *        first.
    * @return std::future<size_t> Resolves to total bytes freed
    */
-  std::future<size_t> request_downgrade(std::function<bool()> predicate);
+  std::future<size_t> request_downgrade(std::function<bool()> predicate,
+                                        std::optional<std::size_t> target_bytes = std::nullopt);
 
   /**
    * @brief Whether a DISK tier is configured (an effectively unbounded spill sink).
@@ -189,7 +193,19 @@ class downgrade_executor {
    */
   bool has_disk_tier() const;
 
-  /// Whether spilling is paused after failed conversions; requests are answered at once meanwhile.
+  /// When a reservation's wait that asked this executor for room last ended,
+  /// kept here for the waits after it (memory_room::wait_request).
+  [[nodiscard]] std::chrono::steady_clock::time_point room_wait_ended_at() const noexcept
+  {
+    return _room_wait_ended_at.load(std::memory_order_relaxed);
+  }
+  void room_wait_ended_at(std::chrono::steady_clock::time_point when) noexcept
+  {
+    _room_wait_ended_at.store(when, std::memory_order_relaxed);
+  }
+
+  /// Whether every tier this space spills to is paused after failed conversions; requests are
+  /// answered at once meanwhile.
   [[nodiscard]] bool spill_paused() const noexcept;
 
   /**
@@ -252,13 +268,22 @@ class downgrade_executor {
   std::thread _processing_thread;
   std::thread _monitor_thread;
   std::atomic<bool> _monitor_request_enqueued{false};
-  /// Conversions that threw since the last one that succeeded. A long run of them means the target
-  /// tier cannot be written -- a full or unwritable disk tier -- and spilling pauses for a while.
-  std::atomic<std::uint32_t> _failed_conversions{0};
-  /// steady_clock time (ns) until which requests are answered without converting anything.
-  std::atomic<std::int64_t> _spill_paused_until_ns{0};
-  /// Count a conversion that threw with @p what, pausing spilling after a long enough run.
-  void note_failed_conversion(char const* what);
+  std::atomic<std::chrono::steady_clock::time_point> _room_wait_ended_at{};
+  /// A tier this space spills to. Many conversions into it failing in a row mean that it cannot be
+  /// written, as a full or unwritable disk cannot, and it is left out of the targets for a while.
+  struct spill_tier {
+    /// Conversions into the tier that threw since the last one that succeeded.
+    std::atomic<std::uint32_t> failed{0};
+    /// steady_clock time (ns) until which the tier is no target.
+    std::atomic<std::int64_t> paused_until_ns{0};
+    [[nodiscard]] bool paused() const noexcept;
+  };
+  spill_tier _to_host;
+  spill_tier _to_disk;
+  /// Count a conversion that threw with @p what, pausing its target tier after a long enough run.
+  void note_failed_conversion(char const* what, bool at_disk);
+  /// Ends the run of failures of each tier that @p per_target says took bytes.
+  void note_conversion(std::vector<std::size_t> const& per_target, std::size_t first_disk);
   // Whether the last completed monitor request made no progress; read by the monitor's back-off.
   std::atomic<bool> _monitor_request_stalled{false};
   std::atomic<bool> _running{false};

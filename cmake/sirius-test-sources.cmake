@@ -322,6 +322,7 @@ set(TEST_SOURCES
     test/cpp/operator/test_partition_memspace_mgpu.cpp
     test/cpp/memory/test_multiple_blocks_allocation_accessor.cpp
     test/cpp/memory/test_registered_host_memory_resource.cpp
+    test/cpp/memory/test_out_of_memory.cpp
     test/cpp/memory/test_topology_index.cpp
     test/cpp/memory/test_resident_gpu_placement.cpp
     test/cpp/operator/test_build_probe_scheduling.cpp
@@ -548,6 +549,7 @@ set(TEST_SOURCES
     test/cpp/vss/test_contender_log.cpp
     test/cpp/vss/test_fp32_row_reader.cpp
     test/cpp/vss/test_table_rows_read.cpp
+    test/cpp/vss/test_spilled_row_reads.cpp
     test/cpp/vss/test_host_lanes.cpp
     test/cpp/vss/test_ivf_flat_index.cpp
     test/cpp/vss/test_pair_schedule.cpp
@@ -559,6 +561,7 @@ set(TEST_SOURCES
     test/cpp/unittest.cpp
     test/cpp/utils/pipeline_conversion_test_utils.cpp
     test/cpp/utils/sirius_test_env.cpp
+    test/cpp/utils/thread_start_fault.cpp
     test/cpp/utils/test_child_process_environment.cpp
     test/cpp/utils/test_gpu_execution_comparator.cpp
     test/cpp/utils/test_tpch_havoc_queries.cpp

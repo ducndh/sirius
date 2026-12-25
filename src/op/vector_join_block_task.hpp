@@ -634,7 +634,6 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
                     std::vector<std::uint32_t>& dropped);
   void settle_crowded_rows(std::vector<std::uint32_t>& held, std::size_t most);
   static std::size_t half_log_spares();
-  void note_crowded_bytes(std::size_t bytes);
 
   /// Empties the log, and keeps its storage for a later block (contender_log::grow()).
   void release_half_log() { w.log.release(_op._settle_spares, _op._half_host, half_log_spares()); }
@@ -910,7 +909,8 @@ class sirius_physical_vector_join_stream::clustered_search : public block_task {
   std::optional<vss::pair_schedule::step> stopped_at;
   /// The block's rows as corpus rows, for the settle's reads of their FP32 rows (read_exact()).
   std::vector<std::int64_t> settle_probe_rows;
-  /// The FP32 rows this block's settles read by id (carried routes), made by its first settle.
+  /// The FP32 rows this block's settles read by id (cluster-ordered mode), made by its first
+  /// settle.
   std::optional<settle_row_cache> row_cache_rows;
   std::mutex row_cache_made;
   /// The settle off the walk (start_settle_off_walk()). Declared last: it goes first, and its

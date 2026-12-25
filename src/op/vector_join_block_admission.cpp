@@ -77,6 +77,26 @@ void sirius_physical_vector_join_stream::cut_block_short_of_room(
                 why));
 }
 
+sirius_physical_vector_join_stream::block_admission
+sirius_physical_vector_join_stream::read_admission(::cucascade::memory::memory_space& space,
+                                                   ::cuda::stream_ref stream)
+{
+  block_admission a;
+  auto const acct  = vss::read_device_accounting(space, stream);
+  a.reservation    = acct.stream_reservation;
+  a.outside        = acct.outside;
+  a.others         = acct.reserved > a.reservation ? acct.reserved - a.reservation : 0;
+  auto const slack = whole_device_slack(acct.max);
+  // SIRIUS_VSS_TEST_BLOCK_NOT_WHOLE=1 (tests only): no attempt counts as holding the device.
+  auto const* not_whole = std::getenv("SIRIUS_VSS_TEST_BLOCK_NOT_WHOLE");
+  a.whole_device        = (not_whole == nullptr || std::string_view{not_whole} != "1") &&
+                   a.others <= slack && a.reservation + a.outside + slack >= acct.max;
+  // The most the task could be given is the device less what no reservation covers; the engine
+  // moved what it could before it gave up.
+  a.most = acct.max > a.outside ? acct.max - a.outside : 0;
+  return a;
+}
+
 sirius_physical_vector_join_stream::block_admission sirius_physical_vector_join_stream::admit_block(
   vector_join_stream_input const& input,
   ::cucascade::memory::memory_space& space,
@@ -96,19 +116,9 @@ sirius_physical_vector_join_stream::block_admission sirius_physical_vector_join_
     _sirius_ctx->record_vector_join_block_event(
       duckdb::SiriusContext::vector_join_block_event::attempt);
   }
-  a.need           = estimate_for_rows(static_cast<std::size_t>(rows));
-  auto const acct  = vss::read_device_accounting(space, stream);
-  a.reservation    = acct.stream_reservation;
-  a.outside        = acct.outside;
-  a.others         = acct.reserved > a.reservation ? acct.reserved - a.reservation : 0;
-  auto const slack = whole_device_slack(acct.max);
-  // SIRIUS_VSS_TEST_BLOCK_NOT_WHOLE=1 (tests only): no attempt counts as holding the device.
-  auto const* not_whole = std::getenv("SIRIUS_VSS_TEST_BLOCK_NOT_WHOLE");
-  a.whole_device        = (not_whole == nullptr || std::string_view{not_whole} != "1") &&
-                   a.others <= slack && a.reservation + a.outside + slack >= acct.max;
-  // The most the block could be given is the device less what no reservation covers; the engine
-  // moved what it could before it gave up.
-  auto const most = acct.max > a.outside ? acct.max - a.outside : 0;
+  a               = read_admission(space, stream);
+  a.need          = estimate_for_rows(static_cast<std::size_t>(rows));
+  auto const most = a.most;
   // SIRIUS_VSS_TEST_ADMIT_ROWS=<rows> (tests only): a block of more rows is taken not to fit.
   auto const* test_rows = std::getenv("SIRIUS_VSS_TEST_ADMIT_ROWS");
   bool const too_many   = test_rows != nullptr && rows > std::atoll(test_rows);
@@ -188,6 +198,54 @@ void sirius_physical_vector_join_stream::cut_block_locked(std::size_t b,
                  rest_at,
                  static_cast<long long>(rows - keep));
   }
+}
+
+std::string sirius_physical_vector_join_stream::note_pair_out_of_memory(
+  vector_join_stream_input const& input, block_admission const& admitted, std::size_t max_bytes)
+{
+  using event     = duckdb::SiriusContext::vector_join_block_event;
+  auto const note = [this](event e) {
+    if (_sirius_ctx != nullptr) { _sirius_ctx->record_vector_join_block_event(e); }
+  };
+  auto const b      = *input.block();
+  std::int64_t rows = 0;
+  {
+    std::lock_guard<std::mutex> lg(_op_mutex);
+    rows = _blocks[b].rows;
+  }
+  auto& shortage = input.shortage();
+  ++shortage.attempts;
+  auto const text = std::format(
+    "[sirius_physical_vector_join_stream] a pair task of probe block {} of {} rows ran out of "
+    "device memory {} times, the last holding {} bytes of the device's {} ({} in other "
+    "reservations, {} outside any), and pair tasks' blocks cannot be cut. Set "
+    "SIRIUS_VSS_PROBE_BLOCK_ROWS to fewer rows (e.g. {}) so that a block fits.",
+    b,
+    rows,
+    shortage.attempts,
+    admitted.reservation,
+    max_bytes,
+    admitted.others,
+    admitted.outside,
+    std::max<std::int64_t>(rows / 2, 1));
+  // What other tasks and queries hold comes back when they end.
+  bool others_hold = !admitted.whole_device;
+  if (_sirius_ctx != nullptr) {
+    auto const queries = _sirius_ctx->admission_counts();
+    others_hold        = others_hold || queries.active_queries > 1 ||
+                  queries.completed_queries != shortage.queries_ended;
+    shortage.queries_ended = queries.completed_queries;
+  }
+  auto const now = std::chrono::steady_clock::now();
+  if (others_hold || admitted.reservation > shortage.most_held) { shortage.stuck_since = now; }
+  shortage.most_held = std::max(shortage.most_held, admitted.reservation);
+  if (now - shortage.stuck_since >= kPairShortagePatience) {
+    note(event::failure);
+    throw std::runtime_error(text);
+  }
+  if (admitted.whole_device) { note(event::whole_device_failure); }
+  note(admitted.whole_device ? event::identical_retry : event::ordinary_retry);
+  return text;
 }
 
 void sirius_physical_vector_join_stream::note_block_out_of_memory(

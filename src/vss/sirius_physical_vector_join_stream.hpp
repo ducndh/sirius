@@ -438,8 +438,27 @@ class vector_join_stream_input : public operator_data {
     return _pair_step;
   }
 
+  /// Set on the one task that builds the lists of a corpus the join scanned.
+  void set_builds_lists() { _builds_lists = true; }
+  [[nodiscard]] bool builds_lists() const { return _builds_lists; }
+  /// What that build holds says nothing about a search task.
+  [[nodiscard]] bool exclude_from_memory_history() const noexcept override { return _builds_lists; }
+
+  /// A pair task's attempts that ran out of device memory: how many, the largest reservation one
+  /// held, the queries that had ended by the last one, and since when no attempt had more and
+  /// nobody else held any. The task's retries share its input.
+  struct memory_shortage {
+    int attempts{0};
+    std::size_t most_held{0};
+    std::uint64_t queries_ended{0};
+    std::chrono::steady_clock::time_point stuck_since;
+  };
+  [[nodiscard]] memory_shortage& shortage() const { return _shortage; }
+
  private:
+  mutable memory_shortage _shortage;
   std::optional<vss::pair_schedule::step> _pair_step;
+  bool _builds_lists{false};
   std::size_t _left_idx;
   ::cucascade::memory::memory_space* _gpu_memory_space = nullptr;
   /// Lowered when the block is cut, so the retry asks for its first half's need.
@@ -490,21 +509,33 @@ class vector_join_stream_block_output : public partitioned_operator_data {
 };
 
 /**
- * @brief Streaming exact k-nearest-neighbor vector join: search and merge fused.
+ * @brief The search of a vector join: for each probe row, its k nearest corpus rows or every corpus
+ * row within eps, over every corpus row or over the clusters nearest the probe row.
  *
- * Each task takes one left (query) batch, keeps an `[n_left x k]` top-k accumulator, and folds
- * every right batch into it as it is searched, releasing each right batch's partial immediately.
- * The fold reuses cuVS `knn_merge_parts` with `n_parts = 2` (accumulator
- * + the batch just searched), so no new kernel is needed.
+ * docs/vector_join.md defines the terms used here (block, chunk, slice, sweep, bound, settle,
+ * general mode, cluster-ordered mode).
  *
- * Why this shape: emitting one `[n_left x k]` partial per (left batch, right batch) pair
- * would make intermediate data `n_right_batches` times the final answer, and a separate
- * merge stage would have to hold all of a partition's partials at once. Folding in place
- * makes device memory independent of the number of right batches, which is what makes the
- * operator out-of-core.
+ * Setup, once a join (vector_join_setup.cpp): opens the two sides, each a pinned table, cluster
+ * lists or the batches of a scan, builds the lists of a scanned corpus where the plan asks for them
+ * (a task of its own), and cuts the probe into blocks sized to the device.
  *
- * Parallelism is across left batches: each task owns its own accumulator, so there is
- * no shared state and no lock on the hot path.
+ * A top-k task takes one block, or one probe batch of a join not cut into blocks, keeps the k
+ * nearest so far of each of its rows, and folds one corpus chunk after another into them, so its
+ * device memory does not grow with the corpus. A threshold join instead runs as pair tasks where
+ * the request allows it: one block's rows against a run of chunks, stopping and going on where it
+ * stopped once it holds as many pairs as it may. Without clusters a task searches every chunk
+ * (vector_join_exhaustive_search.cpp); with them, the slices of the clusters its rows are routed to
+ * (clustered_search, vector_join_block_task.hpp).
+ *
+ * A clustered search filters in half precision or INT8 under each row's bound and scores what
+ * passes from the FP32 rows. In the general mode the corpus itself is in half precision: the filter
+ * and the scores give intervals, a contender log keeps the pairs they leave open, and a settle
+ * reads those pairs' FP32 rows.
+ *
+ * Every task owns its results; what tasks share (the blocks, the setup, the spare buffers) is under
+ * _op_mutex or a lock of its own. An attempt that runs out of device memory leaves no result, and
+ * the engine runs its input again: the block whole, cut in two, or refused (admit_block(),
+ * note_block_out_of_memory(), note_pair_out_of_memory()).
  *
  * Output is `[left_row INT32, neighbor_id INT64, distance FLOAT32]` (or one BIGINT pair count
  * under a pushed-down count), partitioned by left batch index, which is what the materialize
@@ -583,10 +614,22 @@ class sirius_physical_vector_join_stream : public sirius_physical_partition_cons
   /// returns the finished `[n_left * k]` result.
   std::unique_ptr<operator_data> execute(const operator_data& input_data,
                                          ::cuda::stream_ref stream) override;
-  /// execute()'s work; execute() adds a probe block's admission and what its running out of
-  /// memory changes.
+  /// Thrown by a search that filters in half precision at a corpus row past half's range, with
+  /// _searches_fp32 set: execute() runs the task again.
+  struct row_past_half_range : std::runtime_error {
+    using std::runtime_error::runtime_error;
+  };
+  /// One run of execute().
+  std::unique_ptr<operator_data> execute_once(const operator_data& input_data,
+                                              ::cuda::stream_ref stream);
+  /// execute_once()'s work; execute_once() adds a probe block's admission and what its running out
+  /// of memory changes.
   std::unique_ptr<operator_data> execute_task(const operator_data& input_data,
                                               ::cuda::stream_ref stream);
+  /// execute() for a pair task: execute_task(), then note_pair_out_of_memory() where it ran out.
+  std::unique_ptr<operator_data> execute_pair_step(vector_join_stream_input const& input,
+                                                   ::cucascade::memory::memory_space& space,
+                                                   ::cuda::stream_ref stream);
 
   /// The device as a probe block's attempt found it once its reservation was made.
   struct block_admission {
@@ -596,10 +639,15 @@ class sirius_physical_vector_join_stream : public sirius_physical_partition_cons
     /// Charged outside any reservation, and other tasks' reservations.
     std::size_t outside{0};
     std::size_t others{0};
+    /// The most a reservation could be: the device less what no reservation covers.
+    std::size_t most{0};
     /// The reservation is all the device the block could be given: no other task held one, and
     /// what was free went to it.
     bool whole_device{false};
   };
+  /// What the task on @p stream was given of @p space, @c need left at 0.
+  [[nodiscard]] static block_admission read_admission(::cucascade::memory::memory_space& space,
+                                                      ::cuda::stream_ref stream);
   /// Admits probe block @p block: compares its modeled peak with what its reservation and the
   /// device can give it. One that cannot fit even with the whole device is cut before it reads a
   /// row (rmm::out_of_memory, so the engine runs its first half), unless it cannot be cut. Takes
@@ -617,6 +665,15 @@ class sirius_physical_vector_join_stream : public sirius_physical_partition_cons
                                 ::cucascade::memory::memory_space& space,
                                 ::cuda::stream_ref stream,
                                 bool split_read);
+  /// The same for a pair task, whose block is never cut: the engine retries it as often as it does
+  /// any task. One that for kPairShortagePatience had all the device could give it, while no other
+  /// query ran, throws a std::runtime_error instead: nothing is left that could free memory for it.
+  /// @return what failed, naming the block size, for the error the last retry ends with. Takes
+  /// _op_mutex.
+  static constexpr std::chrono::seconds kPairShortagePatience{10};
+  std::string note_pair_out_of_memory(vector_join_stream_input const& input,
+                                      block_admission const& admitted,
+                                      std::size_t max_bytes);
   /// Device bytes a probe block of @p rows read from the probe's table holds while it loads: one
   /// split's read, and the block's rows when it keeps them on the device. 0 for a parked probe.
   [[nodiscard]] std::size_t probe_load_bytes(std::int64_t rows, bool on_device) const;
@@ -659,6 +716,14 @@ class sirius_physical_vector_join_stream : public sirius_physical_partition_cons
     _half_error_column = error_column;
   }
 
+  /// The corpus is scanned in full precision, and @p seen is set, before the join plans its blocks,
+  /// when one of its rows has a NaN component or a norm half precision does not hold: the join
+  /// then searches it in FP32, as SIRIUS_VSS_SCAN_BOUNDED=0 has it do.
+  void rows_past_half_range(std::shared_ptr<std::atomic<bool> const> seen)
+  {
+    _rows_past_half_range = std::move(seen);
+  }
+
   /// Whether, as far as the plan can tell, the bounded half-precision search answers an L2 join
   /// of @p request over a scanned corpus of @p n_clusters clusters: a threshold join, or a top-k
   /// join probing more than one cluster; a width its filter takes, no earlier_by cut, and none of
@@ -693,8 +758,9 @@ class sirius_physical_vector_join_stream : public sirius_physical_partition_cons
   {
     _half_table = std::move(rows);
   }
-  /// A self-join whose probe reads the corpus scan's half-precision batches with the FP32 rows
-  /// beside them (half_corpus_side()): each batch carries in @p route_column each row's
+  /// Cluster-ordered mode: a self-join whose probe reads the corpus scan's half-precision batches
+  /// with the FP32 rows beside them (half_corpus_side()). Each batch carries in @p route_column
+  /// each row's
   /// @p probes nearest centroids, ranked from its FP32 row (see
   /// sirius_physical_vector_cluster_label::carry_routes()). Every probe block then takes its rows'
   /// routing from there, its rows are their half copies with their recorded rounding errors, and
@@ -727,11 +793,21 @@ class sirius_physical_vector_join_stream : public sirius_physical_partition_cons
   /// @ref build_side_ready_locked, so callers must check that first.
   void ensure_initialized_locked();
   void initialize_locked();
+  /// initialize_locked()'s two parts: the sources of the probe's and corpus's chunks, then the
+  /// blocks and tasks over them.
+  void open_sides_locked();
+  void plan_tasks_locked();
+  /// The input of the task that builds the lists between the two, and that task: the build, then
+  /// the rest of the initialization.
+  [[nodiscard]] std::unique_ptr<operator_data> lists_task_input_locked();
+  [[nodiscard]] std::unique_ptr<operator_data> run_lists_task(
+    vector_join_stream_input const& input);
   /// Lists of a corpus this join scanned, built once the scan is done (@c
   /// vector_join_request::statement_clusters), and searched in place of the scanned chunks. A
   /// build that is refused leaves the scanned chunks to be searched as they are, within a limit
-  /// (search_unclustered_or_fail). Caller holds _op_mutex.
-  void build_statement_lists_locked();
+  /// (search_unclustered_or_fail). Caller does not hold _op_mutex, which the scheduler's hooks
+  /// take: they are called on threads all queries share.
+  void build_statement_lists();
   /// After that build failed with @p why: searches the scanned rows without lists, with a warning
   /// that gives the distance evaluations and the time they take; a statement that asked for
   /// clusters fails instead when that time passes SIRIUS_VSS_UNCLUSTERED_SECONDS
@@ -956,6 +1032,12 @@ class sirius_physical_vector_join_stream : public sirius_physical_partition_cons
   std::optional<std::size_t> _half_error_column;
   std::vector<float> _half_row_error;
   std::vector<float> _half_chunk_error;
+  std::shared_ptr<std::atomic<bool> const> _rows_past_half_range;
+  /// A row past half's range that a search met, where nothing looked at the rows before the
+  /// blocks were planned. The blocks keep the shape of their plan; their searches read FP32 rows.
+  std::atomic<bool> _searches_fp32{false};
+  /// scan_bounded_enabled(), for a corpus without a row past half's range.
+  [[nodiscard]] bool scan_bounded() const;
   /// Set by half_corpus_side(); with them, where each corpus row's FP32 row is in the side
   /// (in corpus row order, read with the cluster index), the side's batches as a chunk source,
   /// and the chunk each of its batch numbers is there (-1 for a number without a batch).
@@ -984,7 +1066,10 @@ class sirius_physical_vector_join_stream : public sirius_physical_partition_cons
   bool _cluster_index_built{false};
   std::mutex _op_mutex;
   std::shared_ptr<vector_join_admission> _admission = std::make_shared<vector_join_admission>();
-  bool _initialized{false};
+  /// What initialization does next. @c lists and @c building_lists only for a join that builds the
+  /// lists of its scanned corpus: before that build's task is made, and until it is done.
+  enum class setup_stage { sides, lists, building_lists, tasks, done };
+  setup_stage _setup{setup_stage::sides};
   //! Why initialization failed; thrown by the one task scheduled for it.
   std::exception_ptr _init_error;
   bool _init_error_task_issued{false};
@@ -1015,7 +1100,7 @@ class sirius_physical_vector_join_stream : public sirius_physical_partition_cons
   /// after it bounds the pairs it holds between stop checks (block_task::prepare_answer()).
   std::atomic<bool> _pairs_bounded{false};
   std::int64_t _widest_block_rows{0};
-  /// Planned with the blocks: the host pool bytes each block of carried routes may keep its
+  /// Planned with the blocks: the host pool bytes each block of cluster-ordered mode may keep its
   /// settles' FP32 rows in (settle_row_cache), and the pool bytes all such caches hold now.
   std::size_t _settle_cache_bytes{0};
   std::atomic<std::size_t> _settle_cache_live{0};

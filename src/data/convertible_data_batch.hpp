@@ -196,18 +196,22 @@ class convertible_data_batch : public convertible_data {
             converter_registry, *reservation, stream);
           break;
         case cucascade::memory::Tier::DISK:
-          if (dynamic_cast<compressed_host_representation const*>(mut.get_data()) != nullptr) {
-            // Already compressed: write it out as is.
-            mut.convert_to<compressed_disk_representation>(
+          try {
+            if (dynamic_cast<compressed_host_representation const*>(mut.get_data()) != nullptr) {
+              // Already compressed: write it out as is.
+              mut.convert_to<compressed_disk_representation>(
+                converter_registry, *reservation, stream);
+              break;
+            }
+            if (try_spill_compressed<compressed_disk_representation>(mut, *reservation, stream)) {
+              break;
+            }
+            if (is_simpatico_compressed_representation(mut.get_data())) { continue; }
+            mut.convert_to<cucascade::disk_data_representation>(
               converter_registry, *reservation, stream);
-            break;
+          } catch (std::exception const& e) {
+            throw disk_store_failed(e.what());
           }
-          if (try_spill_compressed<compressed_disk_representation>(mut, *reservation, stream)) {
-            break;
-          }
-          if (is_simpatico_compressed_representation(mut.get_data())) { continue; }
-          mut.convert_to<cucascade::disk_data_representation>(
-            converter_registry, *reservation, stream);
           break;
         default: continue;
       }

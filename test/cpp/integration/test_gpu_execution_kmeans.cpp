@@ -5296,6 +5296,7 @@ TEST_CASE("a probe block that runs out of memory at its end is cut until it fits
     {
       ::unsetenv("SIRIUS_VSS_PROBE_BLOCK_ROWS");
       ::unsetenv("SIRIUS_VSS_TEST_BLOCK_OOM_ROWS");
+      ::unsetenv("SIRIUS_VSS_TEST_BLOCK_OOM_CUDA");
       ::unsetenv("SIRIUS_VSS_TEST_BLOCK_OOM_PARTIAL");
       ::unsetenv("SIRIUS_VSS_TEST_BLOCK_NOT_WHOLE");
       ::unsetenv("SIRIUS_VSS_READ_AHEAD_DEPTH");
@@ -5344,6 +5345,14 @@ TEST_CASE("a probe block that runs out of memory at its end is cut until it fits
         // Every attempt is an ordinary retry, a failure with the whole device, or a block that ran.
         CHECK(b.attempts - a.attempts == (b.ordinary_retries - a.ordinary_retries) +
                                            (b.whole_device_failures - a.whole_device_failures) + 4);
+      }
+      SECTION("cut where the shortage is a libcudf temporary's, which comes as a cuda_error")
+      {
+        ::setenv("SIRIUS_VSS_TEST_BLOCK_OOM_CUDA", "1", 1);
+        CHECK(distance_mismatches(distance_multiset(con, join(probe, source)), reference) == 0);
+        auto const b = sirius::test::get_vector_join_block_stats(con);
+        CHECK(b.failure_cuts - a.failure_cuts == 3);
+        CHECK(b.failures == a.failures);
       }
       SECTION("not cut: retried once after a failure with the whole device, then fails")
       {
@@ -5732,7 +5741,7 @@ TEST_CASE("a self-join carries its routing once its FP32 rows outgrow the GPU me
   ok_rows(con, "INSERT INTO rrl_corpus " + rows("389000, 391000") + ";");
   ok_rows(con, "CHECKPOINT;");
   check_at(true);
-  // A threshold join without pair tasks has no probe blocks, which carried routing needs.
+  // A threshold join without pair tasks has no probe blocks, which cluster-ordered mode needs.
   ok_rows(con, "SET vector_join_pair_tasks = false;");
   CHECK_FALSE(carries("rrl_corpus", threshold));
   CHECK(carries("rrl_corpus", top_k));
@@ -6979,6 +6988,82 @@ TEST_CASE(
             (after.pairs_cut_short - before.pairs_cut_short));
   }
 
+  SECTION("a task that never fits fails the query with its block's size")
+  {
+    // As many attempts as the engine gives any task, or, of slow ones, those of ten seconds.
+    auto const slow = GENERATE(false, true);
+    if (slow && clustered) { return; }
+    INFO((slow ? "slow attempts" : "fast attempts"));
+    scoped_env vars;
+    vars.set("SIRIUS_VSS_PAIR_OOM_ONE_IN", "1");
+    if (slow) { vars.set("SIRIUS_VSS_PAIR_SLOW_MS", "400"); }
+    auto const begun  = std::chrono::steady_clock::now();
+    auto const failed = con.Query(select + ";");
+    auto const took =
+      std::chrono::duration<double>(std::chrono::steady_clock::now() - begun).count();
+    INFO("took " << took << " s");
+    REQUIRE(failed);
+    REQUIRE(failed->HasError());
+    INFO("query error: " << failed->GetError());
+    CHECK(failed->GetError().find("a pair task of probe block") != std::string::npos);
+    CHECK(failed->GetError().find("SIRIUS_VSS_PROBE_BLOCK_ROWS") != std::string::npos);
+    std::string const ran_out = "ran out of device memory ";
+    auto const at             = failed->GetError().find(ran_out);
+    REQUIRE(at != std::string::npos);
+    auto const attempts = std::atoi(failed->GetError().c_str() + at + ran_out.size());
+    if (slow) {
+      CHECK(took >= 10.0);
+      CHECK(took < 20.0);
+    } else {
+      CHECK(attempts >= 90);
+    }
+    vars.set("SIRIUS_VSS_PAIR_SLOW_MS", "0");
+    vars.set("SIRIUS_VSS_PAIR_OOM_ONE_IN", "0");
+    ok_rows(con, "CREATE OR REPLACE TABLE ptr_after AS " + select + ";");
+    same_pairs("ptr_after");
+  }
+
+  SECTION("a shortage that ends, and a cancel while one lasts")
+  {
+    auto const seconds = GENERATE(1.0, 3.5, 0.0);
+    INFO("shortage of " << seconds << " s, 0 for one that lasts");
+    scoped_env vars;
+    vars.set("SIRIUS_VSS_PAIR_OOM_ONE_IN", "1");
+    auto const failures = [&] {
+      auto const blocks = sirius::test::get_vector_join_block_stats(con);
+      return blocks.ordinary_retries + blocks.identical_retries;
+    };
+    auto const before = failures();
+    duckdb::unique_ptr<duckdb::QueryResult> result;
+    std::thread runner(
+      [&] { result = con.Query("CREATE OR REPLACE TABLE ptr_waited AS " + select + ";"); });
+    auto const give_up = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    while (failures() == before && std::chrono::steady_clock::now() < give_up) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    std::this_thread::sleep_for(std::chrono::duration<double>(seconds > 0 ? seconds : 1.0));
+    auto const waited_for = std::chrono::steady_clock::now();
+    if (seconds > 0) {
+      vars.set("SIRIUS_VSS_PAIR_OOM_ONE_IN", "0");
+    } else {
+      con.Interrupt();
+    }
+    runner.join();
+    REQUIRE(result);
+    INFO((result->HasError() ? result->GetError() : std::string("no error")));
+    if (seconds > 0) {
+      REQUIRE(!result->HasError());
+      same_pairs("ptr_waited");
+    } else {
+      REQUIRE(result->HasError());
+      CHECK(result->GetErrorType() == duckdb::ExceptionType::INTERRUPT);
+      CHECK(std::chrono::steady_clock::now() - waited_for < std::chrono::seconds(1));
+      vars.set("SIRIUS_VSS_PAIR_OOM_ONE_IN", "0");
+      ok_rows(con, "CREATE OR REPLACE TABLE ptr_after AS " + select + ";");
+      same_pairs("ptr_after");
+    }
+  }
+
   SECTION("the engine's injected shortages")
   {
     // At each operator's start, so across builds and pairs and the materialize after them.
@@ -7128,12 +7213,20 @@ TEST_CASE("cancelling a join whose task walks many corpus chunks returns within 
   create_wide_clustered_join(con, "wkc", false, false, 16, 40000, 10000);
   ok_rows(con, "SELECT * FROM unpin_table('wkc_probe');");
   // One probe block through every cluster, so one task walks every chunk: a pair task for the
-  // threshold join, the block's task for the k-NN join.
+  // threshold join, the block's task for the k-NN join. Without clusters the k-NN join's task
+  // walks them all, and the threshold join's where it does not run in pair tasks.
   auto const threshold = GENERATE(true, false);
-  INFO((threshold ? "threshold" : "k-NN"));
+  auto const clustered = GENERATE(true, false);
+  INFO((threshold ? "threshold" : "k-NN") << (clustered ? ", clustered" : ", exhaustive"));
+  scoped_env access_path;
+  if (!clustered) {
+    access_path.set("SIRIUS_VSS_ACCESS_PATH", "brute");
+    ok_rows(con, "SET vector_join_pair_tasks = false;");
+  }
   auto const extra = std::string(
-    ", metric => 'l2', search_mode => 'approx', clustering => 'wkc_c', cluster_column => "
-    "'cluster_id', n_probes => 16");
+    clustered ? ", metric => 'l2', search_mode => 'approx', clustering => 'wkc_c', cluster_column "
+                "=> 'cluster_id', n_probes => 16"
+              : ", metric => 'l2'");
   auto const join =
     threshold ? threshold_scan_join("wkc_probe", "wkc_corpus", 1.5, extra)
               : "sirius_knn_join('wkc_probe','vec','wkc_corpus','vec', probe_source => 'scan', "
@@ -8249,6 +8342,14 @@ std::size_t pairs_differing_past_band(std::vector<std::pair<std::string, std::st
   return only.size();
 }
 
+/// The MiB after @p what in a join's [vecjoin-host] line; -1 without one.
+double host_line_mib(std::string const& log, std::string const& what)
+{
+  auto const line = log.find("[vecjoin-host] ");
+  auto const at   = line == std::string::npos ? line : log.find(what, line);
+  return at == std::string::npos ? -1.0 : std::atof(log.c_str() + at + what.size());
+}
+
 TEST_CASE("with no switch a join the general mode does not take runs as with the FP32 tier",
           "[vss][kmeans][approx][scan_bounded][isolated_context]")
 {
@@ -8305,6 +8406,9 @@ TEST_CASE("with no switch a join the general mode does not take runs as with the
     auto const answer = run_with_log(con, knn("gfb_corpus", l2));
     CHECK(answer.tier() == "half precision with rounding errors, FP32 rows read from the table");
     CHECK(answer.log.find("[vecjoin-host] host memory outside the pools") != std::string::npos);
+    // The k nearest so far of a block's 2,500 rows, 12 bytes each, are among what its last settle
+    // holds.
+    CHECK(host_line_mib(answer.log, "settles' arrays up to ") > 2500 * k * 12 / 1048576.0 - 0.06);
     CHECK(rows_not_nearest(answer.rows, corpus, probe, kth, k) == 0);
     CHECK(distances_past_rounding(answer.rows, corpus, probe) == 0);
     scoped_env exact;
@@ -9636,15 +9740,37 @@ struct blob_session {
   duckdb::Connection con;
 
   static std::filesystem::path config(sirius::test::scratch_dir const& scratch,
-                                      std::uint64_t host_bytes)
+                                      std::uint64_t host_bytes,
+                                      bool beside_another_query)
   {
     auto const disk = scratch.path() / "disk";
     std::filesystem::create_directories(disk);
-    return write_block_rows_yaml(scratch, 8000000000, host_bytes, disk.string());
+    auto const yaml = write_block_rows_yaml(scratch, 8000000000, host_bytes, disk.string());
+    if (beside_another_query) {
+      std::string text;
+      {
+        std::ifstream in(yaml);
+        text.assign(std::istreambuf_iterator<char>(in), {});
+      }
+      auto const put = [&](std::string const& at, std::string const& with) {
+        auto const pos = text.find(at);
+        REQUIRE(pos != std::string::npos);
+        text.replace(pos, at.size(), with);
+      };
+      put("sirius:\n", "sirius:\n  max_concurrent_queries: 2\n");
+      put("task_creator:\n      num_threads: 2\n", "task_creator:\n      num_threads: 1\n");
+      std::ofstream(yaml) << text;
+    }
+    return yaml;
   }
 
-  explicit blob_session(std::string const& name, std::uint64_t host_bytes = 250000000)
-    : scratch{name}, env{config(scratch, host_bytes)}, con{env.make_connection()}
+  /// @p beside_another_query two queries run at once, on one task creator thread.
+  explicit blob_session(std::string const& name,
+                        std::uint64_t host_bytes  = 250000000,
+                        bool beside_another_query = false)
+    : scratch{name},
+      env{config(scratch, host_bytes, beside_another_query)},
+      con{env.make_connection()}
   {
     ok_rows(con, "ATTACH " + scratch.file_literal("blobs.db") + " AS bdb;");
     ok_rows(con, "USE bdb;");
@@ -9983,6 +10109,121 @@ TEST_CASE("a statement's lists are built in memory only where the host pool hold
     CHECK(log.find("building FP32 lists instead") != std::string::npos);
     CHECK(got == nearest_ids(big.con, "mm"));
   }
+}
+
+TEST_CASE("a join whose setup runs out of memory fails at once and says so",
+          "[vss][kmeans][scan_bounded][isolated_context]")
+{
+  blob_session s{"setup_oom"};
+  auto& con = s.con;
+  ok_rows(con, blob_rows_sql("so", 2000, "hash(i, 3) % 64"));
+  ok_rows(con, "CHECKPOINT;");
+  std::string const join =
+    "SELECT left_id, right_id FROM sirius_knn_join('bp','vec','so','vec', metric => 'l2', k => 10, "
+    "left_output_columns => ['id'], right_output_columns => ['id'], probe_source => 'scan', "
+    "build_source => 'scan');";
+  {
+    scoped_env vars;
+    vars.set("SIRIUS_VSS_TEST_SETUP_OOM", "1");
+    auto const failed = con.Query(join);
+    REQUIRE(failed);
+    REQUIRE(failed->HasError());
+    INFO("query error: " << failed->GetError());
+    CHECK(failed->GetError().find("out of memory setting up the join") != std::string::npos);
+    CHECK(failed->GetError().find("retry limit") == std::string::npos);
+  }
+  CHECK(ok_rows(con, join).size() == 128u * 10u);
+}
+
+TEST_CASE("a join builds the lists of its scanned corpus in a task, beside another query's",
+          "[vss][kmeans][approx][scan_bounded][isolated_context]")
+{
+  blob_session s{"lists_beside", 1000000000, true};
+  phase_debug_on debug;
+  auto& con = s.con;
+  ok_rows(con, blob_rows_sql("lb", 300000, "hash(i, 3) % 64"));
+  ok_rows(con, "CREATE TABLE small AS SELECT i::BIGINT AS id FROM range(5000) t(i);");
+  ok_rows(con, "CHECKPOINT;");
+  auto other = s.env.make_connection();
+  ok_rows(other, "USE bdb;");
+  std::string const small = "SELECT sum(id + 1) FROM small;";
+  REQUIRE(scalar_i64(other, small) == 12502500);
+
+  // Every probe's clusters are searched, so the answer is the exact one.
+  std::atomic<bool> joined{false};
+  std::string log;
+  std::set<std::pair<std::string, std::string>> got;
+  bool all_answered = true;
+  {
+    stderr_to_string capture{log};
+    std::thread runner([&] {
+      auto const result = con.Query(blob_join_sql("lb", 64, 64));
+      if (result && !result->HasError()) {
+        for (auto const& row : sirius::test::GpuExecutionFixture::collect_rows(*result, false)) {
+          got.emplace(row.at(0), row.at(1));
+        }
+      }
+      joined.store(true);
+    });
+    while (!joined.load()) {
+      auto const answered = other.Query(small);
+      all_answered &= answered && !answered->HasError();
+    }
+    runner.join();
+  }
+  INFO("stderr: " << log);
+  CHECK(got == nearest_ids(con, "lb"));
+  CHECK(all_answered);
+  // One task that builds the lists, then the one that searches them.
+  std::string const task = "stream task ";
+  auto const built       = log.find("statement lists ");
+  REQUIRE(built != std::string::npos);
+  auto const first = log.find(task);
+  REQUIRE(first != std::string::npos);
+  CHECK(built < first);
+  double build_seconds = 0.0, first_seconds = 0.0;
+  REQUIRE(std::sscanf(log.c_str() + built, "statement lists %lf s", &build_seconds) == 1);
+  REQUIRE(std::sscanf(log.c_str() + first, "stream task %lf s", &first_seconds) == 1);
+  CHECK(first_seconds >= build_seconds);
+  CHECK(log.find(task, first + 1) != std::string::npos);
+}
+
+TEST_CASE("cancelling a join that builds the lists of its scanned corpus stops the build",
+          "[vss][kmeans][approx][scan_bounded][isolated_context]")
+{
+  blob_session s{"lists_cancel", 400000000};
+  phase_debug_on debug;
+  auto& con = s.con;
+  ok_rows(con, blob_rows_sql("lc", 200000, "hash(i, 3) % 64"));
+  ok_rows(con, "CHECKPOINT;");
+  std::string log;
+  duckdb::unique_ptr<duckdb::QueryResult> result;
+  double waited = 0.0;
+  {
+    // The build looks for a cancel before each chunk it reads and before the k-means.
+    scoped_env vars;
+    vars.set("SIRIUS_VSS_CHUNK_SLOW_MS", "1500");
+    stderr_to_string capture{log};
+    std::atomic<bool> returned{false};
+    std::thread runner([&] {
+      result = con.Query(blob_join_sql("lc", 64, 4));
+      returned.store(true);
+    });
+    std::this_thread::sleep_for(std::chrono::seconds(2));
+    auto const interrupted = std::chrono::steady_clock::now();
+    con.Interrupt();
+    runner.join();
+    waited = std::chrono::duration<double>(std::chrono::steady_clock::now() - interrupted).count();
+  }
+  INFO("stderr: " << log);
+  REQUIRE(result);
+  CHECK(result->HasError());
+  CHECK(waited < 4.0);
+  auto const at = log.find("statement lists ");
+  REQUIRE(at != std::string::npos);
+  CHECK(log.substr(at, log.find('\n', at) - at).find("(threw)") != std::string::npos);
+  CHECK(log.find("searching its rows as scanned") == std::string::npos);
+  CHECK(ok_rows(con, blob_join_sql("lc", 64, 4)).size() == 128u * 10u);
 }
 
 struct dense_session {
@@ -10467,6 +10708,144 @@ void check_half_radius_data_sets(duckdb::Connection& con, sirius::test::scratch_
 }
 
 }  // namespace
+
+TEST_CASE("a join over a scanned corpus sorts it in ranges that fit with a wide output column",
+          "[vss][kmeans][approx][scan_bounded][isolated_context]")
+{
+  // 400,000 rows of 128 bytes of vector and 1,250 of text under a limit of 1.5 GB: a range sized to
+  // 60 MB by the vectors alone would hold all 550 MB of them, about four times which its merge
+  // takes.
+  sirius::test::scratch_dir scratch{"wide_text"};
+  sirius::test::shared_test_env env(write_block_rows_yaml(scratch, 1500000000, 6000000000, ""));
+  auto con = env.make_connection();
+  ok_rows(con, "ATTACH " + scratch.file_literal("wide_text.db") + " AS wtx (ROW_GROUP_SIZE 8192);");
+  ok_rows(con, "USE wtx;");
+  ok_rows(con, "SET max_sort_partition_bytes = 60000000;");
+  auto const rows = [](std::string const& columns, std::string const& range) {
+    return "SELECT i::BIGINT AS id, list_transform(range(32), lambda d: ((hash((i % 64) * 1000 + "
+           "d) "
+           "% 750) + (hash(i * 131 + d) % 250))::FLOAT / 1000.0)::FLOAT[32] AS vec" +
+           columns + " FROM range(" + range + ") t(i)";
+  };
+  ok_rows(
+    con,
+    "CREATE TABLE wtx_corpus AS " + rows(", repeat(md5(i::VARCHAR), 39) AS note", "400000") + ";");
+  ok_rows(con, "CREATE TABLE wtx_probe AS " + rows("", "1000") + ";");
+  ok_rows(con, "CREATE TABLE wtx_cents AS " + rows("", "64") + ";");
+  ok_rows(con, "CHECKPOINT;");
+  ok_rows(con, "SELECT * FROM pin_table(name => 'wtx_cents', tier => 'gpu', format => 'duckdb');");
+  ok_rows(con,
+          "SELECT * FROM sirius_kmeans_fit('wtx_cents','vec', name => 'wtx_c', "
+          "rows_are_centroids => true);");
+  ok_rows(con, "SELECT * FROM unpin_table('wtx_cents');");
+  ok_rows(con,
+          "CREATE TABLE wtx_out AS SELECT left_id, right_id, right_note FROM "
+          "sirius_knn_join('wtx_probe','vec','wtx_corpus','vec', probe_source => 'scan', "
+          "build_source => 'scan', search_mode => 'approx', metric => 'l2', clustering => 'wtx_c', "
+          "n_probes => 2, k => 5, left_output_columns => ['id'], right_output_columns => "
+          "['id','note']);");
+  CHECK(scalar_i64(con, "SELECT count(*) FROM wtx_out;") == 5000);
+  CHECK(scalar_i64(con,
+                   "SELECT count(*) FROM wtx_out o JOIN wtx_corpus c ON c.id = o.right_id WHERE "
+                   "c.note = o.right_note;") == 5000);
+  // A probe row is a corpus row.
+  CHECK(scalar_i64(con, "SELECT count(*) FROM wtx_out WHERE left_id = right_id;") == 1000);
+}
+
+TEST_CASE("a top-k join over a corpus in FP32 takes a row outside half precision's range",
+          "[vss][kmeans][approx][scan_bounded][isolated_context]")
+{
+  // The probe rows are all in range, so nothing but the corpus row itself keeps the join from
+  // filtering in half precision.
+  constexpr int k = 10, dim = 64;
+  constexpr long odd = 7001;
+  scoped_env vars;
+  vars.set("SIRIUS_VECTOR_JOIN_PHASE_DEBUG", "1");
+  vars.set("SIRIUS_VSS_TIER_HALF", "0");
+  sirius::test::scratch_dir scratch{"fp32_past_half"};
+  sirius::test::shared_test_env env(write_block_rows_yaml(scratch, 4000000000, 4000000000, ""));
+  auto con = env.make_connection();
+  ok_rows(con, "ATTACH " + scratch.file_literal("fp32_past_half.db") + " AS fph;");
+  ok_rows(con, "USE fph;");
+  auto corpus      = rotated_rows(20000, dim, 733);
+  auto probe       = rotated_rows(2000, dim, 734, 1000000, &corpus);
+  auto const cents = spaced_rows(corpus, 16);
+  auto* const row  = corpus.values.data() + odd * dim;
+  bool unreachable = false;
+  // Labelled by the join as it scans them, or in the table, where the join sees no row before it
+  // searches.
+  auto const labelled = GENERATE(false, true);
+  INFO((labelled ? "cluster_column given" : "labelled by the join"));
+  SECTION("a NaN component")
+  {
+    row[3]      = std::numeric_limits<float>::quiet_NaN();
+    unreachable = true;
+  }
+  SECTION("an infinite component")
+  {
+    row[3]      = -std::numeric_limits<float>::infinity();
+    unreachable = true;
+  }
+  SECTION("a norm of 72,000, and a probe row nearest to it")
+  {
+    std::fill(row, row + dim, 9000.f);
+    std::fill(probe.values.begin(), probe.values.begin() + dim, 5000.f);
+  }
+  SECTION("a component of 70,000") { row[0] = 70000.f; }
+  SECTION("no such row") {}
+  write_rows_table(con, scratch, "fph_corpus", corpus);
+  write_rows_table(con, scratch, "fph_probe", probe);
+  fit_clustering(con, scratch, "fph", cents);
+  if (labelled) {
+    auto const file = scratch.path() / "labels.csv";
+    {
+      std::ofstream f(file);
+      f << "id,cluster_id\n";
+      for (std::size_t i = 0; i < corpus.size(); ++i) {
+        std::size_t nearest = 0;
+        double least        = std::numeric_limits<double>::infinity();
+        for (std::size_t c = 0; c < cents.size(); ++c) {
+          double sum = 0;
+          for (int d = 0; d < dim; ++d) {
+            double const gap = double(corpus.row(i)[d]) - double(cents.row(c)[d]);
+            sum += gap * gap;
+          }
+          if (sum < least) {
+            least   = sum;
+            nearest = c;
+          }
+        }
+        f << corpus.ids[i] << ',' << nearest << '\n';
+      }
+    }
+    ok_rows(con,
+            "CREATE TABLE fph_labelled AS SELECT c.id, c.vec, l.cluster_id FROM fph_corpus c JOIN "
+            "read_csv('" +
+              file.string() +
+              "', header = true, columns = {'id': 'BIGINT', 'cluster_id': 'INTEGER'}) l ON c.id = "
+              "l.id ORDER BY l.cluster_id, c.id;");
+    ok_rows(con, "CHECKPOINT;");
+    // Several blocks: some searched before the row is met, some after.
+    vars.set("SIRIUS_VSS_PROBE_BLOCK_ROWS", "500");
+  }
+  auto const answer =
+    run_with_log(con,
+                 std::string("SELECT left_id, right_id, distance FROM sirius_knn_join('fph_probe',"
+                             "'vec','") +
+                   (labelled ? "fph_labelled" : "fph_corpus") +
+                   "','vec', probe_source => 'scan', build_source => 'scan', search_mode => "
+                   "'approx', metric => 'l2', clustering => 'fph_c', n_probes => 16, k => 10, "
+                   "left_output_columns => ['id'], right_output_columns => ['id']" +
+                   (labelled ? ", cluster_column => 'cluster_id'" : "") + ");");
+  if (!labelled) { CHECK(answer.tier() == "FP32: SIRIUS_VSS_TIER_HALF=0"); }
+  // No distance reaches such a row.
+  auto finite = corpus;
+  if (unreachable) {
+    finite.values.erase(finite.values.begin() + odd * dim, finite.values.begin() + (odd + 1) * dim);
+    finite.ids.erase(finite.ids.begin() + odd);
+  }
+  CHECK(rows_not_nearest(answer.rows, finite, probe, reference_kth(finite, probe, k), k) == 0);
+}
 
 TEST_CASE(
   "a k-NN row with fewer than k usable neighbours gets only those; a NaN probe row gets none",
@@ -11047,6 +11426,48 @@ TEST_CASE(
   }
 }
 
+TEST_CASE("a routed join counts what its settles and its corpus rows hold on the host",
+          "[vss][kmeans][approx][scan_bounded][isolated_context]")
+{
+  // Without room in the settle cache a settle keeps the FP32 probe rows it reads itself, 256 bytes
+  // each, up to a quarter of the free host memory. The rows past that are read piece by piece, to
+  // the same answer.
+  constexpr double mib = 1048576.0;
+  scoped_env vars;
+  vars.set("SIRIUS_VECTOR_JOIN_PHASE_DEBUG", "1");
+  vars.set("SIRIUS_VSS_PROBE_BLOCK_ROWS", "12000");
+  vars.set("SIRIUS_VSS_SETTLE_CACHE_HOST_SHARE", "0");
+  sirius::test::scratch_dir scratch{"settle_host_bytes"};
+  sirius::test::shared_test_env env(write_block_rows_yaml(scratch, 4000000000, 4000000000, ""));
+  auto con          = env.make_connection();
+  auto const join   = make_routed_settle_join(con, scratch, "shb", 12000, 545);
+  auto const want   = rule_pair_ids(join.rows, join.rows, join.eps);
+  auto const routes = preset_env("general+routes");
+  // The rows the settles found already read.
+  auto const rows_kept = [&](char const* free_bytes) {
+    scoped_env room;
+    room.set("SIRIUS_VSS_TEST_HOST_FREE_BYTES", free_bytes);
+    auto const got = run_with_log(con, join.sql);
+    INFO("free host memory " << free_bytes << ", stderr: " << got.log);
+    CHECK(id_pairs(got.rows) == want);
+    // Each row's rounding error, the place of its FP32 row and its 16 clusters of two bytes.
+    CHECK(host_line_mib(got.log, "places and routing ") ==
+          Approx(12000 * (4 + 8 + 16 * 2) / mib).margin(0.06));
+    // A settle sorts its pairs by 16 bytes each, and there are at most two settles.
+    auto const open = half_radius_lines(got.log).open;
+    REQUIRE(open > 100000);
+    CHECK(host_line_mib(got.log, "settles' arrays up to ") > open / 2 * 16 / mib - 0.06);
+    std::string const mark = "MiB cap, ";
+    auto const at          = got.log.find(mark, got.log.find("settle row cache: "));
+    REQUIRE(at != std::string::npos);
+    return std::atol(got.log.c_str() + at + mark.size());
+  };
+  auto const all = rows_kept("64e9"), none = rows_kept("0"), some = rows_kept("4e6");
+  CHECK(none == 0);
+  CHECK(some > none);
+  CHECK(all > some);
+}
+
 TEST_CASE("cancelling a routed threshold join while its settle reads ahead returns within a read",
           "[vss][kmeans][approx][scan_bounded][isolated_context]")
 {
@@ -11265,9 +11686,10 @@ TEST_CASE("a routed threshold self-join over few deleted or NULL rows gives the 
 TEST_CASE("the general+routes preset runs a join it does not serve as the general mode",
           "[vss][kmeans][approx][scan_bounded][isolated_context]")
 {
-  // Carried routing serves a threshold or top-k L2 self-join over one scanned table. A two-table
-  // threshold join, a two-table top-k join, a cosine self-join and a self-join whose probe is a
-  // filtered relation run as without it: the same tier and the same answer as the general preset.
+  // Cluster-ordered mode serves a threshold or top-k L2 self-join over one scanned table. A
+  // two-table threshold join, a two-table top-k join, a cosine self-join and a self-join whose
+  // probe is a filtered relation run as without it: the same tier and the same answer as the
+  // general preset.
   scoped_env vars;
   vars.set("SIRIUS_VECTOR_JOIN_PHASE_DEBUG", "1");
   sirius::test::scratch_dir scratch{"routes_unserved"};

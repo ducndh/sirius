@@ -85,6 +85,8 @@ void sirius_physical_vector_join_stream::clustered_search::read_crowded(
   for (auto const i : crowded) {
     (paid(i) ? lowest : rest).push_back(i);
   }
+  vss::settle_host_bytes holds{_op._half_host};
+  holds.hold(vss::capacity_bytes(lowest, rest));
   unread.erase(std::remove_if(unread.begin(), unread.end(), paid), unread.end());
   read_exact(unread);
   if (!lowest.empty()) { settle_lowest_first(lowest, dropped); }
@@ -123,8 +125,10 @@ void sirius_physical_vector_join_stream::clustered_search::settle_crowded_rows(
     vss::free_storage(crowded_of[t]);
     vss::free_storage(unread_of[t]);
   }
-  note_crowded_bytes(lane_bytes + (crowded.capacity() + unread.capacity()) * sizeof(std::uint32_t));
+  vss::settle_host_bytes holds{_op._half_host};
+  holds.hold(lane_bytes + vss::capacity_bytes(crowded, unread));
   if (crowded.empty()) { return; }
+  holds.hold(vss::capacity_bytes(crowded, unread));
   std::vector<std::uint32_t> dropped;
   read_crowded(crowded, unread, dropped);
   vss::free_storage(unread);
@@ -148,9 +152,7 @@ void sirius_physical_vector_join_stream::clustered_search::settle_crowded_rows(
   for (auto const i : dropped) {
     keep[i] = 0;
   }
-  note_crowded_bytes((start.capacity() + grouped.capacity() + crowded.capacity()) *
-                       sizeof(std::uint32_t) +
-                     keep.capacity());
+  holds.hold(vss::capacity_bytes(start, grouped, crowded, dropped, keep));
   vss::free_storage(crowded);
   std::vector<std::size_t> settled_of(lanes, 0);
   vss::contender_log::over_ranges(n,
@@ -191,11 +193,6 @@ std::size_t sirius_physical_vector_join_stream::clustered_search::half_log_spare
     return static_cast<std::size_t>(std::strtoull(v, nullptr, 10));
   }
   return std::min<std::size_t>(4, scanned_block_tasks());
-}
-
-void sirius_physical_vector_join_stream::clustered_search::note_crowded_bytes(std::size_t bytes)
-{
-  raise_to(_op._half_host.crowded_peak, bytes);
 }
 
 /// Logs the merged candidates that may be among their row's k nearest: those the shared test
@@ -332,6 +329,7 @@ void sirius_physical_vector_join_stream::clustered_search::settle_lowest_first(
   ensure_half_caps();
   auto const k = static_cast<std::size_t>(k_join);
   std::vector<double> lower_of(pairs.size());
+  vss::settle_host_bytes holds{_op._half_host};
   {
     std::vector<std::size_t> order(pairs.size());
     std::iota(order.begin(), order.end(), std::size_t{0});
@@ -350,6 +348,7 @@ void sirius_physical_vector_join_stream::clustered_search::settle_lowest_first(
       sorted[p]   = pairs[order[p]];
       lower_of[p] = lower[order[p]];
     }
+    holds.hold(vss::capacity_bytes(lower_of, order, lower, sorted));
     pairs.swap(sorted);
   }
   struct row_run {
@@ -394,6 +393,7 @@ void sirius_physical_vector_join_stream::clustered_search::settle_lowest_first(
       run.next = until;
     }
     w.log.cap_read += static_cast<std::int64_t>(to_read.size());
+    holds.hold(vss::capacity_bytes(lower_of, runs, to_read));
     if (!to_read.empty()) { read_exact(to_read); }
     active = false;
     for (auto& run : runs) {
@@ -448,6 +448,7 @@ void sirius_physical_vector_join_stream::clustered_search::settle_lowest_first(
     }
   }
   w.log.cap_rows += static_cast<std::int64_t>(runs.size());
+  holds.hold(vss::capacity_bytes(lower_of, runs, to_read, kept, dropped));
   pairs.swap(kept);
   if (changed_rows.empty()) { return; }
   auto const n = static_cast<std::size_t>(n_left);
@@ -497,6 +498,8 @@ void sirius_physical_vector_join_stream::clustered_search::settle_crowded_tail(s
   if (tail.empty()) { return; }
   std::vector<std::uint32_t> dropped;
   std::vector<row_yield> yields;
+  vss::settle_host_bytes holds{_op._half_host};
+  holds.hold(vss::capacity_bytes(tail));
   settle_lowest_first(tail, dropped, 4 * k, &yields);
   if (!dropped.empty()) {
     std::vector<std::uint8_t> keep(total - from, 1);

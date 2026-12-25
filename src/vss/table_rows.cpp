@@ -229,14 +229,25 @@ class table_rows::read_pool {
   /// Runs @p body on up to @p workers of the pool's threads, started as first needed, and returns
   /// when every one that took it has returned; rethrows the first exception one threw. A body
   /// returns only once its call's work is all taken, so no thread takes the call after one returns.
+  /// Where threads cannot be started, those the pool has do the work, or without any the caller.
   void run(std::size_t workers, std::function<void(reader&)> const& body)
   {
     job j{&body, std::max<std::size_t>(1, workers)};
     std::unique_lock<std::mutex> lk(_mutex);
-    ++_callers;
-    while (_threads.size() < j.wanted) {
-      _threads.emplace_back([this] { work(); });
+    try {
+      while (_threads.size() < j.wanted) {
+        _threads.emplace_back([this] { work(); });
+      }
+    } catch (std::exception const&) {
+      if (_threads.empty()) {
+        lk.unlock();
+        reader own{_path};
+        body(own);
+        return;
+      }
+      j.wanted = _threads.size();
     }
+    ++_callers;
     _jobs.push_back(&j);
     _wake.notify_all();
     _done.wait(lk, [&] { return j.closed && j.active == 0; });

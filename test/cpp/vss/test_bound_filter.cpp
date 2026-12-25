@@ -402,10 +402,12 @@ TEST_CASE("the half tile search runs CUTLASS only at widths its mainloop covers"
   REQUIRE(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) == cudaSuccess);
   std::string_view const forced{impl == nullptr ? "" : impl};
   // By default compute capability 8 only; forced, whatever the kernel can run on.
-  bool const served = forced == "cutlass" ? major >= 8 : forced != "fused" && major == 8;
+  // Code compiled for an older generation has no CUTLASS body, on any device.
+  bool const compiled = sirius::vss::bound_filter_compiled_generation() >= 8;
+  bool const served   = compiled && (forced == "cutlass" || (forced != "fused" && major == 8));
   // Narrow rows stay on the fused kernel by rule; forced, they take CUTLASS, as this suite then
   // tests.
-  REQUIRE(bound_filter_f16_uses_cutlass(128) == (forced == "cutlass" && major >= 8));
+  REQUIRE(bound_filter_f16_uses_cutlass(128) == (forced == "cutlass" && compiled));
   REQUIRE(bound_filter_f16_uses_cutlass(1024) == served);
   REQUIRE(bound_filter_f16_uses_cutlass(3072) == served);
   // The route the rule names is the route taken.

@@ -46,6 +46,7 @@
 #include "helper/type_conversions.hpp"
 #include "log/logging.hpp"
 #include "memory/held_gpu_memory.hpp"
+#include "memory/out_of_memory.hpp"
 #include "memory/sirius_memory_reservation_manager.hpp"
 #include "memory/size_arithmetic.hpp"
 #include "op/dynamic_filter/dynamic_filter_publisher.hpp"
@@ -342,7 +343,8 @@ static auto build_kept_state(cucascade::memory::memory_space* space,
     if (leased != nullptr) { *leased = true; }
     try {
       return build();
-    } catch (rmm::out_of_memory const& oom) {
+    } catch (std::exception const& oom) {
+      if (!memory::is_out_of_memory(oom)) { throw; }
       if (leased != nullptr) { *leased = false; }
       SIRIUS_LOG_INFO(
         "hash join: kept join state outgrew its {}-byte lease on GPU {}; its task is charged: {}",

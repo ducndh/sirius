@@ -16,6 +16,7 @@
 
 #include "op/sirius_physical_vector_cluster_label.hpp"
 
+#include "cuda/vss/cudf_raft_interop.hpp"
 #include "data/data_batch_utils.hpp"
 #include "pipeline/sirius_pipeline.hpp"
 #include "sirius/exception.hpp"
@@ -51,6 +52,8 @@
 #include <cucascade/data/data_batch.hpp>
 #include <cucascade/data/data_repository.hpp>
 
+#include <bit>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <exception>
@@ -60,6 +63,14 @@
 
 namespace sirius {
 namespace op {
+
+namespace {
+
+/// A row of a smaller norm has one under 65504 in half precision too, whatever its components round
+/// to.
+constexpr float kHalfRowNormLimit = 65400.f;
+
+}  // namespace
 
 sirius_physical_vector_cluster_label::sirius_physical_vector_cluster_label(
   duckdb::vector<sirius::logical_type> types,
@@ -117,8 +128,8 @@ std::unique_ptr<operator_data> sirius_physical_vector_cluster_label::execute(
   raft::device_resources res{task_stream};
   bool handles = false;
   std::optional<vss::centroid_labeler> labeler;
-  // Carried routes put each row's own cluster first, so the labeler ranks the routes and its
-  // label is their first.
+  // The routes of cluster-ordered mode put each row's own cluster first, so the labeler ranks the
+  // routes and its label is their first.
   bool const routes_label = _route_probes > 0 && vss::routes_lead_with_label(_metric);
 
   std::vector<std::shared_ptr<cucascade::data_batch>> output_batches;
@@ -157,6 +168,26 @@ std::unique_ptr<operator_data> sirius_physical_vector_cluster_label::execute(
     } else if (rows > 0) {
       if (!labeler) { labeler.emplace(res, _centroids->view(), _dim, _metric, mr); }
       labeler->label(input_view.column(static_cast<cudf::size_type>(_vector_column)), ids.data());
+    }
+    if (_rows_past_half_range && rows > 0 && !_rows_past_half_range->load()) {
+      auto const vectors = vss::list_column_as_dataset_view(
+        input_view.column(static_cast<cudf::size_type>(_vector_column)), _dim);
+      rmm::device_uvector<float> norms(rows, task_stream, mr);
+      rmm::device_uvector<unsigned int> largest(1, task_stream, mr);
+      CUDF_CUDA_TRY(cudaMemsetAsync(largest.data(), 0, sizeof(unsigned int), task_stream.get()));
+      vss::float_row_sq_norms(vectors.data_handle(),
+                              static_cast<std::int64_t>(rows),
+                              _dim,
+                              norms.data(),
+                              largest.data(),
+                              task_stream);
+      unsigned int bits = 0;
+      CUDF_CUDA_TRY(cudaMemcpyAsync(
+        &bits, largest.data(), sizeof(bits), cudaMemcpyDeviceToHost, task_stream.get()));
+      task_stream.sync();
+      if (!(std::sqrt(std::bit_cast<float>(bits)) < kHalfRowNormLimit)) {
+        _rows_past_half_range->store(true);
+      }
     }
     std::shared_ptr<cudf::column> labels = std::make_shared<cudf::column>(
       std::move(ids), cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, task_stream, mr), 0);

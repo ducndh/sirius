@@ -157,3 +157,24 @@ TEST_CASE("a scan batch of a vector join's build leaves room for the routing its
     }
   }
 }
+
+TEST_CASE("the sizes of a vector join's build count the other columns its rows carry",
+          "[planner][vss][ingest_sizes]")
+{
+  // A 1,000-byte column beside a 32-d vector is most of the row.
+  std::uint64_t const rows = 10000000, configured = 215000000;
+  ingest_row const wide{32, 2, 0, 1000};
+  CHECK(wide.scanned_bytes() == ingest_row{32, 2}.scanned_bytes() + 1000);
+  CHECK(wide.stored_bytes() == ingest_row{32, 2}.stored_bytes() + 1000);
+  auto const ranges = ingest_ranges(rows, wide, configured, 4096);
+  CHECK(rows / ranges * wide.scanned_bytes() <= configured);
+  CHECK(ranges > 7 * ingest_ranges(rows, ingest_row{32, 2}, configured, 4096));
+
+  // A batch of row groups peaks at the same share of the device whatever its rows are made of.
+  std::uint64_t const session = 100000000, device = 4000000000;
+  auto const batch =
+    ingest_scan_batch_bytes(std::uint64_t{64} << 20, ranges, wide, kGroupRows, session, device);
+  REQUIRE(batch > session);
+  CHECK(batch / (kGroupRows * wide.scanned_bytes()) * kGroupRows * wide.scanned_bytes() <
+        device / 6);
+}

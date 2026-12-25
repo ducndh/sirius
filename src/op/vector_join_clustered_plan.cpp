@@ -150,7 +150,7 @@ std::vector<std::int64_t> sirius_physical_vector_join_stream::clustered_search::
   out.reserve(static_cast<std::size_t>(n_left));
   if (block == nullptr) {
     throw std::logic_error(
-      "[sirius_physical_vector_join_stream] carried routing needs the probe in blocks");
+      "[sirius_physical_vector_join_stream] cluster-ordered mode needs the probe in blocks");
   }
   for (auto const& piece : block->pieces) {
     for (auto r = piece.begin; r < piece.end; ++r) {
@@ -539,7 +539,7 @@ void sirius_physical_vector_join_stream::clustered_search::plan_search()
   f16_bound.cut_by_earlier   = st.earlier_cut != nullptr;
   f16_bound.gemm_search      = gemm_search_enabled();
   f16_bound.bound_gemm       = bound_gemm_enabled;
-  f16_bound.scan_bounded     = scan_bounded_enabled();
+  f16_bound.scan_bounded     = _op.scan_bounded() && !_op._searches_fp32.load();
   f16_bound.chunk_errors     = _op._half_chunk_error;
   auto const f16_shapes      = plan_f16_shapes(plan, lists, f16_bound);
   bool const scan_f16_shape  = f16_shapes.scan;

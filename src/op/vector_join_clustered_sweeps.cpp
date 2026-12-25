@@ -19,6 +19,7 @@
 // visits. It owns the state of the pass under way, the chunks kept between passes and the walk's
 // queue. run() and run_pair() start the passes, and search_chunk() asks for its next chunk here.
 
+#include "memory/out_of_memory.hpp"
 #include "op/vector_join_account.hpp"
 #include "op/vector_join_block_task.hpp"
 #include "op/vector_join_candidate_buffer.hpp"
@@ -55,6 +56,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <exception>
 #include <limits>
 #include <memory>
 #include <numeric>
@@ -169,7 +171,8 @@ void sirius_physical_vector_join_stream::clustered_search::prefetch(std::size_t 
   deferred_vector_chunk next;
   try {
     next = source.stage_deferred(j, *mem_space, walk.stage_on());
-  } catch (rmm::out_of_memory const&) {
+  } catch (std::exception const& e) {
+    if (!memory::is_out_of_memory(e)) { throw; }
     if (acct != nullptr) { ++acct->acc.stage_fallbacks; }
     // As stage_for_fold(): from the task's own reservation, on its stream.
     next = deferred_vector_chunk{source.stage_for_task(j, *mem_space, stream), nullptr};
@@ -252,7 +255,8 @@ void sirius_physical_vector_join_stream::clustered_search::read_further(std::siz
     deferred_vector_chunk next;
     try {
       next = source.stage_deferred(j, *mem_space, walk.stage_on());
-    } catch (rmm::out_of_memory const&) {
+    } catch (std::exception const& e) {
+      if (!memory::is_out_of_memory(e)) { throw; }
       if (acct != nullptr) { ++acct->acc.stage_fallbacks; }
       return false;
     }

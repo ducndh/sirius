@@ -16,7 +16,9 @@
 
 #include "catch.hpp"
 #include "downgrade/downgrade_executor.hpp"
+#include "downgrade/memory_room.hpp"
 #include "exec/multi_index_priority_queue.hpp"
+#include "memory/host_reservation.hpp"
 #include "memory/topology_index.hpp"
 #include "parallel/task.hpp"
 #include "scan/test_utils.hpp"
@@ -512,6 +514,47 @@ TEST_CASE("HOST downgrade force-reclaims only an unmet byte target",
   // An unattainable target returns only the chunks actually handed back, not its demand.
   CHECK(fixture.executor->request_free_memory_and_wait(claimed * 2) == claimed - freed);
   CHECK(cache.claimed_bytes() == 0);
+}
+
+TEST_CASE("a host reservation reclaims the bytes it misses and not the whole idle cache",
+          "[downgrade_executor][fs_cache][memory_room]")
+{
+  reclaim_fixture fixture;
+  auto idle = fixture.prepare(0, 8);
+  dispose_and_wait(fixture, idle);
+  auto& cache      = fixture.fs_cache();
+  auto const chunk = cache.chunk_size();
+  // The cache's own evictor, awake after the disposal, frees some of the chunks as well: it could
+  // make the room the reservation waits for. It has nothing left to do once this returns.
+  cache.evict_sync(chunk);
+  auto const idle_bytes = cache.claimed_bytes();
+  REQUIRE(idle_bytes >= 4 * chunk);
+  REQUIRE(cache.releasable_bytes() == idle_bytes);
+  auto* host = sirius::scan_test_utils::get_space(*fixture.memory, Tier::HOST);
+  REQUIRE(host != nullptr);
+  auto const held = host->make_reservation_or_null(host->get_available_memory() - chunk);
+  REQUIRE(held != nullptr);
+  REQUIRE(host->get_available_memory() == chunk);
+  fixture.start();
+
+  sirius::parallel::memory_room::executors executors;
+  executors.push_back(std::move(fixture.executor));
+  sirius::parallel::memory_room const room{&executors};
+  auto pending       = std::async(std::launch::async, [&] {
+    return sirius::memory::reserve_host_memory(
+      *fixture.memory,
+      cucascade::memory::any_memory_space_in_tier_with_preference(Tier::HOST, 0),
+      3 * chunk,
+      {},
+      room);
+  });
+  bool const in_time = pending.wait_for(20s) == std::future_status::ready;
+  executors.front()->stop();
+  REQUIRE(in_time);
+  auto const reservation = pending.get();
+  REQUIRE(reservation != nullptr);
+  CHECK(reservation->size() >= 3 * chunk);
+  CHECK(cache.claimed_bytes() == idle_bytes - 2 * chunk);
 }
 
 TEST_CASE("GPU downgrade ignores the HOST cache binding", "[downgrade_executor][fs_cache]")

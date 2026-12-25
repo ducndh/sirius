@@ -804,13 +804,12 @@ struct tile_launch {
 
 tile_launch plan_tiles(int64_t m_tiles, int64_t n_tiles, int64_t row_bytes)
 {
-  int device = 0, major = 0, sms = 0, l2 = 0;
+  int device = 0, sms = 0, l2 = 0;
   CUDF_CUDA_TRY(cudaGetDevice(&device));
-  CUDF_CUDA_TRY(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device));
   CUDF_CUDA_TRY(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device));
   CUDF_CUDA_TRY(cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, device));
   auto const tile_bytes = kTileM * row_bytes;
-  if (major >= 8 && m_tiles * tile_bytes <= l2 / 4) {
+  if (bound_filter_compiled_generation() >= 8 && m_tiles * tile_bytes <= l2 / 4) {
     auto const want = (int64_t{16} * 2 * sms + m_tiles - 1) / m_tiles;
     return {dim3(static_cast<unsigned>(m_tiles),
                  static_cast<unsigned>(std::clamp<int64_t>(want, 1, n_tiles))),
@@ -829,12 +828,14 @@ tile_launch plan_tiles(int64_t m_tiles, int64_t n_tiles, int64_t row_bytes)
 /// wide 104 -> 132 ms. Below sm_80 the kernel takes one tile per block.
 int group_walk(int64_t row_bytes, int blocks_per_sm)
 {
-  int device = 0, major = 0, sms = 0, l2 = 0;
+  int device = 0, sms = 0, l2 = 0;
   CUDF_CUDA_TRY(cudaGetDevice(&device));
-  CUDF_CUDA_TRY(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device));
   CUDF_CUDA_TRY(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device));
   CUDF_CUDA_TRY(cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, device));
-  return major >= 8 && int64_t{blocks_per_sm} * sms * kTileM * row_bytes <= l2 ? 8 : 1;
+  return bound_filter_compiled_generation() >= 8 &&
+             int64_t{blocks_per_sm} * sms * kTileM * row_bytes <= l2
+           ? 8
+           : 1;
 }
 
 /// Probe-row counts up to this go to bound_filter_small_kernel (SIRIUS_VSS_SMALL_M overrides).
@@ -1442,6 +1443,13 @@ f16_filter_launches f16_filter_launch_counts()
   return {n_cutlass_single.load(), n_cutlass_group.load(), n_fused_single.load()};
 }
 
+int bound_filter_compiled_generation()
+{
+  cudaFuncAttributes attributes{};
+  CUDF_CUDA_TRY(cudaFuncGetAttributes(&attributes, bound_filter_kernel<int8_t, false>));
+  return attributes.ptxVersion / 10;
+}
+
 bool bound_filter_f16_uses_cutlass(int64_t dim)
 {
   static std::string_view const impl = [] {
@@ -1451,12 +1459,15 @@ bool bound_filter_f16_uses_cutlass(int64_t dim)
   // CUTLASS's mainloop steps 32 components and leaves what an access past the row would load
   // stale (its kNone clear option): a tail of 16 would be multiplied in as garbage.
   if (impl == "fused" || dim % 32 != 0) { return false; }
+  // The kernel's body is empty in code compiled for an older generation.
+  if (bound_filter_compiled_generation() < 8) { return false; }
+  if (impl == "cutlass") { return true; }
   int device = 0, major = 0;
   CUDF_CUDA_TRY(cudaGetDevice(&device));
   CUDF_CUDA_TRY(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device));
   // By default only compute capability 8: kCutlassMinDim and the launch policy come from an sm_86
   // part, and no newer generation has run this kernel.
-  return impl == "cutlass" ? major >= 8 : major == 8 && dim >= kCutlassMinDim;
+  return major == 8 && dim >= kCutlassMinDim;
 }
 
 void bound_filter_f16(std::uint16_t const* x,
