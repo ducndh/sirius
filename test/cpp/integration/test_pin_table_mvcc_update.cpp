@@ -422,3 +422,45 @@ TEST_CASE_METHOD(PinMvccUpdateFixture,
   REQUIRE_FALSE(result->HasError());
   run_ok("CALL unpin_table('t');");
 }
+
+TEST_CASE_METHOD(PinMvccUpdateFixture,
+                 "prepared statements of the pin, cache and label functions run at every EXECUTE",
+                 "[integration][gpu_execution][pin_table][prepared]")
+{
+  run_ok("CREATE TABLE t AS SELECT range::INTEGER AS k FROM range(100);");
+  run_ok("CHECKPOINT;");
+  auto ctx = con->context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
+  REQUIRE(ctx);
+  auto const pinned = [&] { return ctx->get_scan_manager().find_pinned_entry("t") != nullptr; };
+  auto const label  = [&] {
+    auto const state = duckdb::get_sirius_connection_state(*con->context);
+    REQUIRE(state);
+    return state->session_label().value_or("");
+  };
+
+  run_ok("PREPARE pin AS SELECT * FROM pin_table(name => 't', tier => 'gpu', format => 'duckdb');");
+  run_ok("PREPARE unpin AS SELECT * FROM unpin_table('t');");
+  run_ok("PREPARE reset AS SELECT * FROM reset_sirius_cache();");
+  run_ok("PREPARE query_label AS SELECT * FROM sirius_set_query_label('q');");
+  run_ok("PREPARE session_label AS SELECT * FROM sirius_set_session_label('mine');");
+  auto const execute = [&](std::string const& name) {
+    auto const result = con->Query("EXECUTE " + name + ";");
+    REQUIRE(result);
+    if (result->HasError()) { FAIL(name << ": " << result->GetError()); }
+    return result->RowCount();
+  };
+  for (int run = 0; run < 3; ++run) {
+    INFO("run " << run);
+    CHECK(execute("pin") == 1);
+    CHECK(pinned());
+    CHECK(execute("unpin") == 1);
+    CHECK_FALSE(pinned());
+    CHECK(execute("reset") == 1);
+    CHECK(execute("query_label") == 1);
+    run_ok("SELECT * FROM sirius_set_session_label('other');");
+    CHECK(execute("session_label") == 1);
+    CHECK(label() == "mine");
+  }
+  run_ok("SELECT * FROM sirius_set_session_label('');");
+  con->Query("SELECT * FROM unpin_table('t');");
+}

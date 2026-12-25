@@ -807,9 +807,19 @@ struct PinTableArgs {
   std::string schema = "main";
 };
 
+/// One result row per execution: the state is made anew at every EXECUTE of a prepared statement,
+/// which the bind data is not.
+struct OneRowGlobalState : public GlobalTableFunctionState {
+  bool finished = false;
+};
+
+static unique_ptr<GlobalTableFunctionState> OneRowInit(ClientContext&, TableFunctionInitInput&)
+{
+  return make_uniq<OneRowGlobalState>();
+}
+
 struct PinTableFunctionData : public TableFunctionData {
   PinTableArgs args;
-  bool finished = false;
 };
 
 namespace {
@@ -1200,8 +1210,9 @@ void SiriusRegistration::PinTableFunction(ClientContext& context,
                                           TableFunctionInput& data_p,
                                           DataChunk& output)
 {
-  auto& data = data_p.bind_data->CastNoConst<PinTableFunctionData>();
-  if (data.finished) { return; }
+  auto const& data = data_p.bind_data->Cast<PinTableFunctionData>();
+  auto& state      = data_p.global_state->Cast<OneRowGlobalState>();
+  if (state.finished) { return; }
 
   auto sirius_ctx = context.registered_state->Get<duckdb::SiriusContext>("sirius_state");
   if (!sirius_ctx) {
@@ -1376,7 +1387,7 @@ void SiriusRegistration::PinTableFunction(ClientContext& context,
         std::move(window).finish();
         output.data[0].Append(Value::BOOLEAN(true));
         output.CheckCardinality(1);
-        data.finished = true;
+        state.finished = true;
         return;
       }
 
@@ -1399,7 +1410,8 @@ void SiriusRegistration::PinTableFunction(ClientContext& context,
     auto cache_info = sirius::scan_manager::cache_entry_info::from(ingestible->table_info());
 
     // Normalize declarations to the cached spelling; the registry sorts and deduplicates them.
-    for (auto& column : data.args.declared_unique_columns) {
+    auto declared_unique_columns = data.args.declared_unique_columns;
+    for (auto& column : declared_unique_columns) {
       auto const& names = cache_info.column_names();
       auto const found  = std::find_if(names.begin(), names.end(), [&](auto const& name) {
         return StringUtil::CIEquals(name, column);
@@ -1531,7 +1543,7 @@ void SiriusRegistration::PinTableFunction(ClientContext& context,
     auto pin_metadata = [&](std::vector<sirius::late_mat::unique_verdict> const& verdicts,
                             std::vector<std::size_t> row_counts) {
       sirius::scan_manager::pinned_entry_metadata metadata;
-      metadata.declared_unique_columns = data.args.declared_unique_columns;
+      metadata.declared_unique_columns = declared_unique_columns;
       if (verdicts.size() == pinned_column_names.size()) {
         for (std::size_t i = 0; i < verdicts.size(); ++i) {
           if (verdicts[i] == sirius::late_mat::unique_verdict::proven)
@@ -1675,7 +1687,7 @@ void SiriusRegistration::PinTableFunction(ClientContext& context,
 
     output.data[0].Append(Value::BOOLEAN(true));
     output.CheckCardinality(1);
-    data.finished = true;
+    state.finished = true;
     std::move(window).finish();
   } catch (...) {
     auto error = std::current_exception();
@@ -1686,7 +1698,6 @@ void SiriusRegistration::PinTableFunction(ClientContext& context,
 
 struct UnpinTableFunctionData : public TableFunctionData {
   std::string name;
-  bool finished = false;
 };
 
 unique_ptr<FunctionData> SiriusRegistration::UnpinTableBind(ClientContext& context,
@@ -1710,8 +1721,9 @@ void SiriusRegistration::UnpinTableFunction(ClientContext& context,
                                             TableFunctionInput& data_p,
                                             DataChunk& output)
 {
-  auto& data = data_p.bind_data->CastNoConst<UnpinTableFunctionData>();
-  if (data.finished) { return; }
+  auto const& data = data_p.bind_data->Cast<UnpinTableFunctionData>();
+  auto& state      = data_p.global_state->Cast<OneRowGlobalState>();
+  if (state.finished) { return; }
 
   auto sirius_ctx = context.registered_state->Get<duckdb::SiriusContext>("sirius_state");
   if (!sirius_ctx) {
@@ -1731,12 +1743,10 @@ void SiriusRegistration::UnpinTableFunction(ClientContext& context,
 
   output.data[0].Append(Value::BOOLEAN(true));
   output.CheckCardinality(1);
-  data.finished = true;
+  state.finished = true;
 }
 
-struct ResetSiriusCacheFunctionData : public TableFunctionData {
-  bool finished = false;
-};
+struct ResetSiriusCacheFunctionData : public TableFunctionData {};
 
 unique_ptr<FunctionData> SiriusRegistration::ResetSiriusCacheBind(ClientContext& context,
                                                                   TableFunctionBindInput& input,
@@ -1752,8 +1762,8 @@ void SiriusRegistration::ResetSiriusCacheFunction(ClientContext& context,
                                                   TableFunctionInput& data_p,
                                                   DataChunk& output)
 {
-  auto& data = data_p.bind_data->CastNoConst<ResetSiriusCacheFunctionData>();
-  if (data.finished) { return; }
+  auto& state = data_p.global_state->Cast<OneRowGlobalState>();
+  if (state.finished) { return; }
 
   auto sirius_ctx = context.registered_state->Get<duckdb::SiriusContext>("sirius_state");
   if (!sirius_ctx) {
@@ -1775,7 +1785,7 @@ void SiriusRegistration::ResetSiriusCacheFunction(ClientContext& context,
 
   output.data[0].Append(Value::BOOLEAN(true));
   output.CheckCardinality(1);
-  data.finished = true;
+  state.finished = true;
 }
 
 struct SiriusAnalyzeParquetData : public TableFunctionData {
@@ -1826,7 +1836,6 @@ static void SiriusAnalyzeParquetFunction(ClientContext& context,
 
 struct SiriusSetQueryLabelData : public TableFunctionData {
   std::string label;
-  bool finished = false;
 };
 
 static unique_ptr<FunctionData> SiriusSetQueryLabelBind(ClientContext& context,
@@ -1848,8 +1857,9 @@ static void SiriusSetQueryLabelFunction(ClientContext& context,
                                         TableFunctionInput& data_p,
                                         DataChunk& output)
 {
-  auto& data = data_p.bind_data->CastNoConst<SiriusSetQueryLabelData>();
-  if (data.finished) { return; }
+  auto const& data = data_p.bind_data->Cast<SiriusSetQueryLabelData>();
+  auto& state      = data_p.global_state->Cast<OneRowGlobalState>();
+  if (state.finished) { return; }
 
   if (auto conn_state = get_sirius_connection_state(context)) {
     conn_state->set_pending_query_label(data.label);
@@ -1857,7 +1867,7 @@ static void SiriusSetQueryLabelFunction(ClientContext& context,
 
   output.data[0].Append(Value::BOOLEAN(true));
   output.CheckCardinality(1);
-  data.finished = true;
+  state.finished = true;
 }
 
 //! sirius_vector_join_index_stats(): one row on the last index join: whether its index was built
@@ -2814,8 +2824,9 @@ static void SiriusSetSessionLabelFunction(ClientContext& context,
                                           TableFunctionInput& data_p,
                                           DataChunk& output)
 {
-  auto& data = data_p.bind_data->CastNoConst<SiriusSetQueryLabelData>();
-  if (data.finished) { return; }
+  auto const& data = data_p.bind_data->Cast<SiriusSetQueryLabelData>();
+  auto& state      = data_p.global_state->Cast<OneRowGlobalState>();
+  if (state.finished) { return; }
 
   if (auto conn_state = get_sirius_connection_state(context)) {
     conn_state->set_session_label(data.label);
@@ -2823,7 +2834,7 @@ static void SiriusSetSessionLabelFunction(ClientContext& context,
 
   output.data[0].Append(Value::BOOLEAN(true));
   output.CheckCardinality(1);
-  data.finished = true;
+  state.finished = true;
 }
 
 static int64_t ResolveVectorColumn(ClientContext& context,
@@ -2863,17 +2874,6 @@ static int64_t ResolveVectorColumn(ClientContext& context,
 struct KMeansFitData : public TableFunctionData {
   sirius::vss::kmeans_fit_request req;
 };
-
-/// One result row per execution: the state is made anew at every EXECUTE of a prepared statement,
-/// which the bind data is not.
-struct OneRowGlobalState : public GlobalTableFunctionState {
-  bool finished = false;
-};
-
-static unique_ptr<GlobalTableFunctionState> OneRowInit(ClientContext&, TableFunctionInitInput&)
-{
-  return make_uniq<OneRowGlobalState>();
-}
 
 static unique_ptr<FunctionData> SiriusKMeansFitBind(ClientContext& context,
                                                     TableFunctionBindInput& input,
@@ -4072,14 +4072,16 @@ void SiriusRegistration::RegisterGPUFunctions(DatabaseInstance& instance)
   TableFunction set_query_label("sirius_set_query_label",
                                 {LogicalType::VARCHAR},
                                 SiriusSetQueryLabelFunction,
-                                SiriusSetQueryLabelBind);
+                                SiriusSetQueryLabelBind,
+                                OneRowInit);
   CreateTableFunctionInfo set_query_label_info(set_query_label);
   catalog.CreateTableFunction(transaction, set_query_label_info);
 
   TableFunction set_session_label("sirius_set_session_label",
                                   {LogicalType::VARCHAR},
                                   SiriusSetSessionLabelFunction,
-                                  SiriusSetSessionLabelBind);
+                                  SiriusSetSessionLabelBind,
+                                  OneRowInit);
   CreateTableFunctionInfo set_session_label_info(set_session_label);
   catalog.CreateTableFunction(transaction, set_session_label_info);
 
@@ -4095,7 +4097,7 @@ void SiriusRegistration::RegisterGPUFunctions(DatabaseInstance& instance)
   TableFunctionSet pin_table_set("pin_table");
   auto add_pin_table_overload = [&](vector<LogicalType> positional_args) {
     TableFunction pin_table(
-      "pin_table", std::move(positional_args), PinTableFunction, PinTableBind);
+      "pin_table", std::move(positional_args), PinTableFunction, PinTableBind, OneRowInit);
     pin_table.GetSignature().WithTypedKwargs("options", [](TypedKwargs& options) {
       options.Add("tier", LogicalType::VARCHAR);
       options.Add("name", LogicalType::VARCHAR);
@@ -4113,7 +4115,7 @@ void SiriusRegistration::RegisterGPUFunctions(DatabaseInstance& instance)
   catalog.CreateTableFunction(transaction, pin_table_info);
 
   TableFunction unpin_table(
-    "unpin_table", {LogicalType::VARCHAR}, UnpinTableFunction, UnpinTableBind);
+    "unpin_table", {LogicalType::VARCHAR}, UnpinTableFunction, UnpinTableBind, OneRowInit);
   CreateTableFunctionInfo unpin_table_info(unpin_table);
   catalog.CreateTableFunction(transaction, unpin_table_info);
 
@@ -4307,7 +4309,7 @@ void SiriusRegistration::RegisterGPUFunctions(DatabaseInstance& instance)
   // Drop and rebuild the prefetching caches — a benchmark that wants each
   // iteration to pay its own IO has no other way to get a cold cache.
   TableFunction reset_sirius_cache(
-    "reset_sirius_cache", {}, ResetSiriusCacheFunction, ResetSiriusCacheBind);
+    "reset_sirius_cache", {}, ResetSiriusCacheFunction, ResetSiriusCacheBind, OneRowInit);
   CreateTableFunctionInfo reset_sirius_cache_info(reset_sirius_cache);
   catalog.CreateTableFunction(transaction, reset_sirius_cache_info);
 }
