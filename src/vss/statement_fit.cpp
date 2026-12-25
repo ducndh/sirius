@@ -35,6 +35,7 @@
 #include "vss/cuvs_index_cache.hpp"
 #include "vss/device_context_guard.hpp"
 #include "vss/fit_defaults.hpp"
+#include "vss/host_lanes.hpp"
 #include "vss/kmeans_functions.hpp"
 #include "vss/vector_clustering.hpp"
 
@@ -69,7 +70,6 @@
 #include <mutex>
 #include <stdexcept>
 #include <string_view>
-#include <thread>
 #include <unordered_map>
 
 namespace sirius::vss {
@@ -252,14 +252,8 @@ table_sample sample_table_rows(duckdb::ClientContext& context,
       errors[static_cast<std::size_t>(worker)] = std::current_exception();
     }
   };
-  std::vector<std::thread> threads;
-  for (std::int64_t t = 1; t < workers; ++t) {
-    threads.emplace_back(read_windows, t);
-  }
-  read_windows(0);
-  for (auto& t : threads) {
-    t.join();
-  }
+  run_lanes(static_cast<std::size_t>(workers),
+            [&](std::size_t lane) { read_windows(static_cast<std::int64_t>(lane)); });
   for (auto const& e : errors) {
     if (e) { std::rethrow_exception(e); }
   }

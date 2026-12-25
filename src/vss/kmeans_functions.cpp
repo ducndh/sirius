@@ -31,6 +31,7 @@
 #include "vss/cuvs_index_cache.hpp"
 #include "vss/device_context_guard.hpp"
 #include "vss/distance_metric.hpp"
+#include "vss/host_lanes.hpp"
 #include "vss/pinned_column.hpp"
 #include "vss/sirius_physical_vector_join_stream.hpp"
 #include "vss/vector_join_binding.hpp"
@@ -1243,14 +1244,10 @@ cluster_lists_result build_lists(duckdb::SiriusContext& ctx,
     static_cast<std::size_t>(n_threads),
     std::vector<std::int64_t>(static_cast<std::size_t>(n_clusters), 0));
   auto parallel = [&](auto&& body) {
-    std::vector<std::thread> threads;
-    for (std::int64_t t = 0; t < n_threads; ++t) {
-      threads.emplace_back(
-        [&, t] { body(t, std::min(n_rows, t * span), std::min(n_rows, (t + 1) * span)); });
-    }
-    for (auto& th : threads) {
-      th.join();
-    }
+    run_lanes(static_cast<std::size_t>(n_threads), [&](std::size_t lane) {
+      auto const t = static_cast<std::int64_t>(lane);
+      body(t, std::min(n_rows, t * span), std::min(n_rows, (t + 1) * span));
+    });
   };
   std::atomic<bool> bad_label{false};
   if (n_clusters == 1) {

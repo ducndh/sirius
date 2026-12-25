@@ -766,15 +766,8 @@ class materialized_chunk_source : public vector_chunk_source {
         }
         std::free(raw);
       };
-      std::vector<std::thread> readers;
-      for (std::size_t t = 1; t < std::min<std::size_t>(shape.threads, (reads.size() + 63) / 64);
-           ++t) {
-        readers.emplace_back(read_some);
-      }
-      read_some();
-      for (auto& reader : readers) {
-        reader.join();
-      }
+      vss::run_lanes(std::min<std::size_t>(shape.threads, (reads.size() + 63) / 64),
+                     [&](std::size_t) { read_some(); });
       if (failed) {
         throw std::runtime_error(
           "[sirius_physical_vector_join_stream] reading single rows of a spilled batch failed");
