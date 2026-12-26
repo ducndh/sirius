@@ -35,8 +35,8 @@ The words the docs, the log lines and the code's comments use:
   leave them undecided and decides those pairs.
 - **Cluster-ordered mode**: the general mode of a self-join whose probe blocks are the corpus's own
   half-precision rows, in cluster order, each row carrying the ids of the clusters it is routed to.
-  A block then reads only the chunks near its rows. The switch `SIRIUS_VSS_HALF_ROUTES` and the
-  preset `general+routes` select it.
+  A block then reads only the chunks near its rows. `sirius_knn_join` picks it when the corpus's
+  FP32 bytes exceed the GPU memory limit; `SIRIUS_VSS_HALF_ROUTES=1` or `0` decides instead.
 
 ## Reported distances
 

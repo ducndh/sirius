@@ -185,8 +185,8 @@ knn_result gemm_topk(raft::device_resources const& res,
 /// CosineExpanded. Cosine ranks by -q^.x^ over unit vectors, one GEMM with no extra column.
 bool gemm_search_supports(cuvs::distance::DistanceType metric);
 
-/// Largest [queries x corpus] score tile a GEMM-ranked search holds at once (default 512 MiB,
-/// SIRIUS_VSS_GEMM_TILE_MB overrides). Part of what a task has to reserve for one.
+/// Largest [queries x corpus] score tile a GEMM-ranked search holds at once (default 512 MiB;
+/// the test hook SIRIUS_VSS_GEMM_TILE_MB sets it). Part of what a task has to reserve for one.
 std::size_t gemm_search_tile_bytes();
 
 /**

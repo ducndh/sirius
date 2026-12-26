@@ -118,9 +118,9 @@ bool bound_filter_f16_supports(int64_t dim);
 /**
  * @brief Whether bound_filter_f16 and bound_filter_group run their FP16 tiles on the CUTLASS kernel
  * (bound_gemm_cutlass.hpp) at this width, rather than the fused one; same contract either way. By
- * default it does on compute capability 8 from a minimum width. SIRIUS_VSS_BOUND_IMPL=fused forces
- * the fused kernel, =cutlass the CUTLASS one at every width it can serve (a multiple of 32, sm_80
- * or newer).
+ * default it does on compute capability 8 from a minimum width. The test hook
+ * SIRIUS_VSS_BOUND_IMPL=fused forces the fused kernel, =cutlass the CUTLASS one at every width it
+ * can serve (a multiple of 32, sm_80 or newer).
  */
 bool bound_filter_f16_uses_cutlass(int64_t dim);
 
