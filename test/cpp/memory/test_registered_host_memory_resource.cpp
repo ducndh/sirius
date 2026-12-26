@@ -24,9 +24,17 @@
 #include <cuda/memory_resource>
 #include <cuda_runtime_api.h>
 
+// system
+#include <sys/mman.h>
+#include <sys/resource.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
 // standard library
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <tuple>
 #include <vector>
@@ -88,6 +96,41 @@ TEST_CASE("registered_host_memory_resource hands out pinned, device-mapped pools
   for (void* pool : pools) {
     mr.deallocate_sync(pool, pool_bytes);
   }
+}
+
+TEST_CASE("registered_host_memory_resource touches every page when threads cannot start",
+          "[registered_host_memory_resource]")
+{
+  constexpr std::size_t bytes    = std::size_t{1} << 30;
+  constexpr unsigned threads     = 32;
+  constexpr std::size_t headroom = std::size_t{4} << 20;  // less than one thread's stack
+  // In a child, whose address space is capped so that no further stack can be mapped once the C
+  // library's cached ones are used up.
+  auto const child = ::fork();
+  REQUIRE(child >= 0);
+  if (child == 0) {
+    auto* const base = static_cast<std::byte*>(
+      ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    if (base == MAP_FAILED) { ::_exit(2); }
+    long pages = 0;
+    if (auto* statm = std::fopen("/proc/self/statm", "r")) {
+      if (std::fscanf(statm, "%ld", &pages) != 1) { ::_exit(3); }
+      std::fclose(statm);
+    }
+    auto const limit = static_cast<rlim_t>(pages) * static_cast<rlim_t>(::sysconf(_SC_PAGESIZE));
+    rlimit const capped{limit + headroom, limit + headroom};
+    std::vector<unsigned char> resident(bytes / 4096);
+    if (::setrlimit(RLIMIT_AS, &capped) != 0) { ::_exit(4); }
+    registered_host_memory_resource::touch(base, bytes, threads);
+    if (::mincore(base, bytes, resident.data()) != 0) { ::_exit(5); }
+    auto const all = std::all_of(
+      resident.begin(), resident.end(), [](unsigned char page) { return (page & 1) != 0; });
+    ::_exit(all ? 0 : 1);
+  }
+  int status = 0;
+  REQUIRE(::waitpid(child, &status, 0) == child);
+  REQUIRE(WIFEXITED(status));
+  CHECK(WEXITSTATUS(status) == 0);
 }
 
 TEST_CASE("registered_host_memory_resource rounds sizes up and frees them with the caller's size",

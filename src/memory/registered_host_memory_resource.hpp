@@ -32,6 +32,7 @@
 #include <climits>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <string>
 #include <thread>
 #include <vector>
@@ -88,7 +89,7 @@ class registered_host_memory_resource final {
 
     bind_to_node(base, size, _numa_node);
     if (_huge_pages) { ::madvise(base, size, MADV_HUGEPAGE); }
-    touch(base, size);
+    touch(base, size, _touch_threads);
 
     // Portable as well as mapped: a pool may be read by tasks bound to any of the engine's GPUs.
     auto const status =
@@ -99,6 +100,41 @@ class registered_host_memory_resource final {
                                cudaGetErrorString(status));
     }
     return base;
+  }
+
+  /// Writes to every 4 KiB page of [base, base + size) on up to @p threads threads, so the range is
+  /// resident whether or not huge pages were granted. Cannot fail: the calling thread does the work
+  /// of threads that do not start.
+  static void touch(std::byte* base, std::size_t size, unsigned threads) noexcept
+  {
+    constexpr std::size_t page = 4096;
+    // A thread is not worth starting for less than a few huge pages of work.
+    auto const workers = static_cast<unsigned>(
+      std::min<std::size_t>(threads, std::max<std::size_t>(1, size / (16 * huge_page_bytes))));
+    auto const span  = mapped_size(size / workers);
+    auto const fault = [base, size, span](unsigned worker) noexcept {
+      auto const begin = std::min(size, static_cast<std::size_t>(worker) * span);
+      auto const end   = std::min(size, begin + span);
+      for (auto offset = begin; offset < end; offset += page) {
+        base[offset] = std::byte{0};
+      }
+    };
+    std::vector<std::thread> started;
+    try {
+      started.reserve(workers - 1);
+      while (started.size() + 1 < workers) {
+        started.emplace_back(fault, static_cast<unsigned>(started.size() + 1));
+      }
+    } catch (std::exception const&) {
+      // Out of memory or out of threads; the loop below covers the rest.
+    }
+    fault(0);
+    for (auto worker = static_cast<unsigned>(started.size() + 1); worker < workers; ++worker) {
+      fault(worker);
+    }
+    for (auto& thread : started) {
+      thread.join();
+    }
   }
 
   /// Binds the pages of [base, base + size) to NUMA node @p node (MPOL_BIND), best effort: the
@@ -161,32 +197,6 @@ class registered_host_memory_resource final {
   [[nodiscard]] static std::size_t mapped_size(std::size_t bytes) noexcept
   {
     return (bytes + huge_page_bytes - 1) & ~(huge_page_bytes - 1);
-  }
-
-  /// One write per 4 KiB page, so the range is resident whether or not huge pages were granted.
-  void touch(std::byte* base, std::size_t size) const
-  {
-    constexpr std::size_t page = 4096;
-    // A thread is not worth starting for less than a few huge pages of work.
-    auto const workers = static_cast<unsigned>(std::min<std::size_t>(
-      _touch_threads, std::max<std::size_t>(1, size / (16 * huge_page_bytes))));
-    auto const span    = mapped_size(size / workers);
-    auto fault         = [base, size, span](unsigned worker) {
-      auto const begin = std::min(size, static_cast<std::size_t>(worker) * span);
-      auto const end   = std::min(size, begin + span);
-      for (auto offset = begin; offset < end; offset += page) {
-        base[offset] = std::byte{0};
-      }
-    };
-    std::vector<std::thread> threads;
-    threads.reserve(workers - 1);
-    for (unsigned worker = 1; worker < workers; ++worker) {
-      threads.emplace_back(fault, worker);
-    }
-    fault(0);
-    for (auto& thread : threads) {
-      thread.join();
-    }
   }
 
   int _numa_node;
