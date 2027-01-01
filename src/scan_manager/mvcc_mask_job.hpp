@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include "downgrade/memory_room.hpp"
 #include "exec/invocable.hpp"
 #include "op/scan/duckdb_mvcc_visibility.hpp"
 #include "scan_manager/duckdb_mvcc_metadata.hpp"
@@ -157,7 +158,8 @@ struct mvcc_mask_workset {
   std::span<mvcc_mask_job_request> requests,
   cucascade::memory::memory_reservation_manager& reservation_manager,
   sirius::memory::topology_index const& topology,
-  std::function<void()> const& check_running = {});
+  std::function<void()> const& check_running = {},
+  parallel::memory_room const& room          = {});
 
 /**
  * @brief Reset every work whose fill dropped no rows back to the default
@@ -187,6 +189,7 @@ void run_mvcc_mask_jobs(std::span<mvcc_mask_job_request> requests,
                         exec::scoped_dispatcher& dispatcher,
                         cucascade::memory::memory_reservation_manager& reservation_manager,
                         sirius::memory::topology_index const& topology,
-                        std::function<void()> const& check_running = {});
+                        std::function<void()> const& check_running = {},
+                        parallel::memory_room const& room          = {});
 
 }  // namespace sirius::scan_manager

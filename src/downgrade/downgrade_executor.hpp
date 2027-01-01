@@ -177,9 +177,13 @@ class downgrade_executor {
    * are exhausted. In-flight batches finish naturally.
    *
    * @param predicate Callable returning true when the caller's condition is met
+   * @param target_bytes How much to free at most, to within a batch; the request ends there with
+   *        its predicate unmet. Without one an unmet predicate empties the space, its file cache
+   *        first.
    * @return std::future<size_t> Resolves to total bytes freed
    */
-  std::future<size_t> request_downgrade(std::function<bool()> predicate);
+  std::future<size_t> request_downgrade(std::function<bool()> predicate,
+                                        std::optional<std::size_t> target_bytes = std::nullopt);
 
   /**
    * @brief Whether a DISK tier is configured (an effectively unbounded spill sink).
@@ -188,6 +192,17 @@ class downgrade_executor {
    * reservation can ever be relieved by spilling, or whether retrying is futile.
    */
   bool has_disk_tier() const;
+
+  /// When a reservation's wait that asked this executor for room last ended,
+  /// kept here for the waits after it (memory_room::wait_request).
+  [[nodiscard]] std::chrono::steady_clock::time_point room_wait_ended_at() const noexcept
+  {
+    return _room_wait_ended_at.load(std::memory_order_relaxed);
+  }
+  void room_wait_ended_at(std::chrono::steady_clock::time_point when) noexcept
+  {
+    _room_wait_ended_at.store(when, std::memory_order_relaxed);
+  }
 
   /**
    * @brief Number of downgrade requests the monitor loop has issued (test-only).
@@ -249,6 +264,7 @@ class downgrade_executor {
   std::thread _processing_thread;
   std::thread _monitor_thread;
   std::atomic<bool> _monitor_request_enqueued{false};
+  std::atomic<std::chrono::steady_clock::time_point> _room_wait_ended_at{};
   // Whether the last completed monitor request made no progress; read by the monitor's back-off.
   std::atomic<bool> _monitor_request_stalled{false};
   std::atomic<bool> _running{false};

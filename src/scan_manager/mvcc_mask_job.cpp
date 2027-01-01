@@ -139,7 +139,8 @@ mvcc_mask_workset prepare_mvcc_mask_tasks(
   std::span<mvcc_mask_job_request> requests,
   cucascade::memory::memory_reservation_manager& reservation_manager,
   sirius::memory::topology_index const& topology,
-  std::function<void()> const& check_running)
+  std::function<void()> const& check_running,
+  parallel::memory_room const& room)
 {
   mvcc_mask_workset workset;
   if (requests.empty()) { return workset; }
@@ -284,7 +285,7 @@ mvcc_mask_workset prepare_mvcc_mask_tasks(
     auto const total_bytes = layout.blocks_used * block_size;
     ccm::any_memory_space_in_tier_with_preference host_req(ccm::Tier::HOST, numa_node);
     auto reservation = sirius::memory::reserve_host_memory(
-      reservation_manager, host_req, total_bytes, check_running);
+      reservation_manager, host_req, total_bytes, check_running, room);
     if (!reservation) {
       throw std::runtime_error("[prepare_mvcc_mask_tasks] failed to reserve " +
                                std::to_string(total_bytes) +
@@ -366,9 +367,11 @@ void run_mvcc_mask_jobs(std::span<mvcc_mask_job_request> requests,
                         exec::scoped_dispatcher& dispatcher,
                         cucascade::memory::memory_reservation_manager& reservation_manager,
                         sirius::memory::topology_index const& topology,
-                        std::function<void()> const& check_running)
+                        std::function<void()> const& check_running,
+                        parallel::memory_room const& room)
 {
-  auto workset = prepare_mvcc_mask_tasks(requests, reservation_manager, topology, check_running);
+  auto workset =
+    prepare_mvcc_mask_tasks(requests, reservation_manager, topology, check_running, room);
   if (workset.fill_tasks.empty()) { return; }
   SIRIUS_LOG_DEBUG("[run_mvcc_mask_jobs] {} dirty chunk(s), {} fill task(s) across {} request(s)",
                    workset.works.size(),

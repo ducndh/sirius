@@ -16,6 +16,8 @@
 
 #pragma once
 
+#include "downgrade/memory_room.hpp"
+
 #include <cucascade/memory/memory_reservation_manager.hpp>
 
 #include <chrono>
@@ -30,25 +32,34 @@ namespace sirius::memory {
 // preferred space only, as memory_reservation_manager::request_reservation does; it does not
 // take another NUMA node that happens to have room. A request the space can never satisfy fails
 // with the allocator's own error.
+//
+// What fills the space may be data only its downgrade executor moves, so a wait asks @p room for
+// it between attempts. A default-constructed room asks nobody.
 inline std::unique_ptr<cucascade::memory::reservation> reserve_host_memory(
   cucascade::memory::memory_reservation_manager& manager,
   cucascade::memory::any_memory_space_in_tier_with_preference const& request,
   std::size_t bytes,
-  std::function<void()> const& check_running)
+  std::function<void()> const& check_running,
+  sirius::parallel::memory_room const& room = {})
 {
   auto candidates = request.get_candidates(manager);
   if (candidates.empty()) return nullptr;
   if (request.has_strong_ordering()) candidates.resize(1);
+  sirius::parallel::memory_room::wait_request make_room(room, manager, *candidates.front(), bytes);
   for (;;) {
     if (check_running) check_running();
     for (auto* space : candidates) {
       if (auto reservation = space->make_reservation_or_null(bytes)) return reservation;
     }
+    if (auto reservation = make_room.step()) return reservation;
     // If only ordinary allocations consume capacity, no reservation holder can
     // signal progress. Preserve cuCascade's idle fallback: the block allocator
-    // can charge the unreserved portion against the space's allocation limit.
-    for (auto* space : candidates) {
-      if (space->get_active_reservation_count() == 0) return space->make_reservation_upto(bytes);
+    // can charge the unreserved portion against the space's allocation limit. Data the executor
+    // can still move goes first: it holds no reservation either.
+    if (make_room.nothing_to_move()) {
+      for (auto* space : candidates) {
+        if (space->get_active_reservation_count() == 0) return space->make_reservation_upto(bytes);
+      }
     }
     // TODO: wait on the space's notification channel with a timeout once cuCascade exposes
     // one. Until then a waiter wakes every millisecond and sees freed memory up to that late.

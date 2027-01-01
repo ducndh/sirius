@@ -714,6 +714,7 @@ void submit_and_await(rmm::device_buffer& device_buf,
                       cucascade::io::datasource& datasource,
                       cucascade::memory::memory_reservation_manager& host_mem_mgr,
                       std::function<void()> const& check_running,
+                      sirius::parallel::memory_room const& room,
                       int host_numa_node,
                       std::size_t coalesce_max_gap,
                       ::cuda::stream_ref stream)
@@ -789,7 +790,7 @@ void submit_and_await(rmm::device_buffer& device_buf,
   ccm::any_memory_space_in_tier_with_preference host_req(ccm::Tier::HOST,
                                                          static_cast<std::size_t>(host_numa_node));
   auto reservation =
-    sirius::memory::reserve_host_memory(host_mem_mgr, host_req, host_bytes, check_running);
+    sirius::memory::reserve_host_memory(host_mem_mgr, host_req, host_bytes, check_running, room);
   if (!reservation) {
     throw std::runtime_error(std::string(kTag) + " failed to reserve " +
                              std::to_string(host_bytes) + " bytes of host staging memory");
@@ -1090,6 +1091,7 @@ std::unique_ptr<cudf::table> decode_duckdb_native_split(
             (id && !sirius_st->get_query_lifecycle_registry().accepts_work(*id)))
           throw duckdb::InterruptException();
       },
+      sirius_st->get_memory_room(),
       host_numa,
       coalesce_max_gap,
       stream);

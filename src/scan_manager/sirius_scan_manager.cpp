@@ -2023,7 +2023,8 @@ void sirius_scan_manager::prepare_for_query(
                        *state->dispatcher,
                        _reservation_manager,
                        *_topology_index,
-                       check_running);
+                       check_running,
+                       _memory_room);
   }
   if (mvcc_mask_cache_enabled()) {
     // Only writer-free builds whose snapshot covers every existing commit qualify.
@@ -2057,7 +2058,8 @@ void sirius_scan_manager::prepare_for_query(
                           _reservation_manager,
                           *_topology_index,
                           delta_gpu_ids,
-                          check_running);
+                          check_running,
+                          _memory_room);
   }
 
   // Provider handoff, deferred to behind the mask run so ownership is a
