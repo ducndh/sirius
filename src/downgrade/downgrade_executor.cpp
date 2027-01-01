@@ -290,8 +290,9 @@ void downgrade_executor::note_failed_conversion(char const* what, bool at_disk)
     steady_now_ns() + std::chrono::duration_cast<std::chrono::nanoseconds>(kSpillPause).count());
   SIRIUS_LOG_ERROR(
     "[downgrade] [{}] {} conversions to {} in a row failed (last: {}); nothing is spilled there "
-    "for {} s, so queries waiting for memory that no other tier can take fail instead of "
-    "retrying. A full or unwritable disk tier fails every conversion this way.",
+    "for {} s. Meanwhile a task short of GPU memory can fail, and a wait for host memory goes on "
+    "until other queries release some. A full or unwritable disk tier fails every conversion "
+    "this way.",
     _source_label,
     failed,
     disk ? "DISK" : "HOST",
