@@ -133,6 +133,21 @@ TEST_CASE("registered_host_memory_resource touches every page when threads canno
   CHECK(WEXITSTATUS(status) == 0);
 }
 
+TEST_CASE("registered_host_memory_resource touches every page when asked for no threads",
+          "[registered_host_memory_resource]")
+{
+  // Larger than the piece a second thread is worth starting for, and smaller.
+  for (std::size_t const bytes : {std::size_t{96} << 20, std::size_t{4096}}) {
+    std::vector<std::byte> block(bytes, std::byte{1});
+    registered_host_memory_resource::touch(block.data(), bytes, 0);
+    std::size_t missed = 0;
+    for (std::size_t at = 0; at < bytes; at += 4096) {
+      missed += block[at] != std::byte{0};
+    }
+    CHECK(missed == 0);
+  }
+}
+
 TEST_CASE("registered_host_memory_resource rounds sizes up and frees them with the caller's size",
           "[registered_host_memory_resource]")
 {

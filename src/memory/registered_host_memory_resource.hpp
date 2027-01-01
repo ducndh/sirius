@@ -102,15 +102,15 @@ class registered_host_memory_resource final {
     return base;
   }
 
-  /// Writes to every 4 KiB page of [base, base + size) on up to @p threads threads, so the range is
-  /// resident whether or not huge pages were granted. Cannot fail: the calling thread does the work
-  /// of threads that do not start.
+  /// Writes to every 4 KiB page of [base, base + size) on up to @p threads threads (0 is 1), so the
+  /// range is resident whether or not huge pages were granted. Cannot fail: the calling thread does
+  /// the work of threads that do not start.
   static void touch(std::byte* base, std::size_t size, unsigned threads) noexcept
   {
     constexpr std::size_t page = 4096;
     // A thread is not worth starting for less than a few huge pages of work.
     auto const workers = static_cast<unsigned>(
-      std::min<std::size_t>(threads, std::max<std::size_t>(1, size / (16 * huge_page_bytes))));
+      std::clamp<std::size_t>(size / (16 * huge_page_bytes), 1, std::max(threads, 1U)));
     auto const span  = mapped_size(size / workers);
     auto const fault = [base, size, span](unsigned worker) noexcept {
       auto const begin = std::min(size, static_cast<std::size_t>(worker) * span);
