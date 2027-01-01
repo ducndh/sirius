@@ -17,6 +17,7 @@
 #pragma once
 
 #include "op/sirius_physical_operator.hpp"
+#include "op/sort_range_layout.hpp"
 #include "vss/table_rows.hpp"
 #include "vss/vector_join_materialized_side.hpp"
 
@@ -27,7 +28,9 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <vector>
 
 namespace duckdb {
 class SiriusContext;
@@ -138,6 +141,15 @@ class sirius_physical_vector_cluster_label : public sirius_physical_operator {
     _rows_past_half_range = std::move(seen);
   }
 
+  /// Sets @p layout's partitions before the first batch leaves: range i holds the clusters in
+  /// [upper[i-1], upper[i]). The ids are known before a row is read, so the sort partition above
+  /// needs no sample. @p upper must not be empty.
+  void cut_ranges_at(std::shared_ptr<sort_range_layout> layout, std::vector<std::int32_t> upper)
+  {
+    _range_layout = std::move(layout);
+    _range_upper  = std::move(upper);
+  }
+
   /// The labeler holds a half-precision copy of a batch's vectors and the candidates of its rows;
   /// the sorted batch is a second copy of it while the input is still held. A batch that keeps its
   /// FP32 rows beside their half copy is half as large again, and so is its sorted copy.
@@ -163,6 +175,11 @@ class sirius_physical_vector_cluster_label : public sirius_physical_operator {
   std::optional<std::size_t> _rowid_column;
   std::int64_t _route_probes{0};
   std::shared_ptr<std::atomic<bool>> _rows_past_half_range;
+
+  void publish_ranges(::cuda::stream_ref stream);
+  std::shared_ptr<sort_range_layout> _range_layout;
+  std::vector<std::int32_t> _range_upper;
+  std::once_flag _ranges_published;
 };
 
 }  // namespace op

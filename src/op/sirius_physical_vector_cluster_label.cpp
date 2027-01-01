@@ -38,6 +38,7 @@
 #include <cudf/null_mask.hpp>
 #include <cudf/scalar/scalar.hpp>
 #include <cudf/sorting.hpp>
+#include <cudf/table/table.hpp>
 #include <cudf/table/table_view.hpp>
 #include <cudf/unary.hpp>
 
@@ -58,6 +59,7 @@
 #include <cstring>
 #include <exception>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <vector>
 
@@ -110,6 +112,29 @@ std::size_t sirius_physical_vector_cluster_label::no_history_peak_memory_estimat
   return std::max(kept, stats.bytes + routing);
 }
 
+void sirius_physical_vector_cluster_label::publish_ranges(::cuda::stream_ref stream)
+{
+  auto key = cudf::make_numeric_column(cudf::data_type{cudf::type_id::INT32},
+                                       static_cast<cudf::size_type>(_range_upper.size()),
+                                       cudf::mask_state::UNALLOCATED,
+                                       stream,
+                                       cudf::get_current_device_resource_ref());
+  CUDF_CUDA_TRY(cudaMemcpyAsync(key->mutable_view().data<std::int32_t>(),
+                                _range_upper.data(),
+                                _range_upper.size() * sizeof(std::int32_t),
+                                cudaMemcpyHostToDevice,
+                                stream.get()));
+  // Tasks on other streams read the boundaries as soon as the layout is ready.
+  CUDF_CUDA_TRY(cudaStreamSynchronize(stream.get()));
+  std::vector<std::unique_ptr<cudf::column>> keys;
+  keys.push_back(std::move(key));
+  sort_range_layout::stats chosen;
+  chosen.est_source = "cluster ids";
+  chosen.num_ranges = _range_upper.size() + 1;
+  _range_layout->set_partitions(
+    chosen.num_ranges, std::make_unique<cudf::table>(std::move(keys)), {}, chosen);
+}
+
 std::unique_ptr<operator_data> sirius_physical_vector_cluster_label::execute(
   const operator_data& input_data, ::cuda::stream_ref stream)
 {
@@ -122,6 +147,9 @@ std::unique_ptr<operator_data> sirius_physical_vector_cluster_label::execute(
   auto& input        = dynamic_cast<const pipelineable_operator_data&>(input_data);
   auto input_batches = input.get_read_only_batches();
   ::cuda::stream_ref const task_stream{stream.get()};
+  if (_range_layout) {
+    std::call_once(_ranges_published, [&] { publish_ranges(task_stream); });
+  }
 
   // Built here, on the task's thread and stream: device memory is accounted to the thread that
   // allocates it, and the handle's workspace is tied to the stream.

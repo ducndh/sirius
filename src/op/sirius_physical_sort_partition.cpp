@@ -25,7 +25,6 @@
 #include "sirius/exception.hpp"
 #include "telemetry/nvtx.hpp"
 
-#include <cudf/column/column_factories.hpp>
 #include <cudf/copying.hpp>
 #include <cudf/search.hpp>
 #include <cudf/table/table.hpp>
@@ -77,11 +76,9 @@ std::unique_ptr<operator_data> sirius_physical_sort_partition::execute(
     throw internal_exception("Sort partition: a batch arrived before the sort boundaries");
   }
 
-  // Without fixed boundaries: if no layout, a layout that is not ready or only 1 partition, pass
-  // through
-  bool const fixed = !_fixed_boundaries.empty();
+  // If no layout, a layout that is not ready or only 1 partition, pass through
   auto const ready = _layout && _layout->ready();
-  if (!fixed && (!ready || _layout->num_partitions() <= 1)) {
+  if (!ready || _layout->num_partitions() <= 1) {
     SIRIUS_LOG_DEBUG("Sort partition: passthrough ({} batches, {} partitions{})",
                      input_batches.size(),
                      ready ? _layout->num_partitions() : 1,
@@ -90,35 +87,14 @@ std::unique_ptr<operator_data> sirius_physical_sort_partition::execute(
       input.get_data_batches(), std::vector<std::size_t>(input.get_data_batches().size(), 0));
   }
 
-  auto start       = std::chrono::high_resolution_clock::now();
-  size_t num_parts = fixed ? _fixed_boundaries.size() + 1 : _layout->num_partitions();
-  // Fixed boundaries are upper bounds on one INT32 key, one boundary per row, and never split a
-  // run of equal keys.
-  static std::vector<double> const no_fractions;
-  static std::vector<cudf::size_type> const no_boundary_rows;
-  auto const& fractions = fixed ? no_fractions : _layout->equal_key_fractions();
-  std::unique_ptr<cudf::column> fixed_column;
-  cudf::table_view boundaries_view;
-  if (fixed) {
-    auto const mr = cudf::get_current_device_resource_ref();
-    fixed_column  = cudf::make_numeric_column(cudf::data_type{cudf::type_id::INT32},
-                                             static_cast<cudf::size_type>(_fixed_boundaries.size()),
-                                             cudf::mask_state::UNALLOCATED,
-                                             stream,
-                                             mr);
-    // From a pageable vector, so the copy has completed when the call returns.
-    CUDF_CUDA_TRY(cudaMemcpyAsync(fixed_column->mutable_view().data<std::int32_t>(),
-                                  _fixed_boundaries.data(),
-                                  _fixed_boundaries.size() * sizeof(std::int32_t),
-                                  cudaMemcpyHostToDevice,
-                                  stream.get()));
-    boundaries_view = cudf::table_view({fixed_column->view()});
-  } else {
-    boundaries_view = _layout->partition_boundaries()->view();
-  }
+  auto start            = std::chrono::high_resolution_clock::now();
+  size_t num_parts      = _layout->num_partitions();
+  auto& boundaries      = *_layout->partition_boundaries();
+  auto boundaries_view  = boundaries.view();
+  auto const& fractions = _layout->equal_key_fractions();
   // Several boundaries can share one row of the boundary table: see
   // sort_range_layout::boundary_rows().
-  auto const& boundary_rows = fixed ? no_boundary_rows : _layout->boundary_rows();
+  auto const& boundary_rows = _layout->boundary_rows();
   auto const per_boundary   = [&boundary_rows](std::vector<int32_t> found) {
     if (boundary_rows.empty()) { return found; }
     std::vector<int32_t> all(boundary_rows.size());
@@ -132,7 +108,7 @@ std::unique_ptr<operator_data> sirius_physical_sort_partition::execute(
     return all;
   };
   if (!fractions.empty() &&
-      boundaries_view.num_columns() < static_cast<cudf::size_type>(orders.size())) {
+      boundaries.num_columns() < static_cast<cudf::size_type>(orders.size())) {
     throw internal_exception("Sort partition cannot split equal keys with incomplete boundaries");
   }
   bool const split_equal_keys = splits_equal_keys(fractions);
@@ -286,9 +262,7 @@ void sirius_physical_sort_partition::sink(const operator_data& output, ::cuda::s
   // Publish the full range count once before any slice becomes visible. Empty ranges retain
   // their indices; merge-sort skips them after the FULL barrier.
   std::call_once(_initialize_partitions, [&] {
-    auto count = !_fixed_boundaries.empty() ? _fixed_boundaries.size() + 1
-                 : _layout                  ? _layout->num_partitions()
-                                            : std::size_t{1};
+    auto count = _layout ? _layout->num_partitions() : std::size_t{1};
     {
       std::lock_guard lock(_range_sizes_mutex);
       _range_sizes.resize(count);

@@ -65,6 +65,7 @@
 #include "op/sirius_physical_table_scan.hpp"
 #include "op/sirius_physical_top_n.hpp"
 #include "op/sirius_physical_vector_cluster_label.hpp"
+#include "op/sort_range_layout.hpp"
 #include "planner/connector_registry.hpp"
 #include "planner/gpu_admission.hpp"
 #include "planner/scan_returned_types.hpp"
@@ -2369,7 +2370,11 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
       }
       auto partition = duckdb::make_uniq<sirius::op::sirius_physical_sort_partition>(
         types, by_label(), all_columns, cardinality);
-      partition->set_fixed_boundaries(std::move(upper));
+      if (!upper.empty()) {
+        auto layout = std::make_shared<sirius::op::sort_range_layout>();
+        label_ptr->cut_ranges_at(layout, std::move(upper));
+        partition->set_range_layout(std::move(layout));
+      }
       partition->children.push_back(std::move(label));
       // A merge per range leaves the corpus in cluster order, a cluster in one place. The
       // merged range goes on in batches of the usual size: the join sizes its probe blocks
@@ -2377,7 +2382,7 @@ sirius_physical_plan_generator::create_plan_knn_join(duckdb::LogicalGet& op)
       auto merge = duckdb::make_uniq<sirius::op::sirius_physical_merge_sort>(
         std::move(types), by_label(), std::move(all_columns), cardinality, false);
       merge->child_op = partition.get();
-      merge->set_max_output_batch_bytes(
+      merge->set_target_output_batch_bytes(
         duckdb::session_operator_params(context).concat_batch_bytes);
       merge->children.push_back(std::move(partition));
       stream_op->children.push_back(std::move(merge));
